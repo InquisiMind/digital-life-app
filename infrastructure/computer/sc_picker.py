@@ -149,7 +149,7 @@ def _make_delegate() -> Any:
                 logger.warning("sc picker stream setup failed", exc_info=True)
                 reset()
 
-        def contentPickerDidCancelForStream_(self, picker, stream):
+        def contentPickerDidCancelForStream_(self, stream):   # 运行时选择器只带 stream
             with _lock:
                 _st["presenting"] = False
             logger.info("sc picker: 用户取消选屏")
@@ -169,7 +169,9 @@ def present_screen_picker() -> dict[str, Any]:
     import ScreenCaptureKit as SCK
     from Foundation import NSSet
 
-    picker = SCK.SCContentSharingPicker.alloc().init()
+    # 单例工厂（26.4 运行时实证：裸 init NS_UNAVAILABLE，sharedPicker 可用——
+    # 首弹曾报「'init' is NS_UNAVAILABLE」即此）
+    picker = SCK.SCContentSharingPicker.sharedPicker()
     picker.setDelegate_(_make_delegate())
     try:   # 只允许选整个屏幕——保持 computer 工具的整屏坐标契约
         others = [SCK.SCContentSharingPickerModeSingleWindow,
