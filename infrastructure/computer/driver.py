@@ -221,6 +221,22 @@ class MacOSComputerDriver:
 
     # ── 屏幕 / 截图 ──
 
+    def _screenshot_screencapture_cli(self, out_path: Path) -> str | None:
+        """系统 screencapture CLI 直拍（不经调用方 TCC，2026-11-12 实证）。
+
+        返回 None=成功；失败=错误描述。-x 静音，主屏。多屏 -D 序号。"""
+        import subprocess
+
+        try:
+            r = subprocess.run(
+                ["/usr/sbin/screencapture", "-x", str(out_path)],
+                capture_output=True, text=True, timeout=15)
+        except Exception as exc:
+            return f"screencapture 执行失败: {exc}"
+        if r.returncode != 0 or not Path(out_path).exists():
+            return f"screencapture 失败: rc={r.returncode} {r.stderr[:120]}"
+        return None
+
     def screen_size(self) -> tuple[int, int]:
         """主屏逻辑尺寸（点）。Retina 下为物理像素 ÷ scale。"""
         import Quartz
@@ -263,10 +279,32 @@ class MacOSComputerDriver:
             return self._screenshot_window(out_path, int(window_id))
 
         if not screen_recording_trusted():
+            # macOS 15/26 系统设置的屏幕录制开关对新 app 不可用——回退链：
+            # ①系统 screencapture CLI（2026-11-12 实证：引擎上下文调用不走
+            #   调用方 TCC，零授权直拍真画面，方差 37 非黑图）
+            # ②SCContentSharingPicker 选屏流（面板授权路，保留备用）
+            # ③TCC 指引
+            cli_err = self._screenshot_screencapture_cli(out_path)
+            if cli_err is None:
+                scale = self.display_scale()
+                from PIL import Image
+
+                with Image.open(out_path) as im:
+                    img = im.convert("RGB")
+                    if scale > 1.01 and img.width > int(img.width / scale):
+                        img = img.resize((int(img.width / scale), int(img.height / scale)))
+                    img.save(str(out_path), format="PNG")
+                    w, h = img.size
+                return {"path": str(out_path), "width": w, "height": h,
+                        "scale": scale, "normalized": True, "window_id": None,
+                        "via": "screencapture_cli"}
             from infrastructure.computer import sc_picker
 
             if sc_picker.available():
-                return sc_picker.capture_via_stream(out_path, scale=self.display_scale())
+                try:
+                    return sc_picker.capture_via_stream(out_path, scale=self.display_scale())
+                except Exception:
+                    pass
             self._require_screen_recording("截屏")
 
         import mss

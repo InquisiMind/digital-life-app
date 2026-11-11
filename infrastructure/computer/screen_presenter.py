@@ -1,15 +1,13 @@
 """屏幕选屏面板承载进程（faceless 引擎弹不出面板——面板 UI 由承载进程渲染）。
 
-背景（2026-11-12 实证）：SCContentSharingPicker 从无 NSApplication 的后台
-进程 present 时 API 返回成功但无处渲染（zhp「你弹哪里去了」）——面板窗口
-挂在承载进程的 App 上下文里。本进程以 Accessory 模式起 NSApplication
-（无 Dock 图标）承载面板与出画。
+背景（2026-11-12 两轮实证）：SCContentSharingPicker 从无窗口进程 present
+API 成功但无处渲染（面板 UI 挂宿主 app 自己的界面）——终态改走系统标准
+授权提示 CGRequestScreenCaptureAccess：本进程以 Accessory 模式起
+NSApplication 承载弹窗（系统级提示有 App 上下文即渲染），允许后 TCC
+屏幕录制亮起、引擎 mss 直拍路打通。
 
-生命周期：
-- 选屏成功 → 1fps 持续写 --out/latest.png（tmp+replace 原子换）
-- 面板取消 → 立即退出（引擎侧感知=无新帧）
-- 父死自灭 → PPID 守护（a5c0c99 worker/helper 同款，5s 一查）
-- 引擎重启 → 旧承载成为孤儿自动退；下次截屏重新弹面板
+生命周期：弹授权提示 → 用户允许 → TCC 生效 → 引擎下次预检翻真走 mss；
+父死自灭 → PPID 守护（a5c0c99 worker/helper 同款，5s 一查）。
 """
 from __future__ import annotations
 
@@ -52,6 +50,14 @@ def main() -> None:
 
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)   # 无 Dock 图标
+    app.finishLaunching()
+    try:   # Accessory 后台进程默认不激活：不激活面板窗口可能不渲染/压底
+        app.activateIgnoringOtherApps_(True)
+    except Exception:
+        try:
+            app.activate()
+        except Exception:
+            pass
 
     class _FrameOut(NSObject):
         def stream_didOutputSampleBuffer_ofType_(self, _s, sample_buffer, of_type):
@@ -86,20 +92,16 @@ def main() -> None:
         def contentPickerDidCancelForStream_(self, _stream):
             os._exit(2)   # 用户取消：退出，引擎侧无 fresh 帧即知未授权
 
-    d = _PickDelegate.alloc().init()
-    picker = SCK.SCContentSharingPicker.sharedPicker()
-    try:   # 只允许选整个屏幕（保持 computer 工具整屏坐标契约）
-        from Foundation import NSSet
-        modes = [SCK.SCContentSharingPickerModeSingleWindow,
-                 SCK.SCContentSharingPickerModeMultipleWindows,
-                 SCK.SCContentSharingPickerModeSingleApplication,
-                 SCK.SCContentSharingPickerModeMultipleApplications]
-        picker.setExcludedPickingModes_(NSSet.setWithArray_(modes))
-    except Exception:
-        pass
-    picker.setDelegate_(d)
-    picker.presentPickerWithMode_(int(SCK.SCContentSharingPickerModeSingleDisplay))
-    AppHelper.runConsoleEventLoop(installInterrupt=False)   # NSRunLoop 常驻
+    # ── 授权弹窗（终态，2026-11-12）─────────────────────────────────
+    # SCContentSharingPicker 两轮证伪：faceless/Accessory 进程 present 均
+    # API 成功但无处渲染（面板 UI 要挂宿主 app 自己的界面，我们零窗口）。
+    # 改走系统标准授权提示：CGRequestScreenCaptureAccess——系统级弹窗，
+    # 有 App 上下文即渲染；允许后 TCC 屏幕录制亮起，mss 直拍路打通，
+    # 本进程使命即止（帧文件路保留给未来流式需求）。
+    from Quartz import CGRequestScreenCaptureAccess
+
+    CGRequestScreenCaptureAccess()
+    AppHelper.runConsoleEventLoop(installInterrupt=False)   # NSRunLoop 常驻（保活弹窗）
 
 
 if __name__ == "__main__":
