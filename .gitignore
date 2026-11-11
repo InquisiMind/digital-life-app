@@ -1,0 +1,216 @@
+# === 敏感文件 ===
+.env
+auth.json
+config.yaml
+config/secrets.env
+config/local.yaml
+config/voice_sense.yaml
+config/*.bak*
+*.bak
+*.bak.*
+
+# === 实例 ===
+# apps/<UUID>/ 是各实例的私有目录（含飞书凭据、人设、运行时数据）。
+# 实例由 scripts/init_instance.py 从 config/templates/ 复制模板生成。
+apps/*/
+!apps/.gitkeep
+
+# === 业务层 ===
+# business/ 是业务产品实现（AI 战略咨询、团队协作等平台层），含业务细节，
+# 不入公开远端 GitHub；本地由 business/ 内独立私有 git 仓库做版本管理。
+business/
+
+# === 协作群组运行时 ===
+# groups/<grp-id>/ 是团队协作的运行时工作区（群组共享文档、成员工作稿），
+# 属运行时生成数据 + 公司侧工作产物，永不入库。
+groups/
+
+# === 运行时数据 ===
+*.db
+*.db-shm
+*.db-wal
+sessions/
+logs/
+audio_cache/
+cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# === L4 运行时 ===
+/runtime/
+/var/
+/data/
+/backups/
+# 实例级密钥
+apps/*/config/secrets.env
+# 实例私有目录（含飞书凭据、人设、运行时数据）
+apps/*/
+!apps/.gitkeep
+# 项目目录是运行时由实例/用户创建的，不入 git
+projects/*/
+!projects/.gitkeep
+# 共享空间同理——实例运行时生成
+shared/skills/*/
+!shared/skills/.gitkeep
+shared/tools/*/
+!shared/tools/.gitkeep
+shared/capabilities/*/
+!shared/capabilities/.gitkeep
+# docs 只保留设计主文档 + showcase 实录 + operations 运维手册，其余过程文档不入 git
+docs/*
+!docs/.gitkeep
+!docs/design/
+docs/design/*
+!docs/design/.gitkeep
+!docs/design/digital-life-system-design.md
+!docs/design/unified-memory.md
+!docs/showcase/
+!docs/showcase/.gitkeep
+!docs/showcase/multi-instance-trading-2026-06.md
+!docs/showcase/how-to-play.zh.md
+!docs/showcase/beta-companion-2026-06.md
+!docs/operations/
+!docs/blog/
+!docs/blog/digital-life-overview.md
+!docs/blog/role-user-end-of-era.md
+!docs/philosophy/
+!docs/philosophy/fourth-quadrant-entity.md
+# scripts/ 与 tests/ 现已纳入版本控制（运维脚本 + 单测都有保留价值）
+# __pycache__ 已全局 ignore，不影响 scripts/tests 子目录
+config/local.yaml
+config/secrets.env
+configs/local.yaml
+configs/secrets.env
+backups/
+
+# === 交易运行时数据（代码保留，数据忽略） ===
+invest/account.json
+invest/trade_log.md
+invest/decision_log.json
+invest/investment_journal.json
+invest/diary.md
+invest/morning_report.md
+invest/journal.md
+
+# === 状态文件 ===
+zero_state.json
+gateway_state.json
+gateway.pid
+auth.lock
+.clean_shutdown
+
+# === 其他运行时 ===
+pairing/
+/vitals/
+cron/
+/tasks/
+reports/
+models_dev_cache.json
+channel_directory.json
+feishu_seen_message_ids.json
+hermes_state.db
+
+# === 工具链 ===
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/speckit-*/
+!.agents/skills/speckit-*/**
+!.agents/skills/python-development/
+!.agents/skills/python-development/**
+!.agents/skills/python-review/
+!.agents/skills/python-review/**
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/speckit-*/
+!.claude/skills/speckit-*/**
+!.claude/skills/python-development/
+!.claude/skills/python-development/**
+!.claude/skills/python-review/
+!.claude/skills/python-review/**
+!.claude/rules/
+.claude/rules/*
+!.claude/rules/python.md
+.gemini/*
+!.gemini/commands/
+.gemini/commands/*
+!.gemini/commands/speckit.*.toml
+!.gemini/commands/python.development.toml
+!.gemini/commands/python.review.toml
+.specify/feature.json
+.specify/workflow-runs/
+.idea/
+node_modules/
+web/zero/node_modules/
+.venv/
+venv/
+.local-tools/
+/dist/
+/build/
+# 前端构建产物默认不入 git；唯一例外：employee-console 的 dist 入库，clone 即用
+interfaces/**/dist/
+!interfaces/web/employee-console/dist/
+*.log
+*.tmp
+*.swp
+.vscode/
+
+# === OS ===
+.DS_Store
+Thumbs.db
+
+# AI agent 跑活时的临时 todo / 实验数据, 不入 git（根目录限定——裸名会误伤 domain/todos 模块，2026-11-10 割库时踩）
+/todos/
+
+# ZCode 客户端本地产物（含 plan、缓存等），不入 git
+.zcode/
+/models/
+
+# 运行时产物（Zero 治理 2026-08-31）
+/_trash/
+/media/
+
+# 交接/公司侧工作产物——永不入库（联系人截图含人员信息，开源远端禁止）
+shared/handover_*
+var/models/
+
+# 共享技能/工具的注册 manifest 是运行时自注册记录（描述字段可能含业务细节，
+# 隐私红线不入 git；缺失时 loader 返回空、注册时自动重建）
+shared/skills/skills_manifest.json
+shared/tools/tools_manifest.json
+
+# === 本地快照/备份 ===
+backup/
+*.bak_*
+.zcodeignore
+
+# Mac 壳构建产物与本地产物（2026-11-04）
+mac-app/target/
+mac-app/dist/
+mac-app/gen/
+mac-app/resources/
+config/voiceprint/
+interfaces/web/voice-panel/
+/0
+/icon.iconset/
+
+# UI 测试产物（截图/临时）
+tests-ui/artifacts/
+
+# 构建产物（前端控制台 build 输出）
+interfaces/web/employee-console/dist/
+
+# 业务层专属数据与测试（元理咨询部署所有，基座仓不带——基座禁 import business.*）
+config/agent_defs/
+
+# shared 运行时数据与私有导出（工具注册账本/认知导出/内部研究不出仓）
+/shared/tools/*
+!/shared/tools/.gitkeep
+/shared/fa1_zero_cognitions_export.txt
+/shared/fa2_alpha_cognitions.json
+/shared/研究/
+/shared/mvp_*
+/shared/p2_*
+/shared/state.db

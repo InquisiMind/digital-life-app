@@ -1,0 +1,474 @@
+"""L4 事件注册表 — 以 config/event_types.yaml 为唯一数据源。
+
+所有 12 种事件类型定义在 YAML 文件中，无 Python 硬编码定义或 heartbeat.py 回退。
+实例级 prompt 覆写通过热加载在运行时应用到注册表。
+
+事件类型结构（EventTypeDefinition）：
+  type_id: 事件标识（如 message、timer、vital_threshold）
+  display_name: 显示名称
+  description: 描述
+  priority: 优先级（越高越优先唤醒）
+  prompt_template: 唤醒时注入的 prompt 模板
+  trigger_type: 触发类型（external/cron/system）
+  debounce_window_s: 防抖窗口（秒）
+  merge_policy: 合并策略（latest/accumulate/count）
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from domain.core.models import EventTriggerType, EventTypeDefinition
+from infrastructure.persistence.repositories.events import InMemoryEventRegistry
+
+logger = logging.getLogger(__name__)
+
+_registry = InMemoryEventRegistry()
+
+
+def _parse_debounce_window(value) -> tuple[int, int]:
+    """解析 debounce_window_s 配置，统一返回 (min, max) 的 tuple。
+
+    支持两种格式：
+      int:    30 → (30, 30)  固定窗口
+      [a, b]: [20, 40] → (20, 40)  范围内随机窗口
+
+    范围窗口的意义：让多实例的 wake 时点自然错峰，避免同时响应
+    群消息导致并行 LLM call 抢资源。
+    """
+    if isinstance(value, (list, tuple)):
+        if len(value) >= 2:
+            lo, hi = int(value[0]), int(value[1])
+            if lo > hi:
+                lo, hi = hi, lo
+            return (max(0, lo), max(0, hi))
+        if len(value) == 1:
+            v = max(0, int(value[0]))
+            return (v, v)
+        return (0, 0)
+    try:
+        v = int(value)
+        return (v, v)
+    except (TypeError, ValueError):
+        return (0, 0)
+
+
+def _load_yaml_config() -> dict[str, dict]:
+    """从 config/event_types.yaml 加载所有事件类型定义。"""
+    try:
+        # config/ 全局配置落点走 get_project_root()（DIGITAL_LIFE_ROOT 重定向）。
+        # event_types.yaml 是引擎内置只读定义（无运行时写入方），bundle 分发
+        # 下首启拷贝前数据根可能尚无此文件——此时回退 _code_root() 读 bundle
+        # 拷贝源，保证引擎定义不因重定向而丢失。
+        from infrastructure.config import _code_root, get_project_root
+
+        config_path = get_project_root() / "config" / "event_types.yaml"
+        if not config_path.exists():
+            fallback = _code_root() / "config" / "event_types.yaml"
+            if fallback.exists():
+                config_path = fallback
+            else:
+                logger.warning("event_types.yaml not found at %s", config_path)
+                return {}
+        import yaml
+        with open(config_path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        merged = raw.get("event_types", {}) or {}
+        # 模块事件类型（config/module_event_types.yaml）并入——管理 API 动态注册的持久层
+        module_path = _module_types_path()
+        if module_path.exists():
+            try:
+                with open(module_path, "r", encoding="utf-8") as f:
+                    mod_raw = yaml.safe_load(f) or {}
+                for type_id, cfg in (mod_raw.get("event_types") or {}).items():
+                    if isinstance(cfg, dict) and type_id not in merged:
+                        merged[type_id] = cfg
+            except Exception as exc:
+                logger.warning("failed to merge module_event_types.yaml: %s", exc)
+        # 用户改过的全局唤醒模板（config/event_templates_override.yaml）覆盖
+        # 出厂定义——出厂 yaml 随引擎升级会被整替换，用户编辑必须另落一层
+        # overlay（2026-11-11 zhp：内置事件支持改全局唤醒模版）。同 key 覆盖
+        # （与 module 合并"只补缺"不同：这里语义就是用户要改这个出厂事件）。
+        override_path = _user_override_path()
+        if override_path.exists():
+            try:
+                with open(override_path, "r", encoding="utf-8") as f:
+                    ov_raw = yaml.safe_load(f) or {}
+                for type_id, cfg in (ov_raw.get("event_types") or {}).items():
+                    if isinstance(cfg, dict) and cfg.get("wake_prompt") and type_id in merged:
+                        merged[type_id]["wake_prompt"] = str(cfg["wake_prompt"])
+            except Exception as exc:
+                logger.warning("failed to merge event_templates_override.yaml: %s", exc)
+        return merged
+    except Exception as exc:
+        logger.warning("failed to load event_types.yaml: %s", exc)
+        return {}
+
+
+def _entry_from_cfg(type_id: str, cfg: dict):
+    trigger_type_str = cfg.get("trigger_type", "external")
+    try:
+        trigger_type = EventTriggerType(trigger_type_str)
+    except ValueError:
+        trigger_type = EventTriggerType.EXTERNAL
+    return EventTypeDefinition(
+        type_id=type_id,
+        display_name=cfg.get("display_name", type_id),
+        trigger_type=trigger_type,
+        payload_schema=cfg.get("payload_schema", {}),
+        prompt_template=cfg.get("wake_prompt", ""),
+        allowed_tools=tuple(cfg.get("allowed_tools", [])),
+        context_policy=cfg.get("context_policy", {}),
+        auth_policy={},
+        description=cfg.get("description", ""),
+        priority=int(cfg.get("priority", 5)),
+        debounce_window_s=_parse_debounce_window(cfg.get("debounce_window_s", 0)),
+        merge_policy=cfg.get("merge_policy", "latest"),
+        consumption_policy=cfg.get("consumption_policy", "on_detail"),
+        trigger_description=cfg.get("trigger_description", ""),
+        module=cfg.get("module", "base"),
+    )
+
+
+def register_extension_types() -> int:
+    """并入业务扩展事件类型（extension 注册的额外 yaml）。
+
+    可重入：已注册的 type 以扩展定义整体替换（业务类型归业务定义）。
+    在 load_extensions() 完成后调用——业务 activate 比本模块首次 import
+    晚时，靠这里补齐。
+    """
+    from infrastructure import extension
+
+    n = 0
+    for path in extension.event_type_files():
+        try:
+            import yaml
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:
+            logger.warning("failed to load extension event types %s: %s", path, exc)
+            continue
+        for type_id, cfg in (raw.get("event_types") or {}).items():
+            if not isinstance(cfg, dict):
+                continue
+            entry = _entry_from_cfg(type_id, cfg)
+            if _registry.get(type_id) is not None:
+                _registry._definitions[type_id] = entry
+            else:
+                try:
+                    _registry.register(entry)
+                except ValueError:
+                    pass
+            n += 1
+    return n
+
+
+def _module_types_path():
+    """模块事件类型的持久化文件（config/module_event_types.yaml）。
+
+    与基座 event_types.yaml 分文件：模块类型是运行时动态注册的
+    （管理 API 添加模块时写入），基座类型是引擎内置只读定义。
+    """
+    from infrastructure.config import get_project_root
+
+    return get_project_root() / "config" / "module_event_types.yaml"
+
+
+def _user_override_path() -> Path:
+    """用户改过的全局唤醒模板持久层（config/event_templates_override.yaml）。
+
+    出厂 event_types.yaml 随包升级整体替换，用户编辑不能写进去；overlay
+    读时并入（_load_all），与 module_event_types.yaml 同构的第二持久层。
+    （2026-11-11 zhp：内置事件支持改全局唤醒模版，实例级另有 app.yaml
+    prompts_override 渲染时优先）
+    """
+    from infrastructure.config import get_project_root
+
+    return get_project_root() / "config" / "event_templates_override.yaml"
+
+
+def register_module_event_type(type_id: str, cfg: dict) -> None:
+    """注册（或更新）一个模块事件类型：内存注册表 + 持久化落盘。
+
+    管理面添加模块时调用。type_id 必须带模块命名空间（<module>.<event>），
+    路由层负责校验；本函数信任调用方已做命名空间检查。
+    """
+    import yaml
+
+    from infrastructure.filesystem import atomic_write_text
+
+    # 归属从命名空间派生（<module>.<event>），显式声明优先
+    cfg.setdefault("module", type_id.rsplit(".", 1)[0] if "." in type_id else "base")
+    entry = _entry_from_cfg(type_id, cfg)
+    if _registry.get(type_id) is not None:
+        _registry._definitions[type_id] = entry
+    else:
+        _registry.register(entry)
+
+    path = _module_types_path()
+    data: dict = {}
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            logger.warning("module_event_types.yaml unreadable, rewriting: %s", path)
+            data = {}
+    types = data.setdefault("event_types", {})
+    cfg["module"] = entry.module
+    types[type_id] = cfg
+    atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=True))
+    logger.info("MODULE_EVENT_TYPE_REGISTERED id=%s module=%s", type_id, entry.module)
+
+
+def unregister_module_events(module_id: str) -> int:
+    """注销一个模块的全部事件类型（内存注册表 + module_event_types.yaml）。
+
+    模块删除时调用（2026-11-10 zhp：模块中心可删）。返回注销条数。"""
+    import yaml
+
+    from infrastructure.filesystem import atomic_write_text
+
+    owned = [tid for tid in _registry._definitions
+             if getattr(_registry._definitions[tid], "module", "") == module_id]
+    for tid in owned:
+        _registry._definitions.pop(tid, None)
+
+    path = _module_types_path()
+    removed = len(owned)
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            data = {}
+        types = data.get("event_types") or {}
+        stale = [tid for tid in types if str(tid).startswith(f"{module_id}.")]
+        for tid in stale:
+            types.pop(tid, None)
+        removed = max(removed, len(stale))
+        atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=True))
+    if owned:
+        logger.info("MODULE_EVENT_TYPES_UNREGISTERED module=%s n=%d", module_id, len(owned))
+    return removed
+
+
+def module_of_event_type(type_id: str) -> str:
+    """事件归属模块 id；"base" = 基座自有类型（元数据，非约束）。"""
+    entry = _registry.get(type_id)
+    return entry.module if entry else "base"
+
+
+def _register_all() -> None:
+    """从 event_types.yaml 构建注册表——唯一数据源（+ 扩展点业务类型 + 模块类型）。"""
+    yaml_configs = _load_yaml_config()
+
+    for type_id, cfg in yaml_configs.items():
+        try:
+            _registry.register(_entry_from_cfg(type_id, cfg))
+        except ValueError:
+            pass  # idempotent on re-import
+
+
+_register_all()
+
+
+def get_user_template_overrides() -> dict[str, str]:
+    """读全局模板覆写 {type_id: prompt}（无文件/读炸返回空）。"""
+    p = _user_override_path()
+    if not p.exists():
+        return {}
+    try:
+        import yaml
+        raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        out = {}
+        for type_id, cfg in (raw.get("event_types") or {}).items():
+            if isinstance(cfg, dict) and cfg.get("wake_prompt"):
+                out[str(type_id)] = str(cfg["wake_prompt"])
+        return out
+    except Exception:
+        return {}
+
+
+def set_user_template_override(type_id: str, prompt: str | None) -> bool:
+    """写/清一个全局模板覆写并热应用到内存注册表。prompt 为空 = 恢复出厂。
+
+    Returns: 是否成功（非法 type_id 拒绝）。
+    """
+    if type_id not in _registry._definitions:
+        return False
+    import yaml as _yaml
+    p = _user_override_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # 出厂基线先算好（热应用回落用），再落盘——半写状态不留盘
+        factory = get_factory_prompt(type_id)
+        effective = str(prompt).strip() if (prompt and str(prompt).strip()) else factory
+        raw = {}
+        if p.exists():
+            raw = _yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        types = raw.get("event_types") or {}
+        if prompt and str(prompt).strip():
+            types[type_id] = {"wake_prompt": str(prompt)}
+        else:
+            types.pop(type_id, None)
+        if types:
+            raw["event_types"] = types
+        else:
+            raw.pop("event_types", None)
+        if raw:
+            p.write_text(_yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        elif p.exists():
+            p.unlink()
+        # 热应用（不重启生效）
+        from dataclasses import replace
+        definition = _registry.get(type_id)
+        if definition:
+            _registry._definitions[type_id] = replace(definition, prompt_template=effective or "")
+        return True
+    except Exception as exc:
+        logger.warning("set_user_template_override(%s) failed: %s", type_id, exc)
+        return False
+
+
+def get_factory_prompt(type_id: str) -> str:
+    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。"""
+    try:
+        from infrastructure.config import _code_root, get_project_root
+        import yaml
+        cfg_path = get_project_root() / "config" / "event_types.yaml"
+        if not cfg_path.exists():
+            cfg_path = _code_root() / "config" / "event_types.yaml"
+        if not cfg_path.exists():
+            return ""
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        cfg = (raw.get("event_types") or {}).get(type_id) or {}
+        return str(cfg.get("wake_prompt") or "")
+    except Exception:
+        return ""
+
+
+def get_instance_template_override(instance_id: str | None, type_id: str) -> str:
+    """读实例级模板覆写（app.yaml prompts_override.{type_id}）；空 = 跟随全局。
+
+    渲染时读取（heartbeat._resolve_event_prompt），不再在 import 时一次性
+    折进全局注册表——那个时机拿不到正确实例上下文，多实例会串模板。
+    """
+    if not instance_id:
+        try:
+            from infrastructure.config import get_app_instance_id
+            instance_id = get_app_instance_id()
+        except Exception:
+            return ""
+    try:
+        from infrastructure.config import get_instance_config_path
+        import yaml
+        cfg_path = get_instance_config_path(instance_id)
+        if not cfg_path.exists():
+            return ""
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        ov = raw.get("prompts_override") or {}
+        return str(ov.get(type_id) or "") if isinstance(ov, dict) else ""
+    except Exception:
+        return ""
+
+
+def set_instance_template_override(instance_id: str, type_id: str, prompt: str | None) -> bool:
+    """写/清实例级模板覆写（app.yaml prompts_override 段）。空 = 清除跟随全局。
+
+    整文件 safe_dump 写回（与 _write_model_cfg 同姿势）；含注释行拒绝写。
+    """
+    if type_id not in _registry._definitions:
+        return False
+    try:
+        from infrastructure.config import get_instance_config_path
+        import yaml
+        cfg_path = get_instance_config_path(instance_id)
+        old = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+        if any(line.lstrip().startswith("#") for line in old.splitlines()):
+            logger.warning("instance app.yaml has comments — refusing auto write")
+            return False
+        cfg = yaml.safe_load(old) or {} if old else {}
+        ov = cfg.get("prompts_override") or {}
+        if isinstance(ov, dict):
+            if prompt and str(prompt).strip():
+                ov[type_id] = str(prompt)
+            else:
+                ov.pop(type_id, None)
+            if ov:
+                cfg["prompts_override"] = ov
+            else:
+                cfg.pop("prompts_override", None)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        return True
+    except Exception as exc:
+        logger.warning("set_instance_template_override(%s, %s) failed: %s", instance_id, type_id, exc)
+        return False
+
+
+# ─────────────────────────── Registry accessors ────────────────────────────
+
+
+def get_event_type(type_id: str) -> EventTypeDefinition | None:
+    """返回 type_id 的注册定义，未注册返回 None。"""
+    return _registry.get(type_id)
+
+
+def list_event_types() -> tuple[EventTypeDefinition, ...]:
+    """返回所有已注册的事件类型定义。"""
+    return _registry.list()
+
+
+def resolve_prompt_template(type_id: str) -> str | None:
+    """从注册表中解析 type_id 的 prompt 模板。"""
+    definition = _registry.get(type_id)
+    if definition and definition.prompt_template:
+        return definition.prompt_template
+    return None
+
+
+def resolve_allowed_tools(type_id: str) -> tuple[str, ...]:
+    """返回 type_id 的允许工具列表，未注册返回空元组。"""
+    definition = _registry.get(type_id)
+    if definition:
+        return definition.allowed_tools
+    return ()
+
+
+def resolve_event_config(type_id: str) -> dict:
+    """返回 type_id 的完整事件配置（priority, debounce_window_s, merge_policy, consumption_policy）。"""
+    definition = _registry.get(type_id)
+    if not definition:
+        return {}
+    return {
+        "priority": definition.priority,
+        "debounce_window_s": definition.debounce_window_s,
+        "merge_policy": definition.merge_policy,
+        "consumption_policy": definition.consumption_policy,
+    }
+
+
+def validate_event_type(type_id: str, *, raise_on_unknown: bool = False) -> bool:
+    """校验 type_id 是否已注册。
+
+    Args:
+        type_id: 事件类型字符串。
+        raise_on_unknown: True 时未知类型抛 ValueError；False 时仅 warning。
+    Returns:
+        True 已注册，False 未注册。
+    """
+    if _registry.get(type_id) is not None:
+        return True
+    if raise_on_unknown:
+        raise ValueError(f"unregistered event type: {type_id!r}")
+    logger.warning("unregistered event type emitted: %r — consider registering it", type_id)
+    return False
+
+
+__all__ = [
+    "get_event_type",
+    "list_event_types",
+    "resolve_prompt_template",
+    "resolve_allowed_tools",
+    "resolve_event_config",
+    "validate_event_type",
+]

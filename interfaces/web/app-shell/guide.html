@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<!-- 配置指南（2026-11-10 zhp：独立简单文档——欢迎页「查看完整配置指南」与
+     sysOverlay 均可打开；与 /settings 同构挂载于 /guide。深链锚点：
+     #models / #voice / #feishu / #wechat -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>配置指南 · Digital Life</title>
+<style>
+:root{
+  --bg:#EDEFF4; --surface:#F7F8FB; --surface2:#E4E7EE;
+  --text:#17181C; --muted:#6E727C; --hairline:rgba(20,28,55,.12);
+  --acc:#3A7CE8; --acc2:#5A9AF0; --ok:#2FA152; --warn:#A97B14;
+}
+html[data-theme="dark"]{
+  --bg:#1B1B1D; --surface:#2A2A2C; --surface2:#38383D; --text:#F5F5F7;
+  --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
+  --acc:#4A8CF0; --acc2:#6AAAF5;
+}
+@media (prefers-color-scheme: dark){
+  html:not([data-theme="light"]):not([data-theme="dark"]){
+    --bg:#1B1B1D; --surface:#2A2A2C; --surface2:#38383D; --text:#F5F5F7;
+    --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
+    --acc:#4A8CF0; --acc2:#6AAAF5;
+  }
+}
+html,body{margin:0;background:var(--bg);color:var(--text);
+  font:13px/1.7 -apple-system,"PingFang SC","Helvetica Neue",sans-serif}
+.wrap{max-width:640px;margin:0 auto;padding:34px 22px 60px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:12px;margin-bottom:22px}
+h2{font-size:15px;margin:34px 0 10px;padding-top:14px;border-top:1px solid var(--hairline);scroll-margin-top:12px}
+h2 .req{font-size:10px;vertical-align:2px;margin-left:6px;padding:1px 7px;border-radius:8px;
+  background:color-mix(in srgb,var(--acc) 14%,var(--bg));color:var(--acc);font-weight:600}
+h2 .opt{font-size:10px;vertical-align:2px;margin-left:6px;padding:1px 7px;border-radius:8px;
+  background:var(--surface2);color:var(--muted);font-weight:500}
+ol{margin:8px 0;padding-left:22px}
+ol li{margin:5px 0}
+ol li b{font-weight:650}
+.note{border:1px solid var(--hairline);border-left:3px solid var(--acc);border-radius:10px;
+  background:var(--surface);padding:9px 13px;font-size:12px;color:var(--muted);margin:10px 0;line-height:1.65}
+.note.ok{border-left-color:var(--ok)}
+.note.warn{border-left-color:var(--warn)}
+code{font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface2);
+  border-radius:5px;padding:1px 6px}
+pre{font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface);
+  border:1px solid var(--hairline);border-radius:10px;padding:12px 14px;overflow:auto;max-height:300px}
+.btnrow{display:flex;justify-content:flex-end;margin:-4px 0 10px}
+.copy{font-size:11px;padding:4px 12px;border-radius:8px;border:1px solid var(--hairline);
+  background:var(--surface);color:var(--acc);cursor:pointer}
+.copy:hover{filter:brightness(1.05)}
+.quick{display:flex;gap:8px;margin:0 0 6px;flex-wrap:wrap}
+.quick a{font-size:11.5px;color:var(--acc);text-decoration:none;border:1px solid var(--hairline);
+  background:var(--surface);border-radius:10px;padding:5px 13px}
+.quick a:hover{filter:brightness(1.05)}
+a.dl{color:var(--acc);text-decoration:none}
+.toc{color:var(--muted);font-size:12px}
+.toc a{color:var(--acc);text-decoration:none;margin-right:14px}
+.path{color:var(--muted);font-size:11px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>配置指南</h1>
+  <div class="sub">Digital Life · 所有 Key 只存本机（数据目录），永不上传 · 配错随时可改</div>
+
+  <div class="quick">
+    <a href="#models">① 模型 Key（必需）</a>
+    <a href="#voice">② 语音（推荐豆包）</a>
+    <a href="#feishu">③ 飞书</a>
+    <a href="#wechat">④ 微信</a>
+  </div>
+  <div class="toc">每一步都可以先跳过，之后在 <b>设置</b>（左下角齿轮）里随时补配。</div>
+
+  <h2 id="models">① 接上大脑：模型 Key<span class="req">必需</span></h2>
+  <p>没有模型 Key，实例无法思考。DeepSeek、智谱、OpenRouter、任何 OpenAI 兼容网关都可以。</p>
+  <ol>
+    <li>打开 <b>设置 → 模型与凭据</b>；</li>
+    <li>选择/添加供应商，粘贴 API Key，点 <b>连通测试</b>；</li>
+    <li>把该供应商下的模型设为 <b>默认</b>（新实例开箱即用）。</li>
+  </ol>
+  <div class="note ok">Key 只写入本机数据目录（<span class="path">~/Library/Application Support/DigitalLife/</span>），不上传任何服务器。</div>
+
+  <h2 id="voice">② 会听会说：语音<span class="opt">推荐豆包</span></h2>
+  <p>系统语音零配置即可用；想要最自然的人声，配豆包语音大模型（火山引擎）。</p>
+  <ol>
+    <li>登录 <a class="dl" href="https://console.volcengine.com/speech/app" target="_blank">火山引擎控制台 → 语音技术</a>，开通 <b>语音合成 2.0</b> 和 <b>语音识别 2.0</b> 两个服务（有免费额度）；</li>
+    <li>在应用详情里拿到 <b>App ID</b> 和 <b>Access Token</b>；</li>
+    <li>填进 <b>设置 → 语音 → 豆包语音</b>，点试听确认。</li>
+  </ol>
+
+  <h2 id="feishu">③ 飞书：消息进对话<span class="opt">可选</span></h2>
+  <p>在 <a class="dl" href="https://open.feishu.cn/app" target="_blank">飞书开放平台</a> 创建一个企业自建应用，四处配置：</p>
+  <ol>
+    <li><b>权限管理</b> → 「导入权限配置」→ 粘贴下方 JSON → 申请开通（基础权限多数免审批）；</li>
+    <li><b>事件与回调</b> → 订阅方式选 <b>「使用长连接接收事件」</b> → 添加事件 <code>im.message.receive_v1</code>（接收消息）；</li>
+    <li><b>应用功能</b> → 机器人 → 启用；</li>
+    <li><b>版本管理与发布</b> → 创建版本 → 发布（企业管理员审核通过后生效）；把机器人加进需要的群。</li>
+  </ol>
+  <div class="btnrow"><button class="copy" id="copyFs">复制权限 JSON</button></div>
+  <pre id="fsJson">{
+  "scopes": {
+    "tenant": [
+      "aily:file:read", "aily:file:write", "aily:knowledge:read",
+      "application:application.app_message_stats.overview:readonly",
+      "application:application:self_manage", "application:bot.menu:write",
+      "bitable:app", "bitable:app:readonly",
+      "cardkit:card:read", "cardkit:card:write",
+      "contact:contact.base:readonly", "contact:user.base:readonly", "contact:user.employee_id:readonly",
+      "corehr:file:download",
+      "docs:document.comment:create", "docs:document.comment:delete", "docs:document.comment:read",
+      "docs:document.comment:update", "docs:document.comment:write_only",
+      "docx:document", "docx:document.block:convert", "docx:document:create",
+      "docx:document:readonly", "docx:document:write_only",
+      "drive:drive.metadata:readonly", "drive:drive:version", "drive:drive:version:readonly",
+      "event:ip_list",
+      "im:chat", "im:chat.access_event.bot_p2p_chat:read", "im:chat.members:bot_access",
+      "im:chat:create", "im:chat:read", "im:chat:readonly", "im:chat:update",
+      "im:message", "im:message.group_at_msg.include_bot:readonly", "im:message.group_at_msg:readonly",
+      "im:message.group_msg", "im:message.p2p_msg:readonly",
+      "im:message.pins:read", "im:message.pins:write_only",
+      "im:message.reactions:read", "im:message.reactions:write_only",
+      "im:message:readonly", "im:message:send_as_bot", "im:message:send_multi_users",
+      "im:message:send_sys_msg", "im:message:update", "im:resource",
+      "speech_to_text:speech", "wiki:wiki"
+    ]
+  }
+}</pre>
+  <ol start="5">
+    <li>回到应用：<b>凭证与基础信息</b> 复制 <b>App ID</b> / <b>App Secret</b>；</li>
+    <li>本应用里：实例卡片 → <b>配置 → 通道 → 飞书</b>，填入并 <b>重启实例</b>；</li>
+    <li>在飞书里私聊机器人，或群里 @它。</li>
+  </ol>
+  <div class="note">「飞书全接管」（以你的身份读取全部会话）为可选进阶：额外申请 user 权限并在控制台授权，不开则完全不影响上面的基础收发。</div>
+
+  <h2 id="wechat">④ 微信：扫码即连<span class="opt">可选</span></h2>
+  <ol>
+    <li>实例卡片 → <b>配置 → 通道 → 微信</b>；</li>
+    <li>点 <b>扫码登录</b>，用微信扫码确认——Token 自动落库，即连即用；</li>
+    <li>也可以在别的设备上手动粘贴已登录 bot 的 Token。</li>
+  </ol>
+  <div class="note warn">微信通道与登录设备绑定：换设备登录前先在通道页退出。</div>
+
+  <div class="note" style="margin-top:34px">遇到问题：设置页每个面板都有即时的状态与测试按钮；实例抽屉 → 运行状态卡可看实例是否在线。</div>
+</div>
+<script>
+// 主题跟随父壳（dl-theme postMessage，与 settings 页同约定）；无消息则跟随系统
+window.addEventListener("message",(e)=>{
+  const d=e.data||{};
+  if(d.type==="dl-theme"&&d.value)document.documentElement.dataset.theme=d.value;
+});
+// 飞书权限 JSON 一键复制（剪贴板不可用时退化为选中）
+document.getElementById("copyFs").addEventListener("click",async()=>{
+  const txt=document.getElementById("fsJson").textContent;
+  try{await navigator.clipboard.writeText(txt);}
+  catch(_){
+    const r=document.createRange();r.selectNodeContents(document.getElementById("fsJson"));
+    const s=getSelection();s.removeAllRanges();s.addRange(r);document.execCommand("copy");s.removeAllRanges();
+  }
+  const b=document.getElementById("copyFs");const t=b.textContent;b.textContent="已复制";
+  setTimeout(()=>{b.textContent=t;},1600);
+});
+</script>
+</body>
+</html>

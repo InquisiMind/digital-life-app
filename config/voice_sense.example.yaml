@@ -1,0 +1,74 @@
+# 语音感知/网页语音会话 配置模板
+#
+# 本文件是模板：复制为 config/voice_sense.yaml（已 gitignore，不入库）后填写。
+#   cp config/voice_sense.example.yaml config/voice_sense.yaml
+#
+# 为什么不入库：voice_sense.yaml 是运行时可写文件——网页语音控制台的
+# 设置面板（/voice → 设置）会把调节项实时回写到它，且它承载豆包等
+# 凭据，属实例本地配置（与 config/local.yaml 同一惯例）。
+# （讯飞已于 2026-11-05 全线下线，zhp 拍板；2026-11-11 死凭据残留剔除）
+#
+# 没有这个文件时系统会用内置默认值：语音控制台页面能开，但
+# ASR/TTS 不可用。
+#
+# 推荐做法（2026-10-30 起）：凭据配到实例级——管理台
+# /instance/<实例id>/config 的「语音对话」段直接填写（落盘到
+# apps/<id>/config/app.yaml 的 perception.stream_asr，ASR 与 TTS 共用），
+# 保存后下一次语音会话生效，无需重启。本文件的 stream_asr 段仅作
+# 未配置实例的全局兜底。
+enabled: false
+kws:
+  model_dir: models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01
+  keywords_file: config/voice_keywords.txt
+  threshold: 0.2
+  use_int8: true
+asr:
+  engine: cloud
+dialog:
+  timeout_seconds: 120
+focus:
+  timeout_seconds: 60
+  retention_days: 3
+quiet_hours:
+  start: '23:00'
+  end: 08:00
+default_instance: ''
+web_voice:
+  # 网页语音控制台（http://localhost:8642/voice）绑定的实例 id；
+  # 留空则用第一个 active 实例
+  default_instance: ''
+  ambient: true
+  tts_voice: ''
+  barge_sensitivity: high
+  mode_note: ''
+  # 注意力（2026-11-02）：user=只听注册用户（未识别句不进对话，喊实例名放行）
+  # anyone=所有人放行进对话（旧行为）。嘈杂环境建议 user。
+  attention: user
+  # 流式 ASR 键骨架（控制台设置面板按此渲染）。流式 ASR 的引擎选择与
+  # 凭据走系统设置语音 tab（voice.asr_provider + perception.doubao，落
+  # config/local.yaml）——这里通常保持空占位即可。
+  stream_asr:
+    provider: ''
+    app_id: ''
+    api_key: ''
+    api_secret: ''
+  # 可选：豆包（火山）应用凭据 —— TTS 与 ASR（provider=volc_sauc）共用同一
+  # 应用授权；tts_voice 填 doubao:音色ID 时 TTS 生效，stream_asr.provider 配
+  # volc_sauc 时 ASR 生效。Secret Key 不参与 WS 鉴权，无需配置。
+  # 仅作未配置实例的全局兜底（推荐配实例级）。
+  doubao:
+    app_id: '<豆包 APP ID>'
+    access_token: '<豆包 Access Token>'
+  # 可选：内网 voxcpm TTS 服务；不配置时回退默认合成链路
+  voxcpm:
+    url: 'ws://<内网TTS服务IP>:18083/ws/tts'
+    api_key: ''
+    voice: cs_lora_refmix
+    quality: standard
+  tts_rate: +0%
+  sens_min_chars: 2
+  sens_imm_len: 6
+  sens_imm_cov: 0.35
+  sens_echo_cov: 0.6
+  sens_hold_s: 0.8
+  sens_energy_gate_db: -45.0

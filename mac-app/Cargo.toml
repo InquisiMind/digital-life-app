@@ -1,0 +1,44 @@
+[package]
+name = "digital-life"
+default-run = "digital-life"
+version = "1.5.20"
+description = "开源 AI 语音助手 — Digital Life"
+authors = ["zhp"]
+# 许可见仓库根 LICENSE.md（PolyForm Noncommercial：个人免费/商用授权）
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+sys-voice = "0.2"
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 原生音频 I/O + 云端 WS 客户端（I/O 下沉到原生，webview 只渲染）
+cpal = "0.15"
+hound = "3"
+# 软件消回声（2026-11-10 zhp 立项：根治 VPIO 自带 VOIP ducking 压低本机 TTS
+# 播放音量）。~2.1 = 封 PulseAudio webrtc-audio-processing v2（WebRTC M131，
+# AEC3 全量实现），BSD-3-Clause。bundled=从 crate 内置 C++ 源静态编译
+# （构建需 meson+ninja 在 PATH，clang 走 Xcode CLT；无 pkg-config 时用内置
+# abseil 子项目回退）。次要版本可能破坏 API（上游声明），锁 ~2.1
+webrtc-audio-processing = { version = "~2.1", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.23", features = ["native-tls"] }
+futures-util = "0.3"
+http = "1"
+tauri-plugin-autostart = "2"
+# 壳退出联动：SIGTERM 优雅停引擎（kill(pid, 0) 存活探测同用）
+libc = "0.2"
+# 语音链路日志时间戳（shell-voice.log 与引擎日志同风格对表判案）
+chrono = "0.4"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = 2

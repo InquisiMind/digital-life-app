@@ -1,0 +1,2603 @@
+<!DOCTYPE html>
+<!-- 设置页（独立于 index.html，2026-11-06 zhp 拍板解耦）：
+     index.html 只挂 <iframe src="settings.html">；本文件自带样式/脚本/鉴权包装。
+     与父壳的桥（postMessage）：
+       父→我  dl-settings-init{selId,instances,tauri} · dl-vp-progress{data} · dl-shell-ack{req,result}
+       我→父  dl-settings-close · dl-theme{value} · dl-vp-enroll-start · dl-shell-call{req,payload}
+-->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>设置 · Digital Life</title>
+<style>
+html,body{margin:0;height:100%;background:var(--surface)}
+
+/* 主题三态：data-theme=light|dark 强制；缺省跟随系统。浅色为一等公民。 */
+:root{
+  --bg:#EDEFF4; --surface:#F7F8FB; --surface2:#E4E7EE;
+  --text:#17181C; --muted:#6E727C; --hairline:rgba(20,28,55,.12);
+  --acc:#3A7CE8; --acc2:#5A9AF0; --u1:#3A7CE8; --u2:#8E5CF0;
+  --pri:var(--acc); /* --pri 别名（2026-11-10：此前默认蓝主题从未定义 --pri，focus/开关等引用处白底；别名后随配色全跟随） */
+  --t1:#0A84C1; --t2:#0A9F8E; /* 文字输入渐变（青绿系，与语音蓝紫区分 zhp 三态方案） */
+  --ok:#2FA152; --warn:#A97B14; --danger:#E03535;
+  --bubA:#FFFFFF;
+  --shadow:0 1px 3px rgba(25,35,70,.10),0 4px 14px rgba(25,35,70,.06);
+}
+html[data-accent="violet"]{--acc:#5856D6;--acc2:#AF52DE;--pri:#5856D6;--u1:#5E5CE6}
+html[data-accent="green"]{--acc:#2E9D5C;--acc2:#4CC07E;--pri:#2E9D5C;--u1:#2E9D5C}
+html[data-accent="amber"]{--acc:#C97B32;--acc2:#E5A558;--pri:#C97B32;--u1:#C97B32}
+html[data-accent="graph"]{--acc:#6F7883;--acc2:#98A2AC;--pri:#6F7883;--u1:#6F7883}
+html[data-accent="sys"]{--acc:#3A7CE8;--acc2:#5A9AF0;--pri:#3A7CE8;--u1:#3A7CE8} /* 跟随系统：壳侧注入前回退星野蓝 */
+html[data-theme="dark"]{
+  --bg:#1B1B1D; --surface:#2A2A2C; --surface2:#38383D; --text:#F5F5F7;
+  --bubA:#34343A;
+  --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
+  --shadow:0 1px 3px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.25);
+  --acc:#4A8CF0; --acc2:#6AAAF5; --pri:#4A8CF0; --u1:#4A8CF0;
+}
+html[data-theme="dark"][data-accent="violet"]{--acc:#5856D6;--acc2:#AF52DE;--pri:#5856D6;--u1:#5E5CE6}
+html[data-theme="dark"][data-accent="green"]{--acc:#3FAE6A;--acc2:#5BCF8E;--pri:#3FAE6A;--u1:#3FAE6A}
+html[data-theme="dark"][data-accent="amber"]{--acc:#E0924A;--acc2:#F0B270;--pri:#E0924A;--u1:#E0924A}
+html[data-theme="dark"][data-accent="graph"]{--acc:#9AA3AD;--acc2:#B6BEC7;--pri:#9AA3AD;--u1:#9AA3AD}
+@media (prefers-color-scheme: dark){
+  html:not([data-theme="light"]){
+    --bg:#1B1B1D; --surface:#2A2A2C; --surface2:#38383D; --text:#F5F5F7;
+    --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
+    --bubA:#34343A;
+    --acc:#4A8CF0; --acc2:#6AAAF5; --pri:#4A8CF0; --u1:#4A8CF0;
+    --shadow:0 1px 3px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.25);
+  }
+  html:not([data-theme="light"])[data-accent="violet"]{--acc:#5856D6;--acc2:#AF52DE;--pri:#5856D6;--u1:#5E5CE6}
+  html:not([data-theme="light"])[data-accent="green"]{--acc:#3FAE6A;--acc2:#5BCF8E;--pri:#3FAE6A;--u1:#3FAE6A}
+  html:not([data-theme="light"])[data-accent="amber"]{--acc:#E0924A;--acc2:#F0B270;--pri:#E0924A;--u1:#E0924A}
+  html:not([data-theme="light"])[data-accent="graph"]{--acc:#9AA3AD;--acc2:#B6BEC7;--pri:#9AA3AD;--u1:#9AA3AD}
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
+  background:var(--bg); color:var(--text); font-size:13px; line-height:1.55;
+  border-radius:16px; overflow:hidden; -webkit-font-smoothing:antialiased;
+  user-select:none; cursor:default;
+}
+#app{height:100%;display:flex;flex-direction:row}
+
+/* ── 标题栏 ── */
+.brand{flex:1;display:flex;align-items:center;gap:8px;min-width:0}
+.mark{width:18px;height:18px;border-radius:6px;flex:0 0 auto;
+  background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
+  box-shadow:0 2px 8px color-mix(in srgb,var(--acc) 45%,transparent)}
+body.tauri .sideTop{padding-left:78px}   /* Tauri 无边框窗：给 mac 红绿灯让位 */
+.brand .t{font-size:13.5px;font-weight:600;letter-spacing:.2px}
+.hbtn{
+  width:30px;height:30px;border-radius:8px;border:none;background:transparent;
+  color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer;
+  transition:background .15s,color .15s;
+}
+.hbtn:hover{background:var(--surface2);color:var(--text)}
+.hbtn.on{background:color-mix(in srgb,var(--acc) 16%,transparent);color:var(--acc)}
+.hbtn svg{width:16px;height:16px}
+
+/* ── 主体：侧栏 + 会话模块 ── */
+#bodyRow{flex:1;min-height:0;display:flex}
+
+/* 侧栏（导航层） */
+nav#side{
+  position:relative;z-index:40;
+  width:216px;flex:0 0 auto;background:var(--surface);border-right:1px solid var(--hairline);
+  padding:12px 8px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;
+}
+
+#side::-webkit-scrollbar{width:3px}
+.sideTop{flex:0 0 44px;display:flex;align-items:center;gap:8px;padding:0 10px;
+  border-bottom:1px solid var(--hairline);margin-bottom:6px}
+body.tauri .sideTop{padding-left:78px}
+.sideTop .mark{width:18px;height:18px;border-radius:6px;flex:0 0 auto;
+  background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
+  box-shadow:0 2px 8px color-mix(in srgb,var(--acc) 45%,transparent)}
+.sideTop .t{font-size:13px;font-weight:600;letter-spacing:.2px}
+.agentRow{padding-top:14px}
+#side::-webkit-scrollbar-thumb{background:var(--hairline);border-radius:2px}
+.sec{font-size:10px;font-weight:600;color:var(--muted);letter-spacing:.4px;padding:8px 8px 4px}
+.sitem{
+  border:none;background:transparent;width:100%;text-align:left;padding:8px 10px;border-radius:10px;
+  display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text);cursor:pointer;
+}
+.sitem.sel{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;box-shadow:0 3px 12px color-mix(in srgb,var(--acc) 35%,transparent)}
+.sitem:hover{background:var(--surface2)}
+.sitem.sel:hover{background:linear-gradient(135deg,var(--acc),var(--acc2));filter:brightness(1.07)}
+.si-av{
+  width:30px;height:30px;border-radius:50%;flex:0 0 auto;color:#fff;font-size:12px;font-weight:600;
+  display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);
+}
+.si-main{flex:1;min-width:0}
+.si-name{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.si-sub{font-size:10px;color:var(--muted);display:flex;align-items:center;gap:4px}
+.sitem.sel .si-sub{color:rgba(255,255,255,.78)}
+.dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--muted)}
+.dot.ok{background:var(--ok)}
+.sadd{
+  border:1.4px dashed var(--hairline);background:transparent;width:100%;text-align:left;
+  padding:6px 9px;border-radius:9px;margin-top:4px;font-size:11.5px;color:var(--muted);
+  display:flex;align-items:center;gap:7px;cursor:pointer;
+}
+.sadd:hover{color:var(--acc);border-color:var(--acc)}
+.sadd svg{width:12px;height:12px}
+#newInstForm{display:none;padding:8px;border:1px solid var(--hairline);border-radius:10px;margin-top:4px;background:var(--surface)}
+#newInstForm.on{display:block}
+#newInstForm input{
+  width:100%;border:1px solid var(--hairline);border-radius:8px;background:var(--bg);
+  color:var(--text);padding:5px 9px;font-size:12px;font-family:inherit;outline:none;
+}
+#newInstForm input:focus{border-color:var(--acc)}
+#newInstForm .row{display:flex;gap:6px;margin-top:7px;justify-content:flex-end}
+.mini{
+  border:1px solid var(--hairline);background:var(--surface2);border-radius:7px;
+  padding:3px 10px;font-size:11px;color:var(--text);cursor:pointer;
+}
+.mini.pri{background:linear-gradient(135deg,var(--acc),var(--acc2));border:none;color:#fff}
+
+/* 会话模块 */
+/* overflow:hidden 必须有：两个抽屉关闭态 translateX(102%) 平移出右缘，
+   无裁剪会把文档 scrollWidth 撑宽一个抽屉位，整页可横向偏移（布局错乱根因） */
+#main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;overflow:hidden}
+.agentRow{display:flex;align-items:center;gap:8px;padding:10px 14px 6px}
+.cav{
+  width:26px;height:26px;border-radius:50%;flex:0 0 auto;color:#fff;font-size:12px;font-weight:600;
+  display:flex;align-items:center;justify-content:center;
+}
+.cname{font-weight:600;font-size:13px}
+.cst{font-size:10.5px;color:var(--muted);display:flex;align-items:center;gap:4px}
+.cst.liv{color:var(--ok)}
+.cst.liv::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ok)}
+
+.tabs{display:flex;gap:2px;padding:8px 14px 8px}
+.tab{border:none;background:transparent;padding:4px 12px;border-radius:7px;font-size:12px;color:var(--muted);cursor:pointer}
+.tab.sel{background:var(--surface2);color:var(--text);font-weight:500}
+/* ── 模块中心（specs/ecosystem-module-mechanism.md G3）── */
+.modrow{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--hairline);border-radius:10px;background:var(--surface);cursor:pointer;margin-bottom:8px}
+.modrow:hover{background:var(--surface2)}
+.modico{width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:16px;flex:none;background:var(--surface2)}
+.modname{font-size:13px;font-weight:600;color:var(--text);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.moddesc{font-size:12px;color:var(--muted);margin-top:2px}
+.modmeta{font-size:11px;color:var(--muted);margin-top:3px}
+.modbadge{font-size:10px;padding:1px 7px;border-radius:999px;border:1px solid var(--hairline);color:var(--muted)}
+.modbadge.blue{color:var(--acc);border-color:var(--acc)}
+.modbadge.green{color:var(--ok);border-color:var(--ok)}
+.modbadge.amber{color:var(--warn);border-color:var(--warn)}
+.modsec{border:1px solid var(--hairline);border-radius:10px;margin-bottom:10px;overflow:hidden}
+.modsec-h{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;font-weight:600;color:var(--muted);background:var(--surface2)}
+.modsec-h .modact{margin-left:auto}
+.modsec-b{padding:10px 12px}
+.modkv{display:flex;font-size:12.5px;padding:4px 0;gap:8px}
+.modkv b{color:var(--muted);font-weight:400;flex:none;width:84px}
+.modform{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px}
+.modform label{width:96px;flex:none;font-size:11.5px;color:var(--muted)}
+.modbtn{border:1px solid var(--hairline);background:var(--surface);color:var(--text);font-size:12px;padding:4px 10px;border-radius:7px;cursor:pointer}
+.modbtn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.modbtn.danger{color:var(--danger);border-color:var(--danger)}
+/* .modswitch 已删除（2026-11-10 zhp 二次点名"开关不统一"）：全页唯一开关类=.dl-sw，
+   模块中心改用 .dl-sw（全局定义见"开关完整视觉"段） */
+#modModalBack{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:80}
+#modModalBack[hidden]{display:none}
+#modModalBox{background:var(--surface);border:1px solid var(--hairline);border-radius:12px;width:min(430px,92vw);max-height:80vh;overflow:auto;padding:16px;color:var(--text)}
+.modmodal textarea{width:100%;font-size:12.5px;padding:8px;border-radius:8px;border:1px solid var(--hairline);background:var(--surface);color:var(--text);font-family:inherit}
+.modtoken{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--surface2);padding:6px 10px;border-radius:7px;word-break:break-all}
+
+/* 对话流 */
+#msgs{flex:1;min-height:0;overflow-y:auto;padding:10px 14px 12px;display:flex;flex-direction:column;gap:12px}
+#msgs>*{width:100%;max-width:720px;margin-inline:auto}   /* 宽窗口下内容恒为一根居中柱 */
+#msgs::-webkit-scrollbar{width:4px}
+#msgs::-webkit-scrollbar-thumb{background:var(--hairline);border-radius:2px}
+.day{align-self:center;font-size:10.5px;color:var(--muted)}
+.msg{display:flex;gap:8px;max-width:100%;animation:pop .22s ease}
+@keyframes pop{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.msg.me{flex-direction:row-reverse}
+.col{display:flex;flex-direction:column;gap:3px;max-width:82%}
+.msg.me .col{align-items:flex-end}
+.who{font-size:10.5px;color:var(--muted);padding:0 4px;display:flex;gap:5px;align-items:center}
+.src{display:inline-flex;align-items:center;gap:2px;color:var(--acc)}
+.src svg{width:10px;height:10px}
+.bub{padding:8px 12px;border-radius:14px;font-size:13px;word-break:break-word;white-space:pre-wrap}
+.msg.me .bub{background:linear-gradient(135deg,#4644cf,#7a45e6);color:#fff;font-weight:550;border-bottom-right-radius:5px}
+/* 输入三态（2026-11-05 zhp 拍板）：音频未成事件=蓝底虚线浅字；音频已成=蓝渐变实线；
+   文字输入=青绿渐变实线 */
+.msg.me.voice-draft .bub{background:rgba(94,92,230,.10);border:1.4px dashed var(--u1);color:var(--muted);font-weight:400}
+.msg.me.tx .bub{background:linear-gradient(135deg,var(--t1),var(--t2))}
+.msg.agent .bub{background:var(--bubA,var(--surface));border:1px solid var(--hairline);border-bottom-left-radius:5px;box-shadow:var(--shadow)}
+.hint{font-size:10.5px;color:var(--muted);padding:0 4px;opacity:0;transition:opacity .15s}
+.msg.agent:hover .hint{opacity:.9}
+.sys{align-self:center;font-size:10.5px;color:var(--muted);text-align:center;max-width:92%}
+.histSep{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:10px}
+.histSep::before,.histSep::after{content:"";flex:1;height:1px;background:var(--hairline)}
+.ptag{display:inline-block;font-size:10px;color:var(--muted);border:1px solid var(--hairline);border-radius:6px;padding:0 5px;margin-left:6px;vertical-align:1px}
+.msg.blk{opacity:.55}
+.msg.blk.dying{animation:fadeout 12s forwards}
+@keyframes fadeout{0%,70%{opacity:.55}100%{opacity:0}}
+.caret{display:inline-block;width:1.5px;height:12px;background:var(--muted);margin-left:2px;vertical-align:-2px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.typing{display:inline-flex;gap:4px;padding:11px 14px}
+.typing i{width:6px;height:6px;border-radius:50%;background:var(--muted);animation:tp 1.2s ease-in-out infinite}
+.typing i:nth-child(2){animation-delay:.15s}
+.typing i:nth-child(3){animation-delay:.3s}
+@keyframes tp{0%,60%,100%{transform:none;opacity:.4}30%{transform:translateY(-4px);opacity:1}}
+#empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;
+  background:radial-gradient(ellipse 60% 45% at 50% 42%,color-mix(in srgb,var(--acc) 10%,transparent),transparent)}
+#empty .orb{width:68px;height:68px;border-radius:50%;
+  background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
+  animation:br 3s ease-in-out infinite;box-shadow:0 10px 34px color-mix(in srgb,var(--acc) 45%,transparent)}
+@keyframes br{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
+#empty .h1{font-size:14px;font-weight:600}
+#empty p{font-size:12px;color:var(--muted)}
+
+/* 三态转写条 */
+#stripZone{flex:0 0 auto}
+#stripZone{width:100%;max-width:744px;margin:0 auto}
+.strip{
+  margin:6px 12px;padding:6px 12px;border-radius:10px;
+  background:color-mix(in srgb,var(--acc) 8%,var(--surface));
+  border:1px solid color-mix(in srgb,var(--acc) 25%,var(--hairline));
+  font-size:12px;display:flex;align-items:center;gap:8px;
+}
+.strip svg{width:13px;height:13px;color:var(--acc);flex:0 0 auto}
+.strip .st{font-size:10.5px;color:var(--muted);flex:0 0 auto}
+.strip .tx{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.strip.collect{display:block;padding:8px 12px}
+.cch{display:flex;align-items:center;gap:8px}
+.cch>svg{color:var(--warn)}
+.cch b{font-size:12px}
+.cch .pill{background:color-mix(in srgb,var(--warn) 12%,transparent);color:var(--warn);border-radius:8px;padding:1px 7px;font-size:10px}
+.cbtn{margin-left:auto;border:1px solid var(--hairline);background:var(--surface2);border-radius:7px;padding:3px 10px;font-size:11px;color:var(--text);cursor:pointer}
+.cbtn:hover{border-color:var(--acc);color:var(--acc)}
+.cbody{margin-top:7px;display:flex;flex-direction:column;gap:3px;max-height:96px;overflow-y:auto}
+.cline{font-size:11.5px;color:var(--muted)}
+.cline.live{color:var(--text)}
+.strip.blk{border-color:color-mix(in srgb,var(--warn) 35%,var(--hairline))}
+.strip.blk svg{color:var(--warn)}
+
+/* 待办/日程 */
+.pane{flex:1;min-height:0;overflow-y:auto;padding:12px 14px;display:none;flex-direction:column;gap:8px}
+.pane.sel{display:flex}
+.trow{display:flex;align-items:center;gap:9px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:8px 12px;font-size:12.5px}
+.trow input{accent-color:var(--acc);width:14px;height:14px}
+.trow .ti{flex:1}
+.trow .td{font-size:10.5px;color:var(--muted)}
+.trow.done{opacity:.5}
+.srow{display:flex;gap:10px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:9px 12px;font-size:12.5px}
+.srow .tm{font-variant-numeric:tabular-nums;color:var(--acc);font-weight:600;width:46px;flex:0 0 auto}
+/* ── UI 精修（2026-11-06 zhp"整体更好看"）── */
+.skel{display:flex;flex-direction:column;gap:10px;padding:8px 4px}
+.skel i{display:block;height:14px;border-radius:7px;background:var(--surface2);animation:skp 1.2s ease-in-out infinite}
+.skel i:nth-child(2){width:72%;animation-delay:.15s}
+.skel i:nth-child(3){width:52%;animation-delay:.3s}
+@keyframes skp{0%,100%{opacity:.4}50%{opacity:1}}
+.dsep{text-align:center;font-size:10px;color:var(--muted);margin:14px 0 4px}
+.dsep span{background:var(--surface2);border-radius:8px;padding:2px 10px}
+.msg.g2{margin-top:-8px}
+.msg.g2 .who{display:none}
+.tghead{font-size:10.5px;color:var(--muted);margin:12px 2px 6px;font-weight:650;letter-spacing:.3px}
+.trow.done{opacity:.62}
+.trow.done .ti{text-decoration:line-through}
+.srow.spast{opacity:.42}
+.srow.snext{border-color:var(--pri);box-shadow:0 0 0 1.2px var(--pri) inset}
+.evhead{font-size:10px;color:var(--muted);opacity:.75;margin:0 2px 6px}
+#evFilterRow .evhead{flex-basis:100%}   /* 说明行独占一行，过滤 chips 落下一行 */
+.sbstat{font-size:10px;color:var(--muted);text-align:center;padding:4px 0 8px;opacity:.8}
+.histMoreBtn{display:block;margin:10px auto 4px;border:1px solid var(--hairline);background:var(--surface);color:var(--muted);border-radius:12px;padding:4px 14px;font-size:11px;cursor:pointer}
+.histMoreBtn:disabled{opacity:.5;cursor:default}
+.mutedNote{font-size:11px;color:var(--muted);text-align:center;padding:10px}
+
+/* 输入区 */
+footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px;border-top:1px solid var(--hairline);background:var(--surface);position:relative;
+  padding-left:max(12px,calc((100% - 744px)/2));padding-right:max(12px,calc((100% - 744px)/2))}
+.frow2{display:flex;align-items:center;gap:8px}
+/* 转写现场：ASR 文字流胶囊 + 收音明细浮层（2026-11-05 zhp 定稿：对话流纯净，
+   转写过程收进悬浮胶囊——小球随信号脉动+partial 尾部小字；双击展开已录未上屏明细） */
+#livePill{position:absolute;top:-42px;right:16px;z-index:10;display:flex;align-items:center;gap:7px;opacity:0;pointer-events:none;transform:translateY(4px);transition:opacity .2s,transform .2s;
+  background:rgba(24,26,32,.86);
+  border:1px solid rgba(255,255,255,.08);border-radius:999px;padding:6px 12px 6px 10px;cursor:pointer;
+  box-shadow:0 4px 18px rgba(0,0,0,.22);max-width:62%;user-select:none}
+#livePill.show{opacity:1;pointer-events:auto;transform:none}
+.lvd{position:relative;flex:none;width:12px;height:12px;border-radius:50%;
+  background:radial-gradient(circle at 32% 30%,#9a9aff,#5b5bd6 68%);
+  box-shadow:0 0 6px rgba(91,91,214,.45);
+  animation:lvbreath 3.6s ease-in-out infinite}
+@keyframes lvbreath{0%,100%{opacity:.5}50%{opacity:.95}}
+.lvd.live{background:radial-gradient(circle at 32% 30%,#a5f3e6,#0a9f8e 70%);
+  box-shadow:0 0 10px rgba(10,159,142,.85),0 0 22px rgba(10,159,142,.35);
+  animation:none}
+.lvd.live::before,.lvd.live::after{content:"";position:absolute;inset:-3px;border-radius:50%;
+  border:1.5px solid rgba(10,159,142,.6);animation:lving 1.5s ease-out infinite;pointer-events:none}
+.lvd.live::after{animation-delay:.55s}
+@keyframes lving{0%{transform:scale(.75);opacity:.95}100%{transform:scale(2.6);opacity:0}}
+.lvt{font-size:10.5px;color:rgba(235,235,245,.78);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:calc(100% - 20px)}
+#recDetail{position:absolute;top:-52px;right:16px;transform:translateY(-100%);width:min(360px,80%);max-height:220px;overflow-y:auto;
+  background:rgba(24,26,32,.96);
+  border:1px solid rgba(255,255,255,.09);border-radius:14px;padding:10px 12px;z-index:9;
+  box-shadow:0 10px 34px rgba(0,0,0,.16);animation:rdin .16s ease}
+@keyframes rdin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.rdbadge{display:inline-block;font-size:10px;font-weight:650;border-radius:6px;padding:2px 8px;margin-bottom:6px;
+  background:color-mix(in srgb,var(--muted) 12%,var(--bg));color:var(--muted)}
+.rdbadge.sil{background:color-mix(in srgb,var(--acc2) 14%,var(--bg));color:color-mix(in srgb,var(--acc2) 80%,var(--text))}
+.rdhead{font-size:9.5px;font-weight:700;letter-spacing:.5px;color:var(--muted);margin:7px 0 3px}
+.rdrow{font-size:11px;line-height:1.6;color:var(--text);padding:2px 0;border-bottom:1px dashed color-mix(in srgb,var(--muted) 14%,var(--bg));word-break:break-word}
+.rdrow:last-child{border-bottom:none}
+.rdt{font-family:ui-monospace,Menlo,monospace;font-size:9.5px;color:var(--muted);margin-right:5px}
+/* micBtn 状态化（zhp 2026-11-05：按钮本体也要表达状态——
+   未开启=灰底麦克风（一眼知道没开），聆听=紫描边+光环，静默=紫描边+麦Z 图标） */
+#micBtn{
+  width:30px;height:30px;border-radius:50%;border:none;cursor:pointer;flex:0 0 auto;
+  /* off 态 ZCode 范式：无底色纯线条，开启才有球面（zhp 2026-11-06"有些不需要单独底色"） */
+  background:transparent;color:var(--muted);
+  display:flex;align-items:center;justify-content:center;
+  box-shadow:none;
+  transition:transform .15s,background .25s,color .25s,box-shadow .25s;
+}
+#micBtn:hover{transform:scale(1.05)}
+#micIco{width:17px;height:17px;display:flex;align-items:center;justify-content:center}
+#micIco svg{width:17px;height:17px}
+/* Siri 式球面（zhp 2026-11-05 三版：条形均衡器路线否掉——"点点点很丑"。
+   生命感=球面渐变在流动 + 涟漪随能量荡开 + 本体随声膨胀；图标常显居中） */
+#micBtn.run{color:#fff;animation:micFlow 4s ease-in-out infinite,micBreath 2.4s ease-in-out infinite;
+  background:linear-gradient(120deg,var(--acc),var(--acc2),color-mix(in srgb,var(--acc2) 70%,var(--acc)),var(--acc));
+  background-size:300% 300%}
+@keyframes micFlow{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+/* Siri 式声浪生命体（zhp 2026-11-05）：--ve=声音能量 0~1（浏览器=Analyser 实时 RMS；壳=转写活动驱动），
+   三道涟漪随能量荡开+本体随声膨胀+光晕增强；静默态紫色、幅度 60% */
+#micBtn{--ve:0}
+#micBtn.run::before,#micBtn.run::after{content:"";position:absolute;inset:-4px;border-radius:50%;
+  border:2px solid color-mix(in srgb,var(--acc) 70%,transparent);opacity:0;pointer-events:none}
+#micBtn.run.sil::before,#micBtn.run.sil::after{border-color:color-mix(in srgb,var(--acc2) 70%,transparent)}
+#micBtn.run::before{transform:scale(calc(1 + var(--ve)*0.85));opacity:calc(0.2 + var(--ve)*0.8)}
+#micBtn.run::after{transform:scale(calc(1 + var(--ve)*1.5));opacity:calc(var(--ve)*0.6);border-width:1.5px}
+#micBtn.run{position:relative;
+  transform:scale(calc(1 + var(--ve)*0.16));
+  box-shadow:0 3px 10px color-mix(in srgb,var(--acc) 40%,transparent),
+             0 0 calc(var(--ve)*26px) color-mix(in srgb,var(--acc) calc(var(--ve)*70%),transparent)}
+#micBtn.run.sil{transform:scale(calc(1 + var(--ve)*0.1));
+  box-shadow:0 3px 10px color-mix(in srgb,#8b7cf8 35%,transparent),
+             0 0 calc(var(--ve)*20px) color-mix(in srgb,var(--acc2) calc(var(--ve)*55%),transparent)}
+@keyframes micBreath{0%,100%{margin-top:0}50%{margin-top:-2px}}
+@keyframes halo{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--acc) 35%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
+/* 收音状态上拉菜单（zhp 2026-11-05：静默不是独立按钮，是收音的一种状态——点 micBtn 弹三选） */
+#micBtn.sil{background:color-mix(in srgb,#8b7cf8 22%,transparent);color:var(--acc2);border:1.5px solid color-mix(in srgb,#8b7cf8 45%,transparent);box-shadow:none}
+/* 静默值守静态（2026-11-06 zhp：不录音不该有输入类动效——撤呼吸/流光） */
+#micBtn.run.sil{animation:none;background:color-mix(in srgb,#8b7cf8 30%,transparent);color:#c3baff}
+#micBtn svg.icoff{display:none!important}   /* 图标互斥显示：hidden 属性在此布局下不可靠，用 class 强制 */
+/* 收音上拉浮窗（zhp 2026-11-05 终稿）：竖排从按钮左缘向右展开（不堵侧栏）；
+   悬浮出现、移开消失——显隐只有一条 CSS 规则（:hover 渲染器原生状态机），无 JS 参与 */
+#micWrap:hover #recPop{display:flex}
+#recPop{position:absolute;bottom:44px;left:0;z-index:60;display:none;
+  /* 透明桥：填住按钮与菜单间 6px 空隙，鼠标滑过去时 :hover 不断（否则菜单秒关进不去） */
+  flex-direction:column;gap:3px;
+  background:var(--surface);border:1px solid var(--hairline);border-radius:12px;padding:5px;
+  box-shadow:0 8px 24px rgba(0,0,0,.45)}
+#recPop::after{content:"";position:absolute;top:100%;left:0;right:0;height:10px}
+.rpop{display:flex;align-items:center;gap:9px;padding:8px 12px;border-radius:9px;cursor:pointer;
+  color:var(--text);border:1px solid transparent;background:none;white-space:nowrap;text-align:left}
+.rpop:hover{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+.rpop.cur{background:color-mix(in srgb,var(--acc) 14%,transparent);border-color:color-mix(in srgb,var(--acc) 50%,transparent)}
+.rpop .ic{width:18px;height:18px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.rpop .ic svg{width:17px;height:17px}
+.rpop .lb{font-size:11px;color:var(--muted);line-height:1}
+.rpop.cur .lb{color:var(--acc);font-weight:650}
+.rpop.dis{opacity:.45}
+.rpop.dis:hover{background:none}
+/* 附件上传（2026-11-06 zhp：拖拽/选择文件，图片出缩略图、文档出芯片） */
+#attBtn{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
+  background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
+#attBtn:hover{color:var(--text);border-color:color-mix(in srgb,var(--acc) 40%,transparent)}
+#attBtn svg{width:15px;height:15px}
+#attBar{display:flex;gap:8px;flex-wrap:wrap;padding:0 2px 6px}
+#attBar:empty{display:none}
+.attChip{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--hairline);
+  border-radius:10px;padding:4px 8px 4px 4px;max-width:220px}
+.attChip img{width:36px;height:36px;object-fit:cover;border-radius:8px}
+.attChip .attic{width:32px;height:32px;font-size:9px;border-radius:8px}
+.attChip .an{font-size:11px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px}
+.attChip .rm{border:none;background:none;color:var(--muted);cursor:pointer;font-size:13px;padding:0 2px}
+.attChip .rm:hover{color:var(--text)}
+.msgsDrop{outline:2px dashed color-mix(in srgb,var(--acc) 60%,transparent);outline-offset:-10px;border-radius:14px}
+/* 附件卡（2026-11-06 zhp：参考飞书/Slack——图片出缩略卡、文件出类型色卡，不出裸链接） */
+.attgrid{display:flex;flex-direction:column;gap:6px;margin:5px 0 2px}
+.attcard{display:flex;align-items:center;gap:9px;background:var(--surface2);border:1px solid var(--hairline);
+  border-radius:10px;padding:7px 10px;max-width:250px;text-decoration:none}
+.attcard.img{padding:0;overflow:hidden;display:block;max-width:210px}
+.attcard.img img{display:block;width:210px;height:140px;object-fit:cover}
+.attic{width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:9.5px;font-weight:800;flex-shrink:0;letter-spacing:.4px}
+.attmeta{min-width:0;flex:1}
+.attname{font-size:12px;color:var(--text);font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attsize{font-size:10px;color:var(--muted);margin-top:1px}
+.attcard:hover{border-color:color-mix(in srgb,var(--acc) 45%,transparent)}
+/* 安全档位 pill+弹层家族已摘除（2026-11-11：CSS/JS 全在但 secWrap/secPill/
+   secPop 元素从未渲染=死重量；幸存 UI=安全页授权档位下拉 #secPolicy） */
+/* 头像名片（zhp 2026-11-06 飞书式）：点主头像弹身份卡 */
+#profPop{position:fixed;z-index:200;display:none;flex-direction:column;gap:8px;width:320px;max-height:60vh;
+  overflow-y:auto;background:var(--surface);border:1px solid var(--hairline);border-radius:14px;padding:14px;
+  box-shadow:0 12px 40px rgba(0,0,0,.28)}
+#profPop.on{display:flex}
+.pp-head{display:flex;align-items:center;gap:10px}
+.pp-av{width:44px;height:44px;border-radius:50%;flex:0 0 auto;color:#fff;font-size:17px;font-weight:600;
+  display:flex;align-items:center;justify-content:center}
+.pp-name{font-size:14.5px;font-weight:600;color:var(--text)}
+.pp-sub{font-size:11px;color:var(--muted);margin-top:2px}
+.pp-md{font-size:12px;color:var(--text);line-height:1.65;border-top:1px solid var(--hairline);padding-top:10px;white-space:pre-wrap}
+.pp-md h3{font-size:12.5px;margin:8px 0 4px;color:var(--text)}
+.pp-md h4{font-size:12px;margin:6px 0 3px;color:var(--text)}
+.pp-md .li{padding-left:2px}
+/* 名字行内状态 pill（zhp 2026-11-05）：recBadge=收音三态；actBadge=agent 活动态 */
+/* 状态 pill 即时气泡（zhp 2026-11-05：原生 title 延迟长且壳里可能不显示——hover 立即出说明） */
+#recBadge{position:relative;pointer-events:auto}
+#recBadge:hover::after{content:attr(data-tip);position:absolute;top:calc(100% + 8px);left:0;z-index:99;
+  background:var(--surface);color:var(--text);border:1px solid var(--hairline);border-radius:9px;
+  padding:7px 10px;font-size:10.5px;font-weight:500;line-height:1.6;white-space:normal;width:max-content;max-width:270px;
+  box-shadow:0 6px 20px rgba(0,0,0,.45);text-align:left}
+#recBadge{display:inline-block;vertical-align:2px;margin-left:6px;white-space:nowrap;
+  font-size:9px;font-weight:650;padding:1px 7px;border-radius:99px;cursor:default;
+  background:color-mix(in srgb,var(--acc) 20%,#0e0e12);color:var(--acc);
+  border:1px solid color-mix(in srgb,var(--acc) 45%,transparent)}
+#recBadge.sil{background:color-mix(in srgb,#8b7cf8 16%,var(--surface));color:color-mix(in srgb,#5b48d6 70%,var(--text));border-color:color-mix(in srgb,#8b7cf8 40%,transparent)}
+#recBadge.listen{background:color-mix(in srgb,#4caf7d 20%,var(--surface));color:color-mix(in srgb,#1f7a44 70%,var(--text));border-color:color-mix(in srgb,#4caf7d 50%,transparent);animation:pillPulse 1.8s ease-in-out infinite}
+#recBadge.on{background:color-mix(in srgb,#4caf7d 12%,var(--surface));color:color-mix(in srgb,#1f7a44 65%,var(--text));border-color:color-mix(in srgb,#4caf7d 28%,transparent)}
+#recBadge.off{background:var(--surface2);color:var(--muted);border-color:var(--hairline);opacity:.6}
+@keyframes pillPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,#4caf7d 25%,transparent)}50%{box-shadow:0 0 0 4px color-mix(in srgb,#4caf7d 8%,transparent)}}
+/* agent 思考/调用中：头像呼吸光环 + 活动行转点（zhp 2026-11-05：活动明细放头像下方） */
+.cav.thinking{animation:halo 1.6s ease-out infinite}
+.cst.spin::before{content:"";display:inline-block;width:7px;height:7px;margin-right:5px;vertical-align:-1px;
+  border-radius:50%;border:1.5px solid color-mix(in srgb,var(--acc2) 30%,transparent);border-top-color:var(--acc2);
+  animation:actspin .8s linear infinite}
+.cst.act{color:color-mix(in srgb,var(--acc2) 60%,var(--text))}
+#ttsSw.off{color:var(--danger)}
+#ttsSw svg{width:16px;height:16px}
+#ttsSw svg.icoff{display:none!important}
+#ttsSw.off #ttsSwOn{display:none!important}
+#ttsSw.off #ttsSwOff{display:block!important}
+@keyframes actspin{to{transform:rotate(360deg)}}
+/* muteBtn 已删（2026-11-05 zhp：输入输出解耦后"关麦留会话"语义死亡——不收音走 micBtn 三态；
+   "不让 TA 说话"是输出侧的事，走顶部喇叭开关） */
+/* ZCode 范式（zhp 2026-11-06）：输入框=大圆角容器，辅助图标收进容器内底部一行，
+   发送钮是唯一强调元素 */
+.cbox{
+  flex:1;display:flex;flex-direction:column;background:var(--surface);
+  border:1px solid var(--hairline);border-radius:18px;padding:8px 8px 6px 13px;
+  box-shadow:var(--shadow);
+}
+.cbox:focus-within{border-color:color-mix(in srgb,var(--acc) 55%,var(--hairline))}
+.crow{display:flex;align-items:center;gap:4px;margin-top:4px}
+.csp{flex:1}
+.ctbtn{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
+  background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
+.ctbtn:hover{color:var(--text)}
+.ctbtn svg{width:15px;height:15px}
+#textIn{width:100%;border:none;background:transparent;outline:none;color:var(--text);
+  font-size:13px;font-family:inherit;resize:none;min-height:42px;max-height:140px;
+  line-height:1.55;padding:1px 0;overflow-y:auto}
+#textIn::placeholder{color:var(--muted)}
+#textIn::placeholder{color:var(--muted)}
+#textIn:disabled{opacity:.45}
+#sendBtn{width:28px;height:28px;border-radius:50%;border:none;cursor:pointer;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+#sendBtn svg{width:13px;height:13px;margin-left:-1px}
+#sendBtn:disabled{opacity:.35}
+
+/* 执行过程抽屉 v2（2026-11-05 zhp 定稿：左侧会话清单+右侧时间线，
+   渲染范式移植自咨询台「唤醒轨迹」——唤醒/注入为章、回合制思考/独白/
+   调用挂左轨、发言升格、rest 轮尾归一、点击展开全量） */
+#drawer{
+  position:absolute;top:0;right:0;bottom:0;width:460px;z-index:6;
+  background:var(--surface);border-left:1px solid var(--hairline);
+  transform:translateX(102%);transition:transform .22s ease;display:flex;flex-direction:column;
+  /* 层常驻：壳内 WKWebView 对过渡期新建/移动的合成层会画出错误帧（瞬帧异常），
+     will-change 强制层从加载即存在，过渡只改位移不建层（与配置弹窗常驻层同款修法） */
+  will-change:transform;
+}
+#drawer.open{transform:none;box-shadow:-12px 0 32px rgba(0,0,0,.14)}
+.dhead{padding:10px 12px;font-weight:600;font-size:12px;color:var(--muted);border-bottom:1px solid var(--hairline);display:flex;align-items:center;gap:6px;flex-shrink:0}
+.dhead svg{width:13px;height:13px}
+.dbody{display:flex;flex:1;min-height:0}
+#sessList{width:112px;flex:none;border-right:1px solid var(--hairline);overflow-y:auto;padding:6px 5px;display:flex;flex-direction:column;gap:4px}
+.ssrow{border:1px solid var(--hairline);background:var(--bg);color:var(--muted);border-radius:8px;
+  padding:5px 8px;font-size:10.5px;cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ssrow:hover{border-color:var(--acc);color:var(--acc)}
+.ssrow.on{background:linear-gradient(135deg,var(--acc),var(--acc2));border-color:transparent;color:#fff;font-weight:600}
+.ssrow .nd{color:#e11d48;font-weight:700}
+#turns{flex:1;min-width:0;overflow-y:auto;padding:10px 12px}
+.mutedNote{font-size:11px;color:var(--muted)}
+/* ── 时间线（移植咨询台唤醒轨迹）── */
+.trc{border:1px solid var(--hairline);border-radius:10px;margin-bottom:8px;background:var(--bg);overflow:hidden}
+.trc-h{display:flex;align-items:center;gap:7px;padding:8px 10px;font-size:11.5px;font-weight:600;cursor:pointer;color:var(--muted);flex-wrap:wrap}
+.trc-h:hover{background:color-mix(in srgb,var(--muted) 7%,var(--bg))}
+.trc-h .t{margin-left:auto;font-weight:400;font-size:10px;color:var(--muted);opacity:.8;white-space:nowrap}
+.wt{flex:none;font-size:9.5px;font-weight:650;padding:1px 7px;border-radius:5px;background:color-mix(in srgb,var(--muted) 12%,var(--bg));color:var(--muted)}
+.tsteps{display:flex;flex-wrap:wrap;gap:3px 10px;margin:2px 0;font-size:11.5px;color:var(--muted);line-height:1.5}
+.tsteps span{display:inline-flex;align-items:center;gap:4px;min-width:0}
+.tsteps span svg{width:12px;height:12px;flex:none;stroke:var(--muted)}
+.tsteps.tout{color:var(--acc)}
+.wt-mid{background:color-mix(in srgb,var(--acc2) 10%,var(--bg));color:color-mix(in srgb,var(--acc2) 65%,var(--text))}   /* 注入=唤醒同族弱一档，硬编码浅紫是深色白块炸弹（与 app-shell 同步修） */
+.trc-h .hp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;font-size:10.5px;color:var(--muted)}
+.ctx{display:none;background:color-mix(in srgb,var(--muted) 6%,var(--bg));border-top:1px solid var(--hairline);padding:8px 10px;font-size:11px;color:var(--muted);line-height:1.65;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto}
+.trc.open .ctx{display:block}
+.trn{border-left:2px solid color-mix(in srgb,var(--muted) 25%,var(--bg));margin:4px 0 4px 5px;padding-left:9px}
+.trn .step{padding:4px 0}
+.step{display:flex;gap:8px;border-bottom:1px dashed color-mix(in srgb,var(--muted) 18%,var(--bg))}
+.step:last-child{border-bottom:none}
+.step .k{flex:none;width:40px;font-size:9.5px;font-weight:650;padding:2px 0;border-radius:5px;text-align:center;height:fit-content;margin-top:2px}
+.st-think .k{background:color-mix(in srgb,var(--acc2) 16%,var(--bg));color:color-mix(in srgb,var(--acc2) 75%,var(--text))}
+.st-tool .k{background:color-mix(in srgb,var(--acc) 13%,var(--bg));color:var(--acc)}
+.st-result .k{background:color-mix(in srgb,var(--muted) 12%,var(--bg));color:var(--muted)}
+.st-say .k{background:color-mix(in srgb,var(--ok) 16%,var(--bg));color:color-mix(in srgb,var(--ok) 72%,var(--text))}
+.st-rest .k{background:color-mix(in srgb,var(--warn) 18%,var(--bg));color:color-mix(in srgb,var(--warn) 72%,var(--text))}
+.st-input .k{background:color-mix(in srgb,var(--muted) 12%,var(--bg));color:var(--muted)}
+.step .x{flex:1;min-width:0;font-size:11px;line-height:1.6;color:var(--text);word-break:break-word}
+.st-say .x{color:var(--text);white-space:pre-wrap}
+.step.fold .x{cursor:pointer}
+.step.fold .x .full{display:none}
+.step.fold.exp .x .prev{display:none}
+.step.fold.exp .x .full{display:block}
+.step .x .prev{color:var(--muted)}
+.step .x .full pre{font-family:ui-monospace,Menlo,monospace;font-size:10px;color:var(--muted);white-space:pre-wrap;word-break:break-word;margin:2px 0}
+.step .x .full i{font-style:normal;font-size:9.5px;color:var(--muted);display:block;margin-top:4px}
+.hl .tn{color:var(--acc)}
+.hl .rok{font-style:normal;color:color-mix(in srgb,var(--ok) 80%,var(--text));margin-left:4px;font-size:10px}
+.step-ts{margin-left:auto;flex:none;font-size:9.5px;color:var(--muted);opacity:.75}
+.say-to{margin-top:4px;font-size:9.5px;color:var(--muted);font-family:ui-monospace,Menlo,monospace}
+.mutedNote2{font-size:10.5px;color:var(--muted)}
+
+/* 旧版卡片样式保留（兼容引用处渐撤） */
+.rst{font-size:9px;font-weight:600;border-radius:4px;padding:0 5px;line-height:15px}
+.rst.ok{color:color-mix(in srgb,var(--ok) 78%,var(--text));background:color-mix(in srgb,var(--ok) 14%,var(--bg))}
+.rst.bad{color:color-mix(in srgb,var(--danger) 78%,var(--text));background:color-mix(in srgb,var(--danger) 14%,var(--bg))}
+.turn.voice{border-left-color:var(--acc2);background:color-mix(in srgb,var(--acc2) 9%,var(--bg))}
+.vbadge2{font-size:8.5px;font-weight:700;letter-spacing:.3px;color:#fff;background:var(--acc2);border-radius:4px;padding:1px 5px}
+
+svg.ic{width:14px;height:14px}
+
+
+  border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:4px;display:flex;flex-direction:column;min-width:140px}
+.cfglist{display:flex;flex-direction:column;gap:4px}
+.vrow{display:flex;align-items:center;gap:8px;font-size:11.5px;padding:4px 0;border-bottom:1px solid var(--hairline)}
+.vrow:last-child{border-bottom:none}
+.vn{flex:1;min-width:0}
+.vbadge{font-size:9.5px;color:var(--muted)}
+/* 配置弹窗 tab（2026-11-05 二版：胶囊分段，参考咨询平台 cfg-tabs） */
+.cfgtabs{display:flex;gap:2px;padding:3px;background:var(--bg);border-radius:11px;width:fit-content;margin:10px 12px 0;flex-wrap:wrap;max-width:calc(100% - 24px)}
+.ctab{border:none;background:transparent;padding:7px 14px;border-radius:9px;font-size:12px;font-weight:550;color:var(--muted);cursor:pointer}
+.ctab.sel{background:var(--surface);color:var(--pri);font-weight:650;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.cpane{display:none}
+.cpane.sel{display:block}
+/* 技能/事件/工具卡片列表 */
+.sklist{display:flex;flex-direction:column;gap:6px}
+.skrow{display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--hairline);border-radius:9px}
+.skrow.dim{opacity:.5}
+.skmain{flex:1;min-width:0}
+.sktop{display:flex;align-items:center;gap:6px}
+.skname{font-size:12px;font-weight:600;color:var(--text)}
+.skscope{font-size:9px;padding:1px 6px;border-radius:6px;background:var(--surface2);color:var(--muted);flex:none}
+.skoff{font-size:9px;padding:1px 6px;border-radius:6px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:color-mix(in srgb,var(--warn) 72%,var(--text))}
+.skon{font-size:9px;padding:1px 6px;border-radius:6px;background:color-mix(in srgb,var(--ok) 14%,transparent);color:color-mix(in srgb,var(--ok) 72%,var(--text));flex:none}
+.skdesc{font-size:10.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 工具行（点击行展开 schema） */
+.toolrow{border:1px solid var(--hairline);border-radius:9px;background:var(--bg)}
+.toolrow.off-row{opacity:.5}
+.tr-h{display:flex;align-items:center;gap:8px;padding:8px 10px;cursor:pointer}
+.tr-b{display:none;border-top:1px solid var(--hairline);padding:8px 10px}
+.toolrow.open .tr-b{display:block}
+.tr-b pre{margin:0;font-size:10px;white-space:pre-wrap;word-break:break-all;color:var(--muted);max-height:180px;overflow:auto}
+.ts{font-size:9px;padding:1px 6px;border-radius:6px;background:var(--surface2);color:var(--muted);flex:none}
+/* 自定义技能折叠行（首字母圆点+展开编辑） */
+.ownrow{border:1px solid var(--hairline);border-radius:9px;background:var(--bg)}
+.ownrow.off-row{opacity:.55}
+.or-h{display:flex;align-items:center;gap:8px;padding:8px 10px;cursor:pointer}
+.or-b{display:none;border-top:1px solid var(--hairline);padding:8px 10px}
+.ownrow.open .or-b{display:block}
+.or-dot{width:22px;height:22px;border-radius:7px;background:color-mix(in srgb,var(--pri) 18%,var(--surface2));color:var(--pri);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex:none}
+.or-b textarea{width:100%;min-height:180px;margin-bottom:6px}
+/* 上传/新建区 */
+.upzone{border:2px dashed color-mix(in srgb,var(--pri) 40%,var(--hairline));border-radius:11px;padding:16px;text-align:center;cursor:pointer;margin-bottom:8px;transition:border-color .15s}
+.upzone.drag{border-color:var(--pri)}
+.upzone .ic{font-size:22px;margin-bottom:4px}
+.upzone .t1{font-size:11.5px;color:var(--text)}
+.upzone .t2{font-size:10px;color:var(--muted);margin-top:2px}
+/* 危险区（删除实例） */
+.dangerZone{margin-top:16px;padding-top:12px;border-top:1px solid var(--hairline);display:flex;flex-direction:column;gap:6px}
+.dangerBtn{border:1px solid color-mix(in srgb,var(--danger) 35%,transparent);background:transparent;color:color-mix(in srgb,var(--danger) 72%,var(--text));padding:8px 12px;border-radius:9px;font-size:12px;cursor:pointer;text-align:center}
+.fvrow input.fv-err,.fvrow select.fv-err{border-color:var(--danger);box-shadow:0 0 0 3px color-mix(in srgb,var(--danger) 14%,transparent)}
+#provOut.is-err{color:color-mix(in srgb,var(--danger) 80%,var(--text));font-weight:550}
+.dangerBtn:hover{background:color-mix(in srgb,var(--danger) 8%,transparent)}
+.dangerBtn.arm{background:var(--danger);border-color:var(--danger);color:#fff;font-weight:600}
+/* 系统设置表单行（行式 label+input） */
+.fvrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.fvrow label{width:96px;flex:none;font-size:11.5px;color:var(--muted)}
+.fvrow input{flex:1;min-width:0}
+/* 深色输入框统一（zhp：白底输入框在黑背景上很丑） */
+#sysOverlay input[type=text],#sysOverlay input[type=password],#sysOverlay input:not([type]),
+#cfgDrawer input:not([type=file]),#cfgDrawer textarea,
+#wizard input:not([type=file]),#wizard textarea{
+  background:var(--bg);border:1px solid var(--hairline);color:var(--text);border-radius:8px;
+  padding:7px 10px;font-size:12px;outline:none;width:100%;box-sizing:border-box}
+#sysOverlay input:focus,#cfgDrawer input:focus,#cfgDrawer textarea:focus,#wizard input:focus,#wizard textarea:focus{border-color:var(--pri)}
+#sysOverlay input::placeholder,#cfgDrawer input::placeholder,#cfgDrawer textarea::placeholder,#wizard textarea::placeholder{color:var(--muted);opacity:.6}
+/* 系统设置统一保存栏（右下角一个保存按钮） */
+.sysfoot{display:flex;align-items:center;gap:10px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--hairline);position:sticky;bottom:0;background:var(--surface)}
+/* 侧栏显式底色（2026-11-10 zhp"侧边栏黑/配置白"：此前透明靠下层透出，主题链路
+   任何一环偏差即整条黑——现在显式 var(--surface)，浅=浅底深=深底，永不分裂） */
+.sysnav{width:180px;flex:none;background:var(--surface);border-right:1px solid var(--hairline);padding:14px 10px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
+.sysnavitem{border:none;background:transparent;text-align:left;padding:8px 12px;border-radius:8px;font-size:13px;color:var(--muted);cursor:pointer}
+.sysnavitem.on{background:color-mix(in srgb,var(--acc) 14%,transparent);color:var(--acc);font-weight:600}
+.syspage .secname:first-child{margin-top:0}
+.sysfoot .saveBtn{min-width:96px}
+/* 事件 tab */
+.evrow{display:flex;align-items:center;gap:8px;padding:7px 4px;border-bottom:1px solid var(--hairline)}
+.evrow:last-child{border-bottom:none}
+.evdot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
+.evrow.pending .evdot{background:var(--pri);box-shadow:0 0 6px color-mix(in srgb,var(--pri) 60%,transparent)}
+.evrow.pending .evk{color:var(--pri);font-weight:650}
+.evrow.pending .evk::after{content:"";display:none}
+.evrow.pending{background:color-mix(in srgb,var(--pri) 5%,transparent);border-radius:8px}
+.evrow{background:none}
+.evrow.pending{background:color-mix(in srgb,var(--pri) 6%,transparent)}
+.evrow.pending .evk{color:var(--pri)}
+.evrow.foldable{cursor:pointer}
+.evdet{margin-top:5px}
+.evdet pre{margin:0;padding:8px 10px;background:rgba(0,0,0,.35);border-radius:8px;font-size:10.5px;line-height:1.5;color:var(--text);white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto}
+.fchip{border:1px solid var(--hairline);background:none;color:var(--muted);font-size:11px;padding:3px 10px;border-radius:99px;cursor:pointer;flex-shrink:0}
+.fchip.on{background:color-mix(in srgb,var(--pri) 18%,transparent);border-color:color-mix(in srgb,var(--pri) 45%,transparent);color:var(--text)}
+.tyrow{display:flex;align-items:center;gap:10px;padding:9px 6px;border-bottom:1px solid var(--hairline)}
+.tyrow:last-child{border-bottom:none}
+.tyfix{font-size:9.5px;color:var(--muted);border:1px solid var(--hairline);border-radius:99px;padding:1px 6px;margin-left:6px;font-weight:500;vertical-align:1px}
+.evk{font-size:12px;color:var(--text);display:flex;align-items:center;gap:6px}
+.evp{font-size:9px;padding:1px 6px;border-radius:6px;background:color-mix(in srgb,var(--pri) 15%,transparent);color:var(--pri)}
+.evpl{font-size:10.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.evt{font-size:10.5px;color:var(--muted);flex:none}
+/* 新建实例向导 */
+#wizard{position:fixed;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(ellipse 80% 60% at 50% 30%,color-mix(in srgb,var(--acc) 16%,var(--bg)),color-mix(in srgb,var(--bg) 92%,#000));
+  opacity:0;pointer-events:none;transition:opacity .22s}
+#wizard.on{opacity:1;pointer-events:auto}
+/* 向导 v2（2026-11-06 zhp：好看+灵动——步骤化/渐入滑动/进度点/完成脉冲） */
+.wcard2{width:660px;max-width:94vw;background:var(--surface);border:1px solid var(--hairline);border-radius:20px;
+  padding:24px 34px 20px;box-shadow:0 24px 70px rgba(0,0,0,.35);animation:wzIn .38s cubic-bezier(.22,1,.36,1)}
+@keyframes wzIn{from{opacity:0;transform:translateY(16px) scale(.97)}to{opacity:1;transform:none}}
+.wzsteps{display:flex;align-items:center;justify-content:center;gap:0;margin-bottom:16px}
+.wzd{width:9px;height:9px;border-radius:50%;background:var(--hairline);transition:all .35s cubic-bezier(.22,1,.36,1);position:relative}
+.wzd.active{background:var(--acc);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 18%,transparent);transform:scale(1.15)}
+.wzd.done{background:color-mix(in srgb,var(--acc) 55%,transparent)}
+.wzline{width:52px;height:2px;background:var(--hairline);border-radius:2px;transition:background .35s}
+.wzline.done{background:color-mix(in srgb,var(--acc) 55%,transparent)}
+.wzpane{display:none;animation:wzSlide .35s cubic-bezier(.22,1,.36,1)}
+.wzpane.active{display:block}
+@keyframes wzSlide{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+.wztitle{font-size:17px;font-weight:700;letter-spacing:.2px;color:var(--text);text-align:center}
+.wzsub{font-size:11px;color:var(--muted);margin:4px 0 0;line-height:1.6;text-align:center}
+.tplGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:14px 0 18px}
+.tplGrid .tpl{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;
+  border:1.5px solid var(--hairline);border-radius:16px;
+  padding:16px 10px 13px;cursor:pointer;background:var(--bg);transition:transform .22s cubic-bezier(.22,1,.36,1),border-color .22s,box-shadow .22s}
+.tplGrid .tpl:hover{transform:translateY(-4px);box-shadow:0 10px 26px color-mix(in srgb,var(--acc) 16%,transparent)}
+.tplGrid .tpl.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 7%,var(--bg));
+  box-shadow:0 8px 22px color-mix(in srgb,var(--acc) 18%,transparent)}
+.tplGrid .tav{width:46px;height:46px;border-radius:15px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:19px;font-weight:800}
+.tplGrid .tn{font-size:12.5px;font-weight:700;color:var(--text);line-height:1.3}
+.tplGrid .td{font-size:10px;color:var(--muted);line-height:1.5}
+.wzrow{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:2px}
+.wzfield{display:flex;flex-direction:column;gap:6px;background:var(--bg);border:1px solid var(--hairline);
+  border-radius:13px;padding:10px 14px 12px;margin-top:10px}
+.wzrow{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:2px}
+.wzrow .wzfield{margin-top:0}
+.wzfield label{font-size:10.5px;font-weight:650;color:var(--muted);letter-spacing:.3px}
+.wzfield label em{font-style:normal;font-size:9px;margin-left:4px;opacity:.8}
+#wizard .wzfield input{background:transparent;color:var(--text);border:none;outline:none;
+  padding:2px 0;font-size:13.5px;font-weight:600;width:100%;border-radius:0;box-shadow:none}
+#wizard .wzfield input:focus{border:none;box-shadow:none}
+.wzfield.big{grid-column:auto}
+.wzfield.big input{font-size:15px}
+.wzfield:focus-within{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 12%,transparent)}
+#wzPersona{width:100%;background:var(--bg);color:var(--text);border:1.5px solid var(--hairline);border-radius:15px;
+  padding:12px 15px;font-size:12px;line-height:1.7;font-family:ui-monospace,monospace;resize:vertical;height:170px;margin-top:12px}
+#wzPersona:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 14%,transparent)}
+.wzhint{font-size:10px;color:var(--muted);margin-top:10px;line-height:1.6}
+.wznav{display:flex;justify-content:flex-end;gap:9px;margin-top:16px;padding-top:14px;border-top:1px solid var(--hairline)}
+.wzbtn{border:none;border-radius:12px;padding:9px 22px;font-size:12.5px;font-weight:650;cursor:pointer;transition:transform .18s,box-shadow .18s,opacity .18s}
+.wzbtn:active{transform:scale(.96)}
+.wzbtn.ghost{background:var(--surface2);color:var(--muted)}
+.wzbtn.ghost:hover{color:var(--text)}
+.wzbtn.pri{background:linear-gradient(135deg,var(--acc),color-mix(in srgb,var(--acc) 72%,#6aa5f8));color:#fff;
+  box-shadow:0 6px 16px color-mix(in srgb,var(--acc) 32%,transparent)}
+.wzbtn.pri:hover{box-shadow:0 8px 22px color-mix(in srgb,var(--acc) 45%,transparent);transform:translateY(-1px)}
+.wzbtn.pri:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.wzdone{text-align:center;display:flex;flex-direction:column;align-items:center;gap:12px;padding:34px 0 24px}
+.worb{width:72px;height:72px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:24px;font-weight:800;
+  background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
+  animation:br 2.2s ease-in-out infinite;box-shadow:0 14px 40px color-mix(in srgb,var(--acc) 45%,transparent)}
+.wstep{font-size:10.5px;color:var(--pri);font-weight:650;letter-spacing:.4px;margin-bottom:6px}
+.wtitle{font-size:17px;font-weight:700;color:var(--text);margin-bottom:4px}
+.wsub{font-size:11.5px;color:var(--muted);margin-bottom:14px}
+.tplRow{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.tpl{flex:1;min-width:120px;border:1px solid var(--hairline);border-radius:10px;padding:10px;cursor:pointer;background:var(--bg)}
+.tpl.sel{border-color:var(--pri);background:color-mix(in srgb,var(--pri) 8%,var(--bg))}
+.tpl .tn{font-size:12.5px;font-weight:650;color:var(--text)}
+.tpl .td{font-size:10px;color:var(--muted);margin-top:3px;line-height:1.4}
+.wnav{display:flex;gap:8px;justify-content:space-between;margin-top:16px}
+
+
+#sysOverlay{position:absolute;inset:0;z-index:35;display:flex;align-items:stretch;justify-content:center;background:var(--bg)}
+#sysOverlay[hidden]{display:none}
+.syscard{width:100%;height:100%;max-height:none;background:var(--surface);border:none;
+  border-radius:0;box-shadow:none;display:flex;flex-direction:column;overflow:hidden}
+.syshead{padding:12px 14px;font-weight:600;font-size:13px;border-bottom:1px solid var(--hairline);
+  display:flex;align-items:center;flex:0 0 auto}
+.sysbody{flex:1;display:flex;flex-direction:row;overflow:hidden;min-height:0}
+.syscontent{flex:1;overflow-y:auto;padding:16px 18px;min-width:0;display:flex;flex-direction:column;gap:10px}
+.sysStats{display:flex;gap:8px}
+.sysStats .ss{flex:1;background:var(--bg);border:1px solid var(--hairline);border-radius:10px;padding:8px 10px}
+.sysStats .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.sysStats .l{font-size:9.5px;color:var(--muted)}
+.chiprow{display:flex;flex-wrap:wrap;gap:6px}
+.chiprow .chip{border:1px solid var(--hairline);background:var(--bg);border-radius:12px;padding:2px 9px;font-size:11px}
+.chiprow .chip b{color:var(--acc);font-weight:500}
+#vpList{margin-top:6px;display:flex;flex-direction:column;gap:6px}
+/* 录制面板（2026-11-06 zhp：录制要有开始/进行/完成的可视化反馈） */
+@keyframes vpPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(1.25)}}
+.vp-rec{border:1px solid var(--hairline);border-radius:12px;padding:12px;margin-top:8px;background:var(--surface)}
+.vp-rec .vp-dot{width:10px;height:10px;border-radius:50%;background:var(--danger);animation:vpPulse 1.1s ease-in-out infinite;flex:none}
+.vp-rec .vp-segs{display:flex;gap:5px;margin:10px 0 6px}
+.vp-rec .vp-seg{flex:1;height:5px;border-radius:3px;background:var(--surface2);border:1px solid var(--hairline);transition:background .25s,border-color .25s}
+.vp-rec .vp-seg.on{background:var(--acc);border-color:var(--acc)}
+.vprow{display:flex;align-items:center;gap:8px;font-size:11.5px}
+.vprow .n{font-weight:500}
+.vprow .a{color:var(--muted);font-size:10px}
+/* 开关完整视觉（此前只有 display:inline-block=裸勾选框，zhp 指出） */
+/* 统一开关（2026-11-10 zhp"开关不统一"收口）：全页唯一开关类 .dl-sw（全局生效，
+   模块中心原 .modswitch 已并入）。checked=var(--acc) 实底+白球——此前用的是
+   var(--pri)，默认蓝主题下该变量从未定义 → checked 底色透明=白底白球当"开启"
+   （zhp 报的"白色底色的标识开关开启"根因）。关闭态=hairline 边框+surface2 底，
+   深浅两主题均与开启态一眼可辨；五套配色全跟随（--acc 即主题色）。 */
+/* 分段选择器（dl-seg，2026-11-07 补——此前类名存在但从未有样式，主题三选一直裸 radio 挤文字） */
+#sysOverlay .dl-seg,.syspage .dl-seg{display:inline-flex;background:var(--surface);border:1px solid var(--hairline);border-radius:9px;padding:2px;gap:2px;max-width:100%}
+#sysOverlay .dl-seg label,.syspage .dl-seg label{position:relative;cursor:pointer;flex:none}
+#sysOverlay .dl-seg input,.syspage .dl-seg input{position:absolute;opacity:0;pointer-events:none}
+#sysOverlay .dl-seg span,.syspage .dl-seg span{display:block;padding:4px 12px;border-radius:7px;font-size:11.5px;color:var(--muted);white-space:nowrap;text-align:center}
+#sysOverlay .dl-seg .segsub,.syspage .dl-seg .segsub{display:block;font-size:9px;color:var(--muted)}   /* 副标注：默认弱化，选中翻白（内联色会压过选中态——蓝底灰字教训 2026-11-11） */
+#sysOverlay .dl-seg input:checked+span,.syspage .dl-seg input:checked+span{background:var(--acc);color:#fff}
+#sysOverlay .dl-seg input:checked+span small,.syspage .dl-seg input:checked+span small{color:rgba(255,255,255,.78)}
+#sysOverlay .dl-seg input:checked+span .segsub,.syspage .dl-seg input:checked+span .segsub{color:rgba(255,255,255,.78)}
+.dl-sw{position:relative;display:inline-block;width:36px;height:20px;flex:none;cursor:pointer;vertical-align:middle}
+.dl-sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;pointer-events:none}
+.dl-sw i{position:absolute;inset:0;border-radius:10px;background:var(--surface2);border:1px solid var(--hairline);transition:background .15s,border-color .15s}
+.dl-sw i::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:left .15s}
+.dl-sw input:checked+i{background:var(--acc);border-color:var(--acc)}
+.dl-sw input:checked+i::after{left:18px}
+.dl-sw input:disabled+i{opacity:.45;cursor:not-allowed}
+#sysOverlay .trow{background:var(--bg)}
+#welcome{position:absolute;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(ellipse 80% 60% at 50% 35%,color-mix(in srgb,var(--acc) 22%,var(--bg)),var(--bg))}
+#welcome[hidden]{display:none}
+.wcard{width:340px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:14px}
+.wcard .orb.big{width:76px;height:76px;border-radius:50%;
+  background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
+  animation:br 3s ease-in-out infinite;box-shadow:0 14px 40px color-mix(in srgb,var(--acc) 45%,transparent)}
+.wcard .wt{font-size:17px;font-weight:700;letter-spacing:.2px}
+.wp{font-size:12px;color:var(--muted)}
+.wbtn{width:100%;padding:9px 0;border-radius:10px;font-size:13px;cursor:pointer;
+  border:1px solid var(--hairline);background:var(--surface);color:var(--text)}
+.wbtn.pri{background:linear-gradient(135deg,var(--acc),var(--acc2));border:none;color:#fff;
+  box-shadow:0 4px 14px color-mix(in srgb,var(--acc) 40%,transparent)}
+.wbtn:hover{filter:brightness(1.05)}
+.wnote{font-size:10px;color:var(--muted)}
+/* 实例配置：居中弹窗（2026-11-05 zhp 拍板抽屉→弹窗：壳内 WKWebView 对滑出式
+   表面存在渲染分裂，弹窗形态减面降险；桌面端也更符合"配置"心智） */
+#cfgBackdrop{position:fixed;inset:0;z-index:55;background:rgba(10,10,14,.34);opacity:0;pointer-events:none;transition:opacity .16s ease}
+#cfgBackdrop.show{opacity:1;pointer-events:auto}
+#cfgDrawer{position:fixed;top:50%;left:50%;width:430px;max-width:92vw;height:min(620px,86vh);overflow-y:auto;z-index:60;
+  background:var(--surface);border:1px solid var(--hairline);border-radius:14px;
+  transform:translate(-50%,-50%);opacity:0;pointer-events:none;   /* 常驻渲染树：层不重建，首帧即终态几何（zhp 实测首帧会画出未约束宽度） */
+  transition:opacity .14s ease;display:flex;flex-direction:column;
+  box-shadow:0 18px 60px rgba(0,0,0,.28)}
+#cfgDrawer.open{opacity:1;pointer-events:auto}
+.dclose{margin-left:auto;border:none;background:transparent;color:var(--muted);width:26px;height:26px;
+  border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.dclose:hover{background:var(--surface2);color:var(--text)}
+.dclose svg{width:14px;height:14px}
+.cfgbody{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+.secname{font-size:10px;font-weight:700;letter-spacing:.6px;color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--hairline);border-radius:12px;padding:12px;box-shadow:var(--shadow)}
+.idcard{display:flex;align-items:center;gap:12px}
+.avwrap{position:relative;width:52px;height:52px;flex:0 0 auto;cursor:pointer;display:block}
+.cfgav{width:52px;height:52px;border-radius:50%;object-fit:cover;
+  background:linear-gradient(135deg,var(--acc),var(--acc2))}
+.avcam{position:absolute;right:-2px;bottom:-2px;width:20px;height:20px;border-radius:50%;
+  background:var(--surface);border:1px solid var(--hairline);color:var(--muted);
+  display:flex;align-items:center;justify-content:center}
+.avcam svg{width:11px;height:11px}
+.avwrap:hover .avcam{color:var(--acc);border-color:var(--acc)}
+.idcard input[type=text]{width:100%;border:1px solid var(--hairline);border-radius:9px;
+  background:var(--surface);color:var(--text);padding:7px 10px;font-size:13px;font-weight:600;font-family:inherit;outline:none}
+.idcard input[type=text]:focus{border-color:var(--acc)}
+.idhint{font-size:10px;color:var(--muted);margin-top:4px}
+.cfgbody textarea{width:100%;border:1px solid var(--hairline);border-radius:10px;
+  background:var(--surface);color:var(--text);padding:10px;font-size:12px;line-height:1.6;
+  font-family:ui-monospace,Menlo,monospace;outline:none;resize:none}
+.cfgbody textarea:focus{border-color:var(--acc)}
+.pnote{font-size:10px;color:var(--muted);margin-top:6px}
+.saveRow{display:flex;align-items:center;gap:10px;justify-content:flex-end}
+#cfgMsg{font-size:10.5px;color:var(--muted)}
+.saveBtn{border:none;border-radius:9px;padding:8px 22px;font-size:12.5px;cursor:pointer;
+  background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;
+  box-shadow:0 3px 12px color-mix(in srgb,var(--acc) 40%,transparent)}
+.saveBtn:hover{filter:brightness(1.06)}
+.cfgfoot{font-size:9.5px;color:var(--muted);text-align:center;padding-top:4px;border-top:1px solid var(--hairline)}
+.ckey{font-family:ui-monospace,Menlo,monospace;opacity:.75}
+
+
+/* ── 设置页视觉打磨（2026-11-06：窄面板样式拉宽到内容区会散，收窄+分层）── */
+.syscontent{padding:22px 28px}
+.syspage{max-width:660px;display:flex;flex-direction:column;gap:12px}
+.syspage .secname{font-size:14px;font-weight:700;color:var(--text);margin:10px 0 0;letter-spacing:.2px}
+.syspage .secname:first-child{margin-top:0}
+.card{padding:14px 16px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+.cardtitle{font-size:12.5px;font-weight:650;color:var(--text);margin-bottom:10px}
+.syspage input:not([type=checkbox]):not([type=radio]),.syspage select,.syspage textarea{flex:1;min-width:0;max-width:430px;font-size:12.5px;padding:5px 9px;border-radius:7px;border:1px solid var(--hairline);background:var(--surface);color:var(--text);font-family:inherit}
+/* 输入 focus 描边（2026-11-10：此前的 :focus 规则全挂在 #sysOverlay/#cfgDrawer/#wizard
+   这些本页不存在的死选择器上——设置页输入框聚焦从不高亮；跟随主题色） */
+.syspage input:not([type=checkbox]):not([type=radio]):focus,.syspage select:focus,.syspage textarea:focus{border-color:var(--acc);outline:none}
+/* 能力注册编辑器 textarea 全宽（覆盖上方 430px 表单约束） */
+.syspage #regSkillMd,.syspage #regToolCode{max-width:none;width:100%}
+.syspage input:not([type=checkbox]):not([type=radio]),.syspage select{height:28px}
+.syspage .trow{max-width:640px}
+.sysnav{padding:16px 10px}
+.sysnavitem{margin-bottom:1px}
+.sysnavitem:hover{background:color-mix(in srgb,var(--text) 6%,transparent)}
+.sysnavitem.on{font-weight:650}
+.syshead{font-size:14px;font-weight:700;padding:14px 18px}
+.sysfoot{padding:12px 18px}
+</style>
+</head>
+<body>
+  <div class="syscard">
+      <div class="syshead">设置
+        <button class="dclose" id="sysClose"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="sysbody">
+      <div class="sysnav">
+        <button class="sysnavitem on" data-sp="general">通用</button>
+        <button class="sysnavitem" data-sp="models">模型与凭据</button>
+        <button class="sysnavitem" data-sp="voice">语音</button>
+        <button class="sysnavitem" data-sp="computer">电脑控制</button>
+        <button class="sysnavitem" data-sp="security">安全</button>
+        <button class="sysnavitem" data-sp="modules">事件与模块</button>
+        <button class="sysnavitem" data-sp="registry">能力注册</button>
+      </div>
+      <div class="syscontent">
+      <div class="syspage" data-sp="general">
+<div class="secname">应用</div>
+        <div class="card">
+          <div class="trow"><span class="ti">主题</span>
+            <span class="dl-seg"><label><input type="radio" name="th3" checked><span>跟随系统</span></label><label><input type="radio" name="th3"><span>浅色</span></label><label><input type="radio" name="th3"><span>深色</span></label></span></div>
+          <div class="trow"><span class="ti">界面主题色</span>
+            <span id="accentSw" style="display:flex;gap:9px;align-items:center"></span></div>
+          <div class="trow"><span class="ti">开机自启</span><label class="dl-sw"><input type="checkbox" id="autoSw"><i></i></label></div>
+          <div class="pnote">主题色驱动气泡/选中态/氛围动效；在线、异常等状态色保持语义恒定。「跟随系统」读取 macOS 强调色（壳侧接线前回退星野蓝）。</div>
+        </div>
+<div class="secname">用量</div>
+        <div class="sysStats" id="tokStats"><span class="mutedNote">加载中…</span></div>
+        <div class="card" id="tokDetail" style="padding:8px 12px"><span class="mutedNote" style="padding:2px 0">—</span></div>
+<div class="secname">运行状态</div>
+        <div class="sysStats" id="sysStats"><span class="mutedNote">加载中…</span></div>
+      </div>   <!-- /syspage general -->
+      <div class="syspage" data-sp="models" style="display:none">
+<div class="secname">模型与凭据</div>
+        <!-- 供应商档案（系统级）——单一来源 local.yaml custom_providers；实例侧配置抽屉只选用 -->
+        <div class="card">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+            <div class="cardtitle" style="margin-bottom:0;flex:1">供应商档案（系统级）</div>
+            <button class="saveBtn" id="provNew" style="padding:6px 14px;font-size:12px">＋ 新增供应商</button>
+          </div>
+          <div id="provList" class="sklist"><div class="pnote">加载中…</div></div>
+          <div id="provForm" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin-top:8px">
+            <div class="pnote" id="provFormTitle" style="margin:0 0 8px">新增供应商（全局一份，保存后各实例可在配置抽屉选用）</div>
+            <div id="provPick" style="display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px"></div>
+            <div class="fvrow"><label>显示名 <span style="color:var(--danger)">*</span></label><input id="provLabel" placeholder="起个好认的名字，中文即可（如：DeepSeek 官方）" style="flex:1"></div>
+            <div class="fvrow"><label>名称 (id)</label><input id="provId" placeholder="留空自动生成；仅限字母数字-_" style="flex:1"></div>
+            <div class="fvrow"><label>接口地址 <span style="color:var(--danger)">*</span></label><input id="provBase" placeholder="https://open.bigmodel.cn/api/paas/v4" style="flex:1"></div>
+            <div class="fvrow"><label>API Key</label><input id="provKey" type="password" placeholder="留空 = 保留已存" autocomplete="off" style="flex:1"></div>
+            <div class="fvrow"><label>默认模型 <span class="pnote" style="margin:0">可选——留空先建档，卡内再加</span></label><input id="provModel" placeholder="glm-5.3-flash" style="flex:1"></div>
+            
+            <div class="fvrow"><label>协议</label><select id="provMode" style="flex:1"><option value="chat_completions">chat_completions · OpenAI 兼容</option><option value="anthropic_messages">messages · Anthropic</option></select></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;align-items:center">
+              <span class="pnote" id="provOut" style="flex:1;margin:0;align-self:center"></span>
+              <button class="saveBtn" id="provTest" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">测试</button>
+              <button class="saveBtn" id="provCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+              <button class="saveBtn" id="provSave" style="padding:6px 14px;font-size:12px">保存</button>
+            </div>
+          </div>
+          <div class="pnote">展开卡片 · 点型号前的 <span style="color:var(--acc)">☆</span> 设为系统默认</div>
+        </div>
+        <div class="card">
+          <div class="cardtitle">视觉模型配置<span class="ckey" style="margin-left:6px">系统级</span></div>
+          <div class="trow"><span class="ti">沿用主力模型<small style="display:block;color:var(--muted);font-weight:400">主力模型自带视觉时开启，图片直传最省事</small></span>
+            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;flex:none"><input type="checkbox" id="visFollow" checked><span style="font-size:12px">沿用</span></label></div>
+          <div id="visOffFields" hidden style="border-top:1px dashed var(--hairline);margin-top:8px;padding-top:8px">
+            <div class="fvrow"><label>接口地址</label><input id="visBase" placeholder="留空 = 跟随主力端点"></div>
+            <div class="fvrow"><label>视觉型号</label><input id="visModel" placeholder="glm-5.3-flash"></div>
+            <div class="fvrow"><label>API Key</label><input id="visKey" type="password" placeholder="留空 = 保留已存 / 跟随主力 Key" autocomplete="off"></div>
+            <div class="fvrow"><label>状态</label><span id="visKeyState" class="mutedNote">…</span></div>
+          </div>
+          <div class="pnote">开启：用户发的图直接注入对话，主力模型自己看。关闭：图片不再注入，以 URL 形式随消息存在，模型自主调用 image_view 工具查看——关闭后展开的三项就是 image_view 的视觉后端。</div>
+          <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px"><span class="pnote" id="visOut" style="flex:1;margin:0;text-align:right"></span><button class="saveBtn" id="visSave" style="padding:6px 14px;font-size:12px">保存</button></div>
+        </div>
+        <div class="card">
+          <div class="cardtitle">向量化模型<span class="ckey" style="margin-left:6px">系统级 · 记忆召回消费</span></div>
+          <div class="fvrow"><label>接口地址</label><input id="emb2Base" placeholder="https://open.bigmodel.cn/api/paas/v4（默认智谱，保持不变即可）"></div>
+          <div class="fvrow"><label>向量型号</label><input id="emb2Model" placeholder="embedding-3（智谱型号）"></div>
+          <div class="fvrow"><label>API Key</label><input id="emb2Key" type="password" placeholder="留空 = 保留已存" autocomplete="off"></div>
+          <div class="fvrow"><label>状态</label><span id="emb2KeyState" class="mutedNote">…</span></div>
+          <div class="pnote">Key 从哪来：打开 <b>open.bigmodel.cn</b>（智谱开放平台）→ 注册/登录 → 控制台「API Keys」页 → 新建并复制，粘到上方 Key 框。接口地址和型号保持默认（智谱 embedding-3）即可——检索端点默认走智谱，也可换成任何兼容 /embeddings 的服务。不配也不影响使用，记忆召回自动降级为关键词全文检索。注意：换向量型号后语义空间会变，需删除对应实例 memories/memory_vectors.db 重建索引。</div>
+          <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px"><span class="pnote" id="emb2Out" style="flex:1;margin:0;text-align:right"></span><button class="saveBtn" id="emb2Save" style="padding:6px 14px;font-size:12px">保存</button></div>
+        </div>
+      </div>   <!-- /syspage models -->
+      <div class="syspage" data-sp="voice" style="display:none">
+<div class="secname">语音</div>
+        <div class="card">
+          <div class="cardtitle">ASR · 声音转写（影响听清率）<span class="ckey" style="margin-left:6px">系统级</span></div>
+          <div class="trow"><span class="ti">引擎</span>
+            <span class="dl-seg"><label><input type="radio" name="asrSeg" value="volc_sauc" checked><span>API · 豆包<small class="segsub">推荐</small></span></label><label><input type="radio" name="asrSeg" value="sensevoice"><span>本地开源<small class="segsub">免费</small></span></label></span></div>
+          <div data-asr="volc_sauc">
+            <div class="fvrow"><label>App ID</label><input id="vcAsrAppId" placeholder="火山控制台 · 豆包语音应用 ID"></div>
+            <div class="fvrow"><label>Access Token</label><input id="vcAsrApiKey" type="password" placeholder="豆包 Access Token（留空 = 保留当前）" autocomplete="off"></div>
+            <div class="pnote">火山控制台开通「豆包语音识别」拿上面两项；TTS 同选 API 档共用这一份授权。</div>
+          </div>
+          <div data-asr="sensevoice" style="display:none">
+            <div class="trow"><span class="ti">模型 229MB · 本地转写零外发</span>
+              <span style="display:flex;gap:6px;align-items:center">
+                <button class="saveBtn" id="vcAsrDl" style="padding:5px 12px;font-size:11px;flex:none">下载</button>
+                <span id="vcAsrDlState" style="font-size:11.5px;color:var(--muted)"></span>
+              </span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="cardtitle">TTS · 声音输出（影响听感）<span class="ckey" style="margin-left:6px">TA 的声音 · 本实例</span></div>
+          <div class="trow"><span class="ti">引擎</span>
+            <span class="dl-seg"><label><input type="radio" name="ttsSeg" value="doubao" checked><span>API · 豆包<small class="segsub">推荐</small></span></label><label><input type="radio" name="ttsSeg" value="vits"><span>本地 vits<small class="segsub">115MB</small></span></label><label><input type="radio" name="ttsSeg" value="say"><span>系统合成<small class="segsub">0 下载</small></span></label></span></div>
+          <div data-tts="doubao">
+            <div class="fvrow"><label>TTS 音色</label><input id="vcTtsVoice" placeholder="doubao:zh_female_vv_uranus_bigtts"></div>
+            <div class="pnote">与 ASR 同一份豆包授权；音色 ID 在火山控制台「语音合成 · 音色管理」试听后填入。</div>
+          </div>
+          <div data-tts="vits" style="display:none">
+            <div class="trow"><span class="ti">模型 115MB · CPU 即时</span>
+              <span style="display:flex;gap:6px;align-items:center">
+                <button class="saveBtn" id="vcTtsDl" style="padding:5px 12px;font-size:11px;flex:none">下载</button>
+                <span id="vcTtsDlState" style="font-size:11.5px;color:var(--muted)"></span>
+                <button class="saveBtn" data-vc-sample="tts_vits" style="padding:5px 12px;font-size:11px;flex:none;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">试听</button>
+              </span></div>
+          </div>
+          <div data-tts="say" style="display:none">
+            <div class="trow"><span class="ti">macOS 自带 · 0 下载</span>
+              <button class="saveBtn" data-vc-sample="tts_say" style="padding:5px 12px;font-size:11px;flex:none;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">试听</button></div>
+          </div>
+          <!-- 语音回复开关已收敛对话页右上角喇叭（2026-11-09 zhp：开关唯一入口） -->
+        </div>
+        <!-- 静默值守卡已删（2026-11-10 zhp 二次裁决：静默唤醒词与实例「唤醒词」
+             合体，同一词表 perception.wake_words 在实例配置面板维护） -->
+        <div class="card">
+          <div class="cardtitle">打断<span class="ckey" style="margin-left:6px">系统级</span></div>
+          <div class="fvrow"><label>打断范围</label><select id="vcBargeScope">
+            <option value="user">仅我</option>
+            <option value="registered">已注册声纹</option>
+            <option value="anyone">任何人</option>
+          </select></div>
+          <div class="pnote">下次语音会话生效。</div>
+        </div>
+      <div class="secname">声纹识别</div>
+        <div class="card">
+          <div class="trow"><span class="ti">多声纹门禁<small style="display:block;color:var(--muted);font-weight:400">只有「主要用户」的声音会叫醒 TA · TA 自己的播报声由回声防护拦截</small></span><label class="dl-sw"><input type="checkbox" id="vpSw"><i></i></label></div>
+          <div id="vpList"><div class="pnote">加载中…</div></div>
+          <div style="display:flex;gap:6px;margin-top:8px;align-items:center">
+            <button class="saveBtn" id="vpNew" style="padding:6px 14px;font-size:12px;flex:none">＋ 新增声纹</button>
+            <input id="vpNewName" placeholder="这个声音是谁（如：张三）">
+          </div>
+          <div id="vpRecPanel" class="vp-rec" hidden>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="vp-dot" id="vpRecDot"></span>
+              <span id="vpRecTitle" style="font-size:12.5px;font-weight:650;color:var(--text)">正在录制</span>
+              <span style="margin-left:auto"></span>
+              <button class="saveBtn" id="vpRecFinish" style="padding:4px 12px;font-size:11px">读完了，完成</button>
+              <button class="saveBtn" id="vpRecCancel" style="margin-left:6px;padding:4px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+            </div>
+            <div class="vp-segs"><span class="vp-seg"></span><span class="vp-seg"></span><span class="vp-seg"></span><span class="vp-seg"></span><span class="vp-seg"></span></div>
+            <div id="vpRecSent" style="display:none;font-size:15px;font-weight:650;line-height:1.6;color:var(--text);background:color-mix(in srgb,var(--acc) 8%,var(--bg));border:1px solid color-mix(in srgb,var(--acc) 25%,var(--bg));border-radius:10px;padding:10px 12px;margin:2px 0 8px"></div>
+            <div id="vpRecHint" style="font-size:11.5px;color:var(--muted)">正在连接语音通道…</div>
+          </div>
+          <div class="pnote">每个声音最多记 8 份高置信样本（不同环境、语气各占一份），录得越多认得越稳。点「新增/重录」后照着屏幕上那段话自然读完即可（够 12 秒自动完成，也可随时点「读完了，完成」），注册期间 TA 不会被对话打断。</div>
+        </div>
+</div>   <!-- /syspage voice -->
+      <div class="syspage" data-sp="computer" style="display:none">
+<div class="secname">电脑控制</div>
+        <div class="card">
+          <div class="trow"><span class="ti">能力总闸<small style="display:block;color:var(--muted);font-weight:400">关 = 所有实例的电脑控制工具集整体下线（订了也不跑）。配置全局一份，与本实例无关。</small></span><label class="dl-sw"><input type="checkbox" id="cpSw"><i></i></label></div>
+          <div class="pnote">TA 可以截屏看屏幕、读窗口、移动/点击鼠标、敲键盘——执行类动作（点击/输入/按键/滚动）始终过安全档位闸（询问/锁紧档每次弹授权卡）。实例侧在实例配置里按场景工具集授予后才会拿到这些工具。</div>
+        </div>
+        <div class="card">
+          <div class="cardtitle">系统权限（macOS）</div>
+          <div class="fvrow"><label>屏幕录制</label><span id="cpTccScreen" class="mutedNote">…</span></div>
+          <div class="fvrow"><label>辅助功能</label><span id="cpTccAx" class="mutedNote">…</span></div>
+          <div class="pnote">授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。</div>
+        </div>
+        <div class="card">
+          <div class="cardtitle">工具清单</div>
+          <div id="cpTools" class="sklist"><div class="pnote">加载中…</div></div>
+        </div>
+      </div>
+      <div class="syspage" data-sp="security" style="display:none">
+<div class="secname">安全</div>
+        <div class="card">
+          <div class="fvrow"><label>授权档位</label><select id="secPolicy">
+            <option value="loose">自主 · 工作区内全自动（推荐）</option>
+            <option value="ask">询问 · 执行/外发/元能力每次弹卡</option>
+            <option value="strict">锁紧 · 所有写入都确认</option>
+          </select></div>
+          <div style="display:flex;align-items:baseline;gap:8px;margin:8px 2px 10px;flex-wrap:wrap">
+            <span style="font-size:11px;font-weight:650;color:var(--text);flex:none">家目录 · 读写全自动</span>
+            <span id="secWsPath" style="font-size:10px;color:var(--muted);word-break:break-all"></span>
+          </div>
+          <div style="font-size:11px;font-weight:650;margin:0 2px 4px;color:var(--text)">家之外写入需授权 <span style="font-weight:400;color:var(--muted)">· TA 要写外面的文件夹时会弹卡问你</span></div>
+          <div id="secPaths" class="sklist"><div class="pnote">暂无</div></div>
+          <div style="display:flex;gap:6px;margin-top:6px">
+            <input id="secPathInput" placeholder="~/Documents/项目资料">
+            <button id="secPathAdd" style="border:1px solid var(--hairline);background:var(--surface);color:var(--text);border-radius:8px;padding:4px 12px;font-size:12px;cursor:pointer">添加</button>
+          </div>
+        </div>
+      </div>   <!-- /syspage security -->
+            <div class="syspage" data-sp="registry" style="display:none">
+        <div style="margin-bottom:10px">
+          <div style="font-size:13px;font-weight:650;color:var(--text)">能力注册</div>
+          <div class="pnote">通用技能 / 工具 / MCP 的系统级注册 · 实例只在配置抽屉里订阅</div>
+        </div>
+        <div class="cfgtabs" style="margin:0 0 10px">
+          <button class="ctab sel" data-rt="skills">技能</button>
+          <button class="ctab" data-rt="tools">工具</button>
+          <button class="ctab" data-rt="mcp">MCP 服务</button>
+        </div>
+        <div id="regWrapSkills">
+        <div class="card">
+          <div class="trow"><span class="ti">技能目录（全量）<small style="display:block;color:var(--muted);font-weight:400">内置（框架自带，只读）+ 已注册（通用技能，所有实例可见各自订阅）</small></span>
+            <span style="display:flex;gap:6px">
+              <button class="saveBtn" id="regSkillNew" style="padding:6px 14px;font-size:12px">＋ 新建技能</button>
+              <button class="saveBtn" id="regSkillUpload" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">上传 zip</button>
+              <input type="file" id="regSkillZipFile" accept=".zip" hidden>
+            </span></div>
+          <div id="regSkillBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+            <div class="pnote" id="regSkillBoxTitle" style="margin:0 0 6px"></div>
+            <textarea id="regSkillMd" spellcheck="false" style="width:100%;min-height:180px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box"></textarea>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <button class="saveBtn" id="regSkillCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+              <button class="saveBtn" id="regSkillSave" style="padding:6px 14px;font-size:12px">保存</button>
+            </div>
+          </div>
+          <div id="regSkillList" class="sklist"><div class="pnote">加载中…</div></div>
+          <div class="pnote">上方列表=全量技能目录（内置 + 已注册）。zip 内需含 SKILL.md（frontmatter name 定名），≤2MB。删除需点两次确认。内置技能启停在实例配置抽屉。</div>
+        </div>
+        </div>   <!-- /regWrapSkills -->
+        <div id="regWrapTools" hidden>
+        <div class="card">
+          <div class="trow"><span class="ti">自定义工具<small style="display:block;color:var(--muted);font-weight:400">你注册的工具（注册即热载，所有实例可订阅）· 引擎内置工具不在这里，去实例配置抽屉的工具页启停</small></span>
+            <button class="saveBtn" id="regToolNew" style="padding:6px 14px;font-size:12px">＋ 新建工具</button></div>
+          <div id="regToolBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+            <div class="pnote" id="regToolBoxTitle" style="margin:0 0 6px"></div>
+            <div class="fvrow"><label>工具名</label><input id="regToolName" placeholder="小写字母开头，如 query_order" style="flex:1"></div>
+            <div class="fvrow"><label>描述</label><input id="regToolDesc" placeholder="给 agent 看的一句话用途说明" style="flex:1"></div>
+            <textarea id="regToolCode" spellcheck="false" style="width:100%;min-height:150px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box;margin-top:6px"></textarea>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <button class="saveBtn" id="regToolCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+              <button class="saveBtn" id="regToolSave" style="padding:6px 14px;font-size:12px">注册工具</button>
+            </div>
+          </div>
+          <div id="regToolList" class="sklist"><div class="pnote">加载中…</div></div>
+          <div class="pnote">Python handler（args 入 / 文本出），也可做 webhook 转发。注册后到具体实例的配置抽屉勾选订阅才会装配。</div>
+        </div>
+        </div>   <!-- /regWrapTools -->
+        <div id="regWrapMcp" hidden>
+        <div class="card">
+          <div class="trow"><span class="ti">外部工具源<small style="display:block;color:var(--muted);font-weight:400">连接 MCP Server · 工具自动进引擎工具面（mcp_服务名_工具名）· 两种注册方式二选一</small></span>
+            <!-- 注册方式显式互斥（2026-11-10 zhp：此前 JSON 粘贴框与 URL 表单可同时展开） -->
+            <span class="dl-seg"><label><input type="radio" name="regMcpMode" value="json"><span>粘贴 JSON</span></label><label><input type="radio" name="regMcpMode" value="url"><span>填 URL 表单</span></label></span></div>
+          <div id="regMcpJsonBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+            <div class="pnote" style="margin:0 0 6px">粘贴 mcpServers 配置（Claude/Cursor 同款格式，支持多个服务一次导入）：</div>
+            <textarea id="regMcpJson" spellcheck="false" style="width:100%;min-height:130px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box" placeholder='{
+  "mcpServers": {
+    "bocha": {
+      "type": "url",
+      "url": "https://mcp.bochaai.com/mcp",
+      "headers": { "Authorization": "Bearer ..." }
+    },
+    "local-tools": {
+      "type": "stdio",
+      "command": "/path/to/python",
+      "args": ["server.py"],
+      "env": { "API_KEY": "..." }
+    }
+  }
+}'></textarea>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <span class="pnote" id="regMcpJsonOut" style="flex:1;margin:0;align-self:center"></span>
+              <button class="saveBtn" id="regMcpJsonCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">收起</button>
+              <button class="saveBtn" id="regMcpJsonGo" style="padding:6px 14px;font-size:12px">解析并导入</button>
+            </div>
+          </div>
+          <div id="regMcpBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+            <div class="fvrow"><label>服务名</label><input id="regMcpName" placeholder="小写字母开头，如 bocha" style="flex:1"></div>
+            <div class="fvrow"><label>传输</label><select id="regMcpTransport" style="flex:1"><option value="http">http · 远程托管</option><option value="stdio">stdio · 本地子进程</option></select></div>
+            <div class="fvrow" id="regMcpUrlRow"><label>URL</label><input id="regMcpUrl" placeholder="https://mcp.example.com/mcp" style="flex:1"></div>
+            <div class="fvrow" id="regMcpCmdRow" style="display:none"><label>命令</label><input id="regMcpCmd" placeholder="/path/to/python" style="flex:1"></div>
+            <div class="fvrow" id="regMcpArgsRow" style="display:none"><label>参数</label><input id="regMcpArgs" placeholder="空格分隔，如 server.py --port 8080" style="flex:1"></div>
+            <div class="fvrow"><label>鉴权头</label><input id="regMcpHeaders" placeholder='JSON，留空保留原值 · 如 {"Authorization": "Bearer sk-…"}' style="flex:1"></div>
+            <div class="fvrow"><label>环境变量</label><input id="regMcpEnv" placeholder='JSON，留空保留原值 · 如 {"API_KEY": "…"}' style="flex:1"></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <span class="pnote" id="regMcpTestOut" style="flex:1;margin:0;align-self:center"></span>
+              <button class="saveBtn" id="regMcpTest" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">测试连接</button>
+              <button class="saveBtn" id="regMcpCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+              <button class="saveBtn" id="regMcpSave" style="padding:6px 14px;font-size:12px">保存并热载</button>
+            </div>
+          </div>
+          <div id="regMcpList" class="sklist"><div class="pnote">加载中…</div></div>
+          <div class="pnote">保存即热载进引擎工具面（mcp_服务名_工具名），各实例在配置抽屉的工具面白名单里启停。鉴权头/环境变量只存本地 config/local.yaml，不回显。</div>
+        </div>
+        </div>   <!-- /regWrapMcp -->
+      </div>   <!-- /syspage registry -->
+<div id="sysModules" class="syspage" data-sp="modules" style="display:none">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+          <div>
+            <div style="font-size:13px;font-weight:650;color:var(--text)">事件与模块</div>
+            <div class="pnote">事件叫醒 TA · 模板怎么叫 TA 说了算 · 装了什么决定 TA 会什么</div>
+          </div>
+          <button class="modbtn primary" id="modAddBtn" style="display:none">＋ 添加模块</button>
+        </div>
+        <div class="cfgtabs" style="margin:0 0 10px">
+          <button class="ctab sel" data-mt="evtpl">内置事件</button>
+          <button class="ctab" data-mt="list">模块</button>
+        </div>
+        <!-- 内置事件：全局模板 + 实例覆写两级（实例生效则全局不生效，2026-11-11 zhp） -->
+        <div id="evTplWrap">
+          <div class="pnote" style="margin:0 0 8px">每类事件都有一条「唤醒提示」决定 TA 被叫醒时看到什么。改全局=所有实例生效；改本实例=只这个 TA 生效且盖过全局（留空=跟随全局）。保存立即生效，无需重启。</div>
+          <div id="evTplList"><div class="mutedNote">加载中…</div></div>
+        </div>
+        <div id="modArea" style="display:none">
+        <div class="cfgtabs" style="margin:0 0 10px">
+          <button class="ctab sel" data-ms="list">已装模块</button>
+          <button class="ctab" data-ms="events">事件订阅</button>
+        </div>
+        <div id="modWrap">
+          <div id="modList"><div class="mutedNote">加载中…</div></div>
+          <div id="modDetail" hidden></div>
+        </div>
+        <div id="modEvWrap" style="display:none">
+          <div class="pnote" style="margin:0 0 8px">两级准入：模块授权（系统级总闸，各模块详情里的开关）× 实例订阅（本页开关）。事件到达 = 模块启用 ✓ 类型在授权书 ✓ 实例已订阅 ✓ 才进唤醒决策。</div>
+          <div id="modEvTable"><div class="mutedNote">加载中…</div></div>
+        </div>
+        </div>   <!-- /modArea -->
+
+      <div id="modModalBack" hidden>
+        <div id="modModalBox"><div id="modModalBody"></div></div>
+      </div>
+
+      </div>   <!-- /sysModules -->
+      </div>   <!-- /syscontent -->
+      </div>   <!-- /sysbody -->
+      <div class="sysfoot" id="sysFoot">
+        <span id="sysMsg" class="mutedNote" style="flex:1"></span>
+        <button class="saveBtn" id="sysSave">保存设置</button>
+      </div>
+  </div>
+<script>
+"use strict";
+/* ── 基础 helper（与 index.html 同源副本；共享抽取 theme.css/api.js 列为后续）── */
+const $=id=>document.getElementById(id);
+const esc=(s)=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function toast(text){const t=document.createElement("div");t.className="sys";
+  t.style.cssText="position:absolute;left:50%;bottom:70px;transform:translateX(-50%);z-index:30;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:7px 14px;font-size:11.5px;box-shadow:0 8px 24px rgba(0,0,0,.2)";
+  t.textContent=text;document.body.appendChild(t);setTimeout(()=>t.remove(),3200);}
+let selId="",instances=[],tauriAvail=false;
+
+/* ── 鉴权 + 实例归属改写（与 index.html 同规则；selId 来自父壳 init）── */
+const AC=localStorage.getItem("dl_ac")||"";
+const _UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const _origFetch=window.fetch;
+window.fetch=function(input,init){
+  init=init||{};
+  init.headers=new Headers(init.headers||{});
+  if(AC&&!init.headers.has("X-Access-Code"))init.headers.set("X-Access-Code",AC);
+  try{
+    const raw=typeof input==="string"?input:(input&&input.url)||"";
+    if(raw&&selId){
+      const u=new URL(raw,location.origin);
+      if(u.origin===location.origin){
+        const m=u.pathname.match(/^\/api\/employee\/(.+)$/);
+        if(m){
+          const rest=m[1].replace(/^\/+/,"");
+          const seg=rest.split("/")[0];
+          if(seg!=="instances"&&!_UUID_RE.test(seg))
+            input="/api/employee/"+selId+"/"+rest+(u.search||"")+(u.hash||"");
+        }
+      }
+    }
+  }catch(_){}
+  return _origFetch(input,init).catch(function(e){
+    try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"fetch",
+      msg:"iframe fail "+(init&&init.method||"GET")+" "+((typeof input==="string"?input:(input&&input.url)||"")||"?")+" :: "+(e&&e.message||e)}));}catch(_){}
+    throw e;
+  });
+};
+
+/* ── 壳能力 RPC（自启等走父壳 shellCall）── */
+const _shellWaiters=new Map();
+function shellCall(payload){
+  if(!tauriAvail)return Promise.resolve(null);
+  return new Promise(res=>{
+    const req="r"+Math.random().toString(36).slice(2,8);
+    _shellWaiters.set(req,res);
+    parent.postMessage({type:"dl-shell-call",req,payload},"*");
+    setTimeout(()=>{if(_shellWaiters.has(req)){_shellWaiters.delete(req);res(null);}},4000);
+  });
+}
+
+/* ── 分段选择器助手（dl-seg radio 读写，2026-11-11 修复：此前被 5 处调用但
+   从未定义——载入时 ReferenceError 被 catch(_){} 吞掉，语音档位切换/保存、
+   MCP 注册方式切换全数哑火）── */
+function _segVal(name){
+  const r=document.querySelector(`input[name="${name}"]:checked`);
+  return r?r.value:"";
+}
+function _setSeg(name,v){
+  document.querySelectorAll(`input[name="${name}"]`).forEach(r=>{r.checked=(r.value===v);});
+}
+/* 语音档位 → 明细分区联动（data-asr / data-tts） */
+function syncVoiceSegs(){
+  const asr=_segVal("asrSeg")||"volc_sauc";
+  document.querySelectorAll("[data-asr]").forEach(el=>{el.style.display=el.dataset.asr===asr?"":"none";});
+  const tts=_segVal("ttsSeg")||"doubao";
+  document.querySelectorAll("[data-tts]").forEach(el=>{el.style.display=el.dataset.tts===tts?"":"none";});
+}
+document.querySelectorAll('input[name="asrSeg"],input[name="ttsSeg"]').forEach(r=>r.addEventListener("change",syncVoiceSegs));
+
+/* ── 已搬迁的设置面板脚本（原逻辑保留，壳守卫改装）── */
+/* 安全档位 pill/弹层的 syncSecPill+监听已摘除（2026-11-11：secWrap/secPill/
+   secPop 元素不存在=化石；档位切换走安全页 #secPolicy 下拉+保存） */
+let _secPaths=[];   // 当前已授权目录（编辑态，保存时整表 PATCH）
+/* 界面主题色板（2026-11-07 zhp 拍板：五套预设+跟随系统，默认星野蓝） */
+const _ACCENTS=[["blue","星野蓝","#3A7CE8"],["violet","暮紫","#8B6CF0"],["green","苔青","#3FAE6A"],
+  ["amber","暖橙","#E0924A"],["graph","石墨","#98A3AD"],["sys","跟随系统","conic-gradient(#4a8cf0,#3fae6a,#e0924a,#8b6cf0,#4a8cf0)"]];
+function renderAccentSw(cur){
+  const el=$("accentSw");if(!el)return;
+  el.innerHTML="";
+  for(const [k,n,c] of _ACCENTS){
+    const b=document.createElement("button");b.type="button";b.title=n;
+    b.style.cssText=`width:22px;height:22px;border-radius:50%;border:2px solid ${k===cur?"var(--text)":"transparent"};padding:2px;background:none;cursor:pointer;display:flex;align-items:center`;
+    b.innerHTML=`<span style="width:100%;height:100%;border-radius:50%;background:${c};display:block"></span>`;
+    b.addEventListener("click",()=>{
+      if(k&&k!=="blue")document.documentElement.dataset.accent=k;else delete document.documentElement.dataset.accent;
+      renderAccentSw(k);
+      fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({"appearance.theme_accent":k})}).then(()=>toast(`已切换：${n}`));
+      // 同源直改父页 DOM（2026-11-07 真机：settings→index 的 postMessage 在壳
+      // WKWebView 里不可靠——iframe→parent 直改必中；postMessage 保留兜底）
+      try{if(parent.document.documentElement&&k&&k!=="blue")parent.document.documentElement.dataset.accent=k;else delete parent.document.documentElement.dataset.accent;}catch(_){}
+      try{parent.localStorage.setItem("dl_accent",k||"");}catch(_){}
+      try{parent.postMessage({type:"dl-accent",value:k},"*");}catch(_){}
+    });
+    el.appendChild(b);
+  }
+}
+function renderSecPaths(paths){
+  _secPaths=paths.slice();const el=$("secPaths");if(!el)return;
+  if(!paths.length){el.innerHTML='<div class="pnote">暂无</div>';return;}
+  el.innerHTML="";
+  paths.forEach((p,i)=>{
+    const row=document.createElement("div");row.style.cssText="display:flex;align-items:center;gap:8px;padding:4px 6px";
+    row.innerHTML=`<span style="flex:1;font-size:12px;color:var(--text);word-break:break-all">${esc(p)}</span>
+      <button data-i="${i}" title="撤销该目录授权" style="border:1px solid var(--hairline);background:var(--surface);color:var(--muted);border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">撤销</button>`;
+    row.querySelector("button").addEventListener("click",()=>{
+      _secPaths.splice(i,1);renderSecPaths(_secPaths);
+      fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({"security.allowed_paths":_secPaths})}).then(()=>toast("已撤销"));
+    });
+    el.appendChild(row);
+  });
+}
+async function refreshSysPanel(){   // 设置面板统计（侧栏状态卡在 index.html）
+  const [vp,m]=await Promise.all([
+    fetch("/api/app/voiceprint").then(r=>r.json()).catch(()=>null),
+    fetch("/api/app/metrics").then(r=>r.json()).catch(()=>null)]);
+  fetch("/api/app/token_stats").then(r=>r.json()).then(tk=>{
+    if(!tk.ok)return;
+    const f=n=>n>=1e8?(n/1e8).toFixed(1)+"亿":n>=1e4?(n/1e4).toFixed(1)+"万":String(n||0);
+    const tot=tk.total||{};
+    $("tokStats").innerHTML=
+      `<div class="ss"><div class="v">${f((tot.in||0)+(tot.out||0))}</div><div class="l">总 Tokens</div></div>`+
+      `<div class="ss"><div class="v">${f((tk.today||{}).in||0)}</div><div class="l">今日输入</div></div>`+
+      `<div class="ss"><div class="v">${f((tk.today||{}).out||0)}</div><div class="l">今日输出</div></div>`+
+      `<div class="ss"><div class="v">${f(tot.cached||0)}</div><div class="l">缓存命中</div></div>`;
+    const rows=[...(tk.by_instance||[]).map(x=>`<div style="display:flex;gap:8px;font-size:11.5px;line-height:1.9"><span style="flex:1;color:var(--text)">${x.name||x.instance_id.slice(0,8)}</span><span style="color:var(--muted);font-variant-numeric:tabular-nums">${f(x.in)} 入 · ${f(x.out)} 出</span></div>`),
+      ...(tk.by_model||[]).slice(0,2).map(x=>`<div style="display:flex;gap:8px;font-size:11px;line-height:1.8"><span style="flex:1;color:var(--muted)">${x.model}</span><span style="color:var(--muted);font-variant-numeric:tabular-nums">${f(x.in)} · ${f(x.out)}</span></div>`)];
+    $("tokDetail").innerHTML=rows.join("")||'<span class="mutedNote">还没有用量记录</span>';
+  }).catch(()=>{$("tokStats").innerHTML='<span class="mutedNote">用量加载失败</span>';});
+  $("sysStats").innerHTML=m?`<div class="ss"><div class="v">${m.instances}</div><div class="l">实例</div></div>
+    <div class="ss"><div class="v">${m.rss_mb}MB</div><div class="l">常驻内存</div></div>
+    <div class="ss"><div class="v">${(vp&&vp.speakers||[]).length}</div><div class="l">声纹档案</div></div>`:
+    '<span class="mutedNote">运行数据加载失败</span>';
+  return vp;
+}
+$("secPathAdd").addEventListener("click",()=>{
+  const v=($("secPathInput").value||"").trim();
+  if(!v){return;}
+  if(_secPaths.includes(v)){toast("该目录已在授权列表");return;}
+  _secPaths.push(v);renderSecPaths(_secPaths);$("secPathInput").value="";
+  fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({"security.allowed_paths":_secPaths})}).then(()=>toast("已授权（立即生效）"));
+});
+/* 配色/主题启动链（2026-11-10 修"侧边栏黑/配置白"——同族坑：localStorage 残留
+   +config 补拉失败静默保留旧值）：
+   ① 同源 iframe 先直读父页 documentElement 现值做种子，与壳永不深浅分裂；
+   ② localStorage 只作防闪兜底；
+   ③ config 为最终事实源；首拉失败 2s 重试一次，仍失败 console.warn 暂用本地值。 */
+function _applyAppearance(theme,accent){
+  if(theme==="light"||theme==="dark")document.documentElement.dataset.theme=theme;else delete document.documentElement.dataset.theme;
+  if(accent&&accent!=="blue")document.documentElement.dataset.accent=accent;else delete document.documentElement.dataset.accent;
+}
+function _paintThemeSeg(t){const want=t==="light"?"浅色":(t==="dark"?"深色":"跟随系统");
+  document.querySelectorAll('input[name="th3"]').forEach(r=>{r.checked=r.nextElementSibling.textContent===want;});}
+(function seedAppearanceFromShell(){
+  try{
+    if(window.parent&&window.parent!==window){
+      const pd=parent.document.documentElement;
+      const pt=String(pd.dataset.theme||""),pa=String(pd.dataset.accent||"");
+      localStorage.setItem("dl_theme",pt);localStorage.setItem("dl_accent",pa);
+      _applyAppearance(pt,pa);
+    }
+  }catch(_){}   // 跨域不可读时静默，走 localStorage
+  _paintThemeSeg(localStorage.getItem("dl_theme")||"");
+  const la=localStorage.getItem("dl_accent")||"";
+  if(la&&la!=="blue")document.documentElement.dataset.accent=la;   // 究极兜底：localStorage 残值（正常已被父页种子覆盖）
+})();
+let _appearanceTried=0;
+function pullAppearanceFromConfig(){
+  fetch("/api/employee/config").then(r=>r.json()).then(d=>{
+    const vals={};for(const sec of (d.sections||[]))for(const f of (sec.fields||[]))vals[f.key]=f.value;
+    const t=String(vals["appearance.theme"]??"");
+    const a=vals["appearance.theme_accent"]||"blue";
+    _applyAppearance(t,a);_paintThemeSeg(t);
+    localStorage.setItem("dl_theme",t);localStorage.setItem("dl_accent",a);
+  }).catch(()=>{
+    console.warn("[settings] 外观 config 拉取失败"+(_appearanceTried>=1?"（重试仍失败，暂用本地值）":"，2s 后重试一次"));
+    if(_appearanceTried<1){_appearanceTried++;setTimeout(pullAppearanceFromConfig,2000);}
+  });
+}
+pullAppearanceFromConfig();
+let _inited=false;
+async function initSettingsPanel(){
+  if(_inited)return;_inited=true;
+  // 深链直开子页时不复位（壳首启欢迎「去配置 Key」2026-11-10——init 消息
+  // 在深链 click 之后到，先前的强制回通用会把深链吃掉）
+  if(!window.__dlPaneDeepLink){
+    document.querySelectorAll(".sysnavitem").forEach(x=>x.classList.remove("on"));
+    document.querySelector('.sysnavitem[data-sp="general"]').classList.add("on");
+    document.querySelectorAll(".syspage").forEach(pg=>pg.style.display=pg.dataset.sp==="general"?"":"none");
+  }
+  $("sysFoot").style.display="";
+  try{
+    const vp=await refreshSysPanel();
+    if(vp){$("vpSw").checked=!!vp.enabled;renderVpList(vp.speakers||[]);}
+    const eb=$("vpNew");
+    if(eb&&!eb.dataset.bound){
+      eb.dataset.bound="1";
+      $("vpSw").addEventListener("change",()=>{
+        fetch("/api/app/voiceprint",{method:"PUT",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({enabled:$("vpSw").checked})}).then(()=>toast($("vpSw").checked?"声纹识别已开启":"声纹识别已关闭"));
+      });
+      $("vpNew").addEventListener("click",()=>{
+        const name=($("vpNewName").value||"").trim();
+        if(!name){toast("先填这个声音是谁");return;}
+        vpRecOpen(name);
+        parent.postMessage({type:"dl-vp-enroll-start",label:name,fresh:true},"*");   // 父壳自动开语音并触发引擎
+        $("vpNewName").value="";
+      });
+      $("vpRecCancel").addEventListener("click",()=>{
+        parent.postMessage({type:"dl-vp-enroll-cancel"},"*");
+        vpRecDone("已取消录制",false);
+      });
+      $("vpRecFinish").addEventListener("click",()=>{
+        parent.postMessage({type:"dl-vp-enroll-finish"},"*");
+        const h=$("vpRecHint");if(h)h.textContent="正在收口…";   // 引擎播完成语后 progress(left=0) 正式收尾
+      });
+    }
+    // 语音凭据回填（GET config sections → voice 段）
+    try{
+      const cc=await fetch("/api/employee/config").then(r=>r.json());
+      const vals={};
+      for(const sec of (cc.sections||[]))for(const f of (sec.fields||[]))vals[f.key]=f.value;
+      $("vcAsrAppId").value=vals["voice.doubao_app_id"]||"";
+      $("vcAsrApiKey").value=vals["voice.doubao_access_token"]||"";
+      $("vcTtsVoice").value=vals["voice.tts_voice"]||"";   // 系统级音色（2026-11-11 起写 local.yaml，实例未配置时全局生效）
+      $("vcBargeScope").value=vals["voice.barge_in_scope"]||"user";
+      $("secPolicy").value=vals["security.policy"]||"loose";
+      renderAccentSw(vals["appearance.theme_accent"]||"blue");   // 界面主题色板（2026-11-07）
+      { // 工作区真实路径（=实例数据文件夹，config_path 去掉尾部 config/app.yaml）
+        const cp=String((cc.paths||{}).config_path||"");
+        const ws=cp?cp.replace(/[\\/]config[\\/]app\.yaml$/,""):"";
+        if($("secWsPath"))$("secWsPath").textContent=ws;
+      }
+      renderSecPaths(Array.isArray(vals["security.allowed_paths"])?vals["security.allowed_paths"]:[]);
+      _setSeg("asrSeg", vals["voice.asr_provider"]||"volc_sauc");
+      { // TTS 档从 tts_voice 现值反推（doubao:/vits:/say: 前缀；旧裸名=系统声归 say 档）
+        const tv=String(vals["voice.tts_voice"]||"");
+        // 空值反推落豆包档（推荐+占位符即默认音色）——落 say 是 2026-11-11
+        // 音色漂移事故根因：没配过音色的用户保存一次就被钉成本地声
+        const tp=tv.startsWith("doubao:")?"doubao":tv.startsWith("vits:")?"vits":(tv?"say":"doubao");
+        _setSeg("ttsSeg", tp);
+      }
+      syncVoiceSegs();   // 档位回填后联动明细分区（此前缺失=切换分区恒死）
+    }catch(_){}
+    // 自启初始态（壳内读真实 LaunchAgent 状态）
+    if(tauriAvail){
+      try{const a=await shellCall({cmd:"autostart_status"});$("autoSw").checked=!!(a&&a.enabled);}catch(_){}
+    }else{$("autoSw").checked=false;$("autoSw").disabled=true;}
+  }catch(_){}
+}
+if(!window.parent||window.parent===window)setTimeout(initSettingsPanel,500);   // 独立打开兜底
+
+$("sysClose").addEventListener("click",()=>parent.postMessage({type:"dl-settings-close",theme:(document.documentElement.dataset.theme||""),accent:(document.documentElement.dataset.accent||"blue")},"*"));   // 关闭走父桥（携带面板终值，父页免竞态重拉 2026-11-09 R2）
+$("sysSave").addEventListener("click",async()=>{
+  const msg=$("sysMsg");msg.textContent="保存中…";
+  const iid=selId||(instances[0]||{}).id;
+  const tasks=[];
+  // 主模型（供应商×型号）不在系统设置自由填——走上方供应商档案/系统默认 +
+  // 实例配置抽屉选用（2026-11-10 合体改造）；这里只保存辅助模型。
+  // 向量三件+凭据=记忆引擎系统能力 → sysyaml 落 config/local.yaml（Key 走同
+  // 一 PATCH 的 EMBEDDING_API_KEY secret 字段，不再写实例 secrets.env）
+  const voiceBody={
+    "voice.asr_provider": _segVal("asrSeg")||"volc_sauc",
+    "voice.doubao_app_id": ($("vcAsrAppId").value||"").trim()||undefined,
+    "voice.doubao_access_token": ($("vcAsrApiKey").value||"").trim()||undefined,
+    // TTS 三档 → tts_voice 单一真源（豆包档保留手填音色；vits/say 档固定值）。
+    // 系统级落 config/local.yaml（voice.tts_voice，2026-11-11 zhp 拍板——
+    // 此前写实例 app.yaml 造成「系统设置改了别的实例才生效」遮蔽坑）
+    "voice.tts_voice": (
+      _segVal("ttsSeg")==="doubao" ? (($("vcTtsVoice").value||"").trim()||undefined)
+      : _segVal("ttsSeg")==="vits" ? "vits:2" : "say:Tingting"),
+    "voice.barge_in_scope": $("vcBargeScope").value,
+    "security.policy": $("secPolicy").value,
+    "security.allowed_paths": _secPaths,
+  };
+  Object.keys(voiceBody).forEach(k=>voiceBody[k]===undefined&&delete voiceBody[k]);
+  if(Object.keys(voiceBody).length){
+    tasks.push(["语音",fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(voiceBody)}).then(r=>r.json())]);
+  }
+  if(!tasks.length){msg.textContent="没有需要保存的改动（输入框留空 = 保留当前值）";setTimeout(()=>msg.textContent="",3000);return;}
+  try{
+    const rs=await Promise.all(tasks.map(t=>t[1]));
+    const fails=[];
+    // config 端点成功返回 {sections:[...]}（无 ok 字段）；失败才是 {error}
+    rs.forEach((d,i)=>{if(!d||d.error)fails.push(tasks[i][0]);});
+    if(fails.length)msg.textContent="失败："+fails.join("、");
+    else{
+      // 2026-11-11 修复：embV/embKey/embKeyState 三处引用全是向量 Key 迁
+      // sysyaml 后的化石（声明与元素均已删）→ ReferenceError 令已成功的保
+      // 存报「失败」。化石全清，成功文案只说保存事实。
+      msg.textContent="已保存"+(Object.keys(voiceBody).length?" · 语音下次会话生效":"");
+      setTimeout(()=>msg.textContent="",3000);
+    }
+  }catch(e){
+    msg.textContent="保存失败："+(e&&e.message||"网络错误");
+    try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"syssave",
+      msg:"sysSave :: "+(e&&e.stack||e)}));}catch(_){}
+  }
+});
+$("autoSw").addEventListener("change",async(e)=>{
+  if(!tauriAvail){e.target.checked=false;e.target.disabled=true;return;}
+  try{
+    const a=await shellCall({cmd:"autostart_set",enable:e.target.checked});
+    const ok=!!(a&&a.ok);const en=!!(a&&a.enabled);
+    if(en!==e.target.checked)e.target.checked=en;
+    if(!ok)toast("自启设置失败");else toast(en?"已开机自启":"已关闭自启");
+  }catch(_){e.target.checked=!e.target.checked;toast("自启设置失败");}
+});
+document.querySelectorAll('input[name="th3"]').forEach(r=>r.addEventListener("change",()=>{
+  const v=document.querySelector('input[name="th3"]:checked').nextElementSibling.textContent;
+  const tv=v==="浅色"?"light":(v==="深色"?"dark":"");
+  if(tv)document.documentElement.dataset.theme=tv;else delete document.documentElement.dataset.theme;
+  localStorage.setItem("dl_theme",tv);
+  // 同源直改父页 DOM（2026-11-07 真机：浅→深左侧列表栏不跟随——iframe→parent
+  // 的 postMessage 在壳 WKWebView 里不可靠；同源 iframe 直改必中。postMessage 保留兜底）
+  try{if(tv)parent.document.documentElement.dataset.theme=tv;else delete parent.document.documentElement.dataset.theme;}catch(_){}
+  try{parent.localStorage.setItem("dl_theme",tv);}catch(_){}
+  parent.postMessage({type:"dl-theme",value:tv},"*");
+  // 配置持久化（2026-11-07 真机二报："重开之后仍然缺乏颜色变化"——主题此前
+  // 只活在这两条壳内都不可靠的通道里，重开必丢；配色能活是因为进了 config。
+  // 同构补上：主题与配色同一事实源，父页启动拉 config 应用。）
+  fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({"appearance.theme":tv})}).catch(()=>{});
+}));
+/* 主题初始态已并入上方"配色/主题启动链"（2026-11-10：父页种子+config 重试单一实现） */
+
+
+/* ── 多声纹列表与管理（2026-11-06 zhp：多声纹结构）── */
+function renderVpList(speakers){
+  const list=$("vpList");if(!list)return;
+  const badge=(sp)=>sp.is_agent?'<span style="font-size:10px;color:var(--muted);border:1px solid var(--hairline);border-radius:5px;padding:1px 6px">回声防护</span>'
+    :sp.role==="user"?'<span style="font-size:10px;color:var(--acc);border:1px solid var(--acc);border-radius:5px;padding:1px 6px">主要用户</span>'
+    :sp.role==="background"?'<span style="font-size:10px;color:var(--muted);border:1px solid var(--hairline);border-radius:5px;padding:1px 6px">背景</span>'
+    :'<span style="font-size:10px;color:var(--muted);border:1px solid var(--hairline);border-radius:5px;padding:1px 6px">未标注</span>';
+  const ago=(t)=>!t?"":(()=>{const s=Math.floor(Date.now()/1000-t);
+    if(s<3600)return Math.max(1,Math.floor(s/60))+" 分钟前听过";
+    if(s<86400)return Math.floor(s/3600)+" 小时前听过";
+    return Math.floor(s/86400)+" 天前听过";})();
+  list.innerHTML=speakers.map(sp=>`<div style="display:flex;align-items:center;gap:8px;padding:7px 2px;border-bottom:1px solid var(--hairline)">
+    <span style="font-size:12px;font-weight:600;color:var(--text)">${esc(sp.label)}</span>
+    ${badge(sp)}
+    <span style="font-size:10.5px;color:var(--muted)">样本 ${sp.anchors||0}/${sp.anchor_max||8} · 累计 ${sp.count||0} 句${sp.last_seen?" · "+ago(sp.last_seen):""}</span>
+    <span style="margin-left:auto;display:flex;gap:5px">
+      ${!sp.is_agent&&sp.role!=="user"?`<button class="saveBtn" data-vp-primary="${esc(sp.speaker_id)}" style="padding:3px 10px;font-size:11px">设为主要</button>`:""}
+      ${!sp.is_agent?`<button class="saveBtn" data-vp-rename="${esc(sp.speaker_id)}" data-name="${esc(sp.label)}" style="padding:3px 10px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">改名</button>`:""}
+      <button class="saveBtn" data-vp-reenroll="${esc(sp.speaker_id)}" data-name="${esc(sp.label)}" style="padding:3px 10px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">重录</button>
+      ${!sp.is_agent?`<button class="dangerBtn" data-vp-del="${esc(sp.speaker_id)}" style="padding:3px 10px;font-size:11px">删除</button>`:""}
+    </span></div>`).join("")
+    ||'<div class="pnote">还没有声纹档案 · 填个名字点「新增声纹」录第一份</div>';
+  list.querySelectorAll("[data-vp-primary]").forEach(b=>b.addEventListener("click",async()=>{
+    try{const r=await fetch("/api/app/voiceprint/manage",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"set_primary",speaker_id:b.dataset.vpPrimary})});const d=await r.json();
+      if(d.ok){toast(d.hint);refreshVp();}else toast("失败："+(d.reason||""));
+    }catch(e){toast("操作失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"vp_set_primary :: "+(e&&e.stack||e)}));}catch(_){}}
+  }));
+  list.querySelectorAll("[data-vp-rename]").forEach(b=>b.addEventListener("click",()=>{
+    /* 行内改名（壳 WKWebView 无 prompt() 代理恒 null——按钮曾全程哑火） */
+    const cur=b.dataset.name||"";
+    const row=b.closest("div");
+    const label=row&&row.querySelector("span");
+    if(!label||label.querySelector("input"))return;
+    const input=document.createElement("input");
+    input.value=cur;
+    input.style.cssText="flex:1;min-width:0;font-size:12px;padding:3px 8px;border:1px solid var(--acc);border-radius:7px;background:var(--surface);color:var(--text)";
+    const commit=async()=>{
+      const name=(input.value||"").trim();
+      restore();
+      if(!name||name===cur)return;
+      try{const r=await fetch("/api/app/voiceprint/manage",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"rename",speaker_id:b.dataset.vpRename,label:name})});const d=await r.json();
+        if(d.ok){toast(d.hint);refreshVp();}else toast("失败："+(d.reason||""));
+      }catch(e){toast("操作失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"vp_rename :: "+(e&&e.stack||e)}));}catch(_){}}
+    };
+    const restore=()=>{input.replaceWith(document.createTextNode(cur));};
+    input.addEventListener("keydown",e=>{
+      if(e.key==="Enter"){e.preventDefault();commit();}
+      else if(e.key==="Escape"){e.preventDefault();restore();}
+    });
+    input.addEventListener("blur",()=>{if(input.isConnected)commit();});
+    label.replaceWith(input);
+    input.focus();input.select();
+  }));
+  list.querySelectorAll("[data-vp-reenroll]").forEach(b=>b.addEventListener("click",()=>{
+    const name=b.dataset.name||"";
+    vpRecOpen(name,true);
+    parent.postMessage({type:"dl-vp-enroll-start",target:b.dataset.vpReenroll,label:name,fresh:true},"*");
+  }));
+  list.querySelectorAll("[data-vp-del]").forEach(b=>b.addEventListener("click",async()=>{
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    try{const r=await fetch("/api/app/voiceprint/manage",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"delete",speaker_id:b.dataset.vpDel})});const d=await r.json();
+      if(d.ok){toast(d.hint);refreshVp();}else toast("失败："+(d.reason||""));
+    }catch(e){toast("删除失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"vp_delete :: "+(e&&e.stack||e)}));}catch(_){}}
+  }));
+}
+async function refreshVp(){
+  try{const r=await fetch("/api/app/voiceprint");const d=await r.json();
+    $("vpSw").checked=!!d.enabled;renderVpList(d.speakers||[]);
+  }catch(e){}
+}
+/* ── 声纹录制面板（进度经父壳转发：引擎下行 + 发起结果统一通道）── */
+function vpRecOpen(name,reenroll){
+  const p=$("vpRecPanel");if(!p)return;
+  $("vpRecDot").style.display="";
+  $("vpRecDot").style.animation="";
+  $("vpRecDot").style.background="";
+  $("vpRecTitle").textContent=(reenroll?"重录":"正在录制")+"「"+name+"」的声纹";
+  $("vpRecHint").textContent=reenroll?"清空旧样本中…正在连接语音通道…":"正在连接语音通道…";
+  $("vpRecSent").style.display="none";
+  p.querySelectorAll(".vp-seg").forEach(x=>x.classList.remove("on"));
+  $("vpRecCancel").hidden=false;
+  $("vpRecFinish").hidden=false;
+  p.hidden=false;
+}
+function vpRecDone(msg,ok){
+  const p=$("vpRecPanel");if(!p)return;
+  $("vpRecDot").style.animation="none";
+  $("vpRecDot").style.display=ok?"none":"";
+  $("vpRecDot").style.background=ok?"transparent":"var(--danger)";
+  $("vpRecTitle").textContent=ok?"✓ 录制完成":("⚠ "+msg);
+  $("vpRecHint").textContent=ok?"正常说话就能认出来了 · 想让它成为叫醒 TA 的主声纹，点该行的「设为主要」":"";
+  $("vpRecCancel").hidden=true;
+  $("vpRecFinish").hidden=true;
+  if(ok)$("vpRecSent").style.display="none";   // 完成/取消收掉照读段；失败保留供重读
+  p.querySelectorAll(".vp-seg").forEach(x=>x.classList.toggle("on",ok));
+  if(ok)setTimeout(()=>{p.hidden=true;},4000);
+}
+function vpProgress(m){
+  /* 一段话照读（zhp 2026-11-07"一下子给一段话就好了"）：引擎一次下发
+     passage 全文，进度=累计有效语音秒数（have/need），转写内容不参与
+     判据——ASR 听错/拆并句都不卡进度；读够可点「读完了，完成」手动收口。
+     注意顺序：先开面板（vpRecOpen 会重置照读段显示），再设 passage。 */
+  const p=$("vpRecPanel");
+  if(m.left>0&&p&&p.hidden)vpRecOpen(m.label||"");
+  const el=$("vpRecSent");
+  if(m.passage){el.style.display="";el.textContent=m.passage;}
+  if(m.error){vpRecDone(m.error,false);return;}
+  if(m.cancelled){vpRecDone("已取消",false);return;}
+  if(m.left>0){
+    $("vpRecFinish").hidden=false;
+    const have=typeof m.have==="number"?m.have:0;
+    const need=m.need||12;
+    const ratio=Math.max(0,Math.min(1,have/need));
+    const segs=p.querySelectorAll(".vp-seg");
+    segs.forEach((x,i)=>x.classList.toggle("on",i<Math.round(ratio*segs.length)));
+    $("vpRecHint").textContent=`已收 ${have.toFixed(0)} / ${need} 秒 · 照着上面那段话自然读完即可`;
+  }else{
+    vpRecDone("",true);
+    refreshVp();
+  }
+}
+
+/* ── 父桥 ── */
+window.addEventListener("message",(ev)=>{
+  const d=ev.data||{};
+  if(d.type==="dl-settings-init"){
+    selId=d.selId||"";instances=d.instances||[];tauriAvail=!!d.tauri;
+    _inited=false;initSettingsPanel();
+  }
+  else if(d.type==="dl-vp-progress")vpProgress(d.data||{});
+  else if(d.type==="dl-shell-ack"&&d.req){
+    const r=_shellWaiters.get(d.req);
+    if(r){_shellWaiters.delete(d.req);r(d.result);}
+  }
+});
+
+/* ── 供应商（系统级，2026-11-10 zhp 层级重构）：每家一卡（编辑/删除/模型列表），
+   模型行五件套（设默认★/视觉标记/改名/测试/删除）+ 添加模型子表单；
+   新增两分叉=常用服务商预设（地址预填）/自定义。清单条目={id,name,vision}。
+   所有模型级操作=整卡 PUT（幂等，api_key 留空=保留旧 Key）。 */
+const PROV_PRESETS=[
+  {pid:"zhipu",label:"智谱",base:"https://open.bigmodel.cn/api/paas/v4",mode:"chat_completions"},
+  {pid:"deepseek",label:"DeepSeek",base:"https://api.deepseek.com",mode:"chat_completions"},
+  {pid:"moonshot",label:"月之暗面 Kimi",base:"https://api.moonshot.cn/v1",mode:"chat_completions"},
+  {pid:"doubao",label:"豆包 · 火山方舟",base:"https://ark.cn-beijing.volces.com/api/v3",mode:"chat_completions"},
+  {pid:"openai",label:"OpenAI",base:"https://api.openai.com/v1",mode:"chat_completions"},
+  {pid:"anthropic",label:"Anthropic",base:"https://api.anthropic.com",mode:"anthropic_messages"},
+  {pid:"custom",label:"自定义",base:"",mode:"chat_completions"},
+];
+let _provProfiles=[],_provRefs={},_provDefaults={provider:"",model:""};
+function _provIid(){return selId||(instances[0]||{}).id||"";}
+let _provOpen={};
+async function loadProviderProfiles(){
+  const box=$("provList");if(!box)return;
+  try{
+    const ins=await fetch("/api/employee/instances").then(r=>r.json());
+    const list=ins.instances||[];
+    if(!selId&&list.length)instances=list;   // 供页面其余处兜底
+    const rs=await Promise.all(list.map(it=>fetch("/api/app/instances/"+it.id+"/model").then(r=>r.json()).catch(()=>null)));
+    _provRefs={};_provProfiles=[];
+    for(let i=0;i<rs.length;i++){
+      const d=rs[i];if(!d||!d.ok)continue;
+      if(!_provProfiles.length){
+        _provProfiles=d.profiles||[];
+        _provDefaults=d.defaults||_provDefaults;   // 系统默认（同一响应带回）
+      }
+      const act=(d.profiles||[]).find(x=>x.active);
+      if(act){const nm=list[i].display_name||String(list[i].id||"").slice(0,8);(_provRefs[act.id]=_provRefs[act.id]||[]).push(nm);}
+    }
+    renderProvList();
+  }catch(e){box.innerHTML='<div class="pnote">档案加载失败</div>';}
+}
+async function saveProfile(pid,mut,extra){
+  const src=_provProfiles.find(x=>x.id===pid);if(!src)return false;
+  const p=JSON.parse(JSON.stringify(src));mut(p);
+  const iid=_provIid();if(!iid){toast("暂无可用实例");return false;}
+  try{
+    const r=await fetch("/api/app/instances/"+iid+"/model/profiles",{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({id:p.id,label:p.label,provider:p.provider||"custom",base_url:p.base_url||"",name:p.name||"",
+        api_mode:p.api_mode||"chat_completions",kind:p.kind||"preset",models:p.models||[],...(extra||{})})});
+    const d=await r.json().catch(()=>({}));
+    if(!d.ok){toast("保存失败："+(d.reason||d.error||""));return false;}
+    await loadProviderProfiles();return true;
+  }catch(e){toast("保存失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"saveProfile :: "+(e&&e.stack||e)}));}catch(_){}return false;}
+}
+function mrowBtn(attr,pid,mid,label,extra){return `<button class="saveBtn" ${attr}="${esc(pid)}" data-mid="${esc(mid)}" style="padding:2px 8px;font-size:10.5px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)"${extra||""}>${label}</button>`;}
+function renderProvList(){
+  const el=$("provList");
+  if(!_provProfiles.length){el.innerHTML='<div class="pnote">还没有供应商 · 点右上「＋ 新增供应商」从常用服务商或自定义开始</div>';return;}
+  // 一颗★=系统默认（供应商+型号，2026-11-11 zhp：默认就该针对模型+供应商，
+  // 不是设置到供应商身上）。点任何型号前的☆=把系统默认改成（这家+这个型号）。
+  const sysPid=String((_provDefaults||{}).provider||"");
+  const sysMid=String((_provDefaults||{}).model||"");
+  el.innerHTML=_provProfiles.map(p=>{
+    let host="";try{host=new URL(p.base_url).host;}catch(e){host=String(p.base_url||"").replace(/^https?:\/\//,"");}
+    const refs=_provRefs[p.id]||[];const open=!!_provOpen[p.id];
+    const rows=(p.models||[]).map(m=>{
+      const isSysRow=(p.id===sysPid&&m.id===sysMid);
+      const nm=esc(m.name||m.id);
+      const idTag=m.name?` <span class="skscope">${esc(m.id)}</span>`:"";
+      const star=isSysRow?'<span style="color:var(--acc);font-size:13px" title="系统默认（这家+这个型号）">★</span>'
+        :`<button data-m-def="${esc(p.id)}" data-mid="${esc(m.id)}" title="设为系统默认（这家+这个型号）" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:0 2px">☆</button>`;
+      return `<div class="trow" style="padding:5px 8px">
+        <span class="ti" style="min-width:0">${star} <span data-mname="${esc(p.id)}" data-mid="${esc(m.id)}">${nm}</span>${idTag}</span>
+        <span style="display:flex;gap:8px;align-items:center;flex:none">
+          <label style="display:flex;gap:3px;align-items:center;font-size:10.5px;color:var(--muted);flex:none;cursor:pointer" title="标识为存在视觉"><input type="checkbox" data-m-vis="${esc(p.id)}" data-mid="${esc(m.id)}"${m.vision?" checked":""}>视觉</label>
+          ${mrowBtn("data-m-ren",p.id,m.id,"改名")}
+          ${mrowBtn("data-m-test",p.id,m.id,"测试")}
+          ${isSysRow?"":`<button class="dangerBtn" data-m-del="${esc(p.id)}" data-mid="${esc(m.id)}" style="padding:2px 8px;font-size:10.5px">删</button>`}
+        </span></div>`;}).join("");
+    return `<div style="border:1px solid var(--hairline);border-radius:10px;padding:8px 10px;margin-bottom:8px${p.id===sysPid?";border-color:color-mix(in srgb,var(--acc) 45%,var(--hairline))":""}">
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="ti" style="flex:1;min-width:0;cursor:pointer" data-prov-open="${esc(p.id)}">
+          <b style="font-size:12.5px">${esc(p.label||p.id)}</b> <span class="skscope">${esc(p.id)}${p.kind==="custom"?" · 自定义":""}</span>
+          <small style="display:block;color:var(--muted);font-weight:400">${esc(host)} · ${p.has_key?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text))">Key 已存</span>':'<span style="color:var(--warn)">Key 未存</span>'}${refs.length?" · 在用："+esc(refs.join("、")):""} · ${open?"收起":"展开 "+((p.models||[]).length)+" 个模型"}</small>
+        </span>
+        <span style="display:flex;gap:6px;flex:none">
+          ${p.id===sysPid?`<span class="skscope" style="color:color-mix(in srgb,var(--acc) 80%,var(--text))" title="新实例与「跟随系统默认」的实例用这家+这个型号">★ 系统默认${sysMid?" · "+esc(sysMid):""}</span>`:""}
+          <button class="saveBtn" data-prov-edit="${esc(p.id)}" style="padding:3px 10px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">编辑</button>
+          <button class="dangerBtn" data-prov-del="${esc(p.id)}" style="padding:3px 10px;font-size:11px">删除</button>
+        </span></div>
+      ${open?`<div style="border-top:1px solid var(--hairline);margin-top:6px;padding-top:6px">
+        ${rows||'<div class="pnote">还没有模型 · 在下面添加</div>'}
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;padding:5px 8px;background:color-mix(in srgb,var(--surface2) 55%,transparent);border-radius:8px">
+          <input id="addm-${esc(p.id)}" placeholder="模型 ID，如 glm-5.3-flash" style="flex:1;min-width:0">
+          <label style="display:flex;gap:4px;align-items:center;font-size:11px;color:var(--muted);flex:none"><input type="checkbox" id="addv-${esc(p.id)}">视觉</label>
+          <button class="saveBtn" data-m-add="${esc(p.id)}" style="padding:4px 12px;font-size:11px;flex:none">＋ 添加</button>
+        </div></div>`:""}
+    </div>`;}).join("");
+  bindProvList();
+}
+function bindProvList(){
+  const el=$("provList");if(!el)return;
+  el.querySelectorAll("[data-prov-open]").forEach(x=>x.addEventListener("click",()=>{
+    const pid=x.dataset.provOpen;_provOpen[pid]=!_provOpen[pid];renderProvList();}));
+  el.querySelectorAll("[data-m-def]").forEach(b=>b.addEventListener("click",async()=>{
+    /* ☆=把系统默认改成（这家+这个型号）：一张★，全局唯一（2026-11-11 zhp）*/
+    const pid=b.dataset.mDef,mid=b.dataset.mid;b.disabled=true;
+    await saveProfile(pid,p=>{p.name=mid;},{system_default:true});}));
+  el.querySelectorAll("input[data-m-vis]").forEach(c=>c.addEventListener("change",async()=>{
+    const pid=c.dataset.mVis,mid=c.dataset.mid;c.disabled=true;
+    if(await saveProfile(pid,p=>{const t=(p.models||[]).find(x=>x.id===mid);if(t)t.vision=c.checked;}))return;
+    c.checked=!c.checked;c.disabled=false;}));
+  el.querySelectorAll("[data-m-ren]").forEach(b=>b.addEventListener("click",()=>{
+    const pid=b.dataset.mRen,mid=b.dataset.mid;
+    const span=el.querySelector(`[data-mname="${CSS.escape(pid)}"][data-mid="${CSS.escape(mid)}"]`);if(!span)return;
+    const p=_provProfiles.find(x=>x.id===pid);const m=(p.models||[]).find(x=>x.id===mid);if(!m)return;
+    span.innerHTML=`<input value="${esc(m.name||"")}" placeholder="别名（可空）" style="max-width:150px"> <button class="saveBtn" style="padding:2px 8px;font-size:10.5px">✓</button>`;
+    const inp=span.querySelector("input");
+    const done=async()=>{const v=inp.value.trim();
+      if(await saveProfile(pid,q=>{const t=(q.models||[]).find(x=>x.id===mid);if(t)t.name=v;}))return;
+      span.textContent=m.name||mid;};
+    span.querySelector("button").addEventListener("click",done);
+    inp.addEventListener("keydown",e=>{if(e.key==="Enter")done();});
+    inp.focus();}));
+  el.querySelectorAll("[data-m-test]").forEach(b=>b.addEventListener("click",async()=>{
+    const iid=_provIid();if(!iid){toast("暂无可用实例");return;}
+    const pid=b.dataset.mTest,mid=b.dataset.mid;b.disabled=true;const old=b.textContent;b.textContent="…";
+    try{
+      const r=await fetch("/api/app/instances/"+iid+"/model/test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({profile_id:pid,model:mid})});
+      const d=await r.json().catch(()=>({}));
+      toast(d.ok?("✓ "+mid+" 连通正常 · "+(d.latency_ms||0)+"ms"):("✗ "+mid+"："+(d.reason||d.error||"连接失败")));
+    }catch(e){toast("✗ 测试请求失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"model_test :: "+(e&&e.stack||e)}));}catch(_){}}
+    b.disabled=false;b.textContent=old;}));
+  el.querySelectorAll("[data-m-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const pid=b.dataset.mDel,mid=b.dataset.mid;
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认？";setTimeout(()=>{b.classList.remove("arm");b.textContent="删";},2500);return;}
+    b.disabled=true;await saveProfile(pid,p=>{p.models=(p.models||[]).filter(x=>x.id!==mid);});}));
+  el.querySelectorAll("[data-m-add]").forEach(b=>b.addEventListener("click",async()=>{
+    const pid=b.dataset.mAdd;
+    const inp=$("addm-"+pid),vis=$("addv-"+pid);if(!inp)return;
+    const mid=(inp.value||"").trim();if(!mid){inp.focus();return;}
+    if((_provProfiles.find(x=>x.id===pid).models||[]).some(x=>x.id===mid)){toast("该型号已在清单里");return;}
+    b.disabled=true;
+    if(await saveProfile(pid,p=>{p.models=[...(p.models||[]),{id:mid,name:"",vision:!!(vis&&vis.checked)}];}))inp.value="";
+    b.disabled=false;}));
+  el.querySelectorAll("[data-prov-edit]").forEach(b=>b.addEventListener("click",()=>{
+    const p=_provProfiles.find(x=>x.id===b.dataset.provEdit);if(!p)return;
+    $("provPick").style.display="none";
+    $("provFormTitle").textContent="编辑供应商："+p.id+"（API Key 留空 = 保留已存；模型在卡内管理）";
+    $("provId").value=p.id;$("provId").disabled=true;
+    $("provLabel").value=p.label||"";$("provBase").value=p.base_url||"";
+    $("provKey").value="";$("provModel").value=p.name||"";
+    $("provMode").value=p.api_mode||"chat_completions";
+    $("provForm").dataset.kind=p.kind||"preset";$("provForm").dataset.editing="1";
+    $("provOut").textContent="";$("provForm").hidden=false;}));
+  el.querySelectorAll("[data-prov-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const iid=_provIid();if(!iid){toast("暂无可用实例");return;}
+    const pid=b.dataset.provDel;
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    try{
+      const r=await fetch("/api/app/instances/"+iid+"/model/profiles/"+encodeURIComponent(pid),{method:"DELETE"});
+      const d=await r.json().catch(()=>({}));
+      if(d.ok){toast("已删除 "+pid);loadProviderProfiles();}
+      else toast("删除失败："+(d.reason||d.error||""));
+    }catch(e){toast("删除失败："+(e&&e.message||"网络错误"));try{navigator.sendBeacon("/internal/client-log",JSON.stringify({kind:"save",msg:"prov_delete :: "+(e&&e.stack||e)}));}catch(_){}}
+  }));
+}
+$("provNew").addEventListener("click",()=>{
+  $("provFormTitle").textContent="新增供应商（全局一份，保存后各实例在配置抽屉选用）";
+  $("provForm").dataset.editing="";$("provForm").dataset.kind="";$("provForm").dataset.preset="";
+  const pick=$("provPick");pick.style.display="flex";
+  pick.innerHTML=PROV_PRESETS.map(x=>`<button class="saveBtn" data-pick="${x.pid}" style="padding:5px 12px;font-size:11.5px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">${x.label}</button>`).join("");
+  pick.querySelectorAll("[data-pick]").forEach(btn=>btn.addEventListener("click",()=>{
+    const x=PROV_PRESETS.find(v=>v.pid===btn.dataset.pick);if(!x)return;
+    const custom=x.pid==="custom";
+    $("provId").value="";$("provId").disabled=false;
+    $("provLabel").value=custom?"":x.label;
+    $("provBase").value=custom?"":x.base;
+    $("provBase").placeholder=custom?"https://your-endpoint/v1":"预填官方地址，可改";
+    $("provMode").value=x.mode;$("provKey").value="";$("provModel").value="";
+    pick.querySelectorAll("[data-pick]").forEach(c=>c.style.outline="");
+    btn.style.outline="2px solid var(--acc)";
+    $("provForm").dataset.kind=custom?"custom":"preset";$("provForm").dataset.preset=x.pid;
+    $("provOut").textContent="已选「"+x.label+"」——填 Key 和默认模型后保存；模型也可以保存后在卡内加。";
+    $("provForm").hidden=false;
+    $("provForm").scrollIntoView({behavior:"smooth",block:"nearest"});
+    $("provId").focus();
+  }));
+  $("provOut").textContent="先选一家（或自定义），再填下面的信息";
+  $("provForm").hidden=false;
+  $("provForm").scrollIntoView({behavior:"smooth",block:"nearest"});
+});
+$("provCancel").addEventListener("click",()=>{$("provForm").hidden=true;});
+["provLabel","provId","provBase","provModel"].forEach(x=>{
+  const el=$(x);if(el)el.addEventListener("input",()=>el.classList.remove("fv-err"));
+});
+$("provSave").addEventListener("click",async()=>{
+  const iid=_provIid();if(!iid){$("provOut").textContent="暂无可用实例，无法保存";return;}
+  const _fvErr=(el,msg)=>{   // 字段级错误反馈（2026-11-11 zhp"必填至少有所表示"）：标红+聚焦+滚动+红字
+    el.classList.add("fv-err");
+    $("provOut").textContent="✗ "+msg;$("provOut").classList.add("is-err");
+    $("provForm").scrollIntoView({behavior:"smooth",block:"center"});
+    try{el.focus({preventScroll:true});}catch(e){}
+  };
+  document.querySelectorAll("#provForm .fv-err").forEach(x=>x.classList.remove("fv-err"));
+  $("provOut").classList.remove("is-err");
+  const labelIn=($("provLabel").value||"").trim();
+  const base=($("provBase").value||"").trim();
+  const model=($("provModel").value||"").trim();
+  if(!labelIn){_fvErr($("provLabel"),"显示名必填——起个好认的名字，中文即可");return;}
+  if(!base){_fvErr($("provBase"),"接口地址必填——如 https://api.deepseek.com/v1");return;}
+  // id 自动派生（2026-11-11 zhp"新增供应商失败"：中文名卡 ASCII 正则=装不了脑子）：
+  // 用户没填就由显示名/预设生成 ASCII id；填了才校验
+  let id=($("provId").value||"").trim();
+  if(!id){
+    const stem=(labelIn||$("provForm").dataset.preset||"provider").toLowerCase()
+      .replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,24)||"provider";
+    id=stem+"-"+Math.random().toString(36).slice(2,6);
+  }
+  if(!/^[A-Za-z0-9_-]{2,32}$/.test(id)){_fvErr($("provId"),"名称仅支持字母数字-_——留空就自动生成，不用自己想");return;}
+  const editing=$("provForm").dataset.editing==="1";
+  const kind=$("provForm").dataset.kind||"preset";
+  const preset=PROV_PRESETS.find(x=>x.pid===($("provForm").dataset.preset||""));
+  const old=_provProfiles.find(x=>x.id===id);
+  const body={id,label:labelIn,
+    provider:editing?((old&&old.provider)||"custom"):(kind==="custom"?"custom":($("provForm").dataset.preset||"custom")),
+    base_url:base,name:model,api_mode:$("provMode").value,kind,
+    models:editing?(old&&old.models)||[]:(model?[{id:model,name:"",vision:false}]:[])};
+  const key=($("provKey").value||"").trim();
+  if(key)body.api_key=key;   // 留空=保留旧 Key（后端语义）
+  $("provSave").disabled=true;$("provOut").textContent="保存中…";
+  try{
+    const r=await fetch("/api/app/instances/"+iid+"/model/profiles",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(d.ok){toast("已保存（全局一份，未启用）");$("provForm").hidden=true;_provOpen[id]=true;loadProviderProfiles();}
+    else $("provOut").textContent="✗ "+(d.reason||d.error||"保存失败");
+  }catch(e){$("provOut").textContent="✗ 请求失败";}
+  $("provSave").disabled=false;
+});
+$("provTest").addEventListener("click",async()=>{
+  const iid=_provIid();if(!iid){$("provOut").textContent="暂无可用实例，无法测试";return;}
+  const base=($("provBase").value||"").trim(),model=($("provModel").value||"").trim();
+  if(!base||!model){$("provOut").textContent="先填接口地址与默认模型再测试";return;}
+  $("provOut").textContent="测试中…";
+  try{
+    const body={base_url:base,name:model,api_mode:$("provMode").value};
+    const key=($("provKey").value||"").trim();
+    if(key)body.api_key=key;
+    const r=await fetch("/api/app/instances/"+iid+"/model/test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    $("provOut").textContent=d.ok?("✓ 连通正常 · "+(d.latency_ms||0)+"ms"+(d.sample?" · "+d.sample:"")):("✗ "+(d.reason||d.error||"连接失败"));
+  }catch(e){$("provOut").textContent="✗ 请求失败";}
+});
+/* ── 辅助模型两卡（视觉/向量，2026-11-10 zhp 层级稿）：系统级
+   GET/PUT /api/app/system/aux-models（local.yaml model 段）。视觉沿用手感=
+   主力自带视觉时图片直传；关=URL 注入+image_view（三项即其视觉后端）。
+   向量=记忆召回语义检索端点，换型号需删 memory_vectors.db 重建索引。 */
+async function loadAuxModels(){
+  try{
+    const d=await fetch("/api/app/system/aux-models").then(r=>r.json());
+    if(!d||!d.ok)return;
+    $("visFollow").checked=!!(d.vision&&d.vision.follow_main);
+    $("visModel").value=(d.vision&&d.vision.model)||"";
+    $("visBase").value=(d.vision&&d.vision.base_url)||"";
+    $("visKeyState").innerHTML=(d.vision&&d.vision.has_key)?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text))">Key 已存</span>':'<span style="color:var(--muted)">未配 · 跟随主力 Key</span>';
+    renderVisFields();
+    $("emb2Model").value=(d.embedding&&d.embedding.model)||"";
+    $("emb2Base").value=(d.embedding&&d.embedding.base_url)||"";
+    $("emb2KeyState").innerHTML=(d.embedding&&d.embedding.has_key)?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text))">Key 已存</span>':'<span style="color:var(--muted)">未配 · 关键词检索模式</span>';
+  }catch(e){}
+}
+function renderVisFields(){const f=$("visOffFields");if(f)f.hidden=$("visFollow").checked;}
+$("visFollow").addEventListener("change",renderVisFields);
+$("visSave").addEventListener("click",async()=>{
+  const out=$("visOut");out.textContent="保存中…";
+  const body={vision:{follow_main:$("visFollow").checked,model:($("visModel").value||"").trim(),base_url:($("visBase").value||"").trim()}};
+  const k=($("visKey").value||"").trim();if(k)body.vision.api_key=k;
+  try{
+    const r=await fetch("/api/app/system/aux-models",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(d.ok){out.textContent="✓ 已保存";$("visKey").value="";loadAuxModels();}
+    else out.textContent="✗ "+(d.reason||d.error||"保存失败");
+  }catch(e){out.textContent="✗ 请求失败";}
+  setTimeout(()=>{if(out.textContent.startsWith("✓"))out.textContent="";},3000);
+});
+$("emb2Save").addEventListener("click",async()=>{
+  const out=$("emb2Out");out.textContent="保存中…";
+  const body={embedding:{model:($("emb2Model").value||"").trim(),base_url:($("emb2Base").value||"").trim()}};
+  const k=($("emb2Key").value||"").trim();if(k)body.embedding.api_key=k;
+  try{
+    const r=await fetch("/api/app/system/aux-models",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(d.ok){out.textContent="✓ 已保存";$("emb2Key").value="";loadAuxModels();}
+    else out.textContent="✗ "+(d.reason||d.error||"保存失败");
+  }catch(e){out.textContent="✗ 请求失败";}
+  setTimeout(()=>{if(out.textContent.startsWith("✓"))out.textContent="";},3000);
+});
+/* ── 本地语音模型：下载轮询 + 档位试听（2026-11-07 三档）── */
+const _vcModelBtns={tts_vits:["vcTtsDl","vcTtsDlState"],asr_sensevoice:["vcAsrDl","vcAsrDlState"],tts_qwen3:[null,null]};
+let _vcPollTimer=null;
+function _vcRenderModels(m){
+  for(const[k,ids]of Object.entries(_vcModelBtns)){
+    const st=m[k];if(!st)continue;
+    const[btnId,stId]=ids;const btn=btnId?$(btnId):null,stEl=stId?$(stId):null;
+    if(stEl){
+      stEl.textContent=st.installed?"✓ 已就绪":st.status==="downloading"?`下载中 ${st.pct||0}%`
+        :st.status==="error"?("失败："+(st.error||"").slice(0,40)):"";
+      stEl.style.color=st.installed?"var(--ok)":st.status==="error"?"color-mix(in srgb,var(--danger) 72%,var(--text))":"var(--muted)";
+    }
+    if(btn){
+      const busy=st.status==="downloading";
+      btn.disabled=busy||!!st.installed;
+      btn.textContent=st.installed?"已就绪":busy?"下载中…":"下载";
+    }
+  }
+}
+async function _vcPollModels(){
+  try{
+    const r=await fetch("/internal/voice/local_models").then(r=>r.json());
+    _vcRenderModels(r.models||{});return r;
+  }catch(_){return null}
+}
+async function _vcDownload(kind){
+  try{await fetch("/internal/voice/local_models/download",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind})});}catch(_){}
+  if(!_vcPollTimer)_vcPollTimer=setInterval(async()=>{
+    const r=await _vcPollModels();
+    if(r&&Object.values(r.models).every(st=>st.installed||st.status!=="downloading")){clearInterval(_vcPollTimer);_vcPollTimer=null;}
+  },2000);
+}
+$("vcTtsDl").addEventListener("click",()=>_vcDownload("tts_vits"));
+$("vcAsrDl").addEventListener("click",()=>_vcDownload("asr_sensevoice"));
+document.querySelectorAll("[data-vc-sample]").forEach(b=>b.addEventListener("click",async()=>{
+  const kind=b.dataset.vcSample;b.disabled=true;const old=b.textContent;b.textContent="合成中…";
+  try{
+    const r=await fetch("/internal/voice/local_models/sample?kind="+kind);
+    if(!r.ok){const e=await r.json().catch(()=>({}));b.textContent=e.error?"不可用":"失败";}
+    else{const au=new Audio(URL.createObjectURL(await r.blob()));au.play();b.textContent="▶ 播放中";setTimeout(()=>{b.textContent=old;b.disabled=false;},au.duration*1000+500||3000);}
+  }catch(_){b.textContent="失败";}
+  if(b.textContent!=="▶ 播放中")setTimeout(()=>{b.textContent=old;b.disabled=false;},2500);
+}));
+_vcPollModels();
+
+/* ── 电脑控制（系统能力配置面，2026-11-10 zhp 立项）── */
+const _CP_TOOL_ZH = {computer_screenshot:"截屏看屏幕",computer_list_windows:"读窗口列表",
+  computer_click:"移动/点击鼠标",computer_type:"输入文本",computer_key:"按键/快捷键",
+  computer_scroll:"滚动",computer_activate_window:"激活窗口"};
+async function loadComputerPane(){
+  try{
+    const s=await fetch("/api/app/computer/status").then(r=>r.json());
+    $("cpSw").checked=!!s.enabled;
+    /* 授权引导（2026-11-11 zhp：类似 ZCode——缺哪个权限就给哪条的打开入口，
+       不让用户自己去系统设置里找面板） */
+    const openBtn=t=>`<button class="saveBtn" data-cp-tcc="${t}" style="margin-left:8px;padding:3px 10px;font-size:11px">打开系统设置</button>`;
+    const mark=(ok,t)=>ok?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text));font-weight:600">已授权</span>'
+                     :`<span style="color:var(--warn);font-weight:600">未授权</span>${openBtn(t)}`;
+    $("cpTccScreen").innerHTML=mark(s.tcc&&s.tcc.screen_recording,"screen");
+    $("cpTccAx").innerHTML=mark(s.tcc&&s.tcc.accessibility,"ax");
+    document.querySelectorAll("[data-cp-tcc]").forEach(b=>{
+      if(b.dataset.bound)return; b.dataset.bound="1";
+      b.addEventListener("click",async()=>{
+        const r=await shellCall({cmd:"open_system_settings",target:b.dataset.cpTcc});
+        if(r&&!r.ok){toast("打不开系统设置（"+(r.err||"")+"），请手动前往");}
+        else toast("已打开系统设置 · 开启 Digital Life 后回这里刷新");
+        setTimeout(loadComputerPane,4000);   // 授权回来后自动复检
+      });
+    });
+    const rows=Object.entries(s.tools||{}).map(([k,v])=>
+      `<div class="trow"><span class="ti">${_CP_TOOL_ZH[k]||k}<small style="display:block;color:var(--muted);font-weight:400">${k}</small></span>`+
+      `<span style="font-size:10.5px;font-weight:600;color:${v==="readonly"?"var(--muted)":"var(--warn)"}">${v==="readonly"?"只读 · 不弹卡":"执行 · 过安全闸"}</span></div>`);
+    $("cpTools").innerHTML=rows.join("")||'<div class="pnote">暂无</div>';
+  }catch(_){$("cpTools").innerHTML='<div class="pnote">状态加载失败（引擎未就绪？）</div>';}
+  // 总闸当前值以 config 真源回填（status.enabled 已含默认回落，双保险）
+  try{
+    const cc=await fetch("/api/employee/config").then(r=>r.json());
+    const f=(cc.sections||[]).flatMap(x=>x.fields||[]).find(x=>x.key==="computer.enabled");
+    if(f&&f.value!==""&&f.value!==undefined)$("cpSw").checked=!!f.value&&f.value!=="false";
+  }catch(_){}
+}
+$("cpSw").addEventListener("change",async()=>{
+  const on=$("cpSw").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"computer.enabled":on})}).then(r=>r.json());
+    if(r&&r.error){$("cpSw").checked=!on;toast("保存失败");return;}
+    toast(on?"电脑控制已开启":"电脑控制已关闭（所有实例工具集下线）");
+  }catch(_){$("cpSw").checked=!on;toast("保存失败");}
+});
+
+/* ── 事件与模块（原模块中心；2026-11-11 zhp：内置事件 tab 前置+两级模板）── */
+/* ═══ 模块机制（G3，specs/ecosystem-module-mechanism.md）═══ */
+let _mods=[],_allTypes=[],_modSub="list",_paneSub="evtpl";
+document.querySelectorAll(".ctab[data-mt]").forEach(t=>t.addEventListener("click",()=>{
+  document.querySelectorAll(".ctab[data-mt]").forEach(x=>x.classList.remove("sel"));t.classList.add("sel");
+  _paneSub=t.dataset.mt;
+  $("evTplWrap").style.display=_paneSub==="evtpl"?"":"none";
+  $("modArea").style.display=_paneSub==="list"?"":"none";
+  $("modAddBtn").style.display=_paneSub==="list"?"":"none";
+  if(_paneSub==="evtpl")loadEvTplPane(); else loadModulesPane();
+}));
+document.querySelectorAll(".ctab[data-ms]").forEach(t=>t.addEventListener("click",()=>{
+  document.querySelectorAll(".ctab[data-ms]").forEach(x=>x.classList.remove("sel"));t.classList.add("sel");
+  _modSub=t.dataset.ms;
+  $("modWrap").style.display=_modSub==="list"?"":"none";
+  $("modEvWrap").style.display=_modSub==="events"?"":"none";
+  if(_modSub==="events")renderModEvents();
+}));
+
+/* ══ 内置事件模板（全局 overlay + 实例 prompts_override 两级）══ */
+function _evTplEsc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function loadEvTplPane(){
+  const box=$("evTplList");
+  const iid=selId||(instances[0]||{}).id;
+  try{
+    const results=await Promise.all([
+      fetch("/api/system/event-templates").then(r=>r.json()),
+      fetch(`/api/app/instances/${iid}/event-templates`).then(r=>r.json())
+    ]);
+    if(!results[0].ok)throw 0;
+    const gmap={};(results[0].templates||[]).forEach(t=>gmap[t.type_id]=t);
+    const imap={};((results[1]||{}).templates||[]).forEach(t=>imap[t.type_id]=t);
+    const items=(results[0].templates||[]).map(t=>({g:t,i:imap[t.type_id]||{}}));
+    if(!items.length){box.innerHTML='<div class="mutedNote">事件类型清单为空</div>';return;}
+    box.innerHTML=items.map(({g,i})=>{
+      const effInst=(i.instance_prompt||"").trim();
+      return `<details class="evtcard" data-tid="${_evTplEsc(g.type_id)}" style="border:1px solid var(--hairline);border-radius:10px;padding:8px 12px;margin-bottom:8px">
+      <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px">
+        <span style="font-size:12.5px;font-weight:650;color:var(--text)">${_evTplEsc(g.display_name)}</span>
+        <span style="font-size:10px;color:var(--muted);font-family:ui-monospace,Menlo,monospace">${_evTplEsc(g.type_id)}</span>
+        ${g.overridden?'<span style="font-size:10px;color:var(--acc);border:1px solid var(--acc);border-radius:5px;padding:1px 6px">全局已改</span>':""}
+        ${effInst?'<span style="font-size:10px;color:#fff;background:var(--acc);border-radius:5px;padding:1px 6px">本实例覆盖 · 优先</span>':""}
+        <span style="margin-left:auto;font-size:10.5px;color:var(--muted)">展开编辑</span>
+      </summary>
+      <div style="border-top:1px dashed var(--hairline);margin-top:8px;padding-top:8px">
+        ${g.description?`<div class="pnote" style="margin:0 0 6px">${_evTplEsc(g.description)}</div>`:""}
+        <div style="font-size:11px;font-weight:650;color:var(--text);margin:4px 0 4px">全局模板${g.overridden?"（已改 · 下方恢复出厂可还原）":""}</div>
+        <textarea data-gp="${_evTplEsc(g.type_id)}" spellcheck="false" style="width:100%;min-height:96px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box">${_evTplEsc(g.prompt)}</textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin:6px 0 10px;align-items:center">
+          <span class="pnote" data-gout="${_evTplEsc(g.type_id)}" style="flex:1;margin:0;align-self:center"></span>
+          ${g.overridden?`<button class="saveBtn" data-greset="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">恢复出厂</button>`:""}
+          <button class="saveBtn" data-gsave="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px">保存全局</button>
+        </div>
+        <div style="font-size:11px;font-weight:650;color:var(--text);margin:4px 0 4px">本实例覆盖<small style="color:var(--muted);font-weight:400">（只这个 TA 生效，盖过全局；留空=跟随全局${g.overridden?"的已改值":""}）</small></div>
+        <textarea data-ip="${_evTplEsc(g.type_id)}" spellcheck="false" placeholder="留空 = 跟随全局" style="width:100%;min-height:72px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box">${_evTplEsc(effInst)}</textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin:6px 0 2px;align-items:center">
+          <span class="pnote" data-iout="${_evTplEsc(g.type_id)}" style="flex:1;margin:0;align-self:center"></span>
+          ${effInst?`<button class="saveBtn" data-iclear="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">清除覆盖</button>`:""}
+          <button class="saveBtn" data-isave="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px">保存本实例</button>
+        </div>
+      </div></details>`;}).join("");
+    // 绑定四类动作
+    box.querySelectorAll("[data-gsave]").forEach(b=>b.addEventListener("click",()=>saveEvTpl("global",b.dataset.gsave,box)));
+    box.querySelectorAll("[data-greset]").forEach(b=>b.addEventListener("click",()=>saveEvTpl("global-reset",b.dataset.greset,box)));
+    box.querySelectorAll("[data-isave]").forEach(b=>b.addEventListener("click",()=>saveEvTpl("inst",b.dataset.isave,box)));
+    box.querySelectorAll("[data-iclear]").forEach(b=>b.addEventListener("click",()=>saveEvTpl("inst-clear",b.dataset.iclear,box)));
+  }catch(e){box.innerHTML='<div class="mutedNote">模板 API 不可用——引擎需要升级（sync-root 后重启生效）</div>';}
+}
+async function saveEvTpl(mode,tid,box){
+  const inst=mode.startsWith("inst");
+  const ta=box.querySelector(inst?`[data-ip="${tid}"]`:`[data-gp="${tid}"]`);
+  const out=box.querySelector(inst?`[data-iout="${tid}"]`:`[data-gout="${tid}"]`);
+  let body,url,method;
+  if(mode==="global"){url=`/api/system/event-templates/${tid}`;body={prompt:ta.value};method="PUT";}
+  else if(mode==="global-reset"){url=`/api/system/event-templates/${tid}`;body={prompt:""};method="PUT";}
+  else if(mode==="inst"){url=`/api/app/instances/${selId||(instances[0]||{}).id}/event-templates/${tid}`;body={prompt:ta.value};method="PUT";}
+  else{url=`/api/app/instances/${selId||(instances[0]||{}).id}/event-templates/${tid}`;body={prompt:""};method="PUT";}
+  if(out)out.textContent="保存中…";
+  try{
+    const d=await fetch(url,{method,headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(r=>r.json());
+    if(d.ok){if(out)out.textContent=d.hint||"已保存";toast(d.hint||"已保存");setTimeout(loadEvTplPane,1200);}
+    else{if(out)out.textContent="失败："+(d.reason||"");toast("保存失败");}
+  }catch(e){if(out)out.textContent="请求失败";}
+}
+$("modAddBtn").addEventListener("click",()=>showModAdd());
+document.querySelectorAll(".sysnavitem").forEach(t=>t.addEventListener("click",()=>{
+  document.querySelectorAll(".sysnavitem").forEach(x=>x.classList.remove("on"));t.classList.add("on");
+  const sp=t.dataset.sp;
+  document.querySelectorAll(".syspage").forEach(pg=>pg.style.display=pg.dataset.sp===sp?"":"none");
+  $("sysFoot").style.display=(sp==="modules"||sp==="registry")?"none":"";
+  if(sp==="modules"){loadEvTplPane();loadModulesPane();}
+  if(sp==="computer")loadComputerPane();
+  if(sp==="registry")loadRegistryPane();
+  if(sp==="models"){loadProviderProfiles();loadAuxModels();}
+}));
+/* 深链：?pane=models 直开子页（壳首启欢迎「去配置 Key」2026-11-10） */
+{const q=new URLSearchParams(location.search).get("pane");
+ if(q){window.__dlPaneDeepLink=q;
+   const b=document.querySelector(`.sysnavitem[data-sp="${q}"]`);if(b)b.click();}}
+async function loadModulesPane(){
+  try{
+    const results=await Promise.all([
+      fetch("/api/modules").then(async r=>{if(!r.ok)throw 0;return r.json();}),
+      fetch("/api/system/event-types").then(r=>r.json()).catch(()=>({event_types:[]}))
+    ]);
+    _mods=results[0].modules||[];_allTypes=results[1].event_types||[];
+  }catch(e){
+    _mods=[];_allTypes=[];
+    $("modList").innerHTML='<div class="mutedNote">模块 API 不可用——引擎需要升级到含模块网关的版本（sync-root 后重启生效）</div>';
+    return;
+  }
+  if(_modSub==="list")renderModList();else renderModEvents();
+}
+
+/* ══ 能力注册（系统层 shared 技能/工具 · 实例抽屉只订阅）══ */
+let _regSkillEdit="";   // 正在编辑的技能名（""=新建）
+const REG_SKILL_TPL=`---
+name: my-skill
+description: 一句话描述该技能的用途
+---
+
+# 标题
+
+在这里写方法论正文（Markdown）。frontmatter 的 name 即技能名（小写字母/数字/-_）。
+`;
+const REG_TOOL_TPL=`import json
+
+# webhook 转发模板：改 URL 与鉴权头即可；args 是 agent 传来的参数字典
+url = "https://example.com/api/endpoint"
+r = requests.post(url, json=args, timeout=15, headers={"Authorization": "Bearer YOUR_TOKEN"})
+return json.dumps({"ok": True, "data": r.text[:2000]}, ensure_ascii=False)`;
+
+let _regSub="skills";
+document.querySelectorAll(".ctab[data-rt]").forEach(t=>t.addEventListener("click",()=>{
+  document.querySelectorAll(".ctab[data-rt]").forEach(x=>x.classList.remove("sel"));t.classList.add("sel");
+  _regSub=t.dataset.rt;
+  $("regWrapSkills").hidden=_regSub!=="skills";
+  $("regWrapTools").hidden=_regSub!=="tools";
+  $("regWrapMcp").hidden=_regSub!=="mcp";
+}));
+async function loadRegistryPane(){
+  try{
+    const [cat,ct,mc]=await Promise.all([
+      fetch("/api/system/skills").then(r=>r.json()),
+      fetch("/api/system/custom-tools").then(r=>r.json()),
+      fetch("/api/system/mcp-servers").then(r=>r.json()).catch(()=>({servers:[]}))
+    ]);
+    renderRegSkills(cat.skills||[]);   // 全量目录（scope=system 内置 + shared 已注册）
+    renderRegMcp(mc.servers||[]);
+    // 工具页只列「已注册」自定义工具（2026-11-10 zhp 删减：引擎内置 83 个工具
+    // 是实例订阅面，管理在实例配置抽屉工具页——系统注册页不再并内置清单）
+    renderRegTools((ct.tools||[]).map(t=>({name:t.name,description:t.description||"",code:t.code||""})));
+  }catch(e){
+    $("regSkillList").innerHTML='<div class="pnote">加载失败</div>';
+    $("regToolList").innerHTML='<div class="pnote">加载失败</div>';
+    $("regMcpList").innerHTML='<div class="pnote">加载失败</div>';
+  }
+}
+function _srcBadge(reg){return `<span class="skscope" style="margin-left:6px">${reg?"已注册":"内置"}</span>`;}
+function renderRegSkills(items){
+  const el=$("regSkillList");
+  el.innerHTML=items.map(k=>{
+    const shared=k.scope==="shared";
+    return `<div class="trow"><span class="ti">${esc(k.name)}${_srcBadge(shared)}<small style="display:block;color:var(--muted);font-weight:400">${esc((k.description||"").slice(0,80))}</small></span>
+    <span style="display:flex;gap:6px">
+      ${shared?`<button class="saveBtn" data-skill-edit="${esc(k.name)}" style="padding:4px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">编辑</button>
+      <button class="dangerBtn" data-skill-del="${esc(k.name)}" style="padding:4px 12px;font-size:11px">删除</button>`:'<span class="skscope" title="框架内置技能：启停在实例配置抽屉">只读</span>'}
+    </span></div>`;}).join("")||'<div class="pnote">技能目录为空</div>';
+  el.querySelectorAll("[data-skill-edit]").forEach(b=>b.addEventListener("click",async()=>{
+    const name=b.dataset.skillEdit;
+    try{
+      const r=await fetch("/api/system/skills/registry/"+encodeURIComponent(name));const d=await r.json();
+      _regSkillEdit=name;$("regSkillMd").value=d.content||"";
+      $("regSkillBoxTitle").textContent="编辑技能： "+name;
+      $("regSkillBox").hidden=false;
+    }catch(e){toast("读取失败");}
+  }));
+  el.querySelectorAll("[data-skill-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const name=b.dataset.skillDel;
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    try{
+      const r=await fetch("/api/system/skills/registry/"+encodeURIComponent(name),{method:"DELETE"});
+      const d=await r.json();
+      if(d.ok){toast("已删除 "+name);loadRegistryPane();}
+      else toast("失败："+(d.reason||d.error||""));
+    }catch(e){toast("删除失败");}
+  }));
+}
+$("regSkillNew").addEventListener("click",()=>{
+  _regSkillEdit="";
+  $("regSkillMd").value=REG_SKILL_TPL;
+  $("regSkillBoxTitle").textContent="新建技能（frontmatter name 定名）";
+  $("regSkillBox").hidden=false;$("regSkillMd").focus();
+});
+$("regSkillCancel").addEventListener("click",()=>{$("regSkillBox").hidden=true;});
+$("regSkillSave").addEventListener("click",async()=>{
+  const content=$("regSkillMd").value;
+  let name=_regSkillEdit;
+  if(!name){
+    const m=content.match(/^---[\s\S]*?name:\s*([A-Za-z0-9][A-Za-z0-9_-]*)/);
+    if(!m){toast("frontmatter 需含 name: 技能名");return;}
+    name=m[1].toLowerCase();
+  }
+  try{
+    const r=await fetch("/api/system/skills/registry/"+encodeURIComponent(name),
+      {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({content})});
+    const d=await r.json();
+    if(d.ok){toast("已保存 "+name+" · 各实例可在配置抽屉订阅");$("regSkillBox").hidden=true;loadRegistryPane();}
+    else toast("失败："+(d.reason||d.error||""));
+  }catch(e){toast("保存失败");}
+});
+$("regSkillUpload").addEventListener("click",()=>$("regSkillZipFile").click());
+$("regSkillZipFile").addEventListener("change",async()=>{
+  const f=$("regSkillZipFile").files&&$("regSkillZipFile").files[0];if(!f)return;
+  const fd=new FormData();fd.append("file",f);
+  toast("上传中…");
+  try{
+    const r=await fetch("/api/system/skills/registry/upload",{method:"POST",body:fd});
+    const d=await r.json();
+    if(d.ok){toast("已上传 "+d.skill+"（"+d.files+" 个文件）· 各实例可在配置抽屉订阅");loadRegistryPane();}
+    else toast("失败："+(d.error||d.reason||""));
+  }catch(e){toast("上传失败");}
+  $("regSkillZipFile").value="";
+});
+
+/* 工具注册 */
+let _regToolEdit="";
+function renderRegTools(items){
+  const el=$("regToolList");
+  el.innerHTML=items.map(t=>{
+    return `<div class="trow"><span class="ti">${esc(t.name)}<small style="display:block;color:var(--muted);font-weight:400">${esc((t.description||"").slice(0,90))}</small></span>
+    <span style="display:flex;gap:6px">
+      <button class="saveBtn" data-tool-edit="${esc(t.name)}" style="padding:4px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">编辑</button>
+      <button class="dangerBtn" data-tool-del="${esc(t.name)}" style="padding:4px 12px;font-size:11px">删除</button>
+    </span></div>`;}).join("")||'<div class="pnote">还没有注册自定义工具——右上角「＋ 新建工具」注册一个；引擎内置工具在实例配置抽屉的工具页订阅</div>';
+  el.querySelectorAll("[data-tool-edit]").forEach(b=>b.addEventListener("click",()=>{
+    const t=items.find(x=>x.name===b.dataset.toolEdit);if(!t)return;
+    _regToolEdit=t.name;
+    $("regToolName").value=t.name;$("regToolName").disabled=true;
+    $("regToolDesc").value=t.description||"";$("regToolCode").value=t.code||"";
+    $("regToolBoxTitle").textContent="编辑工具： "+t.name;
+    $("regToolSave").textContent="保存更改";
+    $("regToolBox").hidden=false;
+  }));
+  el.querySelectorAll("[data-tool-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const name=b.dataset.toolDel;
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    try{
+      const r=await fetch("/api/system/custom-tools/"+encodeURIComponent(name),{method:"DELETE"});
+      const d=await r.json();
+      if(d.ok){toast("已删除 "+name);loadRegistryPane();}
+      else toast("失败："+(d.reason||d.error||""));
+    }catch(e){toast("删除失败");}
+  }));
+}
+$("regToolNew").addEventListener("click",()=>{
+  _regToolEdit="";
+  $("regToolName").value="";$("regToolName").disabled=false;
+  $("regToolDesc").value="";$("regToolCode").value=REG_TOOL_TPL;
+  $("regToolBoxTitle").textContent="新建工具";
+  $("regToolSave").textContent="注册工具";
+  $("regToolBox").hidden=false;$("regToolName").focus();
+});
+$("regToolCancel").addEventListener("click",()=>{$("regToolBox").hidden=true;});
+/* MCP 服务注册 */
+let _regMcpEdit="";
+function renderRegMcp(items){
+  const el=$("regMcpList");
+  el.innerHTML=items.map(m=>`<div class="trow"><span class="ti">${esc(m.name)}<small style="display:block;color:var(--muted);font-weight:400">${m.transport==="http"?esc(m.url):esc(m.command+" "+(m.args||[]).join(" "))} · 已挂 ${m.tool_count} 个工具${(m.extra_keys||[]).length?" · 含高级配置":""}</small></span>
+    <span style="display:flex;gap:6px">
+      <button class="saveBtn" data-mcp-edit="${esc(m.name)}" style="padding:4px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">编辑</button>
+      <button class="dangerBtn" data-mcp-del="${esc(m.name)}" style="padding:4px 12px;font-size:11px">删除</button>
+    </span></div>`).join("")||'<div class="pnote">还没有接入 MCP 服务 · 点「接入服务」添加</div>';
+  el.querySelectorAll("[data-mcp-edit]").forEach(b=>b.addEventListener("click",()=>{
+    const m=items.find(x=>x.name===b.dataset.mcpEdit);if(!m)return;
+    _regMcpEdit=m.name;
+    $("regMcpName").value=m.name;$("regMcpName").disabled=true;
+    $("regMcpTransport").value=m.transport;
+    $("regMcpUrl").value=m.url||"";$("regMcpCmd").value=m.command||"";
+    $("regMcpArgs").value=(m.args||[]).join(" ");
+    $("regMcpHeaders").value="";$("regMcpEnv").value="";
+    $("regMcpHeaders").placeholder=m.has_headers?'已配置（留空保留） · JSON 如 {"Authorization": "Bearer…"}':'JSON，留空保留原值 · 如 {"Authorization": "Bearer sk-…"}';
+    $("regMcpEnv").placeholder=m.has_env?'已配置（留空保留） · JSON 如 {"API_KEY": "…"}':'JSON，留空保留原值 · 如 {"API_KEY": "…"}';
+    $("regMcpTestOut").textContent="";
+    syncMcpTransport();
+    syncRegMcpMode("url");
+  }));
+  el.querySelectorAll("[data-mcp-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const name=b.dataset.mcpDel;
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    try{
+      const r=await fetch("/api/system/mcp-servers/"+encodeURIComponent(name),{method:"DELETE"});
+      const d=await r.json();
+      if(d.ok){toast("已删除并热载");loadRegistryPane();}
+      else toast("失败："+(d.reason||d.error||""));
+    }catch(e){toast("删除失败");}
+  }));
+}
+function syncMcpTransport(){
+  const isHttp=$("regMcpTransport").value==="http";
+  $("regMcpUrlRow").style.display=isHttp?"":"none";
+  $("regMcpCmdRow").style.display=isHttp?"none":"";
+  $("regMcpArgsRow").style.display=isHttp?"none":"";
+}
+$("regMcpTransport").addEventListener("change",syncMcpTransport);
+/* 注册方式显式二选一（2026-11-10 zhp）：分段切换只展开对应输入区，另一区收起；
+   两条注册路径（import / PUT）的提交逻辑不动。切到 URL 档且非编辑态（_regMcpEdit
+   为空）时复位表单=新增（原「＋ 接入服务」按钮的复位逻辑并入此处） */
+function syncRegMcpMode(v){
+  if(v===undefined)v=_segVal("regMcpMode")||"";   // 无参=按当前分段；传 ""=全收起复位
+  document.querySelectorAll('input[name="regMcpMode"]').forEach(r=>{r.checked=(r.value===v);});
+  $("regMcpJsonBox").hidden=v!=="json";
+  $("regMcpBox").hidden=v!=="url";
+  if(v==="url"&&!_regMcpEdit){
+    $("regMcpName").value="";$("regMcpName").disabled=false;
+    $("regMcpTransport").value="http";
+    $("regMcpUrl").value="";$("regMcpCmd").value="";$("regMcpArgs").value="";
+    $("regMcpHeaders").value="";$("regMcpEnv").value="";
+    $("regMcpHeaders").placeholder='JSON，留空保留原值 · 如 {"Authorization": "Bearer sk-…"}';
+    $("regMcpEnv").placeholder='JSON，留空保留原值 · 如 {"API_KEY": "…"}';
+    $("regMcpTestOut").textContent="";
+    syncMcpTransport();
+  }
+  if(v==="json")$("regMcpJson").focus();
+  if(v==="url")$("regMcpName").focus();
+}
+document.querySelectorAll('input[name="regMcpMode"]').forEach(r=>r.addEventListener("change",()=>syncRegMcpMode()));
+$("regMcpJsonCancel").addEventListener("click",()=>syncRegMcpMode(""));
+$("regMcpJsonGo").addEventListener("click",async()=>{
+  const raw=$("regMcpJson").value||"";
+  if(!raw.trim()){$("regMcpJsonOut").textContent="先粘贴配置";return;}
+  $("regMcpJsonOut").textContent="导入中…";
+  try{
+    const r=await fetch("/api/system/mcp-servers/import",{method:"POST",headers:{"Content-Type":"application/json"},body:raw});
+    const d=await r.json();
+    if(d.ok){
+      $("regMcpJsonOut").textContent=`✓ 已导入 ${(d.imported||[]).join("、")}${(d.failed||[]).length?"（其中 "+d.failed.map(f=>f.name).join("、")+" 连接失败）":""}`;
+      $("regMcpJson").value="";
+      setTimeout(()=>{syncRegMcpMode("");$("regMcpJsonOut").textContent="";},2500);
+      loadRegistryPane();
+    }else{
+      $("regMcpJsonOut").textContent="✗ "+(d.reason||"导入失败")+((d.failed||[]).length?" · "+d.failed.map(f=>f.name+"："+f.reason).join("；"):"");
+    }
+  }catch(e){$("regMcpJsonOut").textContent="✗ 请求失败";}
+});
+/* 取消=收起 URL 表单并复位分段（回归"二选一未选"干净态） */
+$("regMcpCancel").addEventListener("click",()=>syncRegMcpMode(""));
+function _regMcpPayload(){
+  const transport=$("regMcpTransport").value;
+  const body={transport};
+  if(transport==="http")body.url=($("regMcpUrl").value||"").trim();
+  else{
+    body.command=($("regMcpCmd").value||"").trim();
+    body.args=($("regMcpArgs").value||"").trim().split(/\s+/).filter(Boolean);
+  }
+  for(const [key,eid] of [["headers","regMcpHeaders"],["env","regMcpEnv"]]){
+    const raw=($(eid).value||"").trim();
+    if(raw)try{body[key]=JSON.parse(raw);}catch(e){toast(key==="headers"?"鉴权头":"环境变量"+"需为合法 JSON");throw new Error("badjson");}
+    else if(!_regMcpEdit)body[key]={};
+    else body[key]={__keep__:true};   // 编辑态留空=保留原值（后端按键缺失处理，此处占位区分）
+  }
+  return body;
+}
+$("regMcpSave").addEventListener("click",async()=>{
+  const name=($("regMcpName").value||"").trim();
+  if(!name){toast("服务名要填");return;}
+  let body;try{body=_regMcpPayload();}catch(e){return;}
+  // 留空保留语义：编辑态不带该键（后端保留原值）
+  if(body.headers&&body.headers.__keep__)delete body.headers;
+  if(body.env&&body.env.__keep__)delete body.env;
+  try{
+    const r=await fetch("/api/system/mcp-servers/"+encodeURIComponent(name),
+      {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json();
+    if(d.ok){
+      toast(`已保存并热载 · 挂载 ${d.tools} 个工具${(d.failed||[]).length?"（"+d.failed.join("、")+" 连接失败）":""}`);
+      _regMcpEdit="";syncRegMcpMode("");loadRegistryPane();
+    }
+    else toast("失败："+(d.reason||d.error||""));
+  }catch(e){toast("保存失败");}
+});
+$("regMcpTest").addEventListener("click",async()=>{
+  const name=($("regMcpName").value||"").trim();
+  if(!name){$("regMcpTestOut").textContent="先填服务名并保存后再测试";return;}
+  $("regMcpTestOut").textContent="连接中…";
+  try{
+    const r=await fetch("/api/system/mcp-servers/"+encodeURIComponent(name)+"/test",{method:"POST"});
+    const d=await r.json();
+    $("regMcpTestOut").textContent=d.ok
+      ?`✓ 连接成功 · ${d.tool_count} 个工具${(d.tools||[]).length?"："+d.tools.slice(0,3).join("、")+(d.tool_count>3?" …":""):""}`
+      :"✗ "+(d.reason||"连接失败");
+  }catch(e){$("regMcpTestOut").textContent="✗ 测试请求失败";}
+});
+$("regToolSave").addEventListener("click",async()=>{
+  const name=($("regToolName").value||"").trim();
+  const desc=($("regToolDesc").value||"").trim();
+  const code=$("regToolCode").value;
+  if(!name||!desc||!code){toast("名字/描述/代码都要填");return;}
+  try{
+    const r=await fetch("/api/system/custom-tools/"+encodeURIComponent(name),
+      {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({description:desc,code})});
+    const d=await r.json();
+    if(d.ok){toast((_regToolEdit?"已保存更改":"已注册")+" · 各实例工具面可见，白名单控制启停");$("regToolBox").hidden=true;loadRegistryPane();}
+    else toast("失败："+(d.reason||d.error||""));
+  }catch(e){toast("注册失败");}
+});
+function renderModList(){
+  const box=$("modList");
+  if(!_mods.length){box.innerHTML='<div class="mutedNote">还没有外部模块。点右上「＋ 添加模块」接第一个连接器——也可以只建纯声明模块，让你自己的脚本能叫醒 TA。</div>';return;}
+  box.innerHTML=_mods.map(m=>{
+    const on=m.enabled!==false;
+    return `<div class="modrow" data-mid="${m.id}">
+      <div class="modico" style="${on?"":"opacity:.45"}">🔌</div>
+      <div style="flex:1;min-width:0">
+        <div class="modname">${escHtml(m.name)}
+          <span class="modbadge">连接器</span>
+          ${m.runtime&&m.runtime.run_mode==="managed"?'<span class="modbadge blue">托管</span>':(m.runtime&&m.runtime.run_mode==="manual"?'<span class="modbadge">自管</span>':'<span class="modbadge amber">纯声明</span>')}
+        </div>
+        <div class="moddesc">${escHtml(m.description||"")}</div>
+        <div class="modmeta">${(m.events||[]).length} 事件 · v${m.version||"1.0.0"}${m.author?" · "+escHtml(m.author):""}</div>
+      </div>
+      <span class="modbadge ${on?"green":""}">${on?"已启用":"已停用"}</span>
+      <button class="dangerBtn" data-mod-del="${m.id}" title="删除模块" style="padding:3px 10px;font-size:11px">删除</button>
+      <label class="dl-sw"><input type="checkbox" data-modsw="${m.id}" ${on?"checked":""}><i></i></label>
+    </div>`;}).join("");
+  box.querySelectorAll(".modrow").forEach(r=>r.addEventListener("click",e=>{
+    if(e.target.closest(".dl-sw")||e.target.closest("[data-mod-del]"))return;openModDetail(r.dataset.mid);
+  }));
+  box.querySelectorAll("[data-modsw]").forEach(sw=>sw.addEventListener("change",async()=>{
+    const mid=sw.dataset.modsw;
+    await fetch("/api/modules/"+mid,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:sw.checked})});
+    loadModulesPane();
+  }));
+  box.querySelectorAll("[data-mod-del]").forEach(b=>b.addEventListener("click",e=>{
+    e.stopPropagation();
+    const mid=b.dataset.modDel;
+    const name=(_mods.find(x=>x.id===mid)||{}).name||mid;
+    // 两段式 arm 而非 confirm()（2026-11-10 zhp：壳 WKWebView 无 confirm
+    // 面板代理，confirm 恒 false → 删除按钮恒无效）。首点武装，再点真删。
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
+    b.classList.remove("arm");b.textContent="删除";
+    fetch("/api/modules/"+encodeURIComponent(mid),{method:"DELETE"}).then(r=>r.json()).then(d=>{
+      if(d&&d.ok){toast("已删除 "+name);loadModulesPane();
+        const dt=$("modDetail");if(!dt.hidden)dt.hidden=true,$("modList").style.display="";
+      } else toast("删除失败："+((d&&(d.error||d.reason))||"未知"));
+    }).catch(()=>toast("删除失败：网络错误"));
+  }));
+}
+function openModDetail(mid){
+  const m=_mods.find(x=>x.id===mid);if(!m)return;
+  const myTypes=_allTypes.filter(t=>t.module===mid||(t.type_id||"").startsWith(mid+"."));
+  let h=`<button class="modbtn" id="modBack" style="margin-bottom:10px">← 已装模块</button>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap">
+      <div style="font-size:16px;font-weight:650">${escHtml(m.name)}</div>
+      <span class="modbadge">连接器</span>
+      <span class="modbadge ${m.enabled!==false?"green":""}">${m.enabled!==false?"已启用":"已停用"}</span>
+      <label class="dl-sw" style="margin-left:auto"><input type="checkbox" id="modSw" ${m.enabled!==false?"checked":""}><i></i></label>
+    </div>
+    <div class="moddesc" style="margin-bottom:12px">${escHtml(m.description||"")}${m.author?" · "+escHtml(m.author):""} · v${m.version||"1.0.0"}</div>`;
+  const rt=m.runtime||{};
+  h+=`<div class="modsec"><div class="modsec-h">运行</div><div class="modsec-b">
+    <div class="modkv"><b>方式</b><span>${rt.run_mode==="managed"?"托管——引擎拉起并监督，崩溃自动重启":rt.run_mode==="manual"?"自管——你自己启动连接程序":(m.token_hash===null?"已撤销 token":"网关对接（纯声明/外部程序）")}</span></div>
+    ${rt.run?`<div class="modkv"><b>启动命令</b><span><code>${escHtml(rt.run)}</code></span></div>`:""}
+  </div></div>`;
+  h+=`<div class="modsec"><div class="modsec-h">事件（授权书内的类型）<button class="modbtn modact" id="modAddEv">＋ 新增事件类型</button></div><div class="modsec-b">`;
+  if(myTypes.length){myTypes.forEach(t=>{h+=`<div class="modkv"><b style="width:auto;flex:none"><code>${escHtml(t.type_id)}</code></b><span style="margin-left:auto;color:var(--muted)">${escHtml(t.display_name||"")}</span></div>`;});}
+  else{h+=`<div class="pnote">尚未在注册表中找到归属事件——添加模块时会自动注册</div>`;}
+  h+=`<div class="pnote" style="margin-top:6px">网关按 payload schema 校验：越权类型 403、字段不符 422。</div></div></div>`;
+  h+=`<div class="modsec"><div class="modsec-h">Token<button class="modbtn modact" id="modRot">轮换</button><button class="modbtn danger modact" id="modRev">撤销</button></div>
+    <div class="modsec-b"><div class="pnote">Token 仅在签发/轮换时完整显示一次；撤销后旧 token 立即失效（401）。轮换后需更新连接器配置。</div></div></div>`;
+  if((m.config_schema||[]).length){
+    h+=`<div class="modsec"><div class="modsec-h">配置<button class="modbtn primary modact" id="modCfgSave">保存</button></div><div class="modsec-b">`;
+    (m.config_schema||[]).forEach(c=>{
+      const cur=(m.config||{})[c.key];
+      const val=cur!==undefined&&cur!==null?cur:(c.default!==undefined?c.default:"");
+      const title=c.title||c.key;
+      if(c.type==="select"){h+=`<div class="modform"><label>${escHtml(title)}</label><select data-ck="${escHtml(c.key)}">${(c.options||[]).map(o=>`<option ${String(o)===String(val)?"selected":""}>${escHtml(o)}</option>`).join("")}</select></div>`;}
+      else if(c.type==="bool"){h+=`<div class="modform"><label>${escHtml(title)}</label><span class="dl-sw"><input type="checkbox" data-ck="${escHtml(c.key)}" ${val?"checked":""}><i></i></span></div>`;}
+      else{h+=`<div class="modform"><label>${escHtml(title)}</label><input type="${c.type==="secret"?"password":"text"}" data-ck="${escHtml(c.key)}" value="${escHtml(String(val))}"></div>`;}
+    });
+    h+=`<div class="pnote" style="margin-top:6px">字段由模块声明的 config_schema 渲染；secret 类型引擎只代存不明语义。保存写入模块配置文件（连接器下次重启生效）。</div></div></div>`;
+  }
+  h+=`<div class="pnote">删除会移除注册记录并使 Token 即刻失效，模块声明的事件类型一并注销；外部模块进程下次上报 401 自停。</div>`;
+  const box=$("modDetail");box.innerHTML=h;box.hidden=false;$("modList").style.display="none";
+  $("modBack").addEventListener("click",()=>{box.hidden=true;$("modList").style.display="";});
+  $("modSw").addEventListener("change",async()=>{await fetch("/api/modules/"+mid,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:$("modSw").checked})});_mods.find(x=>x.id===mid).enabled=$("modSw").checked;});
+  const rot=$("modRot");if(rot)rot.addEventListener("click",async()=>{
+    const r=await fetch(`/api/modules/${mid}/rotate`,{method:"POST"}).then(r=>r.json());
+    if(r.token){$("modModalBack").hidden=false;
+      $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">新 Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(r.token)}</div><div class="pnote" style="margin:8px 0 12px">旧 token 已失效。请更新连接器的 connection.json / 环境变量。</div><div style="text-align:right"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true">完成</button></div>`;}
+  });
+  const rev=$("modRev");if(rev)rev.addEventListener("click",async()=>{
+    // 两段式 arm（confirm() 在壳 WKWebView 恒 false，2026-11-10）
+    if(!rev.classList.contains("arm")){rev.classList.add("arm");rev.textContent="确认撤销？";
+      setTimeout(()=>{rev.classList.remove("arm");rev.textContent="撤销";},2500);return;}
+    rev.classList.remove("arm");rev.textContent="撤销";
+    await fetch(`/api/modules/${mid}/revoke`,{method:"POST"});loadModulesPane();
+  });
+  const save=$("modCfgSave");if(save)save.addEventListener("click",async()=>{
+    const cfg={};box.querySelectorAll("[data-ck]").forEach(el=>{
+      cfg[el.dataset.ck]=el.type==="checkbox"?el.checked:(el.type==="number"?Number(el.value):el.value);});
+    await fetch(`/api/modules/${mid}/config`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({config:cfg})});
+    m.config=cfg;alert("已保存。连接器下次重启生效。");
+  });
+  const addEv=$("modAddEv");if(addEv)addEv.addEventListener("click",()=>showModAdd(mid));
+}
+function renderModEvents(){
+  const box=$("modEvTable");
+  if(!_allTypes.length){box.innerHTML='<div class="mutedNote">注册表为空</div>';return;}
+  const rows=_allTypes.map(t=>`<tr>
+    <td style="padding:6px 10px;border-bottom:1px solid var(--hairline)"><code style="font-size:12px">${escHtml(t.type_id)}</code></td>
+    <td style="padding:6px 10px;border-bottom:1px solid var(--hairline)">${escHtml(t.display_name||"")}</td>
+    <td style="padding:6px 10px;border-bottom:1px solid var(--hairline)"><span class="modbadge">${escHtml(t.module||"base")==="base"?"基座":escHtml(t.module||"base")}</span></td>
+    <td style="padding:6px 10px;border-bottom:1px solid var(--hairline)"><span class="pnote">${t.origin==="manifest"?"管理面":"运行时"}</span></td>
+  </tr>`).join("");
+  box.innerHTML=`<table style="width:100%;border-collapse:collapse;font-size:12.5px">
+    <thead><tr><th style="text-align:left;padding:6px 10px;color:var(--muted);font-size:11px">类型</th><th style="text-align:left;padding:6px 10px;color:var(--muted);font-size:11px">名称</th><th style="text-align:left;padding:6px 10px;color:var(--muted);font-size:11px">归属模块</th><th style="text-align:left;padding:6px 10px;color:var(--muted);font-size:11px">来源</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    <div class="pnote" style="margin-top:8px">订阅/免打扰的实例级开关在「事件 → 事件类型」里管理；本表是全事件宇宙的归属视图。</div>`;
+}
+function showModAdd(preModule){
+  $("modModalBack").hidden=false;
+  $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:10px">${preModule?"给「"+escHtml(preModule)+"」新增事件类型":"添加模块"}</div>
+    ${preModule?"":`<div class="modform"><label>模块名</label><input type="text" id="maName" placeholder="例如 stock-watcher（自动成为事件命名空间）"></div>
+    <div class="modform"><label>作者</label><input type="text" id="maAuthor" placeholder="可选"></div>`}
+    <div class="modform" style="align-items:flex-start"><label>事件类型</label><textarea id="maEvents" rows="3" placeholder="${preModule?"每行一个，如 stock-watcher.breakout":"每行一个；必须以模块名开头，如 stock-watcher.price_alert"}"></textarea></div>
+    <div class="pnote" style="margin:6px 0 12px">事件类型即授权书：该模块只能提交清单内的类型，越权被网关 403。</div>
+    <div id="maErr" class="pnote" style="color:var(--danger)"></div>
+    <div style="text-align:right;margin-top:10px"><button class="modbtn" id="maCancel">取消</button> <button class="modbtn primary" id="maGo">${preModule?"注册":"注册并签发 Token"}</button></div>`;
+  $("maCancel").addEventListener("click",()=>{$("modModalBack").hidden=true;});
+  $("maGo").addEventListener("click",async()=>{
+    const lines=$("maEvents").value.split("\n").map(s=>s.trim()).filter(Boolean);
+    if(!lines.length){$("maErr").textContent="至少填一个事件类型";return;}
+    if(preModule){
+      const r=await fetch("/api/modules/"+preModule,{method:"PATCH",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({add_events:lines})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
+      if(r.status!==200){$("maErr").textContent=r.body.error||"失败（HTTP "+r.status+"）";return;}
+      $("modModalBack").hidden=true;loadModulesPane();return;
+    }
+    const name=$("maName").value.trim();
+    const r=await fetch("/api/modules",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name,events:lines,author:$("maAuthor").value.trim()})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
+    if(r.status!==201){$("maErr").textContent=r.body.error||"注册失败（HTTP "+r.status+"）";return;}
+    $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">已注册：${escHtml(r.body.module_id)}</div>
+      <div style="font-weight:650;margin:10px 0 4px">Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(r.body.token)}</div>
+      <div class="pnote" style="margin:8px 0 12px">网关地址：http://127.0.0.1:18421/module-gateway/v1/events<br>你的脚本带 Bearer Token POST 事件即可叫醒 TA。</div>
+      <div style="text-align:right"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true;loadModulesPane()">完成</button></div>`;
+  });
+}
+function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+
+</script>
+</body>
+</html>

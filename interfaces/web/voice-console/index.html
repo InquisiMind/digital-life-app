@@ -1,0 +1,2138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小满 · 语音对话</title>
+<style>
+  /* ══ 设计语言：对齐 AI 战略咨询平台（business/consulting/web/customer）══
+     浅色三灰底 + 品牌蓝 + 语义色 chip；气泡流对话 + 折叠步骤卡。
+     这里是 WS 实时驱动版：同样的展示形态，数据来自 /internal/voice/ws 推流。 */
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --sunken: #f0f1f5;
+    --bd: #ececf1; --bd-2: #dfe0e8;
+    --tx: #1b1c22; --tx-2: #565a6b; --tx-3: #9095a6;
+    --pri: #2f6bff; --pri-weak: #eef3ff; --pri-deep: #1d4fd8;
+    --ok: #0e9f6e; --ok-weak: #e6f6ef;
+    --warn: #c2790a; --warn-weak: #fdf3e2;
+    --err: #c0353b; --err-weak: #fdecec;
+    --think: #7a5cff; --think-weak: #f1edff;
+    --echo: #9095a6;
+    --r-s: 8px; --r-m: 12px; --r-l: 16px;
+    --sh-1: 0 1px 2px rgba(20,22,40,.05); --sh-2: 0 10px 32px rgba(20,22,40,.10);
+    --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--tx);
+    font-family: var(--font); font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  button { font-family: var(--font); }
+  ::selection { background: var(--pri-weak); }
+
+  /* ── 顶栏 ── */
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px; height: 56px; flex-shrink: 0;
+    background: var(--panel); border-bottom: 1px solid var(--bd);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand .mark {
+    width: 30px; height: 30px; border-radius: 9px; color: #fff;
+    background: linear-gradient(135deg, #4d7cff, #b078ec);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; flex: none;
+  }
+  .brand b { font-size: 15px; font-weight: 650; }
+  .brand .sub { display: block; font-size: 11px; color: var(--tx-3); font-weight: 400; margin-top: 1px; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12px; color: var(--tx-2); font-weight: 550;
+    background: var(--sunken); border: 1px solid var(--bd-2);
+    border-radius: 999px; padding: 5px 13px;
+  }
+  .status-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tx-3); transition: background .3s; }
+  .status-pill.listening .dot { background: var(--ok); animation: pulse 1.6s infinite; }
+  .status-pill.error .dot { background: var(--err); }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(14,159,110,.4); }
+    70%  { box-shadow: 0 0 0 8px rgba(14,159,110,0); }
+    100% { box-shadow: 0 0 0 0 rgba(14,159,110,0); }
+  }
+  .gear-btn {
+    background: var(--panel); border: 1px solid var(--bd-2); border-radius: 9px;
+    color: var(--tx-2); font-size: 14px; cursor: pointer; padding: 5px 11px;
+    transition: all .12s;
+  }
+  .gear-btn:hover { border-color: var(--pri); color: var(--pri); }
+  .gear-btn.on { background: var(--pri-weak); border-color: var(--pri); color: var(--pri-deep); }
+
+  /* ── 设置抽屉（结构与 ID 全部保留，仅换肤）── */
+  /* 设置抽屉（2026-11-02 重做：分区卡片+单列，替代无分组平铺 grid） */
+  .settings-drawer {
+    display: none;
+    background: var(--bg);
+    border-bottom: 1px solid var(--bd);
+    padding: 16px 22px 0;
+    flex-shrink: 0;
+    max-height: 62vh; overflow-y: auto;
+  }
+  .settings-drawer.open { display: block; }
+  .sd-section { background: var(--panel); border: 1px solid var(--bd); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 14px; }
+  .sd-section > h4 { margin: 0 0 12px; font-size: 11.5px; font-weight: 650; letter-spacing: .08em;
+    color: var(--tx-3); text-transform: uppercase; }
+  .sd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 18px; }
+  .sd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12.5px; color: var(--tx-2); font-weight: 550; padding: 3px 0; }
+  .sd-row > select { flex: 1; max-width: 62%; }
+  .sd-hint { font-size: 11px; color: var(--tx-3); line-height: 1.65; margin-top: 6px; }
+  .sd-btn { background: var(--panel); color: var(--tx); border: 1px solid var(--bd-2);
+    border-radius: 8px; padding: 6px 13px; font-size: 12.5px; cursor: pointer; }
+  .sd-btn:hover { border-color: var(--tx-3); }
+  .sd-btn.primary { background: var(--pri); color: #fff; border: none; }
+  .sd-bar { position: sticky; bottom: 0; background: var(--bg); padding: 10px 0 14px;
+    display: flex; align-items: center; gap: 12px; }
+  .settings-drawer label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--tx-2); font-weight: 550; }
+  .settings-drawer select, .settings-drawer textarea, .settings-drawer input[type="number"] {
+    background: var(--panel); color: var(--tx);
+    border: 1px solid var(--bd-2); border-radius: var(--r-s);
+    padding: 7px 10px; font-size: 13px; outline: none; font-family: var(--font);
+  }
+  .settings-drawer select:focus, .settings-drawer textarea:focus, .settings-drawer input[type="number"]:focus { border-color: var(--pri); }
+  .settings-drawer textarea { grid-column: 1 / -1; min-height: 74px; resize: vertical; line-height: 1.6; }
+  .settings-drawer .actions { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
+  .settings-drawer button.save {
+    background: var(--pri); color: #fff; border: none; border-radius: 9px;
+    padding: 8px 22px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .settings-drawer button.save:hover { background: var(--pri-deep); }
+  .settings-drawer .saved-tip { color: var(--ok); font-size: 12.5px; opacity: 0; transition: opacity .3s; }
+  .settings-drawer .saved-tip.show { opacity: 1; }
+  /* 麦克风电平条 + 门槛 */
+  .level-wrap { grid-column: 1 / -1; }
+  .level-bar-bg {
+    height: 10px; background: var(--sunken); border: 1px solid var(--bd);
+    border-radius: 5px; position: relative; overflow: hidden; margin-top: 6px;
+  }
+  .level-bar { height: 100%; width: 0%; background: var(--pri); transition: width .08s linear; }
+  .level-threshold { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--warn); left: 0%; }
+  .level-note { font-size: 11px; color: var(--tx-3); margin-top: 4px; }
+
+  /* ── 主区：左对话流 + 右执行过程 ── */
+  main { flex: 1; display: flex; flex-direction: row; align-items: stretch; min-height: 0; }
+  .chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .chat-scroll { flex: 1; overflow-y: auto; min-height: 0; }
+  .chat-scroll::-webkit-scrollbar, .steps-list::-webkit-scrollbar, .stp-think::-webkit-scrollbar, .stp-d pre::-webkit-scrollbar { width: 8px; }
+  .chat-scroll::-webkit-scrollbar-thumb, .steps-list::-webkit-scrollbar-thumb, .stp-think::-webkit-scrollbar-thumb, .stp-d pre::-webkit-scrollbar-thumb { background: var(--bd-2); border-radius: 4px; border: 2px solid var(--bg); }
+  .col { max-width: 860px; margin: 0 auto; padding: 24px 24px 14px; display: flex; flex-direction: column; gap: 18px; }
+  /* 空状态 hero（2026-11-01 评审：首屏 70% 死空间无焦点，核心 CTA 藏角落） */
+  .chat-empty {
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    padding: 16vh 24px 40px; text-align: center;
+  }
+  .chat-empty .hero-mic {
+    width: 96px; height: 96px; border-radius: 50%; cursor: pointer;
+    border: 1px solid var(--bd-2); background: var(--panel);
+    font-size: 40px; line-height: 1; outline: none;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: var(--sh-1); transition: all .25s ease;
+  }
+  .chat-empty .hero-mic:hover {
+    transform: translateY(-3px); border-color: var(--pri);
+    box-shadow: 0 14px 34px rgba(47,107,255,.22);
+  }
+  .chat-empty .hero-t { font-size: 15px; font-weight: 600; color: var(--tx); }
+  .chat-empty .hero-s { font-size: 12.5px; color: var(--tx-3); line-height: 1.9; }
+
+  /* 用户消息：右对齐蓝底气泡（咨询台 .msg-u） */
+  .msg-u { width: 100%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .msg-u .who { font-size: 11px; color: var(--tx-3); }
+  .msg-u .bub {
+    background: var(--pri-weak); color: var(--tx);
+    padding: 10px 15px; border-radius: 16px 16px 4px 16px;
+    line-height: 1.75; white-space: pre-wrap; word-break: break-word;
+    max-width: min(78%, 640px); font-size: 14px;
+  }
+  /* 说一半的幽灵气泡：确认句实色 + partial 灰斜体，成事件后转正 */
+  /* 被拦句子的幽灵气泡（回声/他人）：淡出标记态 */
+  .msg-u.p-blocked { opacity: .5; transition: opacity .6s ease; }
+  .msg-u.p-blocked .bub { border-style: solid; border-color: var(--bd-2); }
+  .p-block-tag { display: block; margin-top: 3px; font-size: 11px; color: var(--tx-3); font-style: normal; }
+  .corr-bar { display: flex; gap: 6px; align-items: center; margin-top: 3px; }
+  /* 注册引导浮层（2026-11-02 zhp"交互看不清怎么念"——抽屉小字改居中大向导） */
+  .enroll-ov { position: fixed; inset: 0; background: rgba(10,14,24,.66); z-index: 90;
+    display: flex; align-items: center; justify-content: center; backdrop-filter: blur(3px); }
+  .enroll-card { background: var(--panel); border: 1px solid var(--bd-2); border-radius: 18px;
+    padding: 30px 36px; width: min(520px, 90vw); text-align: center; box-shadow: 0 18px 60px rgba(0,0,0,.35); }
+  .enroll-card .t { font-size: 13px; color: var(--tx-3); }
+  .enroll-card .phrase { font-size: 22px; font-weight: 650; line-height: 1.65; color: var(--tx);
+    background: var(--bg); border-radius: 12px; padding: 20px 18px; margin: 16px 0; }
+  .enroll-dots { display: flex; gap: 8px; justify-content: center; margin: 12px 0; }
+  .enroll-dots i { width: 9px; height: 9px; border-radius: 50%; background: var(--bd-2); }
+  .enroll-dots i.on { background: var(--ok, #34a853); }
+  .enroll-dots i.cur { background: var(--acc, #3a6df0); transform: scale(1.25); }
+  .enroll-level { height: 10px; border-radius: 5px; overflow: hidden; margin: 14px auto 4px; }
+  .enroll-count { font-size: 30px; font-weight: 700; color: var(--acc, #3a6df0); margin-top: 6px; }
+  .corr-q { font-size: 11px; color: var(--tx-3); }
+  .corr-bar button { font-size: 11px; padding: 2px 10px; border-radius: 6px; cursor: pointer;
+    background: var(--panel); color: var(--tx-2); border: 1px solid var(--bd); }
+  .corr-bar button:hover { color: var(--tx); border-color: var(--tx-3); }
+  .msg-u.pending .bub {
+    background: var(--panel); border: 1.5px dashed var(--bd-2); color: var(--tx-2);
+  }
+  .msg-u.pending .bub .p-partial { color: var(--tx-3); font-style: italic; }
+  /* 旁人语音（声纹未命中/其他档案）：灰底标注名——与用户本人的蓝底区分 */
+  .msg-u.voice-other .bub { background: var(--panel); border: 1.5px solid var(--bd-2); color: var(--tx-3); }
+  .msg-u.voice-other .who { color: var(--tx-3); }
+
+  /* 小满消息：头像 + 白卡气泡（咨询台 .msg-a） */
+  .msg-a { display: flex; gap: 10px; width: 100%; }
+  .msg-a .ava {
+    flex: none; width: 32px; height: 32px; border-radius: 50%; color: #fff;
+    background: linear-gradient(135deg, #4d7cff, #b078ec);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 650; margin-top: 2px;
+  }
+  .msg-a .c { min-width: 0; max-width: min(86%, 720px); }
+  .msg-a .hd { display: flex; align-items: baseline; gap: 7px; margin: 1px 0 4px 2px; }
+  .msg-a .hd b { font-size: 12.5px; font-weight: 600; }
+  .msg-a .hd span { font-size: 10.5px; color: var(--tx-3); }
+  .msg-a .bub {
+    background: var(--panel); border: 1px solid var(--bd);
+    border-radius: 4px 14px 14px 14px;
+    padding: 10px 15px; display: inline-block; max-width: 100%;
+    box-shadow: var(--sh-1); font-size: 14px; line-height: 1.8;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  /* 回复段：一句话一行，行首状态标（▶ 已播 ⏳ 待播 ✂ 被打断） */
+  .rb-seg { display: block; }
+  .rb-seg .mk { font-size: 11px; margin-right: 6px; }
+  .rb-seg.s-queued { color: var(--tx-2); }
+  .rb-seg.s-queued .mk { color: var(--tx-3); }
+  .rb-seg.s-played .mk { color: var(--ok); }
+  .rb-seg.s-fail { color: var(--tx-3); }
+  .rb-seg.s-cut { color: var(--tx-3); text-decoration: line-through; }
+  .rb-seg.s-cut .mk { color: var(--err); text-decoration: none; }
+  .rb-meta { margin-top: 7px; display: flex; gap: 6px; flex-wrap: wrap; }
+  .rb-chip { font-size: 10.5px; padding: 1px 8px; border-radius: 5px; font-weight: 600; }
+  .c-ok   { background: var(--ok-weak); color: var(--ok); }
+  .c-wait { background: var(--sunken); color: var(--tx-2); }
+  .c-cut  { background: var(--err-weak); color: var(--err); }
+  .c-mute { background: var(--sunken); color: var(--tx-3); }
+
+  /* 输入事件卡（你发出的 utterance 已成事件）→ 由用户气泡承担，不再单独渲染；
+     系统行：居中灰字（打断/他人/异常） */
+  .sysline { text-align: center; color: var(--tx-3); font-size: 11.5px; line-height: 1.7; display: flex; align-items: center; gap: 12px; }
+  .sysline::before, .sysline::after { content: ''; flex: 1; height: 1px; background: var(--bd); }
+  .sysline.barge { color: var(--warn); }
+  .sysline.stop { color: var(--err); }
+  .sysline.err  { color: var(--err); }
+  .sysline.ok { color: var(--ok, #2f9e63); }
+  .sysline.timing { color: var(--tx-3); font-variant-numeric: tabular-nums; }
+  .sysline.other { color: var(--tx-3); }
+  .hist-sep { display: flex; align-items: center; gap: 12px; margin: 6px 0; color: var(--tx-2); font-size: 11.5px; letter-spacing: .5px; }
+  .hist-sep::before, .hist-sep::after { content: ''; flex: 1; height: 1px; background: var(--bd); }
+  /* 长文/链接/代码卡片（消息内容分型：与短口语气泡区分） */
+  /* markdown 正文（咨询台同款）：标题/列表/表格/行内代码在气泡里正确显示 */
+  .bub h1, .bub h2, .bub h3 { margin: .45em 0 .2em; font-size: 1em; font-weight: 700; }
+  .bub h2 { font-size: 1.08em; } .bub h1 { font-size: 1.15em; }
+  .bub p { margin: .3em 0; } .bub ul, .bub ol { margin: .3em 0; padding-left: 1.3em; }
+  .bub li { margin: .15em 0; }
+  .bub table { border-collapse: collapse; margin: .4em 0; font-size: .92em; }
+  .bub td { border: 1px solid var(--bd-2); padding: 3px 8px; }
+  .bub code { background: rgba(127,127,127,.12); border-radius: 4px; padding: 1px 5px; font-size: .92em; }
+  .bub pre { background: rgba(127,127,127,.1); border-radius: 8px; padding: 8px 10px; overflow-x: auto; margin: .4em 0; }
+  .bub pre code { background: none; padding: 0; }
+  .bub hr { border: none; border-top: 1px solid var(--bd-2); margin: .5em 0; }
+  .mk { display: inline-block; border-radius: 4px; padding: 0 5px; font-size: .85em; margin: 0 1px; }
+  .mk-inf { background: #eef4ff; color: #3a6df0; } .mk-todo { background: #fff6e6; color: #c07b12; }
+  .rb-trace { display: inline-block; margin: 2px 0 0 2px; font-size: 11px; color: var(--tx-3); opacity: .75;
+    cursor: pointer; opacity: 0; transition: opacity .15s; user-select: none; }
+  .msg-a:hover .rb-trace { opacity: 1; }
+  .rb-trace:hover { color: var(--acc, #3a6df0); }
+  .stp-flash { animation: stpflash 1.6s ease; }
+  @keyframes stpflash { 0%,60% { background: rgba(58,109,240,.14); } 100% { background: none; } }
+  .dc-md h1, .dc-md h2, .dc-md h3 { margin: .5em 0 .25em; }
+  .dc-md p { margin: .35em 0; } .dc-md ul, .dc-md ol { padding-left: 1.4em; margin: .35em 0; }
+  .dc-md table { border-collapse: collapse; margin: .5em 0; }
+  .dc-md td { border: 1px solid var(--bd-2); padding: 4px 9px; }
+  .doc-card {
+    border: 1px solid var(--bd-2); border-radius: 12px; background: var(--bg);
+    padding: 9px 12px; font-size: 12.5px; min-width: 220px;
+  }
+  .dc-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .dc-kind { color: var(--tx-2); font-weight: 600; }
+  .dc-copy {
+    border: 1px solid var(--bd-2); background: var(--panel); color: var(--tx-2);
+    border-radius: 8px; padding: 3px 10px; font-size: 11.5px; cursor: pointer;
+    transition: all .15s ease;
+  }
+  .dc-copy:hover { border-color: var(--pri); color: var(--pri); }
+  .doc-card details { margin-top: 6px; }
+  .doc-card summary { color: var(--tx-3); cursor: pointer; font-size: 11.5px; }
+  .doc-card pre {
+    margin: 8px 0 2px; white-space: pre-wrap; word-break: break-all;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
+    line-height: 1.7; color: var(--tx); max-height: 360px; overflow-y: auto;
+  }
+
+  /* 正在思考（typing）：咨询台三点律动 */
+  .msg-a .typing { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; background: var(--panel); border: 1px solid var(--bd); border-radius: 4px 14px 14px 14px; color: var(--tx-3); font-size: 12.5px; box-shadow: var(--sh-1); }
+  .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--tx-3); animation: tp 1.2s infinite; }
+  .typing i:nth-child(2) { animation-delay: .18s; } .typing i:nth-child(3) { animation-delay: .36s; }
+  @keyframes tp { 0%,80%,100% { opacity:.25; transform:translateY(0); } 40% { opacity:1; transform:translateY(-2px); } }
+  .typing .t-label { color: var(--tx-2); }
+
+  /* ── 底部 dock：麦克风 + 提示 ── */
+  .chat-dock {
+    flex-shrink: 0; display: flex; align-items: center; justify-content: center; gap: 14px;
+    padding: 12px 22px 16px; background: var(--bg);
+    border-top: 1px solid var(--bd);
+  }
+  .mic-btn {
+    width: 84px; height: 84px; border-radius: 50%;
+    border: 1px solid var(--bd-2); background: var(--panel);
+    color: var(--tx); cursor: pointer; font-size: 13px; font-weight: 550;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    transition: all .2s ease; outline: none; box-shadow: var(--sh-1);
+  }
+  .mic-btn:hover { border-color: var(--pri); }
+  .mic-btn .icon { font-size: 26px; line-height: 1; }
+  .mic-btn.on { background: var(--pri); border-color: var(--pri); color: #fff; box-shadow: 0 8px 26px rgba(47,107,255,.38); }
+  .mic-btn.on:hover { filter: brightness(1.06); }
+  .mic-btn:disabled { opacity: .55; cursor: not-allowed; }
+  .mute-btn {
+    width: 56px; height: 56px; border-radius: 50%;
+    border: 1px solid var(--bd-2); background: var(--panel);
+    color: var(--tx-3); cursor: pointer; font-size: 11px; font-weight: 550;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    transition: all .2s ease; outline: none;
+  }
+  .mute-btn:hover { border-color: var(--warn); color: var(--tx); }
+  .mute-btn .icon { font-size: 20px; line-height: 1; }
+  .mute-btn.on { background: var(--warn); border-color: var(--warn); color: #fff; }
+  .dock-info { display: none; }  /* 说明冗余：顶栏副标题+空状态 hero 已覆盖 */
+  .text-input-wrap { flex: 0 1 520px; display: flex; gap: 10px; min-width: 200px; }
+  .text-input-wrap input {
+    flex: 1; background: var(--panel); color: var(--tx);
+    border: 1px solid var(--bd-2); border-radius: 14px; padding: 12px 16px;
+    font-size: 13.5px; outline: none; transition: border-color .2s ease;
+    height: 48px; box-sizing: border-box;
+  }
+  .text-input-wrap input:focus { border-color: var(--pri); }
+  .text-input-wrap input:disabled { opacity: .55; }
+  .text-input-wrap button {
+    width: 48px; height: 48px; border-radius: 14px; border: none;
+    background: var(--pri); color: #fff; cursor: pointer; font-size: 17px;
+    transition: all .2s ease; flex: none;
+  }
+  .text-input-wrap button:hover { filter: brightness(1.08); }
+  .text-input-wrap button:active { transform: scale(.96); }
+  .dock-title { font-size: 13px; font-weight: 600; color: var(--tx); }
+  .mic-hint { color: var(--tx-3); font-size: 12px; line-height: 1.6; }
+
+  /* ── 右侧执行过程面板 ── */
+  .steps-panel {
+    display: none; width: 460px; flex-shrink: 0;   /* 2026-11-02 zhp：更宽看得更多 */
+    border-left: 1px solid var(--bd); background: var(--panel);
+    flex-direction: column; min-height: 0;
+  }
+  .steps-panel.open { display: flex; }
+  .steps-head {
+    flex-shrink: 0; padding: 13px 16px; font-size: 13px; font-weight: 650;
+    color: var(--tx); border-bottom: 1px solid var(--bd);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .steps-head .live-state { font-size: 11px; color: var(--tx-3); font-weight: 550; }
+  .steps-list { flex: 1; overflow-y: auto; padding: 12px 12px 16px; }
+  .turn-sep { margin: 10px 4px 6px; font-size: 11px; color: var(--tx-3);
+    border-top: 1px dashed var(--bd-2); padding-top: 6px; letter-spacing: .5px; }
+  .lvl-wrap { width: 5px; height: 44px; border-radius: 3px; background: rgba(127,127,127,.15);
+    overflow: hidden; display: flex; align-items: flex-end; margin-right: 6px; }
+  .lvl { width: 100%; height: 100%; background: var(--acc, #3a6df0); border-radius: 3px;
+    transform: scaleY(.15); transform-origin: bottom; transition: transform .08s linear, opacity .2s; opacity: .2; }
+  @keyframes msgIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .msg-u, .msg-a { animation: msgIn .22s ease; }
+  @keyframes breathe { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
+  .msg-u.pending .bub { animation: breathe 1.6s ease-in-out infinite; }
+  .steps-empty { color: var(--tx-3); font-size: 12px; padding: 14px 6px; line-height: 1.9; text-align: center; }
+
+  /* 步骤卡（咨询台 .step/.tool-row 折叠卡形态） */
+  .stp { border: 1px solid var(--bd); border-radius: var(--r-m); background: var(--panel); margin-bottom: 8px; overflow: hidden; }
+  .stp.running { border-color: rgba(47,107,255,.45); box-shadow: 0 2px 10px rgba(47,107,255,.10); }
+  .stp-h { display: flex; align-items: center; gap: 7px; padding: 8px 10px; font-size: 12.5px; }
+  .stp-chip { flex: none; font-size: 10.5px; font-weight: 650; padding: 2px 8px; border-radius: 5px; }
+  .k-think { background: var(--think-weak); color: var(--think); }
+  .k-tool  { background: var(--pri-weak); color: var(--pri-deep); }
+  .k-say   { background: var(--ok-weak); color: var(--ok); }
+  .k-rest  { background: var(--warn-weak); color: var(--warn); }
+  .k-sys   { background: var(--sunken); color: var(--tx-2); }
+  .stp-ico { font-size: 13px; flex: none; }
+  .stp-t { font-weight: 600; color: var(--tx); flex: none; max-width: 72%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stp-sum { flex: 1; min-width: 0; color: var(--tx-3); font-size: 11px; overflow: hidden; }
+  .stp-body-sum { color: var(--tx-3); font-size: 11.5px; line-height: 1.6; margin: 6px 10px 0; word-break: break-word; }
+  .stp-ts { flex: none; margin-left: auto; color: var(--tx-3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .stp-spin { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(47,107,255,.25); border-top-color: var(--pri); animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .stp-think {
+    margin: 0 10px 8px; padding: 8px 10px; max-height: 168px; overflow-y: auto;
+    background: var(--think-weak); border-radius: var(--r-s);
+    font-size: 11.5px; line-height: 1.7; color: var(--tx-2);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .stp-res { margin: 0 10px 8px; padding: 7px 10px; background: var(--sunken); border-radius: var(--r-s); font-size: 11.5px; line-height: 1.6; color: var(--tx-2); word-break: break-word; }
+  .stp details { border-top: 1px solid var(--bd); }
+  .stp details summary {
+    padding: 6px 10px; font-size: 11px; color: var(--tx-3); cursor: pointer;
+    list-style: none; user-select: none;
+  }
+  .stp details summary::-webkit-details-marker { display: none; }
+  .stp details summary:hover { color: var(--tx); background: var(--bg); }
+  .stp details summary::before { content: '▸ '; }
+  .stp details[open] summary::before { content: '▾ '; }
+  .stp details pre {
+    margin: 0; padding: 8px 10px 10px; background: var(--bg);
+    font-size: 11px; line-height: 1.65; color: var(--tx-2);
+    white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow-y: auto;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+
+  footer {
+    flex-shrink: 0; padding: 7px 22px; color: var(--tx-3);
+    font-size: 11px; text-align: center; background: var(--bg);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="mark">张</div>
+    <div><b>语音对话</b><span class="sub" id="titleSub">小满 · 全双工实时转写</span></div>
+  </div>
+  <div style="display:flex;align-items:center;gap:10px;">
+    <div class="status-pill" id="status"><span class="dot"></span><span id="statusText">未连接</span></div>
+    <button class="gear-btn" id="stepsBtn" title="执行过程">☰ 执行过程</button>
+    <button class="gear-btn" id="gearBtn" title="设置">⚙ 设置</button>
+  </div>
+</header>
+
+<div class="settings-drawer" id="settingsDrawer">
+
+  <div class="sd-section">
+    <h4>对话</h4>
+    <div class="sd-grid">
+      <div class="sd-row"><span>实例</span><select id="setInstance" style="max-width:58%"><option value="">加载中…</option></select></div>
+      <div class="sd-row"><span>倾听模式</span><select id="setAmbient">
+        <option value="true">挂机收音（点名才说）</option>
+        <option value="false">对话模式（每句都应）</option></select></div>
+      <div class="sd-row"><span>只听谁</span><select id="setAttention">
+        <option value="user">只听我（陌生声音不进对话）</option>
+        <option value="anyone">所有人</option></select></div>
+      <div class="sd-row"><span>音色</span><select id="setVoice"></select></div>
+      <div class="sd-row"><span>语速</span><select id="setRate"></select></div>
+    </div>
+  </div>
+
+  <div class="sd-section">
+    <h4>声纹</h4>
+    <div class="sd-row"><span>你的声音档案</span>
+      <span style="display:flex;gap:10px;align-items:center">
+        <span id="enrollStatus" style="font-size:12px;color:var(--tx-3)">检查中…</span>
+        <button id="enrollBtn" class="sd-btn primary">注册声纹</button>
+      </span></div>
+    <div class="sd-hint">注册 = 跟读 5 句（逐句显示，无需安静环境）。嘈杂环境下她说的话只标"未知"时，重录一次即可。</div>
+    <details style="margin-top:10px">
+      <summary style="color:var(--tx-3);font-size:12px;cursor:pointer;">📊 声纹评测集（量化"准到什么程度"）</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;font-size:12.5px;">
+        <div id="evalStatus" style="color:var(--tx-2)">加载中…</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="evalRecUser" class="sd-btn">① 录本人样本（35s）</button>
+          <button id="evalRecNoise" class="sd-btn">② 录环境噪声（可选）</button>
+          <button id="evalRecOther" class="sd-btn">③ 录真人旁人（可选）</button>
+          <button id="evalRun" class="sd-btn primary">④ 跑评测</button>
+        </div>
+        <div id="evalScript" style="display:none;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 12px;line-height:1.9;color:var(--tx-2)"></div>
+        <div class="sd-hint">📐 业界标尺（可选）：CN-Celeb（openslr.org/82）trial 集放 var/eval/voiceprint/trials/ 后自动附带 EER 对照。</div>
+        <div id="evalReport"></div>
+      </div>
+    </details>
+  </div>
+
+  <div class="sd-section">
+    <h4>高级（打断与断句）</h4>
+    <div class="sd-grid">
+      <div class="sd-row"><span>打断灵敏度</span><select id="setSens"></select></div>
+      <label class="sens-custom" style="display:none">判定字数
+        <input type="number" id="sensMinChars" min="1" max="12" step="1" style="background:var(--panel);color:var(--tx);border:1px solid var(--bd-2);border-radius:8px;padding:7px 10px"></label>
+      <label class="sens-custom" style="display:none">立即停播字数
+        <input type="number" id="sensImmLen" min="2" max="20" step="1" style="background:var(--panel);color:var(--tx);border:1px solid var(--bd-2);border-radius:8px;padding:7px 10px"></label>
+      <label class="sens-custom" style="display:none">回声阈值(0-1)
+        <input type="number" id="sensEchoCov" min="0.3" max="0.95" step="0.05" style="background:var(--panel);color:var(--tx);border:1px solid var(--bd-2);border-radius:8px;padding:7px 10px"></label>
+      <label class="sens-custom" style="display:none">断句聚合(秒)
+        <input type="number" id="sensHoldS" min="0.3" max="3" step="0.1" style="background:var(--panel);color:var(--tx);border:1px solid var(--bd-2);border-radius:8px;padding:7px 10px"></label>
+    </div>
+    <div style="margin-top:10px">
+      <div class="sd-row"><span>"说完"判定</span><span class="sd-hint" id="doneSilenceNote" style="margin:0">当前 3.0s</span></div>
+      <input type="range" id="doneSilenceS" min="1.5" max="6" step="0.5" value="3" style="width:100%">
+      <div class="sd-hint">沉默超过这个时长，小满才认为这段说完了。太短→抢话；太长→接话慢。快节奏 2s / 松散 4-5s。</div>
+    </div>
+    <div style="margin-top:12px">
+      <div class="sd-row"><span>麦克风门槛</span></div>
+      <input type="range" id="micThreshold" min="0" max="100" value="22" style="width:100%">
+      <div class="level-bar-bg">
+        <div class="level-bar" id="levelBar"></div>
+        <div class="level-threshold" id="levelThreshold"></div>
+      </div>
+      <div class="sd-hint" id="levelNote">只送超过门槛的声音去转写（刻度 -70dB~0dB）。自己说话记下柱位、同事说话记下柱位，黄线拖到两者之间。</div>
+    </div>
+    <details style="margin-top:10px">
+      <summary style="color:var(--tx-3);font-size:12px;cursor:pointer">判定事件日志（调灵敏度看这里）</summary>
+      <div id="eventLog" style="max-height:180px;overflow-y:auto;font-size:12px;line-height:1.8;color:var(--tx-2);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 12px;margin-top:6px"></div>
+    </details>
+  </div>
+
+  <div class="sd-section">
+    <h4>模式提示词</h4>
+    <textarea id="setModeNote" placeholder="留空 = 内置默认（挂机收音/对话模式各自的提示词）"></textarea>
+  </div>
+
+  <div class="sd-bar">
+    <button class="save" id="saveSettings">保存（实时生效）</button>
+    <span class="saved-tip" id="savedTip">✓ 已生效</span>
+  </div>
+  </div>
+
+<main>
+ <div class="chat-col">
+  <div class="chat-scroll" id="chatScroll">
+    <div class="col" id="chatCol">
+      <div class="chat-empty" id="chatEmpty">
+        <button class="hero-mic" id="heroMic" title="开始语音对话">🎙️</button>
+        <div class="hero-t">点击开始 · 随时开口</div>
+        <div class="hero-s">说完自动断句发给小满 · 底部输入框可直接打字<br>断线自动重连，可以挂着窗口去忙别的</div>
+      </div>
+    </div>
+  </div>
+  <div class="chat-dock">
+    <div class="lvl-wrap" id="lvlWrap" title="说话电平（正在听你说）"><div class="lvl" id="lvl"></div></div>
+    <button class="mic-btn" id="micBtn" aria-label="开始语音对话">
+      <span class="icon" id="micIcon">🎙️</span>
+      <span id="micLabel">开始对话</span>
+    </button>
+    <button class="mute-btn" id="muteBtn" aria-label="静音麦克风（不断连，只是不收音）" hidden>
+      <span class="icon" id="muteIcon">🔈</span>
+      <span id="muteLabel">静音</span>
+    </button>
+    <div class="dock-info">
+      <div class="dock-title">全双工语音</div>
+      <div class="mic-hint" id="micHint">点击后允许麦克风权限，随时开口即可</div>
+    </div>
+    <div class="text-input-wrap">
+      <input type="text" id="textInput" maxlength="2000" disabled
+             placeholder="打字给小满（Enter 发送）——发链接/长文本/不方便说话时用">
+      <button id="textSend" title="发送">➤</button>
+    </div>
+  </div>
+ </div>
+ <aside class="steps-panel" id="stepsPanel">
+   <div class="steps-head"><span>执行过程（实时）</span><span class="live-state" id="stepsState"></span></div>
+   <div class="steps-list" id="stepsList"><div class="steps-empty">他思考了什么、调了什么工具、每步的参数与结果<br>都会实时出现在这里</div></div>
+ </aside>
+</main>
+
+<footer>音频仅用于实时转写 · 断句后自动发给小满 · 回复走浏览器扬声器出声</footer>
+
+<script src="/customer/vendor/marked.min.js"></script>
+<script>if(window.marked){marked.setOptions({mangle:false,headerIds:false});}</script>
+<script>
+"use strict";
+
+/* ───────────────────────── 全局状态 ───────────────────────── */
+const WS_BASE = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/internal/voice/ws";
+let ws = null;
+let audioCtx = null;
+let mediaStream = null;
+let workletNode = null;
+let running = false;
+
+const $ = (id) => document.getElementById(id);
+// ── 说话电平指示（本地 AnalyserNode，不动服务端）──
+let _analyser = null, _lvlRaf = 0;
+function bindLevelAnalyser(stream) {
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(stream);
+    _analyser = ac.createAnalyser();
+    _analyser.fftSize = 512;
+    src.connect(_analyser);
+    const buf = new Uint8Array(_analyser.frequencyBinCount);
+    const lvlEl = $("lvl");
+    const tick = () => {
+      if (!_analyser) return;
+      _analyser.getByteFrequencyData(buf);
+      let sum = 0; for (const v of buf) sum += v;
+      const avg = sum / buf.length / 255;               // 0..1
+      lvlEl.style.transform = "scaleY(" + Math.min(1, avg * 3.2).toFixed(2) + ")";
+      lvlEl.style.opacity = avg > 0.02 ? "1" : ".25";
+      _lvlRaf = requestAnimationFrame(tick);
+    };
+    cancelAnimationFrame(_lvlRaf);
+    tick();
+  } catch (e) { /* 电平指示失败不影响语音 */ }
+}
+function stopLevelAnalyser() {
+  _analyser = null; cancelAnimationFrame(_lvlRaf);
+  const lvlEl = $("lvl"); if (lvlEl) { lvlEl.style.transform = "scaleY(.15)"; lvlEl.style.opacity = ".2"; }
+}
+
+const micBtn = $("micBtn"), micIcon = $("micIcon"), micLabel = $("micLabel"),
+      micHint = $("micHint"), statusPill = $("status"), statusText = $("statusText"),
+      muteBtn = $("muteBtn"), muteIcon = $("muteIcon"), muteLabel = $("muteLabel"),
+      chatScroll = $("chatScroll"), chatCol = $("chatCol"), chatEmpty = $("chatEmpty");
+
+function setStatus(text, cls) {
+  statusText.textContent = text;
+  statusPill.className = "status-pill" + (cls ? " " + cls : "");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function hhmm(ts) {
+  const d = ts ? new Date(ts * 1000) : new Date();
+  return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
+}
+/* 只在贴近底部时自动跟随（翻历史时不被拽走） */
+function scrollChat(force) {
+  const near = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 140;
+  if (force || near) chatScroll.scrollTop = chatScroll.scrollHeight;
+}
+
+/* ═════════════════ 对话流渲染（复刻咨询台气泡形态，WS 实时驱动）═══════════════ */
+
+function clearEmptyHint() { if (chatEmpty) chatEmpty.remove(); }
+$("heroMic").addEventListener("click", () => { if (!running) startSession(); });
+
+/* 系统行：打断 / 他人说话 / 异常（居中灰字） */
+function addSysLine(text, cls) {
+  clearEmptyHint();
+  const el = document.createElement("div");
+  el.className = "sysline" + (cls ? " " + cls : "");
+  el.textContent = text;
+  chatCol.appendChild(el);
+  scrollChat(true);
+}
+
+/* 链路计时（服务端 turn_timing）：说完→起播 七段分解；工具干活单列不计 */
+function addTimingLine(m) {
+  clearEmptyHint();
+  const el = document.createElement("div");
+  el.className = "sysline timing";
+  let s = "⏱ 说完→起播 " + m.total + "s ＝ ASR " + m.asr + " + 断句 " + m.endpoint +
+          " + 事件 " + m.event + " + 消费 " + m.consume + " + 生成 " + m.gen +
+          " + 合成 " + m.synth + " + 起播 " + m.play;
+  if (m.work > 0.3) s += " ｜ 另有干活 " + m.work + "s 未计";
+  el.textContent = s;
+  chatCol.appendChild(el);
+  scrollChat(true);
+}
+
+/* 用户消息气泡（右对齐）。ts 秒级时间戳（历史恢复用），空 = 现在 */
+function addUserMsg(text, ts) {
+  clearEmptyHint();
+  const wrap = document.createElement("div");
+  wrap.className = "msg-u";
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = "我 · " + hhmm(ts);
+  const bub = document.createElement("div");
+  bub.className = "bub";
+  bub.textContent = text;
+  wrap.appendChild(who); wrap.appendChild(bub);
+  chatCol.appendChild(wrap);
+  scrollChat(true);
+  return wrap;
+}
+
+/* 小满消息气泡（头像 + 白卡）。segments=true → 逐句带播放状态标的容器 */
+function addAgentMsg(ts, withSegments) {
+  clearEmptyHint();
+  const wrap = document.createElement("div");
+  wrap.className = "msg-a";
+  const ava = document.createElement("div");
+  ava.className = "ava"; ava.textContent = "满";
+  const c = document.createElement("div"); c.className = "c";
+  const hd = document.createElement("div"); hd.className = "hd";
+  hd.innerHTML = "<b>小满</b><span>" + hhmm(ts) + "</span>";
+  const bub = document.createElement("div"); bub.className = "bub";
+  c.appendChild(hd); c.appendChild(bub);
+  wrap.appendChild(ava); wrap.appendChild(c);
+  chatCol.appendChild(wrap);
+  const msg = { el: wrap, bub: bub, segs: 0, played: 0, cut: 0, muted: false, gotReply: false, plainSet: false };
+  if (withSegments) msg.body = bub; // 段落直接铺在气泡里
+  scrollChat(true);
+  return msg;
+}
+
+/* 历史：静态小满消息（无播放状态） */
+function addAgentStatic(text, ts) {
+  const m = addAgentMsg(ts, false);
+  renderAgentBody(m.bub, text);
+}
+
+/* ── 消息内容分型（2026-11-01 zhp：不同类型不同渲染）──
+   短口语 → 普通气泡（配 TTS 分段）；长文/含链接/代码 → 折叠文字卡片
+   （可复制，TTS 只念开头）。判定阈值与后端 prespeak 封顶（150 字）对齐。 */
+function isLongForm(text) {
+  const t = text || "";
+  return t.length > 180 || /https?:\/\//.test(t) || t.includes("```");
+}
+/* ── markdown 管线（2026-11-01 复用咨询台客户页：同栈单文件，直接搬）── */
+const MDv = (window.marked ? window.marked.parse : null);
+if (window.marked) { marked.use({ extensions: [{ name: 'tildeLiteral', level: 'inline',
+  start(src) { return src.match(/~/)?.index; },
+  tokenizer(src) { if (!src.startsWith('~') || src.startsWith('~~')) return; return { type: 'text', raw: '~', text: '~' }; } }] }); }
+function mdRender(t) {
+  const norm = (t || '').replace(/(^|\n)\s*(\d+)[、.．]\s*/g, '$1$2. ').replace(/(^|\n)\s*\d+\.\s*\n/g, '\n');
+  if (MDv) { try { return MDv(norm); } catch (e) {} }
+  return esc(norm).replace(/\n/g, '<br>');
+}
+const trustify = h => h
+  .replace(/【推断】/g, '<span class="mk mk-inf">推断</span>')
+  .replace(/待验证/g, '<span class="mk mk-todo">待验证</span>');
+
+function renderAgentBody(bub, text) {
+  bub.textContent = "";
+  if (!isLongForm(text)) {
+    // 短消息也走 markdown（加粗/行内代码/序号列表——咨询台同款显示效果）
+    bub.innerHTML = trustify(mdRender(text));
+    return;
+  }
+  const card = document.createElement("div");
+  card.className = "doc-card";
+  const head = document.createElement("div");
+  head.className = "dc-head";
+  const kind = /https?:\/\//.test(text) ? "🔗 含链接内容" : (text.includes("```") ? "⌨ 代码/长文" : "📄 长文");
+  head.innerHTML = "<span class='dc-kind'>" + kind + "</span>";
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "dc-copy";
+  copyBtn.textContent = "复制";
+  copyBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(text).then(() => {
+      copyBtn.textContent = "已复制";
+      setTimeout(() => { copyBtn.textContent = "复制"; }, 1500);
+    }).catch(() => {});
+  });
+  head.appendChild(copyBtn);
+  const det = document.createElement("details");
+  const sum = document.createElement("summary");
+  sum.textContent = "展开全文（" + text.length + " 字）";
+  const body = document.createElement("div");
+  body.className = "dc-md";
+  body.innerHTML = trustify(mdRender(text));
+  det.appendChild(sum); det.appendChild(body);
+  card.appendChild(head); card.appendChild(det);
+  bub.appendChild(card);
+}
+
+/* ── 进行中的用户气泡：确认句(实) + partial(灰斜体)，定稿即转正 ──
+   转正纪律（2026-11-01 灰→蓝延迟根治）：蓝底 = "你说的字已定稿"，不等
+   event_sent——那要过断句窗+落库（长句 2-3s），说完很久才变蓝观感像卡死。
+   规则：确认句在手 + 1.2s 无新字 → 气泡就地转蓝（乐观转正）；event_sent
+   到达后用服务端权威全文校对（同轮续说合并/尾字修订）并封口本气泡。 */
+// ═══ 单一事实源（2026-11-01 zhp"为什么前端显示和给 agent 的消息不能底
+// 层完全一样"）：event_sent 事件是唯一事实——正式用户气泡的文本完全等于
+// 事件文本（与 agent 收到的逐字一致），partial 只配当"正在说"的灰字草稿。
+// 旧的自组装状态机（confirmed 拼凑/fuller 取长/乐观转正校对/hosted 续并）
+// 整体废除——两条流各自组装必然漂移，今天所有"显示 vs 事件不一致"的根。═══
+let pendingUser = null;      // 草稿（正在说）：{el, confEl, partEl}——纯预览
+let promoteTimer = null;
+
+function ensurePendingUser() {
+  if (pendingUser) return pendingUser;
+  clearEmptyHint();
+  setTyping(null);
+  const el = addUserMsg("", null);
+  el.classList.add("pending");
+  el.querySelector(".who").textContent = "我 · 正在说…";
+  const bub = el.querySelector(".bub");
+  const confEl = document.createElement("span");
+  const partEl = document.createElement("span");
+  partEl.className = "p-partial";
+  bub.textContent = "";
+  bub.appendChild(confEl); bub.appendChild(partEl);
+  pendingUser = { el: el, confEl: confEl, partEl: partEl };
+  return pendingUser;
+}
+function renderPendingUser() {
+  if (!pendingUser) return;
+  pendingUser.partEl.textContent = pendingUser.partialText || "";
+  scrollChat(false);
+}
+function dropPendingUser() {
+  if (pendingUser) { pendingUser.el.remove(); pendingUser = null; }
+  if (promoteTimer) { clearTimeout(promoteTimer); promoteTimer = null; }
+}
+// 草稿转正：把草稿元素升级成正式气泡（视觉动作），文本由调用方（事件）给
+function settleDraft(body, speaker, isUser) {
+  let el;
+  if (pendingUser) { el = pendingUser.el; pendingUser = null; }
+  else el = addUserMsg("", null);
+  if (promoteTimer) { clearTimeout(promoteTimer); promoteTimer = null; }
+  el.classList.remove("pending");
+  el.querySelector(".who").textContent = (isUser ? "我" : (speaker || "未知说话人") + " · 旁人") + " · " + hhmm(null);
+  if (!isUser) {
+    el.classList.add("voice-other");
+    // 标注回流：进了对话但被判"未知/旁人"——到底是谁说的
+    attachCorrection(el, body, null, speaker, "passed_unknown");
+  }
+  el.querySelector(".bub").textContent = body;
+  scrollChat(false);
+  return el;
+}
+function markPendingUserBlocked(reason, msg) {
+  const p = pendingUser;
+  if (!p) return;
+  pendingUser = null;
+  p.el.classList.add("p-blocked");
+  p.partEl.textContent = p.partialText || "";
+  const tag = document.createElement("span");
+  tag.className = "p-block-tag";
+  tag.textContent = reason;
+  p.el.querySelector(".who").textContent = "我 · " + reason;
+  p.el.querySelector(".bub").appendChild(tag);
+  // 标注回流（L3 标准答案）：这句被拦得到底对不对，你点一下就是一条真值
+  attachCorrection(p.el, (msg && msg.text) || p.partialText || "",
+                   msg && msg.sim, (msg && msg.speaker) || reason, "blocked");
+  setTimeout(() => { p.el.remove(); }, 12000);
+}
+
+/* 纠错按钮：贴在气泡下方；点击上报后收起。judged=blocked|passed_unknown */
+function attachCorrection(el, text, sim, speaker, judged) {
+  if (!text) return;
+  const bar = document.createElement("div");
+  bar.className = "corr-bar";
+  bar.innerHTML = '<span class="corr-q">这句是谁说的？</span>';
+  const bYes = document.createElement("button");
+  bYes.textContent = "是我";
+  const bNo = document.createElement("button");
+  bNo.textContent = "不是我";
+  bYes.onclick = () => sendCorrection(bar, text, sim, speaker, judged, true);
+  bNo.onclick = () => sendCorrection(bar, text, sim, speaker, judged, false);
+  bar.appendChild(bYes); bar.appendChild(bNo);
+  el.querySelector(".bub").parentElement.insertBefore(bar, el.querySelector(".bub").nextSibling);
+}
+async function sendCorrection(bar, text, sim, speaker, judged, isUser) {
+  bar.innerHTML = '<span class="corr-q">已标注 ✓</span>';
+  try {
+    const sep = enrollQS() ? "&" : "?";
+    await fetch("/internal/voice/eval/label" + enrollQS() + sep + "x=1", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({text, sim, speaker, judged, is_user: isUser}),
+    });
+  } catch (e) { /* 标注失败静默——不打断对话流 */ }
+  setTimeout(() => { bar.remove(); }, 3000);
+}
+
+// 草稿层：纯预览（不参与正式文本）
+function onPartial(text) {
+  const p = ensurePendingUser();
+  p.partialText = text;
+  renderPendingUser();
+}
+function onSentence(text) {
+  const p = ensurePendingUser();
+  p.confEl.textContent = text;   // 预览显示确认句（不积累——事实以事件为准）
+  p.partialText = "";
+  renderPendingUser();
+}
+
+// 事实层：event_sent（与 agent 收到的逐字一致）
+function onEventSent(msg) {
+  if (promoteTimer) { clearTimeout(promoteTimer); promoteTimer = null; }
+  const speaker = msg.speaker || "";
+  const isUser = msg.is_user !== false && speaker !== "未知说话人";
+  const raw = msg.text || "";
+  const body = speaker && raw.startsWith(speaker + "：")
+    ? raw.slice(speaker.length + 1) : raw;
+  closeReply();
+  if (msg.turn_done) {
+    // 完成信号：不是消息（无正文），只收口草稿场景（确认句缺席时
+    // partial 草稿升级成正式——内容以草稿全量为准）
+    if (pendingUser) settleDraft(pendingUser.partialText || "", speaker, isUser);
+    setTyping("已收到，小满处理中…");
+    return;
+  }
+  // 一一映射（2026-11-01 zhp 终极定稿："都提交事件了肯定是新的，按时间
+  // 戳"）：**一个事件 = 一条消息**——分段/终断都是独立消息，按到达顺序
+  // （=时间戳序）排列。模型收到 N 个事件，前端就显示 N 条，所见即所发。
+  addUserStep(msg);          // 执行过程侧同步一个输入点（完整时间线）
+  settleDraft(body, speaker, isUser);
+  setTyping("已收到，小满处理中…");
+}
+
+/* ── 小满回复气泡：一次 express_to_human = 一条气泡 ──
+   生命周期：prespeak 的 tts_segment 先到（流式提前出声）→ express 工具
+   start（同一次调用继续追加）→ agent_reply 全文（收口 gotReply）→ 剩余段
+   继续追加。下一次 express start 且上一条已 gotReply → 新开气泡。 */
+let currentReply = null;
+let pendingSegRows = [];      // 已收 tts_segment 待播的段（与音频帧一一对应）[{row, seq}]
+let curPlayingSeq = null;     // 最近开始播的段序号（stop_tts 回报服务端 = 假打断恢复起点）
+
+let lastStepTurn = 0;   // 最近步骤的输出轮号（气泡关联锚）
+function ensureReplyBlock() {
+  if (currentReply) return currentReply;
+  setTyping(null);
+  currentReply = addAgentMsg(null, true);
+  currentReply.turn = lastStepTurn || 0;
+  // 过程 chip（咨询台同款交互）：点气泡跳到这轮输出的执行过程起点。
+  // 闭包必须捕获本块 rb——全局 currentReply 在收口后即置 null，旧气泡点击
+  // 会 null.turn 静默失败（2026-11-02 zhp"跳转不生效"根因）
+  const rb = currentReply;
+  const chip = document.createElement("span");
+  chip.className = "rb-trace";
+  chip.textContent = "☰ 过程";
+  chip.title = "跳到这条回复的执行过程";
+  chip.onclick = (e) => { e.stopPropagation(); jumpToTurn(rb.turn); };
+  currentReply.bub.parentElement.insertBefore(chip, currentReply.bub.nextSibling);
+  return currentReply;
+}
+function addUserStep(msg) {
+  /* 用户输入也是执行过程的一个点（2026-11-02 zhp"我的输入也要显示"）——
+     时间线完整：👤输入 → 思考/工具 → 输出。完整正文（可换行）。 */
+  const list = $("stepsList");
+  const speaker = msg.speaker || "未知说话人";
+  const body = (msg.text || "").replace(/^(.*?)：/, "");
+  const el = document.createElement("div");
+  el.className = "stp st-user";
+  el.innerHTML =
+    '<div class="stp-h"><span class="stp-chip k-say">输入</span>' +
+    '<span class="stp-ico">' + (msg.is_user !== false ? "👤" : "🧑") + '</span>' +
+    '<span class="stp-t">' + escapeHtml(speaker) + '</span>' +
+    (msg.in_progress ? '<span class="stp-sum">分段（还在说）</span>' : "") +
+    '<span class="stp-ts">' + hhmm(msg.ts) + '</span></div>';
+  const bd = document.createElement("div");
+  bd.className = "stp-body-sum";
+  bd.textContent = body;
+  el.appendChild(bd);
+  list.appendChild(el);
+  stepsClearEmpty();
+  list.scrollTop = list.scrollHeight;
+}
+
+function jumpToTurn(turn) {
+  const list = $("stepsList");
+  const first = list.querySelector('.turn-sep[data-turn="' + turn + '"]')
+    || list.querySelector('.stp[data-turn="' + turn + '"]');
+  if (!first) return;
+  $("stepsPanel").classList.add("open");       // 侧栏若折叠则展开
+  first.scrollIntoView({ behavior: "smooth", block: "start" });
+  first.classList.add("stp-flash");
+  setTimeout(() => first.classList.remove("stp-flash"), 1800);
+}
+function closeReply() {
+  if (!currentReply) return;
+  const rb = currentReply;
+  // 未出声且无段（静音未播 / 被拦）：正文兜底显示全文
+  if (!rb.segs && !rb.bub.textContent.trim() && rb.fullText) renderAgentBody(rb.bub, rb.fullText);
+  updateReplyMeta(rb);
+  currentReply = null;
+  // 注意：不清 pendingSegRows——音频队列照常播放并回标旧行（▶/✂），与气泡收口无关
+}
+function addMetaChip(rb, cls, text) {
+  let meta = rb.bub.parentElement.querySelector(".rb-meta");
+  if (!meta) {
+    meta = document.createElement("div");
+    meta.className = "rb-meta";
+    rb.bub.parentElement.insertBefore(meta, rb.bub.nextSibling);
+  }
+  const chip = document.createElement("span");
+  chip.className = "rb-chip " + cls;
+  chip.textContent = text;
+  meta.appendChild(chip);
+}
+function replyAddSegment(text, seq) {
+  // ⏳ 超时可见性（2026-11-01 zhp"为什么静音未播"）：段标记先于音频到是
+  // 正常（合成中），但音频丢失时不能永远挂着——12s 无对应音频帧 → 标"未合成"
+  setTimeout(() => {
+    const it = pendingSegRows.find(r => r.seq === seq && r.row.classList.contains("s-queued"));
+    if (it) { it.row.className = "rb-seg s-fail"; it.row.querySelector(".mk").textContent = "⚠"; }
+  }, 12000);
+  const rb = ensureReplyBlock();
+  // 防重复渲染：agent_reply（express 调用瞬间推送）常先于首个 tts_segment
+  // 到达（合成 0.2-1.5s）——正文已显示全文时清掉占位，让段落行接管显示
+  if (!rb.segs && rb.bub.textContent.trim()) rb.bub.textContent = "";
+  const row = document.createElement("span");
+  row.className = "rb-seg s-queued";
+  row.innerHTML = '<span class="mk">⏳</span>';
+  row.appendChild(document.createTextNode(text));
+  rb.bub.appendChild(row);
+  rb.segs += 1;
+  pendingSegRows.push({ row, seq });
+  updateReplyMeta(rb);
+  scrollChat(false);
+}
+function replyMarkPlayed() {
+  const it = pendingSegRows.shift();
+  if (!it) return;
+  const row = it.row;
+  if (typeof it.seq === "number" && it.seq >= 0) curPlayingSeq = it.seq;
+  row.className = "rb-seg s-played";
+  row.querySelector(".mk").textContent = "▶";
+  if (currentReply) { currentReply.played += 1; updateReplyMeta(currentReply); }
+}
+function replyMarkAllCut() {
+  for (const it of pendingSegRows) {
+    it.row.className = "rb-seg s-cut";
+    it.row.querySelector(".mk").textContent = "✂";
+  }
+  const n = pendingSegRows.length;
+  pendingSegRows = [];
+  const rb = currentReply;
+  if (rb && n) { rb.cut += n; updateReplyMeta(rb); }
+}
+/* 假打断恢复（服务端判定误判 → tts_resume）：清掉误标的 ✂ 行，
+   恢复段将以新 tts_segment 重新追加渲染 */
+function replyClearCutMarks() {
+  const rb = currentReply;
+  if (!rb) return;
+  rb.bub.querySelectorAll(".rb-seg.s-cut").forEach(r => r.remove());
+  rb.cut = 0;
+  updateReplyMeta(rb);
+}
+function replySetText(text) {
+  const rb = ensureReplyBlock();
+  rb.fullText = text;
+  rb.gotReply = true;
+  // 无段落（静音/未合成）→ 正文直接显示全文；有段落则段落文本即正文
+  if (!rb.segs && !rb.bub.textContent.trim()) renderAgentBody(rb.bub, text);
+  updateReplyMeta(rb);
+}
+function updateReplyMeta(rb) {
+  const stats = [];
+  if (rb.played) stats.push(['c-ok', '已播 ' + rb.played + ' 段']);
+  if (pendingSegRows.length) stats.push(['c-wait', '待播 ' + pendingSegRows.length + ' 段']);
+  if (rb.cut) stats.push(['c-cut', '被打断 ' + rb.cut + ' 段']);
+  if (!rb.segs && rb.gotReply) { rb.muted = true; stats.push(['c-mute', '静音未播']); }
+  let meta = rb.bub.parentElement.querySelector(".rb-meta");
+  if (meta) meta.remove();
+  for (const s of stats) addMetaChip(rb, s[0], s[1]);
+}
+
+/* ── 思考中 typing 指示（咨询台三点律动）── */
+let typingEl = null, typingLabelEl = null;
+let typingRemoveTimer = null;
+function setTyping(label) {
+  // 防抖（2026-11-01 zhp"执行过程刷新全局都刷新"）：工具事件 end→start 的
+  // 间隙原本会立刻拆掉打字气泡再重建——聊天列每步跳动一次。改为 500ms
+  // 内有下一个动作就原地复用，只在真正安静下来后才移除。
+  if (typingRemoveTimer) { clearTimeout(typingRemoveTimer); typingRemoveTimer = null; }
+  if (!label) {
+    if (typingEl) {
+      typingRemoveTimer = setTimeout(() => {
+        if (typingEl) { typingEl.remove(); typingEl = null; }
+        typingRemoveTimer = null;
+      }, 500);
+    }
+    return;
+  }
+  if (!typingEl) {
+    clearEmptyHint();
+    typingEl = document.createElement("div");
+    typingEl.className = "msg-a";
+    typingEl.innerHTML = '<div class="ava">张</div><div class="c"><div class="typing"><i></i><i></i><i></i><span class="t-label"></span></div></div>';
+    chatCol.appendChild(typingEl);
+    typingLabelEl = typingEl.querySelector(".t-label");
+  }
+  typingLabelEl.textContent = label;
+  scrollChat(false);
+}
+
+/* ── 历史分隔线 ── */
+function addHistSep() {
+  const el = document.createElement("div");
+  el.className = "hist-sep";
+  el.textContent = "以上为刷新前的对话";
+  chatCol.appendChild(el);
+}
+
+/* 页面加载：从 hub 历史环形缓冲恢复对话流（服务重启前无此端点 → 静默跳过） */
+async function loadHistory() {
+  try {
+    const r = await fetch("/internal/voice/history");
+    if (!r.ok) return;
+    const d = await r.json();
+    const items = d.history || [];
+    for (const it of items) {
+      if (it.kind === "user") addUserMsg(it.text || "", it.ts);
+      else if (it.kind === "agent") addAgentStatic(it.text || "", it.ts);
+      else if (it.kind === "interrupt") addSysLine("✂ 打断" + (it.text ? "：" + it.text : ""), "barge");
+    }
+    if (items.length) addHistSep();
+  } catch (e) { /* 端点不存在（旧服务）时安静降级 */ }
+}
+
+/* ═════════════════ 执行过程面板（思考流 + 工具调用折叠卡）════════════════ */
+
+const TOOL_META = {
+  "__thinking__":     { chip: "k-think", icon: "🧠", label: (a) => "第" + (parseArgs(a).round || "?") + "轮推理" },
+  "get_latest_input": { chip: "k-tool",  icon: "📥", label: () => "看一眼最新语音输入" },
+  "express_to_human": { chip: "k-say",   icon: "💬", label: () => "开口说话" },
+  "web_search":       { chip: "k-tool",  icon: "🔍", label: () => "联网搜索" },
+  "terminal":         { chip: "k-tool",  icon: "⌨️", label: () => "跑终端命令" },
+  "execute_code":     { chip: "k-tool",  icon: "🐍", label: () => "执行代码" },
+  "sense_file":       { chip: "k-tool",  icon: "📄", label: () => "读文件" },
+  "write_file":       { chip: "k-tool",  icon: "✍️", label: () => "写文件" },
+  "todo":             { chip: "k-tool",  icon: "📋", label: () => "任务管理" },
+  "process":          { chip: "k-tool",  icon: "⚙️", label: () => "查进程" },
+  "rest":             { chip: "k-rest",  icon: "😴", label: () => "收工休息" },
+  "recall_memory":    { chip: "k-tool",  icon: "💭", label: () => "回忆" },
+  "listen_until_user_done": { chip: "k-tool", icon: "👂", label: () => "等你说完" },
+};
+/* 参数摘要：从 JSON 参数里挑最关键的一两个键值亮在卡片头 */
+const SUMMARY_KEYS = ["query", "command", "path", "file_path", "filename", "text", "content", "action", "task", "name", "url", "keyword", "q", "pattern", "code"];
+function parseArgs(s) {
+  if (!s) return {};
+  try { return JSON.parse(s); } catch (_) { return {}; }
+}
+function summarizeArgs(argsStr) {
+  const a = parseArgs(argsStr);
+  const parts = [];
+  for (const k of SUMMARY_KEYS) {
+    if (a[k] !== undefined && a[k] !== null && a[k] !== "") {
+      parts.push(k + "=" + String(a[k]).replace(/\s+/g, " ").slice(0, 60));
+      if (parts.length >= 2) break;
+    }
+  }
+  if (!parts.length && argsStr) parts.push(String(argsStr).replace(/\s+/g, " ").slice(0, 60));
+  return parts.join(" · ");
+}
+
+let stepRunning = null;       // 当前运行中的工具卡 DOM
+let stepRunningName = "";
+let thinkCard = null;         // 当前思考卡 DOM（流式正文区）
+
+function stepsClearEmpty() {
+  const empty = $("stepsList").querySelector(".steps-empty");
+  if (empty) empty.remove();
+}
+function stepsState(text) { $("stepsState").textContent = text; }
+
+function addStep(msg) {
+  const list = $("stepsList");
+  const name = msg.name || "";
+  const meta = TOOL_META[name] || { chip: "k-sys", icon: "🔧", label: () => name };
+
+  // express_to_human 开始 = 小满新一轮开口：
+  // 上一条气泡已完成（gotReply）→ 收口换新气泡；未完成（prespeak 同一次调用）→ 继续追加
+  if (name === "express_to_human" && msg.phase === "start") {
+    if (currentReply && currentReply.gotReply) closeReply();
+    // 轮锚回填：prespeak 段先于 express start 建块时轮号取的是上一轮
+    // （2026-11-02 zhp"跳转不生效"第二根因）——这里拿到权威 turn_no 补正
+    if (currentReply && msg.turn_no) currentReply.turn = msg.turn_no;
+    setTyping(null);
+  }
+
+  // 轮次条先行（含思考轮）：思考是输出轮的真正起点，须在 __thinking__
+  // early-return 之前建条+打锚，否则"思考→表达"型轮次跳转会错过开头
+  if (msg.phase === "start" && msg.turn_no) {
+    if (msg.turn_no !== lastStepTurn && list.querySelector(".stp")) {
+      // 新输出轮 → 分隔条（跳转落点从"第一步"升级为"轮次段落"）
+      const sep = document.createElement("div");
+      sep.className = "turn-sep";
+      sep.dataset.turn = msg.turn_no;
+      sep.textContent = "第 " + msg.turn_no + " 轮 · " + hhmm(msg.ts);
+      list.appendChild(sep);
+    }
+    lastStepTurn = msg.turn_no;
+  }
+  if (name === "__thinking__") {
+    onThinkingStart(msg);
+    if (thinkCard) thinkCard.el.dataset.turn = msg.turn_no || 0;   // 思考卡也做跳转锚
+    return;
+  }
+
+  let label = name;
+  try { label = meta.label(msg.args || ""); } catch (_) { label = name; }
+  const sum = summarizeArgs(msg.args);
+  if (msg.phase === "start") {
+    if (stepRunning) finishStep(stepRunning, "");   // 防御：上一步没收到 end
+    const card = document.createElement("div");
+    card.className = "stp running";
+    card.dataset.turn = msg.turn_no || 0;           // 输出轮锚（气泡跳转定位）
+    card.innerHTML =
+      '<div class="stp-h"><span class="stp-chip ' + meta.chip + '">' + chipLabel(name) + '</span>' +
+      '<span class="stp-ico">' + meta.icon + '</span>' +
+      '<span class="stp-t">' + escapeHtml(label) + '</span>' +
+      (sum ? '<span class="stp-sum">' + escapeHtml(sum) + '</span>' : '') +
+      '<span class="stp-ts">' + hhmm(msg.ts) + '</span>' +
+      '<span class="stp-spin"></span></div>';
+    if (msg.args) addFold(card, "参数", msg.args);
+    list.appendChild(card);
+    stepRunning = card; stepRunningName = name;
+    stepsClearEmpty();
+    stepsState(label + (sum ? " · " + sum : ""));
+    if (name !== "express_to_human" && name !== "rest") setTyping(label + "…");
+    list.scrollTop = list.scrollHeight;
+  } else if (msg.phase === "end" && stepRunning && stepRunningName === name) {
+    finishStep(stepRunning, msg.result || "");
+    stepRunning = null; stepRunningName = "";
+    stepsState("");
+    setTyping(null);   // 工具收尾：撤"正在做…"指示（下一个事件会重建）
+  }
+}
+function chipLabel(name) {
+  const m = TOOL_META[name];
+  if (!m) return "系统";
+  return { "k-think": "思考", "k-tool": "调用", "k-say": "说话", "k-rest": "休息" }[m.chip] || "系统";
+}
+function addFold(card, title, text) {
+  const d = document.createElement("details");
+  const s = document.createElement("summary");
+  s.textContent = title;
+  const pre = document.createElement("pre");
+  pre.textContent = text;
+  d.appendChild(s); d.appendChild(pre);
+  card.appendChild(d);
+  return d;
+}
+function finishStep(card, result) {
+  const spin = card.querySelector(".stp-spin");
+  if (spin) spin.remove();
+  card.classList.remove("running");
+  if (result) {
+    const res = document.createElement("div");
+    res.className = "stp-res";
+    res.textContent = String(result).replace(/\s+/g, " ");
+    card.appendChild(res);
+    addFold(card, "结果全文", result);
+  }
+  $("stepsList").scrollTop = $("stepsList").scrollHeight;
+}
+
+/* 思考卡：start 建卡 → thinking_delta 流式正文 → thinking_end 收尾折叠 */
+function ensureThinkCard(round, ts) {
+  if (thinkCard) return thinkCard;
+  const list = $("stepsList");
+  const card = document.createElement("div");
+  card.className = "stp running st-think";
+  card.innerHTML =
+    '<div class="stp-h"><span class="stp-chip k-think">思考</span>' +
+    '<span class="stp-ico">🧠</span>' +
+    '<span class="stp-t">第' + (round || "?") + '轮推理</span>' +
+    '<span class="stp-sum">正在想…</span>' +
+    '<span class="stp-ts">' + hhmm(ts) + '</span>' +
+    '<span class="stp-spin"></span></div>' +
+    '<div class="stp-think"></div>';
+  list.appendChild(card);
+  stepsClearEmpty();
+  thinkCard = { el: card, body: card.querySelector(".stp-think"), sum: card.querySelector(".stp-sum"), text: "" };
+  setTyping("正在思考…");
+  list.scrollTop = list.scrollHeight;
+  return thinkCard;
+}
+function onThinkingStart(msg) {
+  const a = parseArgs(msg.args);
+  ensureThinkCard(a.round, msg.ts);
+  stepsState("第" + (a.round || "?") + "轮推理");
+}
+function onThinkingDelta(text) {
+  const t = ensureThinkCard(null);
+  t.text += text;
+  // 正文区只保留尾部 4000 字（防超长思考把 DOM 撑爆）
+  const show = t.text.length > 4000 ? t.text.slice(-4000) : t.text;
+  t.body.textContent = show;
+  t.body.scrollTop = t.body.scrollHeight;
+  const prev = t.text.replace(/\s+/g, " ").slice(-42);
+  t.sum.textContent = prev;
+  $("stepsList").scrollTop = $("stepsList").scrollHeight;
+}
+function onThinkingEnd(msg) {
+  const t = ensureThinkCard(null);
+  const full = msg.text || t.text;
+  t.el.classList.remove("running");
+  const spin = t.el.querySelector(".stp-spin");
+  if (spin) spin.remove();
+  t.sum.textContent = "想完（" + full.length + " 字）";
+  t.body.remove();
+  const d = document.createElement("details");
+  const s = document.createElement("summary");
+  s.textContent = "思考全文（" + full.length + " 字）";
+  const pre = document.createElement("pre");
+  pre.textContent = full || "（本轮无可见思考）";
+  d.appendChild(s); d.appendChild(pre);
+  t.el.appendChild(d);
+  thinkCard = null;
+  stepsState("");
+  setTyping(null);   // 思考收尾：撤"正在思考…"（后面要么开口要么调工具，都会重建）
+  $("stepsList").scrollTop = $("stepsList").scrollHeight;
+}
+
+$("stepsBtn").addEventListener("click", () => {
+  const open = $("stepsPanel").classList.toggle("open");
+  $("stepsBtn").classList.toggle("on", open);
+});
+
+/* ───────────────────────── 音频采集：16k mono int16 ─────────────────────────
+   AudioContext({sampleRate:16000}) 让浏览器内部重采样（比手写降采样稳），
+   Worklet 只做 float32→int16 + 攒 1280B（40ms）一帧。 */
+const WORKLET_CODE = `
+class PcmSender extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buf = new Int16Array(0);
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    // float32 [-1,1] → int16
+    const conv = new Int16Array(ch.length);
+    for (let i = 0; i < ch.length; i++) {
+      let s = Math.max(-1, Math.min(1, ch[i]));
+      conv[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    // 攒到 1280B（640 样本 = 40ms）再 post，对齐讯飞推荐帧大小
+    const merged = new Int16Array(this._buf.length + conv.length);
+    merged.set(this._buf); merged.set(conv, this._buf.length);
+    let offset = 0;
+    while (merged.length - offset >= 640) {
+      this.port.postMessage(merged.slice(offset, offset + 640));
+      offset += 640;
+    }
+    this._buf = merged.slice(offset);
+    return true;
+  }
+}
+registerProcessor("pcm-sender", PcmSender);
+`;
+
+async function startCapture() {
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: false,   // AGC 会把远处人声也推高，能量闸门需要原始远近差
+    },
+    video: false,
+  });
+  audioCtx = new AudioContext({ sampleRate: 16000 });
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
+  const mod = await audioCtx.audioWorklet.addModule(URL.createObjectURL(blob));
+  workletNode = new AudioWorkletNode(audioCtx, "pcm-sender");
+  bindLevelAnalyser(mediaStream);   // 电平指示（独立 Analyser，不影响上行）
+  workletNode.port.onmessage = (e) => {
+    const buf = e.data.buffer;
+    const samples = e.data;
+    // RMS 电平（0-100 显示刻度，对数映射更贴人耳）
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) { const v = samples[i] / 32768; sum += v * v; }
+    const rms = Math.sqrt(sum / samples.length);
+    // dBFS 线性刻度：条 = -70dB..0dB 铺满，噪音/人声差在条上一目了然
+    const db = 20 * Math.log10(Math.max(rms, 1e-6));
+    const level = Math.max(0, Math.min(100, Math.round((db + 70) / 70 * 100)));
+    updateLevelBar(level, db);
+    // 全量上行（2026-10-30 E2E 实测教训）：门控上收服务端——Silero VAD 帧级
+    // 判人声（杂音不喂讯飞）+ 说话态静音放行（讯飞断句需要句尾静音）。
+    // 前端丢帧会把句尾静音一起丢掉，讯飞听不到静音就永不断句
+    // （"说完了很久不转写完成"的前端半边根因）。电平条+黄线仅作噪声可视化。
+    if (running && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(buf);   // Int16Array 的 ArrayBuffer = raw PCM 二进制帧
+    }
+  };
+
+  let micThreshold = Number(localStorage.getItem("micThreshold") ?? 22);
+  const applyThresholdUI = () => {
+    $("levelThreshold").style.left = micThreshold + "%";
+    $("micThreshold").value = micThreshold;
+    localStorage.setItem("micThreshold", String(micThreshold));
+  };
+  $("micThreshold").addEventListener("input", (ev) => {
+    micThreshold = Number(ev.target.value);
+    applyThresholdUI();
+  });
+  applyThresholdUI();
+
+  let lastLevelPaint = 0;
+  function updateLevelBar(level, db) {
+    const now = performance.now();
+    if (now - lastLevelPaint < 80) return;   // 限频绘制
+    lastLevelPaint = now;
+    $("levelBar").style.width = level + "%";
+    $("levelNote").textContent = "当前 " + db.toFixed(0) + " dB / 门槛 " +
+      ((micThreshold * 0.7 - 70).toFixed(0)) + " dB —— 蓝柱=声音，黄线=门槛，低于黄线不送转写";
+  }
+  src.connect(workletNode);
+  // 不连 destination：零回环，扬声器不会有电流声
+}
+
+function stopCapture() {
+  stopLevelAnalyser();
+  try { if (workletNode) workletNode.disconnect(); } catch (_) {}
+  try { if (audioCtx) audioCtx.close(); } catch (_) {}
+  try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  workletNode = null; audioCtx = null; mediaStream = null;
+}
+
+/* ───────────────────────── TTS 音频播放（服务端合成 → 浏览器出声）─────────────────────────
+   声音从浏览器出：AudioContext 播放 + getUserMedia 的 AEC 回声消除把"自己播的
+   声音"从麦克风信号里消掉——回声从源头消失，打断=毫秒级停播。 */
+let ttsCtx = null;
+let audioQueue = [];        // [{data: ArrayBuffer, epoch: int}]
+let currentSource = null;   // 正在播的 AudioBufferSourceNode（唯一真相源）
+let audioEpoch = 0;         // 打断时 +1 → 旧纪元的音频永远丢弃（严格时序保证）
+let endReportTimer = null;
+
+function ensureTtsCtx() {
+  if (!ttsCtx || ttsCtx.state === "closed") ttsCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return ttsCtx;
+}
+
+function reportPlayback(started) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: "tts_playback", state: started ? "start" : "end" })); } catch (_) {}
+  }
+}
+
+function reportPlaybackEndDelayed() {
+  if (endReportTimer) clearTimeout(endReportTimer);
+  endReportTimer = setTimeout(() => { endReportTimer = null; reportPlayback(false); }, 1500);
+}
+
+function reportPlaybackStartNow() {
+  if (endReportTimer) { clearTimeout(endReportTimer); endReportTimer = null; return; }
+  reportPlayback(true);
+}
+
+/* ── 严格时序音频播放 ──
+   规则（zhp 2026-10-30）：
+   1. currentSource 是唯一真相源——只有它代表"正在播"
+   2. onended 只在 source === currentSource 时续队列（消灭竞争）
+   3. stopAllAudio 物理停掉 source + 纪元 +1 → 旧纪元音频入队即丢弃
+   4. 打断后新纪元的音频永远不会播出旧纪元的内容 */
+function stopAllAudio() {
+  audioEpoch++;
+  audioQueue = [];
+  if (currentSource) {
+    try { currentSource.onended = null; currentSource.stop(); } catch(_) {}
+    currentSource = null;
+  }
+  reportPlayback(false);
+  setStatus("聆听中", "listening");
+}
+
+let waterTimer = null;   // 起播水位兜底：短回复单块也要开播
+function enqueueAudio(arrayBuffer) {
+  if (endReportTimer) { clearTimeout(endReportTimer); endReportTimer = null; }
+  audioQueue.push({ data: arrayBuffer, epoch: audioEpoch });
+  // 起播水位（2026-11-01 zhp"TTS 更大一些的窗口"）：本轮首播前攒 2 块
+  // （≈2-4s 音频）再起——网络/合成抖动不再造成块间停顿；起播后照旧逐块
+  // 衔接。⚠ 单块短回复凑不满：700ms 兜底起播（否则永远静音）。
+  if (!currentSource && !playScheduled && audioQueue.length < 2) {
+    if (!waterTimer) {
+      waterTimer = setTimeout(() => {
+        waterTimer = null;
+        if (!currentSource && !playScheduled) schedulePlayNext();
+      }, 700);
+    }
+    return;
+  }
+  if (waterTimer) { clearTimeout(waterTimer); waterTimer = null; }
+  schedulePlayNext();
+}
+
+/* ── 单飞调度（2026-10-30 修重叠播放）─────────────────────────────────────
+   切块 TTS 后多帧毫秒级连到：decodeAudioData 等待窗口里 currentSource 暂为
+   null，旧代码"!currentSource 就 playNextAudio()"会拉起第二个并发播放循环
+   → 两段音频同时出声。改为 schedulePlayNext 单飞锁：任意时刻至多一个
+   消费循环在跑；锁释放后兜底复查，关闭"清空判定与释放之间入队"的窗口。 */
+let playScheduled = false;
+
+function schedulePlayNext() {
+  if (playScheduled) return;
+  playScheduled = true;
+  playNextAudio().finally(() => {
+    playScheduled = false;
+    if (!currentSource && audioQueue.some(it => it.epoch === audioEpoch)) {
+      schedulePlayNext();
+    }
+  });
+}
+
+async function playNextAudio() {
+  while (true) {
+    // 顺序播放纪律（2026-10-30 叠音回归修复）：正在播 → 什么都不做，
+    // 下一条只由 onended 链触发。此前单飞重构丢了这行守卫：当前块在播、
+    // 新块到达时 schedulePlayNext 直接消费队列 → 并行两个声音。
+    if (currentSource) return;
+    // 跳过所有旧纪元的音频（打断后排队的残留）
+    while (audioQueue.length > 0 && audioQueue[0].epoch !== audioEpoch) {
+      audioQueue.shift();
+    }
+    if (!audioQueue.length) {
+      if (currentSource) reportPlaybackEndDelayed();
+      currentSource = null;
+      return;
+    }
+    const item = audioQueue[0];
+    const myEpoch = item.epoch;
+    try {
+      // 解码（预解码命中时零等待）
+      if (!item.buf) item.buf = await ensureTtsCtx().decodeAudioData(item.data);
+      if (myEpoch !== audioEpoch) { audioQueue.shift(); continue; }  // 解码期间被打断
+      audioQueue.shift();
+      // 预解码下一块：当前块播放的几秒里把下一块解好，onended 后起播
+      // 不再等 decodeAudioData（块间衔接缝 ~50-100ms → ~10-30ms）
+      const nxt = audioQueue.find(it => it.epoch === audioEpoch && !it.buf);
+      if (nxt) {
+        ensureTtsCtx().decodeAudioData(nxt.data).then(b => { nxt.buf = b; }).catch(() => {});
+      }
+      const ctx = ensureTtsCtx();
+      if (ctx.state === "suspended") await ctx.resume();
+      if (!currentSource) reportPlaybackStartNow();  // 从停到播的跳变
+      const src = ctx.createBufferSource();
+      src.buffer = item.buf;
+      src.connect(ctx.destination);
+      currentSource = src;
+      replyMarkPlayed();
+      src.onended = () => {
+        if (src === currentSource && myEpoch === audioEpoch) {
+          currentSource = null;
+          // 自然播完（队列无后续）→ 延迟回报"播放结束"（服务端 TTS 标记精确
+          // 清理；此前该回报是死路径，标记只能靠 30s 过期兜底）
+          if (!audioQueue.some(it => it.epoch === audioEpoch)) reportPlaybackEndDelayed();
+          schedulePlayNext();  // 只续队列如果"我还是当前在播的那个"
+        }
+      };
+      src.start();
+      return;  // 当前段交给 onended 链下一条
+    } catch (err) {
+      audioQueue.shift();  // 这条解码/播放失败 → 丢弃，while 继续下一条
+      currentSource = null;
+    }
+  }
+}
+
+/* ── 麦克风静音（2026-10-30 zhp）：不断连、不收音——禁用采集轨道，浏览器
+   送出静音帧：服务端 VAD 判静音 → 卡住的灰字被讯飞确认断句正常发出，
+   会话/播报完全保持。静音期间小满说话照常能听到。 */
+let micMuted = false;
+function setMicMuted(on) {
+  micMuted = on;
+  try { if (mediaStream) mediaStream.getAudioTracks().forEach(t => { t.enabled = !on; }); } catch (_) {}
+  muteBtn.classList.toggle("on", on);
+  muteIcon.textContent = on ? "🔇" : "🔈";
+  muteLabel.textContent = on ? "已静音" : "静音";
+  muteBtn.title = on
+    ? "已静音：不收音（会话保持，小满说话还能听到）。点一下恢复收听"
+    : "静音麦克风：不断连、只是不收音；杂音卡住断句时静音一下，残留的灰字会被静音确认并发出去";
+}
+muteBtn.addEventListener("click", () => { if (running) setMicMuted(!micMuted); });
+
+/* ── 文字输入（2026-11-01 zhp：通道只是来源，消息对模型没区别）─────────────
+   走后端复用的咨询台入站（record_inbound + 标准 message 事件 +
+   reply_channel=voice）——回复自动回语音会话（TTS 出声 + 文字上屏）。 */
+async function sendTextMessage() {
+  const input = $("textInput");
+  const text = input.value.trim();
+  if (!text || !running) return;
+  input.value = "";
+  addUserMsg(text, null);
+  setTyping("已收到，小满处理中…");
+  try {
+    const body = { text };
+    if (selectedInstance) body.instance = selectedInstance;
+    const r = await fetch("/internal/voice/message", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok && d.error && d.error !== "duplicate") {
+      addSysLine("发送失败：" + d.error, "err");
+    }
+  } catch (e) {
+    addSysLine("发送失败：网络错误", "err");
+  }
+}
+$("textSend").addEventListener("click", sendTextMessage);
+$("textInput").addEventListener("keydown", (e) => {
+  // isComposing：中文输入法选词的 Enter 不发送
+  if (e.key === "Enter" && !e.isComposing) sendTextMessage();
+});
+
+/* ───────────────────────── 会话生命周期（自动重连）─────────────────────────
+   用户意图 wantSession 与连接状态解耦（2026-10-31 zhp"挂后台"）：连接意外断开
+   （服务重启/网络抖动/休眠唤醒）只重建 WS，采集/界面全保持，指数退避重试；
+   点"结束对话"才真正下线。采集发送端每次读全局 ws，换新 socket 天然续流。 */
+let wantSession = false;      // 用户意图：会话挂着
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+const RECONNECT_MAX = 15;     // 1+2+…+10(capped) ≈ 100s，盖住服务重启窗口
+
+function scheduleReconnect() {
+  if (!wantSession) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (reconnectAttempts >= RECONNECT_MAX) {
+    addSysLine("重连失败（" + RECONNECT_MAX + " 次），会话已挂起——点麦克风重新开始", "err");
+    endSession(false);
+    return;
+  }
+  reconnectAttempts++;
+  setStatus("连接断开 · 重连中（第 " + reconnectAttempts + " 次）", "error");
+  const delay = Math.min(10000, 1000 * reconnectAttempts);
+  setStatus("连接断开 · " + Math.round(delay / 1000) + "s 后自动重连", "error");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (wantSession) connectWS();
+  }, delay);
+}
+
+async function startSession() {
+  micBtn.disabled = true;
+  try {
+    await startCapture();
+  } catch (err) {
+    addSysLine("麦克风不可用：" + (err.message || err), "err");
+    setStatus("麦克风不可用", "error");
+    stopCapture();
+    micBtn.disabled = false;
+    return;
+  }
+  wantSession = true;
+  reconnectAttempts = 0;
+  connectWS();
+}
+
+function connectWS() {
+  micBtn.disabled = false;
+  const inst = selectedInstance ? ("?instance=" + encodeURIComponent(selectedInstance)) : "";
+  ws = new WebSocket(WS_BASE + inst);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => setStatus("连接中…");
+  ws.onmessage = (ev) => {
+    // 二进制帧 = TTS 音频（WAV）→ 入队播放；文本帧 = JSON 控制/字幕
+    if (ev.data instanceof ArrayBuffer) {
+      enqueueAudio(ev.data);
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    switch (msg.type) {
+      case "hello":
+        running = true;
+        setStatus("聆听中", "listening");
+        dropPendingUser();   // 重连清僵尸灰字：断线期间的 partial 已丢，服务端新会话另起
+        micBtn.classList.add("on");
+        micIcon.textContent = "⏹️";
+        micLabel.textContent = "结束对话";
+        micHint.textContent = "正在实时转写 · 说话即可，断句自动发给小满；右侧「执行过程」看他怎么想怎么做";
+        muteBtn.hidden = false;
+        if (reconnectAttempts > 0) {
+          // 重连不刷屏（2026-11-01 zhp"别一直显示，显示当前连接状态就行"）：
+          // 状态栏已表达连接状态；居中提示只在断线丢话的**首次**提醒一次
+          if (!window._reconnectNotified) {
+            window._reconnectNotified = true;
+            addSysLine("↩️ 已自动重连（断线期间说的话没有传过去，重要内容请再说一遍）", "ok");
+          }
+        }
+        reconnectAttempts = 0;
+        $("textInput").disabled = false;   // 文字输入随会话开放
+        setMicMuted(micMuted);   // 静音是本地轨道状态，重连不丢；恢复按钮 UI 态
+        break;
+      case "partial":    onPartial(msg.text); break;
+      case "sentence":   onSentence(msg.text); break;
+      case "event_sent":
+        onEventSent(msg);
+        setStatus("已发给小满 · 聆听中", "listening");
+        break;
+      case "agent_reply":
+        replySetText(msg.text);
+        setTyping(null);
+        setStatus("小满说话中", "listening");
+        break;
+      case "tts_segment":
+        replyAddSegment(msg.text, msg.seq);
+        break;
+      case "agent_step":       addStep(msg); break;
+      case "thinking_delta":   onThinkingDelta(msg.text || ""); break;
+      case "thinking_end":     onThinkingEnd(msg); break;
+      case "barge_in":
+        addSysLine((msg.stop_command ? "✂ 喊停：" : "✂ 检测到你说话，已打断播报：") + (msg.partial || ""), msg.stop_command ? "stop" : "barge");
+        setStatus("聆听中（已打断）", "listening");
+        break;
+      case "stop_tts":
+        replyMarkAllCut();
+        // 回报正在播的段序号：服务端假打断恢复据此算"从哪一段续播"
+        if (curPlayingSeq !== null && ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify({ type: "tts_interrupted_at_seq", seq: curPlayingSeq })); } catch (_) {}
+        }
+        stopAllAudio();
+        setStatus("聆听中", "listening");
+        break;
+      case "tts_resume":
+        // 误判打断 → 服务端续播剩余段（新 tts_segment 会重新到达）
+        replyClearCutMarks();
+        addSysLine("↩️ 刚才像是误判了打断，继续播报（" + (msg.count || 0) + " 段）", "ok");
+        break;
+      case "turn_timing":
+        addTimingLine(msg);
+        break;
+      case "tts_fallback":
+        addSysLine("⚠️ 语音引擎回退（" + (msg.engine || "?") + " 失败转本地）——这句的声音可能和前后不一样", "barge");
+        break;
+      case "other_speaker":
+        markPendingUserBlocked("（" + (msg.speaker || "他人") + "，已拦）", msg);
+        break;
+      case "speaker_tag":
+        // 说话人标签（注入 agent 的句子带说话人名）
+        break;
+      case "echo_dropped":
+        markPendingUserBlocked("（回声，已拦）", msg);
+        break;
+      case "asr_error":  addSysLine("转写异常：" + msg.message, "err"); break;
+      case "error":
+        addSysLine(msg.message, "err");
+        setStatus("出错", "error");
+        endSession(false);
+        break;
+      case "stopped": break;
+    }
+  };
+  ws.onclose = () => {
+    // 意外断开（服务重启/网络/休眠）→ 自动重连；用户主动结束走 endSession
+    if (wantSession) {
+      scheduleReconnect();
+    }
+  };
+  ws.onerror = () => setStatus("连接出错，重试中…", "error");
+}
+
+function endSession(sendStop) {
+  wantSession = false;           // 用户意图下线：禁止自动重连
+  running = false;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  muteBtn.hidden = true;
+  $("textInput").disabled = true;
+  setMicMuted(false);
+  if (sendStop && ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: "stop" })); } catch (_) {}
+  }
+  try { if (ws) ws.close(); } catch (_) {}
+  ws = null;
+  stopCapture();
+  stopAllAudio();
+  micBtn.classList.remove("on");
+  micIcon.textContent = "🎙️";
+  micLabel.textContent = "开始对话";
+  micHint.textContent = "点击后允许麦克风权限，随时开口即可";
+  dropPendingUser();
+  setTyping(null);
+  setStatus("未连接");
+}
+
+micBtn.addEventListener("click", () => {
+  if (running) endSession(true);
+  else startSession();
+});
+
+/* ── 设置面板 ── */
+let selectedInstance = "";
+
+function updateDoneSilenceNote() {
+  const v = Number($("doneSilenceS").value);
+  $("doneSilenceNote").textContent = "当前 " + v.toFixed(1) + "s。太短→抢话；太长→接话慢。";
+}
+$("doneSilenceS").addEventListener("input", updateDoneSilenceNote);
+
+async function loadSettings() {
+  try {
+    const r = await fetch("/internal/voice/settings");
+    const d = await r.json();
+    const s = d.settings || {};
+    selectedInstance = d.default_instance || "";
+    const fill = (id, items, value) => {
+      const el = $(id); el.innerHTML = "";
+      for (const it of items) {
+        const o = document.createElement("option");
+        o.value = it.value; o.textContent = it.label;
+        el.appendChild(o);
+      }
+      el.value = value;
+    };
+    fill("setInstance", (d.instances || []).map(i => ({value: i.id, label: i.name})), selectedInstance);
+    fill("setVoice", [{value: "", label: "实例默认"}].concat(d.voices || []), s.tts_voice || "");
+    fill("setSens", d.sensitivities || [], s.barge_sensitivity || "mid");
+    $("setAmbient").value = String(s.ambient !== false);
+    $("setAttention").value = s.attention || "user";
+    $("setModeNote").value = s.mode_note || "";
+    fill("setRate", (d.rates || []).map(r => ({value: r, label: r === "+0%" ? "正常" : r})), s.tts_rate || "+0%");
+    $("sensMinChars").value = s.sens_min_chars ?? 2;
+    $("sensImmLen").value = s.sens_imm_len ?? 6;
+    $("sensEchoCov").value = s.sens_echo_cov ?? 0.6;
+    $("sensHoldS").value = s.sens_hold_s ?? 2.0;
+    $("doneSilenceS").value = s.done_silence_s ?? 3.0;
+    updateDoneSilenceNote();
+    updateSensCustomVis();
+  } catch (e) { console.warn("load settings failed", e); }
+}
+
+$("saveSettings").addEventListener("click", async () => {
+  const instanceChanged = $("setInstance").value !== selectedInstance;
+  const body = {
+    ambient: $("setAmbient").value === "true",
+    attention: $("setAttention").value,
+    tts_voice: $("setVoice").value,
+    tts_rate: $("setRate").value,
+    barge_sensitivity: $("setSens").value,
+    sens_min_chars: Number($("sensMinChars").value),
+    sens_imm_len: Number($("sensImmLen").value),
+    sens_echo_cov: Number($("sensEchoCov").value),
+    sens_hold_s: Number($("sensHoldS").value),
+    done_silence_s: Number($("doneSilenceS").value),
+    mode_note: $("setModeNote").value,
+  };
+  try {
+    const r = await fetch("/internal/voice/settings", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      selectedInstance = $("setInstance").value;
+      $("titleSub").textContent = ($("setInstance").selectedOptions[0] || {}).label
+        ? (($("setInstance").selectedOptions[0].label) + " · 全双工实时转写") : "全双工实时转写";
+      $("savedTip").classList.add("show");
+      setTimeout(() => $("savedTip").classList.remove("show"), 1600);
+      // 切实例 → 断开重连（eviction 接管）；其他配置 hub 已实时下发
+      if (instanceChanged) {
+        if (running) { endSession(true); setTimeout(() => startSession(), 400); }
+      }
+    }
+  } catch (e) { console.warn("save settings failed", e); }
+});
+
+function updateSensCustomVis() {
+  const custom = $("setSens").value === "custom";
+  document.querySelectorAll(".sens-custom").forEach(el => el.style.display = custom ? "flex" : "none");
+}
+$("setSens").addEventListener("change", updateSensCustomVis);
+
+async function refreshEvents() {
+  try {
+    const r = await fetch("/internal/voice/events");
+    const d = await r.json();
+    const el = $("eventLog");
+    el.innerHTML = "";
+    const KIND_LABEL = {sentence: "📝 成句", echo_drop: "🔇 回声丢弃", interrupt: "✂️ 打断", flush: "📤 注入"};
+    for (const ev of (d.events || []).slice().reverse()) {
+      const line = document.createElement("div");
+      const label = KIND_LABEL[ev.kind] || ev.kind;
+      const extra = ev.coverage !== undefined ? ` 覆盖率${ev.coverage}` : (ev.n !== undefined ? ` ${ev.n}句合并` : "");
+      line.textContent = `[${ev.t}s] ${label}${extra} ${ev.text || ""}`;
+      el.appendChild(line);
+    }
+    if (!el.children.length) el.textContent = "（暂无事件——说话后这里会出现每一步判定）";
+  } catch (e) {}
+}
+let eventTimer = null;
+$("settingsDrawer").addEventListener("transitionend", refreshEvents);
+$("gearBtn").addEventListener("click", () => {
+  const open = $("settingsDrawer").classList.toggle("open");
+  $("gearBtn").classList.toggle("on", open);
+  if (open) { refreshEvents(); eventTimer = setInterval(refreshEvents, 3000); }
+  else if (eventTimer) { clearInterval(eventTimer); eventTimer = null; }
+});
+
+// ── 声纹注册 ──
+// 声纹跟着实例走（voiceprint.npy 存在 apps/<id>/data/），注册/查询都要带上当前选中的实例
+function enrollQS() {
+  const v = ($("setInstance") && $("setInstance").value) || selectedInstance || "";
+  return v ? "?instance=" + encodeURIComponent(v) : "";
+}
+async function checkEnrollStatus() {
+  try {
+    const r = await fetch("/internal/voice/enroll" + enrollQS());
+    const d = await r.json();
+    $("enrollStatus").textContent = d.enrolled ? "✅ 已注册" : "未注册";
+    $("enrollBtn").textContent = d.enrolled ? "重新注册" : "注册声纹";
+  } catch (e) { $("enrollStatus").textContent = "状态未知"; }
+}
+
+async function recordPCM(seconds, onTick, onLevel) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false } });
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const src = ctx.createMediaStreamSource(stream);
+  // 录音电平可视化（2026-11-02 zhp"录入应该有个显示我声音的"）：独立
+  // 流上的 analyser——主会话静音不影响（新开的流），用户能看到
+  // "正在录到我的声音、音量多大"
+  let levelTimer = null;
+  if (onLevel) {
+    const an = ctx.createAnalyser(); an.fftSize = 512;
+    src.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    let last = 0;
+    levelTimer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0; for (const v of buf) sum += v * v;
+      const db = 20 * Math.log10(Math.max(Math.sqrt(sum / buf.length), 1e-6));
+      const lvl = Math.max(0, Math.min(100, Math.round((db + 70) / 70 * 100)));
+      const now = performance.now();
+      if (now - last > 100) { last = now; onLevel(lvl, db); }
+    }, 100);
+  }
+  // 用独立 worklet 收 PCM（与主链路同款，不连 destination 零回环）
+  const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(blob));
+  const w = new AudioWorkletNode(ctx, "pcm-sender");
+  const chunks = [];
+  w.port.onmessage = (e) => { chunks.push(new Int16Array(e.data)); };
+  src.connect(w);
+  for (let i = seconds; i > 0; i--) { onTick(i); await new Promise(r => setTimeout(r, 1000)); }
+  if (levelTimer) clearInterval(levelTimer);
+  stream.getTracks().forEach(t => t.stop());
+  ctx.close();
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const pcm = new Int16Array(total);
+  let off = 0;
+  for (const c of chunks) { pcm.set(c, off); off += c.length; }
+  return pcm;
+}
+
+/* 注册 = 逐句跟读（2026-11-02 zhp"其他产品不需要安静环境"——业界式：
+   每句独立短窗+用户掌控节拍，旁人插话落不进来；拼 5 段 POST，
+   服务端互检闸兜底）。 */
+const ENROLL_PHRASES = [
+  "今天天气真不错，我在给小满录声音。",
+  "她叫小满，是我的语音助理。",
+  "平时我就这样正常跟她说话。",
+  "声音录入需要几句话的样本。",
+  "好了，这样就录完了。",
+];
+$("enrollBtn").addEventListener("click", async () => {
+  const btn = $("enrollBtn"), st = $("enrollStatus");
+  btn.disabled = true;
+  // 居中大向导（2026-11-02 zhp"看不清怎么念"——抽屉小字改浮层）
+  const ov = document.createElement("div");
+  ov.className = "enroll-ov";
+  ov.innerHTML = '<div class="enroll-card">'
+    + '<div class="t">正在为小满录制你的声音 · 共 5 句</div>'
+    + '<div class="phrase" data-p>—</div>'
+    + '<div class="enroll-dots" data-d></div>'
+    + '<div class="level-bar-bg enroll-level" style="width:82%;"><div class="level-bar" data-l style="width:0%;"></div></div>'
+    + '<div class="t" data-h>准备…</div>'
+    + '<div class="enroll-count" data-c></div>'
+    + '<button data-x style="margin-top:14px;background:none;border:1px solid var(--bd-2);color:var(--tx-3);border-radius:8px;padding:6px 18px;cursor:pointer;">取消</button>'
+    + '</div>';
+  document.body.appendChild(ov);
+  const $q = k => ov.querySelector(k);
+  let cancelled = false;
+  $q("[data-x]").onclick = () => { cancelled = true; ov.remove(); };
+  const dots = ENROLL_PHRASES.map(() => { const i = document.createElement("i"); $q("[data-d]").appendChild(i); return i; });
+  let peakTotal = 0;
+  try {
+    const parts = [];
+    for (let i = 0; i < ENROLL_PHRASES.length && !cancelled; i++) {
+      dots.forEach((d, j) => d.className = j < i ? "on" : (j === i ? "cur" : ""));
+      $q("[data-p]").textContent = "「" + ENROLL_PHRASES[i] + "」";
+      $q("[data-h]").textContent = i === 0 ? "看着下面的句子，准备好就开始念" : "很好，接着念下一句";
+      $q("[data-c]").textContent = "";
+      await new Promise(r => setTimeout(r, 2200));      // 读提示的间隙
+      if (cancelled) break;
+      const seg = await recordPCM(
+        6,
+        sec => { $q("[data-h]").textContent = "🎙️ 正在录…大声念出上面这句话";
+                 $q("[data-c]").textContent = sec; },
+        lvl => { $q("[data-l]").style.width = lvl + "%"; if (lvl > peakTotal) peakTotal = lvl;
+                 $q("[data-l]").style.background = lvl < 8 ? "#e05252" : "var(--ok, #34a853)"; },
+      );
+      parts.push(seg);
+      $q("[data-l]").style.width = "0%";
+    }
+    ov.remove();
+    if (cancelled) { btn.disabled = false; return; }
+    if (peakTotal < 10) {
+      st.textContent = "❌ 音量太小（几乎没收到声音）——凑近麦克风重试";
+      btn.disabled = false;
+      return;
+    }
+    st.textContent = "上传中…";
+    const total = parts.reduce((s, c) => s + c.length, 0);
+    const pcm = new Int16Array(total);
+    let off = 0;
+    for (const c of parts) { pcm.set(c, off); off += c.length; }
+    const resp = await fetch("/internal/voice/enroll" + enrollQS(), { method: "POST", body: pcm.buffer });
+    const d = await resp.json();
+    st.textContent = d.ok ? "✅ 注册成功（5 句样本）" : "❌ 注册失败（" + (d.error || "音频不足") + "）";
+  } catch (e) {
+    ov.remove();
+    st.textContent = "❌ " + (e.message || "注册失败");
+  }
+  btn.disabled = false;
+  checkEnrollStatus();
+});
+
+/* ── 声纹评测集（2026-11-02 zhp"要评测集区分效果"）：录样本 → 跑评测 → 报告 ── */
+let evalScriptText = "";
+async function loadEvalStatus() {
+  try {
+    const r = await fetch("/internal/voice/eval" + enrollQS());
+    const d = await r.json();
+    if (!d.ok) { $("evalStatus").textContent = d.error || "不可用"; return; }
+    evalScriptText = d.script || "";
+    const ds = d.dataset || {};
+    $("evalStatus").innerHTML =
+      (ds.user_samples ? "✅" : "⬜") + " 本人样本 " + (ds.user_seconds || 0) + "s"
+      + "（切句 " + (ds.user_samples || 0) + " 条，要 ≥5）　"
+      + (ds.has_noise ? "✅" : "⬜") + " 环境噪声　"
+      + (ds.has_other ? "✅" : "⬜") + " 真人旁人（真实分布）　"
+      + (ds.impostor_count ? "✅" : "⬜") + " TTS 冒充者 " + (ds.impostor_count || 0) + " 句　"
+      + (ds.labels ? "🏷️ 已标 " + ds.labels + " 条（对话流「是我/不是我」按钮）" : "");
+    if (d.eval && d.eval.report) renderEvalReport(d.eval.report);
+    else if (d.eval && d.eval.state === "running") { $("evalStatus").textContent = "评测中：" + (d.eval.progress || ""); pollEval(); }
+  } catch (e) { $("evalStatus").textContent = "状态未知"; }
+}
+async function uploadEvalSample(kind, seconds, onTick) {
+  const pcm = await recordPCM(seconds, onTick);
+  const sep = enrollQS() ? "&" : "?";
+  const r = await fetch("/internal/voice/eval/sample" + enrollQS() + sep + "kind=" + kind, { method: "POST", body: pcm.buffer });
+  return await r.json();
+}
+$("evalRecUser").addEventListener("click", async () => {
+  const btn = $("evalRecUser"), box = $("evalScript");
+  btn.disabled = true;
+  box.style.display = "block";
+  box.textContent = "提词（照着念，语速自然）：\n" + evalScriptText;
+  try {
+    const d = await uploadEvalSample("user", 35, i => { btn.textContent = `① 录本人样本…还剩 ${i}s（念提词）`; });
+    if (d.ok) {
+      btn.textContent = "✅ 已存 " + d.seconds + "s";
+      setTimeout(() => { btn.textContent = "① 重录本人样本（35s）"; }, 2500);
+    } else { btn.textContent = "❌ " + (d.error || "失败"); }
+    loadEvalStatus();
+  } catch (e) { btn.textContent = "❌ " + (e.message || "录音失败"); }
+  btn.disabled = false;
+});
+$("evalRecNoise").addEventListener("click", async () => {
+  const btn = $("evalRecNoise");
+  btn.disabled = true;
+  try {
+    const d = await uploadEvalSample("noise", 15, i => { btn.textContent = `② 录环境噪声…还剩 ${i}s（保持嘈杂环境）`; });
+    btn.textContent = d.ok ? "② 重录环境噪声（15s）" : "❌ " + (d.error || "失败");
+    loadEvalStatus();
+  } catch (e) { btn.textContent = "❌ " + (e.message || "录音失败"); }
+  btn.disabled = false;
+});
+$("evalRecOther").addEventListener("click", async () => {
+  const btn = $("evalRecOther"), box = $("evalScript");
+  btn.disabled = true;
+  box.style.display = "block";
+  box.textContent = "让旁边的人照着念（真实分布的冒充者，比 TTS 可信）：\n" + evalScriptText;
+  try {
+    const d = await uploadEvalSample("other", 20, i => { btn.textContent = `③ 录真人旁人…还剩 ${i}s（他念提词）`; });
+    if (d.ok) {
+      btn.textContent = "✅ 已存 " + d.seconds + "s";
+      setTimeout(() => { btn.textContent = "③ 重录真人旁人（20s，可选）"; }, 2500);
+    } else { btn.textContent = "❌ " + (d.error || "失败"); }
+    loadEvalStatus();
+  } catch (e) { btn.textContent = "❌ " + (e.message || "录音失败"); }
+  btn.disabled = false;
+});
+let evalPolling = false;
+async function pollEval() {
+  if (evalPolling) return;
+  evalPolling = true;
+  try {
+    for (let i = 0; i < 150; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      const r = await fetch("/internal/voice/eval" + enrollQS());
+      const d = await r.json();
+      const ev = d.eval || {};
+      if (ev.state === "done") { renderEvalReport(ev.report); $("evalStatus").textContent = "评测完成"; break; }
+      if (ev.state === "error") { $("evalStatus").textContent = "❌ " + (ev.error || "失败"); break; }
+      $("evalStatus").textContent = "评测中：" + (ev.progress || "…") + "（" + (ev.elapsed_s || 0) + "s）";
+    }
+  } finally { evalPolling = false; }
+}
+$("evalRun").addEventListener("click", async () => {
+  const btn = $("evalRun");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/internal/voice/eval/run" + enrollQS(), { method: "POST" });
+    const d = await r.json();
+    if (!d.ok) { $("evalStatus").textContent = "❌ " + ((d.eval && d.eval.error) || "启动失败"); return; }
+    $("evalStatus").textContent = "评测中…";
+    pollEval();
+  } finally { btn.disabled = false; }
+});
+function renderEvalReport(rep) {
+  if (!rep) return;
+  const fmt = v => (v == null ? "—" : (v * 100).toFixed(0) + "%");
+  let html = '<div style="background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;line-height:1.7;overflow-x:auto;">';
+  html += '<div style="font-weight:650;margin-bottom:4px;">报告 · ' + rep.generated_at
+    + '（档案 ' + rep.profile.label + '，锚点 ' + rep.profile.anchors + ' 个'
+    + (rep.profile.anchors <= 1 ? "，⚠️ 旧质心迁移档，建议喊「注册」重建再评" : "") + '）</div>';
+  html += '<table style="border-collapse:collapse;font-size:11.5px;white-space:nowrap;"><tr style="color:var(--tx-3);">'
+    + '<th style="padding:2px 10px;text-align:left;">信噪比</th><th>本人命中·锚点集</th><th>本人命中·旧质心</th><th>平均sim·锚点</th><th>平均sim·质心</th></tr>';
+  for (const r of rep.snr_curve) {
+    html += '<tr><td style="padding:2px 10px;">' + (r.snr_db == null ? "干净" : r.snr_db + " dB")
+      + '</td><td style="text-align:center;">' + fmt(r.tar_anchor) + '</td><td style="text-align:center;">' + fmt(r.tar_centroid)
+      + '</td><td style="text-align:center;">' + r.mean_sim_anchor + '</td><td style="text-align:center;">' + r.mean_sim_centroid + '</td></tr>';
+  }
+  html += '</table>';
+  html += '<table style="border-collapse:collapse;font-size:11.5px;margin-top:6px;white-space:nowrap;"><tr style="color:var(--tx-3);">'
+    + '<th style="padding:2px 10px;text-align:left;">阈值</th><th>本人命中·干净</th><th>本人命中·嘈杂</th><th>冒充者误认</th></tr>';
+  for (const t of rep.threshold_scan) {
+    const cur = t.threshold === 0.45;
+    html += '<tr' + (cur ? ' style="font-weight:650;"' : '') + '><td style="padding:2px 10px;">'
+      + t.threshold + (cur ? "（现行）" : "") + '</td><td style="text-align:center;">' + fmt(t.tar_clean)
+      + '</td><td style="text-align:center;">' + fmt(t.tar_noisy) + '</td><td style="text-align:center;">' + fmt(t.far) + '</td></tr>';
+  }
+  html += '</table>';
+  const imp = rep.impostor || {};
+  if (imp.far_real != null) {
+    html += '<div style="margin-top:6px;color:var(--tx-2);">真人旁人误认率 '
+      + fmt(imp.far_real) + '（' + (imp.n_real || 0) + ' 句）vs TTS 冒充者 '
+      + fmt(imp["far_clean@0.45"]) + '——真人分布才是可信的 FAR</div>';
+  } else {
+    html += '<div style="margin-top:6px;color:var(--tx-3);">⚠️ 未录真人旁人：FAR 仅基于 TTS 冒充者，偏乐观——抽屉「③ 录真人旁人」补真实分布</div>';
+  }
+  const fb = rep.online_feedback;
+  if (fb && fb.n_labeled) {
+    html += '<div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--bd);color:var(--tx-2);">'
+      + '🏷️ 线上标注回流（' + fb.n_labeled + ' 条真值）：被拦 ' + fb.n_blocked
+      + ' 句中误拦我 ' + fb.wrongly_blocked + (fb.wrongly_blocked_rate != null ? '（' + fmt(fb.wrongly_blocked_rate) + '）' : '')
+      + '；进对话未认出我 ' + fb.user_unrecognized + '/' + fb.n_passed_unknown
+      + (fb.user_sim_mean != null ? '；我的句 sim 均值 ' + fb.user_sim_mean : '')
+      + (fb.other_sim_mean != null ? '，旁人句 ' + fb.other_sim_mean : '')
+      + '</div>';
+  }
+  const sb = rep.standard_benchmark;
+  if (sb) {
+    if (sb.error) {
+      html += '<div style="margin-top:6px;color:var(--tx-3);">📐 业界标尺：' + sb.error + '</div>';
+    } else {
+      html += '<div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--bd);color:var(--tx-2);">'
+        + '📐 业界标尺（标准 trial 集）：本管线 EER ' + (sb.eer * 100).toFixed(2)
+        + '%（EER 工作点阈值 ' + sb.eer_threshold + '，' + sb.n_trials + ' 对'
+        + (sb.n_missing ? '，缺音频 ' + sb.n_missing + ' 对' : '') + '）<br>'
+        + '<span style="color:var(--tx-3);font-size:11px;">ERes2NetV2 论文基线：CN-Celeb '
+        + sb.reference.cnceleb + ' / 3D-Speaker ' + sb.reference["3d-speaker"]
+        + ' / VoxCeleb1-O ' + sb.reference["voxceleb1-o"]
+        + ' —— 中文野外最强模型也有 ~6% 错误率；本管线显著高于基线=嵌入/采样率环节有 bug</span></div>';
+    }
+  }
+  html += '<div style="margin-top:6px;color:var(--tx-2);">' + rep.verdict + '</div></div>';
+  $("evalReport").innerHTML = html;
+}
+loadEvalStatus();
+
+checkEnrollStatus();
+loadSettings();
+loadHistory();
+</script>
+</body>
+</html>

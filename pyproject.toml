@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "digital-life"
+version = "0.1.0"
+description = "L4 digital life system launcher"
+requires-python = ">=3.11"
+
+dependencies = [
+    # HTTP / async IO
+    "httpx>=0.27",
+    "aiohttp>=3.10",
+    "requests>=2.31",
+    "certifi>=2024.0",
+    # Config / data
+    "PyYAML>=6.0",
+    # Observability
+    "prometheus_client>=0.20",
+    # Feishu (Lark) ingress
+    "lark-oapi>=1.4",
+    # WeChat QR code (扫码登录 PNG 生成)
+    "qrcode>=7.4",
+    "pillow>=10.0",
+    "websocket-client>=1.8",
+]
+
+[project.optional-dependencies]
+# Capability tier——例：图像识别、语音、量化。非核心运行可装。
+# 文档文本抽取（客户上传附件 → .extract.md 旁路）。pdfminer 为主力 PDF
+# 引擎（CMap 兼容好，港交所系中文 PDF 不乱码），pypdf 仅兜底；docx/xlsx/
+# pptx 同一抽取链。曾长期为软依赖靠 ad-hoc 安装，2026-10-20 乱码事故后
+# 转正：新机器 uv sync --extra documents 即得。
+documents = [
+    "pdfminer.six>=20240506",
+    "pypdf>=4.0",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "python-pptx>=1.0",
+]
+capabilities = [
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "pillow>=10.0",
+    "pyttsx3>=2.90",
+    "SpeechRecognition>=3.10",
+    # 感知/语音：快捷键触发录屏录音 + 视觉理解 + ASR 转写
+    "sounddevice>=0.4",      # 麦克风采集
+    # ⚠️ 钉死：pyobjc-framework-AVFoundation 12.x 在本机为坏包（import 报"不可用"，
+    # force-reinstall 无效）；10.3.2 实测可用。混装 core 12.2.2 兼容。任何 pip 动作
+    # 都可能把它拉回 12.x 静默回坏态——不要解开这个钉子。(9/15 zero 排雷 + alpha 落档)
+    "pyobjc-framework-AVFoundation==10.3.2",  # TCC 麦克风权限请求（12.x 坏包勿升）
+    "edge-tts>=6.1",         # 神经 TTS（云端，云希男声）
+    # 实时语音会话 VAD：silero 模型走仓库 models/vad/silero_vad.onnx；推理
+    # 用 sherpa-onnx（vad.py import 的运行时，wheel 仅 ~2MB）。2026-11-05
+    # 转写卡顿复盘：打包版漏装它 → VAD 恒降级能量门 → 终断锚点被 8s 余晖
+    # 拖走 → 成句后 8~17s 才出事件。onnxruntime/silero-vad 两行是旧方案
+    # 残留（vad.py 从不 import），保留待清理。
+    "sherpa-onnx>=1.10",
+    "onnxruntime>=1.17",
+    "silero-vad>=5.1",       # 仅取其打包的 ONNX 权重；运行时不 import 该包（它顶层 import torch）
+    # 电脑控制（computer 工具集）：_computer_available 探测 import mss+Quartz——
+    # 2026-11-10 实锤：mss 不在 capabilities → 打包 deps 恒缺 → 工具集在交付包里
+    # 恒不可用（老仓 venv 有 mss 掩盖）。Quartz 走 pyobjc，无需单列。
+    "mss>=9.0",
+    # MCP 生态（2026-11-11）：官方 SDK（client 双 transport + FastMCP 自带
+    # server）+ ddgs（自带 DDG 搜索 server 用）。同 mss 教训：不进 capabilities
+    # = 交付包里 MCP 整体静默死（开发 venv 有包掩盖）。
+    "mcp>=1.2,<2",   # v2 改名 FastMCP→MCPServer：client 与自带 server 均按 v1 API
+    "ddgs>=9.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+digital-life = "interfaces.cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = [
+    "interfaces*",
+    "application*",
+    "domain*",
+    "infrastructure*",
+    "adapters*",
+    "tools*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

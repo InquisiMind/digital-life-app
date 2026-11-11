@@ -1,0 +1,499 @@
+"""火山豆包流式语音识别（Seed-ASR / SAUC 大模型版）——RtasrLlmStream 同构适配。
+
+2026-11-01 建（协议层同日按真实回环实测重写）。接口与 web_voice 会话层对齐
+一一对应（start/feed/finish/ok + on_partial/on_sentence/on_error），web_voice.py
+按 provider 切换。on_sentence 对齐 RTASR 签名 (text, bg_ms, ed_ms)——bg/ed 取
+utterance 的 start_time/end_time，喂 _slice_sentence_pcm 环切声纹链。
+
+协议备忘（2026-11-01 TTS↔ASR 回环实测）：
+- 端点 wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async，鉴权头
+  X-Api-App-Key(AppID) + X-Api-Access-Key(Access Token) + X-Api-Resource-Id。
+  ⚠ 资源↔端点强绑定：应用 1354939921 实测——seedasr 2.0(volc.seedasr.sauc.*)
+  只在 bigmodel_async 放行（bigmodel 报 400 resourceId not allowed）；
+  bigasr 1.0(volc.bigasr.sauc.*) 该应用未开通（403）。默认按 2.0 配。
+- 二进制帧（大端）：byte0=0x11；byte1=msg_type<<4|flags（flags: bit0=带seq、
+  bit1=last）；byte2=serialization<<4|compression；随后 [seq(4B)]+size(4B)+gzip
+  负载——**上下行全量 gzip**（含音频帧）。客户端上行两类：
+  FullClientRequest=0x11 10 11 00（type1 JSON+gzip，会话配置）；
+  AudioOnly=0x11 20 01 00（type2 raw+gzip），末帧 0x11 22 01 00（flags=0b0010）。
+- 下行 JSON：result.text=当前句累积文本（→ on_partial）；result.utterances[]
+  含 definite/start_time/end_time（→ on_sentence）；seq<0 或 flags&0b0010=流
+  结束。错误帧 msg_type=0xF：code(4B)+size+gzip message。
+- 实测识别质量：Vivi TTS 音频回环逐字全对（含标点恢复），partial 增量流畅。
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+import queue
+import struct
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import websocket
+
+logger = logging.getLogger(__name__)
+
+ENDPOINT = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+RESOURCE_ID = "volc.seedasr.sauc.duration"  # Seed-ASR 2.0 时长版（实测已开通）
+
+FRAME_SIZE = 3200          # 100ms @ 16k/16bit/mono
+# 空闲静音保活：服务端音频包间隔超时 ~6-15s（45000081 实测判死），4s 留足余量
+KEEPALIVE_INTERVAL = 4.0
+# 服务端"等音频包超时，会话已结束"（长时间无音频包）——可恢复：静默重开新会话
+_ERR_AUDIO_TIMEOUT = 45000081
+
+# 二进制头：protocol=1/header=1 | type<<4|flags | serialization<<4|compression
+_HDR_FULL_CLIENT = bytes([0x11, 0x10, 0x11, 0x00])   # type1 FullClientRequest JSON+gzip
+_HDR_AUDIO = bytes([0x11, 0x20, 0x01, 0x00])         # type2 AudioOnly raw+gzip
+_HDR_AUDIO_LAST = bytes([0x11, 0x22, 0x01, 0x00])    # type2 末帧（flags=0b0010）
+
+
+def make_frame(header: bytes, payload: bytes) -> bytes:
+    """header + size(4B 大端) + gzip(payload)——上下行同一格式。"""
+    g = gzip.compress(payload)
+    return header + struct.pack(">I", len(g)) + g
+
+
+def full_request(app_uid: str, boosting_table_id: str = "") -> bytes:
+    """会话配置帧负载（FullClientRequest 的 JSON，gzip 由 make_frame 做）。
+
+    boosting_table_id：火山控制台热词表 id（非空时随请求下发——热词命中
+    提升专有名词转写准确率）。
+    """
+    payload = {
+        "user": {"uid": app_uid or "digital-life", "platform": "digital-life"},
+        "audio": {
+            "format": "pcm", "codec": "raw", "rate": 16000,
+            "bits": 16, "channel": 1,
+        },
+        "request": {
+            "model_name": "bigmodel",
+            "enable_itn": True,       # 数字/金额/日期规范化
+            "enable_punc": True,      # 标点恢复（回环实测逐字全对含标点）
+            "enable_ddc": False,      # 语义顺滑（保守关闭，保转写忠实）
+            "show_utterances": True,  # 拿 definite/start/end（成句+时间戳）
+            "result_type": "full",    # 全量文本（2026-11-01 实测：single 声明
+                                      # 增量、实际也回全量——转写队列的 live
+                                      # 语义就是累积全量，明确用 full 消歧义）
+            "enable_nonstream": True, # 二遍识别（2026-11-01 补：句末重识别提
+                                      # 准确率 + definite 判停走 end_window_size
+                                      # 静音阈值，不再纯靠流式 VAD——吵闹环境
+                                      # 大段慢定稿 9s+ 的根因之一）
+        },
+    }
+    if boosting_table_id:
+        payload["request"]["boosting_table_id"] = boosting_table_id
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def parse_response(data: bytes) -> dict[str, Any]:
+    """下行帧 → dict。错误帧加 ``_error`` 键；正常帧带 ``_seq``/``_flags``。
+
+    布局：4B 头 + [seq(4B) if flags&0b0001] + size(4B) + gzip(JSON)；
+    错误帧（msg_type=0xF）：4B 错误码 + size + gzip(message)。
+    """
+    if len(data) < 4:
+        return {"_error": -1, "message": f"bad frame: {data[:32]!r}"}
+    msg_type = data[1] >> 4
+    flags = data[1] & 0x0F
+    compressed = (data[2] & 0x0F) == 0x01
+    off = 4
+    if msg_type == 0x0F:
+        if len(data) < off + 8:
+            return {"_error": -1, "message": f"bad error frame: {data[:32]!r}"}
+        code = struct.unpack(">I", data[off:off + 4])[0]
+        off += 4
+        size = struct.unpack(">I", data[off:off + 4])[0]
+        off += 4
+        body = data[off:off + size]
+        if compressed or body[:2] == b"\x1f\x8b":
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                pass
+        return {"_error": code, "message": body.decode("utf-8", "replace")}
+    seq: int | None = None
+    if flags & 0x01:
+        if len(data) < off + 4:
+            return {"_error": -1, "message": f"bad seq frame: {data[:32]!r}"}
+        seq = struct.unpack(">i", data[off:off + 4])[0]
+        off += 4
+    if len(data) < off + 4:
+        return {"_error": -1, "message": f"bad size frame: {data[:32]!r}"}
+    size = struct.unpack(">I", data[off:off + 4])[0]
+    off += 4
+    body = data[off:off + size]
+    if compressed or body[:2] == b"\x1f\x8b":
+        try:
+            body = gzip.decompress(body)
+        except Exception:
+            pass
+    obj: dict[str, Any] = json.loads(body) if body else {}
+    obj["_seq"] = seq
+    obj["_flags"] = flags
+    return obj
+
+
+def _ms(v: Any) -> int | None:
+    """utterance 时间戳 → int 毫秒（容错 None/字符串）。"""
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _keepalive_step(buf: bytes) -> tuple[bytes, bytes]:
+    """保活要发的包与新缓冲。
+
+    有残留尾巴（VAD 关门时会留下 <100ms 的残块）→ 先把尾巴当普通帧冲掉，
+    否则发静音帧。2026-11-01 生产踩坑：残块非空曾把 `not buf` 条件的保活
+    整个卡死 → 服务端 45000081 音频包超时判死会话。
+    """
+    if buf:
+        return buf, b""
+    return b"\x00" * FRAME_SIZE, b""
+
+
+class VolcSaucStream:
+    """一次网页语音会话 = 一个 SAUC 流（断线自动重连）。接口同 RtasrLlmStream。"""
+
+    def __init__(
+        self,
+        *,
+        app_id: str,
+        access_key: str,   # Access Token（语音技术控制台，非 IAM AK）
+        resource_id: str = RESOURCE_ID,
+        endpoint: str = ENDPOINT,
+        on_partial: Callable[[str], None] | None = None,
+        on_sentence: Callable[..., None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+        hotword_id: str = "",
+    ) -> None:
+        self._creds = (app_id, access_key)
+        self._resource_id = resource_id
+        self._endpoint = endpoint
+        self._on_partial = on_partial
+        self._on_sentence = on_sentence
+        self._on_error = on_error
+        # 热词表 id（火山 boosting_table_id）——provider 协议特有字段在
+        # 适配器内映射；文本纠错不在此层（通用能力归 web_voice 回调包装，
+        # 见 web_voice._make_correctors——协议适配器只归一协议不做内容语义）
+        self._hotword_id = str(hotword_id or "").strip()
+
+        self._send_queue: "queue.Queue[bytes | None]" = queue.Queue()
+        self._ws: websocket.WebSocket | None = None
+        self._ws_lock = threading.Lock()
+        self._started = threading.Event()
+        self._closed = threading.Event()
+        self._recv_dead = threading.Event()  # 接收侧死亡 → 发送线程统一重连
+        self._finished = False
+        self._error: str | None = None
+        self._send_thread: threading.Thread | None = None
+        self._recv_thread: threading.Thread | None = None
+        self._last_sent_at = 0.0
+        # 成句去重（同句会在后续响应里重复出现）+ 时间戳回退链
+        self._emitted: set[tuple[int, int]] = set()
+        self._sent_sentences: set[str] = set()  # 定稿句内容去重（每帧重复携带）
+        self._last_end_ms = 0
+        self._last_partial = ""
+
+    @property
+    def ok(self) -> bool:
+        return self._error is None
+
+    # ── 生命周期 ────────────────────────────────────────────────────────────
+
+    def start(self) -> bool:
+        if not self._open():
+            return False
+        if not self._started.wait(timeout=10):
+            self._error = "wait started timeout"
+            self._close_ws()
+            return False
+        self._send_thread = threading.Thread(
+            target=self._send_loop, name="sauc-send", daemon=True
+        )
+        self._send_thread.start()
+        return True
+
+    def feed(self, pcm: bytes) -> None:
+        if self._finished or self._error or not pcm:
+            return
+        self._send_queue.put(pcm)
+
+    def finish(self, timeout: float = 4.0) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._send_queue.put(None)
+        self._closed.wait(timeout=timeout)
+        self._close_ws()
+
+    # ── 内部：连接管理 ──────────────────────────────────────────────────────
+
+    def _open(self) -> bool:
+        app_id, token = self._creds
+        try:
+            ws = websocket.create_connection(
+                self._endpoint,
+                timeout=10,
+                enable_multithread=True,
+                header={
+                    "X-Api-App-Key": app_id,
+                    "X-Api-Access-Key": token,
+                    "X-Api-Resource-Id": self._resource_id,
+                },
+            )
+            ws.settimeout(5.0)
+        except websocket.WebSocketBadStatusException as exc:
+            # 400=资源与端点不匹配（seedasr 只认 bigmodel_async）；403=资源未开通
+            err = f"sauc handshake HTTP {exc.status_code}: {str(exc)[:300]}"
+            self._error = err
+            self._fire_error(err)
+            return False
+        except Exception as exc:
+            err = f"sauc connect: {exc}"
+            self._error = err
+            self._fire_error(err)
+            return False
+        with self._ws_lock:
+            self._ws = ws
+            self._started.clear()
+        try:
+            ws.send_binary(make_frame(_HDR_FULL_CLIENT, full_request(
+                app_id, boosting_table_id=self._hotword_id)))
+        except Exception as exc:
+            err = f"sauc send full-request: {exc}"
+            self._error = err
+            self._fire_error(err)
+            self._close_ws()
+            return False
+        self._recv_thread = threading.Thread(
+            target=self._recv_loop, args=(ws,), name="sauc-recv", daemon=True
+        )
+        self._recv_thread.start()
+        self._recv_dead.clear()
+        self._closed.clear()  # 重连成功：finish 的等待语义重新生效
+        # 新会话时间戳从头计——旧会话的成句去重键/时间戳回退链必须清，
+        # 否则新会话开头几句会被旧键误吞
+        self._emitted.clear()
+        self._last_end_ms = 0
+        self._last_partial = ""
+        return True
+
+    def _reconnect(self) -> bool:
+        self._close_ws()
+        if self._finished or self._error:
+            return False
+        logger.info("sauc reconnecting...")
+        if not self._open():
+            return False
+        return self._started.wait(timeout=10)
+
+    def _close_ws(self) -> None:
+        with self._ws_lock:
+            ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        self._closed.set()
+
+    def _fire_error(self, msg: str) -> None:
+        if self._on_error:
+            try:
+                self._on_error(msg)
+            except Exception:
+                logger.exception("sauc on_error callback failed")
+
+    # ── 内部：发送线程 ──────────────────────────────────────────────────────
+
+    def _send_loop(self) -> None:
+        buf = b""
+        while True:
+            # 接收侧死亡（会话超时/断连）→ 本线程统一重连（防双线程互踩），
+            # 重连失败才算真错。长静音后服务端 45000081 判死会话可这样无感自愈。
+            if self._recv_dead.is_set():
+                self._recv_dead.clear()
+                if self._finished or self._error:
+                    return
+                logger.warning("sauc recv side dead (session ended?), reconnecting...")
+                if not self._reconnect():
+                    return
+            try:
+                item = self._send_queue.get(timeout=0.5)
+            except queue.Empty:
+                item = None
+            if item is None and self._finished:
+                self._send_audio(buf or b"", last=True)  # 尾包带 last 标志
+                return
+            if item is not None:
+                buf += item
+            while len(buf) >= FRAME_SIZE:
+                if not self._send_audio(buf[:FRAME_SIZE], last=False):
+                    return
+                buf = buf[FRAME_SIZE:]
+            now = time.time()
+            if now - self._last_sent_at >= KEEPALIVE_INTERVAL:
+                payload, buf = _keepalive_step(buf)  # 先冲残块再静音，别让尾巴卡死保活
+                if not self._send_audio(payload, last=False):
+                    return
+
+    def _send_audio(self, frame: bytes, *, last: bool) -> bool:
+        data = make_frame(_HDR_AUDIO_LAST if last else _HDR_AUDIO, frame)
+        return self._send_raw(data)
+
+    def _send_raw(self, data: bytes) -> bool:
+        with self._ws_lock:
+            ws = self._ws
+        if ws is None or not self._started.is_set():
+            return True  # 重连窗口：丢帧可接受
+        try:
+            ws.send_binary(data)
+            self._last_sent_at = time.time()
+            return True
+        except Exception as exc:
+            logger.warning("sauc send failed: %s → reconnect", exc)
+            time.sleep(1.0)
+            if not self._reconnect():
+                self._error = f"send: {exc}"
+                self._fire_error(self._error)
+                self._closed.set()
+                return False
+            try:
+                ws2 = self._ws
+                if ws2 is not None:
+                    ws2.send_binary(data)
+                    self._last_sent_at = time.time()
+                return True
+            except Exception as exc2:
+                self._error = f"send-after-reconnect: {exc2}"
+                self._fire_error(self._error)
+                self._closed.set()
+                return False
+
+    # ── 内部：接收线程 ──────────────────────────────────────────────────────
+
+    def _recv_loop(self, ws) -> None:
+        while True:
+            with self._ws_lock:
+                current = self._ws
+            if current is not ws or ws is None:
+                return
+            try:
+                msg = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception:
+                self._recv_dead.set()  # 断连 → 发送线程统一重连
+                return
+            if not msg:
+                continue
+            try:
+                data = parse_response(msg if isinstance(msg, bytes) else bytes(msg))
+            except Exception:
+                logger.debug("sauc parse failed: %r", msg[:64])
+                continue
+
+            if not self._started.is_set():
+                if "_error" in data:
+                    err = f"sauc code={data['_error']}: {str(data.get('message'))[:200]}"
+                    self._error = err
+                    self._fire_error(err)
+                    self._closed.set()
+                    return
+                self._started.set()  # 首个正常响应（配置 ack）即建流成功
+                continue
+            if "_error" in data:
+                # 音频包超时=会话被判死（长静音/残块卡保活时会出现）：服务端已
+                # 结束本会话，静默重开一个即可，不打扰用户（2026-11-01 生产踩坑）
+                if data["_error"] == _ERR_AUDIO_TIMEOUT:
+                    logger.warning("sauc audio packet timeout (server ended session), "
+                                   "will start a new session")
+                    self._recv_dead.set()
+                    return
+                err = f"sauc code={data['_error']}: {str(data.get('message'))[:200]}"
+                self._error = err
+                self._fire_error(err)
+                self._closed.set()
+                return
+
+            seq = data.get("_seq")
+            flags = data.get("_flags") or 0
+            # ⚠ 先分发再判结束：实测末个 definite 分句随 flags=0b0011（last）
+            # 的同一帧到达，若先 continue 会整句丢掉（2026-11-01 回环踩坑）
+            self._dispatch_result(data.get("result") or {})
+            if isinstance(seq, int) and seq < 0 or flags & 0b0010:
+                logger.info("sauc stream end marker (seq=%s flags=%s)", seq, flags)
+
+    def _dispatch_result(self, result: dict[str, Any]) -> None:
+        """下行分发（2026-11-01 协议实测重写）：
+
+        火山每帧的 utterances 是**句级列表**且每帧重复携带（不是增量通知）：
+          - definite=True 的句 = 定稿（按内容去重后 → on_sentence，
+            type=0 语义；bg/ed 为该句毫秒区间）
+          - 末位 definite=False 的句 = **句级** partial（→ on_partial，对齐
+            "当前句累积全量"语义）
+        result.text 是流级全量拼接（含已定稿部分）——**不喂转写队列**，
+        旧实现把它当 partial 喂是层次错配：与定稿句双写 + 与队列的句级
+        前缀假设冲突，是"同一句话重复两遍"的总根源（E2E 实测定位）。
+        """
+        utts = [
+            u for u in (result.get("utterances") or [])
+            if isinstance(u, dict) and (u.get("text") or "").strip()
+        ]
+        for u in utts:
+            text = str(u["text"]).strip()
+            if not u.get("definite"):
+                continue
+            if text in self._sent_sentences:
+                continue  # 每帧重复携带的已定稿句
+            self._sent_sentences.add(text)
+            bg = _ms(u.get("start_time"))
+            if bg is None:
+                bg = self._last_end_ms
+            ed = _ms(u.get("end_time"))
+            if ed is None or ed < bg:
+                ed = bg
+            # definite 取证（2026-11-07 跨句修订对齐升级前置）：修订重发
+            # （含豆包重算分句的合并版）start_time 是否稳定决定能否按 key
+            # 精确作废替换——稳定则升级按 key 模型，文本模糊对齐退为兜底。
+            logger.info("sauc definite bg=%s ed=%s %r", bg, ed, text[:40])
+            self._last_end_ms = ed
+            if self._on_sentence:
+                try:
+                    self._on_sentence(text, bg, ed)
+                except Exception:
+                    logger.exception("sauc on_sentence callback failed")
+        # 末位未定稿句 = 句级 partial（当前句累积全量）。
+        # 带句 key（utterance start_time）：转写队列按 key 识别"同一句的
+        # 修订版"（二遍识别两头改字时文本比对必失配→跨轮重发残余的根治）。
+        if utts and not utts[-1].get("definite"):
+            text = str(utts[-1]["text"]).strip()
+            if text and text != self._last_partial:
+                self._last_partial = text
+                if self._on_partial:
+                    key = _ms(utts[-1].get("start_time"))
+                    try:
+                        self._on_partial(text, key)
+                    except TypeError:
+                        self._on_partial(text)   # 兼容旧签名（key 缺省）
+                    except Exception:
+                        logger.exception("sauc on_partial callback failed")
+
+
+
+def load_pcm(wav_path: str | Path) -> bytes:
+    """读 16k/16bit/mono wav 的 raw PCM（冒烟/测试用）。"""
+    import wave
+
+    with wave.open(str(wav_path), "rb") as wf:
+        return wf.readframes(wf.getnframes())

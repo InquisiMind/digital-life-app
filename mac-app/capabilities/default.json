@@ -1,0 +1,24 @@
+{
+  "identifier": "default",
+  "windows": [
+    "panel",
+    "setup"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:event:default",
+    "shell:allow-open",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1",
+      "http://127.0.0.1:*",
+      "http://localhost",
+      "http://localhost:*"
+    ]
+  }
+}

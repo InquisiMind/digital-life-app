@@ -1,0 +1,1082 @@
+"""HTTP/WS 路由：网页全双工语音会话。
+
+仅 master 进程。两个入口：
+
+  GET  /voice                 → 语音控制台页面（interfaces/web/voice-console）
+  GET  /internal/voice/ws     → WebSocket：浏览器推 16k/16bit/mono PCM 二进制帧，
+                                收下行 JSON（partial/sentence/echo_dropped/状态）。
+
+下行消息（JSON）：
+  {"type": "hello", "instance_id": ...}            连接成功（RTASR 已就绪）
+  {"type": "partial", "text": ...}                 实时字幕（豆包中间结果）
+  {"type": "sentence", "text": ...}                确认句（已进入聚合窗口）
+  {"type": "echo_dropped", "text": ...}            回声句被闸门丢弃
+  {"type": "event_sent", "event_id":..., "text":...} utterance 已成事件（text=这段话全文）
+  {"type": "agent_step", "name", "phase", "args", "result"}  执行步骤（思考/工具起止）
+  {"type": "thinking_delta", "text": ...}          LLM 思考流式增量（攒批下发）
+  {"type": "thinking_end", "text": ...}            一轮思考结束（全文）
+  {"type": "agent_reply", "text": ...}             express_to_human 回复全文
+  {"type": "tts_segment", "text": ...}             一段 TTS 文字标签（紧随 WAV 二进制帧）
+  {"type": "stop_tts"}                             通知停播（打断）
+  {"type": "barge_in", "partial", ...}             检测到真人打断
+  {"type": "other_speaker", "text", "speaker"}     声纹门禁拦截的他人说话
+  {"type": "asr_error", "message": ...}            流式 ASR 错误
+  {"type": "error", "message": ...}                会话错误（即将关闭）
+  {"type": "stopped", ...}                         会话结束摘要
+
+上行：二进制帧 = raw PCM；文本帧 {"type": "stop"} = 主动结束，
+     {"type": "tts_playback", "state": "start"|"end"} = 浏览器播放起止回报。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+logger = logging.getLogger(__name__)
+
+_PAGE_PATH = Path(__file__).resolve().parents[2] / "interfaces" / "web" / "voice-console" / "index.html"
+_PANEL_PAGE_PATH = (
+    Path(__file__).resolve().parents[2] / "interfaces" / "web" / "voice-panel" / "index.html"
+)
+_APP_SHELL_PATH = (
+    Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "index.html"
+)
+_SETTINGS_PAGE_PATH = (
+    Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "settings.html"
+)
+_GUIDE_PAGE_PATH = (
+    Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "guide.html"
+)
+
+
+def _default_web_voice_instance() -> str:
+    """默认语音会话实例（config/voice_sense.yaml 的 web_voice.default_instance）。"""
+    try:
+        import yaml
+
+        from infrastructure.config import get_project_root
+
+        cfg_path = get_project_root() / "config" / "voice_sense.yaml"
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        return str((cfg.get("web_voice") or {}).get("default_instance") or "").strip()
+    except Exception:
+        return ""
+
+
+async def _handle_voice_page(_: web.Request) -> web.Response:
+    # 网页语音控制台已下线（2026-11-04 zhp：浏览器第二客户端会抢 Mac 端语音
+    # 会话——"不应该存在网页控制台，彻底杜绝掉"）。410 明确迁移信号；
+    # settings/enroll/history 等 /internal/voice API 保留（app-shell 继续消费）。
+    return web.Response(
+        status=410,
+        text="voice web console retired — 语音入口已迁移至 Mac 客户端",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _handle_voice_panel_page(_: web.Request) -> web.StreamResponse:
+    """菜单栏小面板（380×520 专用 UI，Mac 端壳加载的就是这页）。"""
+    if not _PANEL_PAGE_PATH.exists():
+        return web.Response(status=404, text="voice panel page missing")
+    return web.FileResponse(_PANEL_PAGE_PATH, headers={"Cache-Control": "no-store"})
+
+
+async def _handle_app_shell_page(_: web.Request) -> web.StreamResponse:
+    """Mac 主窗口（app shell：实例侧栏 + 会话模块）。"""
+    if not _APP_SHELL_PATH.exists():
+        return web.Response(status=404, text="app shell page missing")
+    return web.FileResponse(_APP_SHELL_PATH, headers={"Cache-Control": "no-store"})
+
+
+async def _handle_settings_page(_: web.Request) -> web.StreamResponse:
+    """系统设置页（app-shell 内嵌 iframe）。页面在 /app 下以绝对路径 /settings
+    引用——相对路径会解析成 /settings.html 而路由不存在（2026-11-06 404 实锤），
+    与 /app 同构注册。"""
+    if not _SETTINGS_PAGE_PATH.exists():
+        return web.Response(status=404, text="settings page missing")
+    return web.FileResponse(_SETTINGS_PAGE_PATH, headers={"Cache-Control": "no-store"})
+
+
+async def _handle_guide_page(_: web.Request) -> web.StreamResponse:
+    """配置指南页（2026-11-10 zhp：独立简单文档——欢迎页与 sysOverlay 共用，
+    与 /settings 同构注册；深链锚点 #models/#voice/#feishu/#wechat）。"""
+    if not _GUIDE_PAGE_PATH.exists():
+        return web.Response(status=404, text="guide page missing")
+    return web.FileResponse(_GUIDE_PAGE_PATH, headers={"Cache-Control": "no-store"})
+
+
+# 活跃语音 WS 登记（2026-11-06 退出慢根治：SIGTERM 后 aiohttp runner.cleanup()
+# 等 handler 自然退出，而 handler 卡在等客户端帧——shutdown 主动 close 让
+# finally 落库链路走完，cleanup 秒过。实测此前一次收尾空等 38s）
+_ACTIVE_VOICE_WS: set[web.WebSocketResponse] = set()
+
+
+def _log_dropped_push(fut: "asyncio.Future") -> None:
+    """推送任务异常回收：客户端已走=纯噪音，debug 记一笔即可。"""
+    if fut.cancelled():
+        return
+    exc = fut.exception()
+    if exc is not None:
+        logger.debug("voice ws push dropped (client gone): %s", exc)
+
+
+async def shutdown_voice_ws() -> None:
+    """master shutdown 序列调用：关闭所有活跃语音 WS（handler 正常收尾落库）。"""
+    for ws in list(_ACTIVE_VOICE_WS):
+        try:
+            await ws.close()
+        except Exception:
+            pass
+    _ACTIVE_VOICE_WS.clear()
+
+
+async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(heartbeat=25)
+    await ws.prepare(request)
+    _ACTIVE_VOICE_WS.add(ws)
+
+    instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    if not instance_id:
+        await ws.send_json({"type": "error", "message": "missing ?instance=<id> and no default configured"})
+        await ws.close()
+        return ws
+
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    hub = get_web_voice_hub()
+    loop = asyncio.get_running_loop()
+    _client_gone = asyncio.Event()
+
+    def _push(msg: dict) -> None:
+        """RTASR 接收线程 → event loop（线程安全下行 JSON）。"""
+
+        def _send() -> None:
+            if ws.closed:
+                return
+            # 挂 done-callback 回收异常（2026-11-08：客户端早关时 send_json 抛
+            # ClientConnectionResetError，裸 ensure_future 无人 await →
+            # "Task exception was never retrieved" 刷屏；推送失败=客户端已走，纯噪音）
+            fut = asyncio.ensure_future(ws.send_json(msg))
+            fut.add_done_callback(_log_dropped_push)
+
+        if not _client_gone.is_set():
+            loop.call_soon_threadsafe(_send)
+
+    def _push_binary(data: bytes) -> None:
+        """TTS WAV → event loop（WS binary 帧，前端按帧类型区分音频/JSON）。"""
+
+        def _send() -> None:
+            if ws.closed:
+                return
+            fut = asyncio.ensure_future(ws.send_bytes(data))
+            fut.add_done_callback(_log_dropped_push)
+
+        if not _client_gone.is_set():
+            loop.call_soon_threadsafe(_send)
+
+    # 线程化（2026-11-07 死锁修复配套）：start_session 含旧会话 flush/豆包
+    # 连接，可秒级阻塞——此前同步跑在事件循环上，卡一次全引擎 HTTP/WS 全停。
+    # mode=前端收音意图随握手走（2026-11-09 双勾+自动值守根修）：dialog=
+    # 点对话绝不进值守；缺省（旧页面/控制台）→ 引擎侧 11-06 默认值守。
+    _mode = (request.query.get("mode") or "").strip().lower()
+    _silent_intent = _mode if _mode in ("dialog", "silent", "persist") else None
+    ok, message, token = await asyncio.to_thread(
+        hub.start_session, instance_id, _push, _silent_intent)
+    if not ok:
+        await ws.send_json({"type": "error", "message": message})
+        await ws.close()
+        return ws
+    # hello 也收进 try（2026-11-08 孤儿会话根治）：客户端可能在 start_session
+    # 的线程窗口内先断（实测 hello 撞 closing transport 抛异常——异常点在
+    # try/finally 之前 → finally 不执行 → 会话无人 stop，孤儿占坑直到被下一条
+    # 连接逐旧）。收进 try 后任何失败都走 finally 的 stop_session 对账清理。
+    try:
+        hub._session and hub._session.set_binary_push(_push_binary)
+        logger.info("voice ws connected: instance=%s token=%s", instance_id[:8], token)
+        await ws.send_json({"type": "hello", "instance_id": instance_id})
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                hub.feed_pcm(msg.data)
+            elif msg.type == WSMsgType.TEXT:
+                try:
+                    control = msg.json()
+                except Exception:
+                    continue
+                ctype = str(control.get("type") or "")
+                if ctype == "stop":
+                    break
+                if ctype == "tts_playback":
+                    session = hub._session
+                    started = bool(control.get("state") == "start")
+                    if session is not None:
+                        session.note_browser_playback(started)
+                        # 模型开口（真出声）→ 自动切对话模式（zhp 2026-11-11
+                        # "从他TTS播放开始，进入对话模式"）：静默/自动静默中
+                        # 播放开始即退，不必等人先开口。值守（persist）例外
+                        # 在方法内守卫（应完继续值守是 persist 的定义）。
+                        try:
+                            session.note_agent_voice_started()
+                        except Exception:
+                            logger.debug("note_agent_voice_started failed", exc_info=True)
+                    # 壳播放起止 → TTS 标记精确生命周期（2026-11-11 根修配套）：
+                    # is_tts_active 从「合成入队+30s 过期」升级为「真播出/真播
+                    # 完」——打断/回声判定窗口拿真值（note_web_playback 此前是
+                    # 孤儿函数，浏览器模式也从未接过，标记只靠 30s 过期）
+                    try:
+                        from infrastructure.perception.voice_output import note_web_playback
+
+                        note_web_playback(instance_id, started)
+                    except Exception:
+                        logger.debug("note_web_playback failed", exc_info=True)
+                elif ctype == "tts_interrupted_at_seq":
+                    # 浏览器回报：stop_tts 到达时正在播的段序号（假打断恢复起点）
+                    session = hub._session
+                    if session is not None:
+                        session.note_interrupted_at_seq(control.get("seq"))
+                elif ctype == "playback_stopped_at":
+                    # 壳回报：打断时刻正在播的段号+文本（2026-11-09 zhp"打断
+                    # 位置事件注入"）——随该用户话事件带出，agent 才知道
+                    # "自己说到哪一句被掐断"（未播段清单早已带出，缺的是
+                    # 正在播的这半句的位置）
+                    session = hub._session
+                    if session is not None:
+                        session.note_playback_stopped_at(
+                            control.get("seq"), str(control.get("text") or ""))
+                elif ctype == "enroll_start":
+                    # 声纹注册模式（系统设置入口）：注册期句子只入档不投递
+                    # 2026-11-06 多声纹：target=重录指定档 / 缺省=录新档
+                    session = hub._session
+                    if session is not None:
+                        session.begin_enrollment(
+                            target_id=str(control.get("target") or "") or None,
+                            label=str(control.get("label") or ""),
+                            fresh=bool(control.get("fresh", True)),
+                        )
+                elif ctype == "enroll_cancel":
+                    session = hub._session
+                    if session is not None:
+                        session.cancel_enrollment()
+            elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                break
+    finally:
+        _ACTIVE_VOICE_WS.discard(ws)
+        _client_gone.set()
+        # 带 token 对账：若本连接已被新连接逐旧，这里 no-op 不误杀接管者
+        summary = await asyncio.to_thread(hub.stop_session, token)
+        logger.info("voice ws closed: %s", summary)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+    return ws
+
+
+async def _handle_voice_settings(request: web.Request) -> web.Response:
+    """GET/POST /internal/voice/settings —— 前端实时配置（音色/灵敏度/倾听模式/提示词）。"""
+    from infrastructure.perception.web_voice import (
+        DEFAULT_SETTINGS, TTS_RATE_CANDIDATES, TTS_VOICE_CANDIDATES, get_web_voice_hub,
+    )
+
+    hub = get_web_voice_hub()
+    if request.method == "GET":
+        instances = []
+        try:
+            from infrastructure.config import discover_active_instances, get_instance_display_name
+
+            for iid in discover_active_instances():
+                try:
+                    instances.append({"id": iid, "name": get_instance_display_name(iid) or iid[:8]})
+                except Exception:
+                    instances.append({"id": iid, "name": iid[:8]})
+        except Exception:
+            instances = []
+        return web.json_response({
+            "settings": dict(hub.settings),
+            "voices": TTS_VOICE_CANDIDATES,
+            "rates": TTS_RATE_CANDIDATES,
+            "sensitivities": [
+                {"value": "low", "label": "低（办公吵/少误触发）"},
+                {"value": "mid", "label": "中（默认）"},
+                {"value": "high", "label": "高（安静房间/抢话即停）"},
+                {"value": "custom", "label": "自定义（展开数值）"},
+            ],
+            "instances": instances,
+            "default_instance": _default_web_voice_instance(),
+        })
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+    applied = hub.apply_settings(body or {})
+    return web.json_response({"ok": True, "settings": applied})
+
+
+async def _handle_voice_session_state(request: web.Request) -> web.Response:
+    """GET /internal/voice/session_state?instance=<iid> —— 语音会话实况。
+
+    声纹录制代开判定用（2026-11-07 zhp"录制完成恢复实例之前的状态"）：
+    前端内存标记（voiceBoundInst/wantSession）会与实况漂移——录制前语音
+    开着被误判未开→代开新会话→录完还原=把本来开着的语音关掉。判定
+    一律以引擎 hub 会话为准：active=true 不代开、录完不动语音。
+    """
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    instance = str(request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    session = get_web_voice_hub()._session
+    active = session is not None and (not instance or session.instance_id == instance)
+    return web.json_response({"ok": True, "active": active})
+
+
+async def _handle_voice_enroll_ctl(request: web.Request) -> web.Response:
+    """POST /internal/voice/enroll-ctl —— 声纹录制控制（HTTP）。
+
+    2026-11-06：壳模式语音 WS 只推音频帧（Rust 侧无控制消息通道），
+    设置页的录制请求原走页面 ws.send 在壳下到不了引擎——录制"完全无
+    反应"的根因。改走 HTTP：{instance, action: start|cancel,
+    target?, label?, fresh?}。前提=语音会话已开（录制吃实时麦克风推流）；
+    未开时返回 need_voice，由前端引导先开语音。
+    """
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+    instance = str(data.get("instance") or "").strip() or _default_web_voice_instance()
+    action = str(data.get("action") or "")
+    session = get_web_voice_hub()._session
+    if session is None or (instance and session.instance_id != instance):
+        return web.json_response({
+            "ok": False, "need_voice": True,
+            "error": "语音会话未开启——请先在主界面打开语音（麦克风）再录制声纹",
+        })
+    if action == "start":
+        session.begin_enrollment(
+            target_id=str(data.get("target") or "") or None,
+            label=str(data.get("label") or ""),
+            fresh=bool(data.get("fresh", True)),
+        )
+    elif action == "cancel":
+        session.cancel_enrollment()
+    elif action == "finish":
+        session.finish_enrollment()   # 用户读够了手动收口（2026-11-07 zhp）
+    else:
+        return web.json_response({"ok": False, "error": f"未知动作 {action}"}, status=400)
+    return web.json_response({"ok": True, "action": action})
+
+
+async def _handle_voice_enroll(request: web.Request) -> web.Response:
+    """POST /internal/voice/enroll —— 上传注册音频（binary PCM 16k/16bit/mono）。
+
+    body = 原始 PCM 字节（前端用现有麦克风流录 15 秒直接 POST）。
+    """
+    from infrastructure.perception import voiceprint as vp
+
+    instance_id = (request.query.get("instance") or "").strip()
+    if not instance_id:
+        instance_id = _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    body = await request.read()
+    if len(body) < 16000 * 2 * 5:  # <5 秒
+        return web.json_response({"ok": False, "error": "音频太短（至少 5 秒）"}, status=400)
+    ok = vp.enroll(instance_id, body)
+    if not ok:
+        # 失败必须带原因（2026-10-30 事故：ok=false 无 error，前端只显示"音频不足"
+        # 兜底文案，用户注册无感知失败）——区分模型不可用 vs 提取失败
+        error = (
+            "声纹模型不可用（models/speaker-embed 缺失或损坏）"
+            if vp._extractor_failed or vp._get_extractor() is None
+            else "声纹提取失败（15 秒内有效语音不足，请对着麦克风正常说话）"
+        )
+        return web.json_response({"ok": False, "error": error, "enrolled": False})
+    return web.json_response({"ok": True, "enrolled": True})
+
+
+async def _handle_voice_enroll_status(request: web.Request) -> web.Response:
+    """GET /internal/voice/enroll?instance=… —— 查注册状态。DELETE 清除。"""
+    from infrastructure.perception import voiceprint as vp
+
+    instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    if request.method == "DELETE":
+        vp.clear(instance_id)
+        return web.json_response({"ok": True, "enrolled": False})
+    return web.json_response({"ok": True, "enrolled": vp.is_enrolled(instance_id)})
+
+
+async def _handle_speakers(request: web.Request) -> web.Response:
+    """GET /internal/voice/speakers —— 说话人列表。
+    POST {speaker_id, role?, label?} —— 手动标注（"这是我"/"这是背景"）。
+    DELETE —— 清空注册表（重学）。"""
+    from infrastructure.perception.speaker_registry import get_speaker_registry
+
+    instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    registry = get_speaker_registry(instance_id)
+    if request.method == "GET":
+        return web.json_response({"ok": True, "speakers": registry.list_speakers()})
+    if request.method == "DELETE":
+        registry.clear()
+        return web.json_response({"ok": True, "cleared": True})
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+    sid = str(body.get("speaker_id") or "").strip()
+    if not sid:
+        return web.json_response({"ok": False, "error": "missing speaker_id"}, status=400)
+    if body.get("role"):
+        registry.set_role(sid, str(body["role"]))
+    if body.get("label"):
+        registry.set_label(sid, str(body["label"]))
+    return web.json_response({"ok": True, "speakers": registry.list_speakers()})
+
+
+async def _handle_voice_events(request: web.Request) -> web.Response:
+    """GET /internal/voice/events —— 会话判定事件日志（调试灵敏度用）。"""
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    session = get_web_voice_hub()._session
+    events = session.recent_events() if session is not None else []
+    return web.json_response({"events": events})
+
+
+async def _handle_voice_history(request: web.Request) -> web.Response:
+    """GET /internal/voice/history —— 最近对话历史（hub 级环形缓冲，跨会话存活）。
+
+    前端页面加载时恢复对话流：item = {kind: user|agent|interrupt, text, ts}。
+
+    ?instance=<id>（可选，2026-11-04）：切实例后前端要按实例取各自历史。
+    历史条目本身不带产生时实例（hub.record_history 只落 kind/text/ts，
+    条目级过滤不可行），故以 hub 当前语音会话实例为过滤键：会话正跑在
+    该实例上 → 返回整份历史；不匹配（含无活跃会话）→ 空列表 + instance
+    回显。不带参数行为不变（voice-panel 等旧消费方兼容）。
+    """
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    hub = get_web_voice_hub()
+    want = (request.query.get("instance") or "").strip()
+    if want:
+        session = hub._session
+        current = getattr(session, "instance_id", "") if session is not None else ""
+        if current != want:
+            return web.json_response({"history": [], "instance": want})
+    return web.json_response({"history": hub.history()})
+
+
+async def _handle_voice_push_tts(request: web.Request) -> web.Response:
+    """worker 进程跨进程推 TTS（音频+段文本）→ master hub 收货裁决 → ws 会话。"""
+    try:
+        import base64 as _b64
+        data = await request.json()
+        iid = str(data.get("instance") or "")
+        text = str(data.get("text") or "")
+        _s = data.get("seq")
+        seq = int(_s) if _s is not None else -1   # ⚠ 不能写 `or -1`：seq=0 是
+        # falsy，首段永远被吞成 -1 直推（18:36 实证"哈哈没事"播了、后续整段
+        # 在排序缓冲死等 0——锚定段被拐走）
+        t0 = float(data.get("t0") or 0.0)   # 合成开始时刻（清空水位裁决材料）
+        reply_ts = float(data.get("reply_ts") or 0.0)   # 回复起点（抢话抑制/旧尾巴作废裁决材料）
+        audio = _b64.b64decode(str(data.get("audio_b64") or ""))
+        if not iid or not audio:
+            return web.json_response({"ok": False, "reason": "instance/audio required"}, status=400)
+        from infrastructure.perception.web_voice import get_web_voice_hub
+        ok = get_web_voice_hub().push_tts_audio(iid, audio, text, seq, t0, reply_ts)
+        return web.json_response({"ok": bool(ok)})
+    except Exception as exc:
+        return web.json_response({"ok": False, "reason": str(exc)}, status=500)
+
+
+async def _handle_voice_push_event(request: web.Request) -> web.Response:
+    """worker 进程跨进程推 JSON 事件（agent_reply/思考流/执行明细）→ master hub → ws 会话。"""
+    try:
+        data = await request.json()
+        iid = str(data.get("instance") or "")
+        event = data.get("event")
+        if not iid or not isinstance(event, dict):
+            return web.json_response({"ok": False, "reason": "instance/event required"}, status=400)
+        from infrastructure.perception.web_voice import get_web_voice_hub
+        ok = get_web_voice_hub().push_event(iid, event)
+        return web.json_response({"ok": bool(ok)})
+    except Exception as exc:
+        return web.json_response({"ok": False, "reason": str(exc)}, status=500)
+
+
+async def _handle_voice_message(request: web.Request) -> web.Response:
+    """POST /internal/voice/message —— 语音控制台的文字输入（2026-11-01 zhp）。
+
+    完全复用咨询台客户消息的入站逻辑（business/consulting/social.py
+    customer_message_to_pm 的核心两步：record_inbound 落消息库 + 标准
+    ``message`` 事件唤醒），**不新增任何消息通道类型**——通道只是来源之一
+    （飞书/微信/网页同理），对模型来说这就是一条普通的「人类消息」；
+    payload 带 reply_channel=voice（与语音 utterance 同款标记），回复
+    自动路由回语音会话（TTS 出声 + 控制台文字）。落库让飞书/网页/语音
+    的对话历史对模型是同一本账（recent_context / 会话续接都吃它）。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "body 必须是 JSON"}, status=400)
+    text = str(body.get("text") or "").strip()
+    instance_id = str(body.get("instance") or "").strip() or _default_web_voice_instance()
+    attachments = _sanitize_attachments(body.get("attachments"), instance_id)
+    if not text and not attachments:
+        return web.json_response({"ok": False, "error": "text 必填"}, status=400)
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    # 实例存在性前置校验（2026-11-06 zhp"打字被吞+误报重复"）：实例被删后
+    # 前端还停在旧 selId，落库目录不存在 → record 异常 → 被误报成"内容与
+    # 上一条重复"（record_voice_inbound False 的三种语义被 submit 折叠了）。
+    # 在此拦住给出真话。
+    from infrastructure.config import get_project_root
+    _cfg = get_project_root() / "apps" / instance_id / "config" / "app.yaml"
+    if not _cfg.is_file():
+        return web.json_response(
+            {"ok": False, "error": "实例不存在或已被删除，请刷新页面重新选择"},
+            status=400,
+        )
+
+    from domain.lifecycle.conversation_log import submit_voice_channel_message
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    sender_id = str(body.get("sender_id") or "zhp")
+    sender_name = str(body.get("sender_name") or "对方")
+
+    # 通道统一入口（2026-11-05 zhp 通道抽象：落入通道、由通道触发事件）
+    # ——文字框与 ws 麦共用，落账+事件都不随调用方分叉。
+    # meta.media="text"（2026-11-09 zhp"会话中打字不上屏"根修）：打字不经
+    # ws 语音流（引擎对打字无下行），渲染只能靠投影——tickHist 会话中分支
+    # 靠它区分"ws 已实时上屏的语音行（跳）"与"文字行（必须渲染）"。
+    res = submit_voice_channel_message(
+        instance_id=instance_id, text=text, media="text",
+        sender_id=sender_id, sender_name=sender_name,
+        attachments=attachments,
+        meta_json='{"media": "text"}',
+    )
+    if not res["inserted"]:
+        return web.json_response({"ok": False, "error": "duplicate"}, status=200)
+    # 控制台历史（刷新恢复用），与语音 utterance 同账
+    try:
+        _hub = get_web_voice_hub()
+        _hub.record_history({"kind": "user", "text": text})
+        # 打字提交=用户话提交（2026-11-09 需求2）：旧回复尾巴作废水位刷新
+        _hub.note_user_submit(instance_id)
+    except Exception:
+        pass
+    return web.json_response({"ok": True, "event_id": res["event_id"]})
+
+
+_UPLOAD_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",           # 图片
+    ".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv", ".json",
+    ".py", ".js", ".ts", ".html", ".css", ".yaml", ".yml", ".toml",
+}
+_UPLOAD_MAX_BYTES = 20 * 1024 * 1024   # 20MB
+
+
+def _uploads_root(instance_id: str):
+    """实例上传目录 apps/{iid}/uploads/（resolve 后，安全判定基准）。"""
+    from pathlib import Path
+
+    from infrastructure.config import get_project_root
+
+    return (Path(get_project_root()) / "apps" / instance_id / "uploads").resolve()
+
+
+def _sanitize_attachments(raw, instance_id: str) -> list[dict]:
+    """消息附件白名单化：路径必须在本实例 uploads/ 内（防伪造路径读任意文件）。"""
+    from pathlib import Path
+
+    if not isinstance(raw, list):
+        return []
+    root = _uploads_root(instance_id)
+    out = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            p = Path(str(item.get("path") or "")).expanduser().resolve()
+            p.relative_to(root)
+        except Exception:
+            continue
+        out.append({
+            "path": str(p),
+            "name": str(item.get("name") or p.name)[:120],
+            "kind": "image" if item.get("kind") == "image" else "file",
+            "attachment_id": str(item.get("attachment_id") or "")[:64],
+        })
+    return out
+
+
+async def _handle_voice_upload(request: web.Request) -> web.Response:
+    """POST /internal/voice/upload —— 对话框拖拽/选择上传（2026-11-06）。
+
+    multipart 单文件：field name=file。落 apps/{iid}/uploads/YYYYMMDD/，
+    文件名去路径分量+时间戳前缀防覆盖。返回相对 ROOT 的 path（后续消息
+    attachments 与 agent 读取都用它）。
+    """
+    instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    if not request.can_read_body:
+        return web.json_response({"ok": False, "error": "缺少文件"}, status=400)
+    reader = await request.multipart()
+    fname, data = "", b""
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name != "file":
+            continue
+        fname = part.filename or "file"
+        while True:
+            chunk = await part.read_chunk(64 * 1024)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > _UPLOAD_MAX_BYTES:
+                return web.json_response({"ok": False, "error": "文件超过 20MB"}, status=400)
+    if not data:
+        return web.json_response({"ok": False, "error": "缺少文件"}, status=400)
+    from pathlib import Path
+
+    from domain.lifecycle.clock import beijing_now_dt
+
+    ext = Path(fname).suffix.lower()
+    if ext not in _UPLOAD_EXTS:
+        return web.json_response({"ok": False, "error": f"不支持的类型 {ext or '(无扩展名)'}"}, status=400)
+    safe_name = Path(fname).name.replace("\\", "_")[:80] or "file"
+    day = beijing_now_dt().strftime("%Y%m%d")
+    target_dir = _uploads_root(instance_id) / day
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{beijing_now_dt().strftime('%H%M%S')}-{safe_name}"
+    target.write_bytes(data)
+    from pathlib import Path as _P
+
+    from infrastructure.config import get_project_root
+
+    rel = str(_P(get_project_root()).joinpath("apps", instance_id, "uploads", day, target.name))
+    kind = "image" if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"} else "file"
+    attachment_id = ""
+    if kind == "image":
+        # 图片即登记 attachment（既有 sense_image 体系）：agent 收到消息就能
+        # 直接 sense_image(attachment_id) 看，不用先 register_attachment。
+        try:
+            import hashlib as _hash
+
+            from infrastructure.config import get_app_instance_id
+            from infrastructure.persistence.instance.attachments import (
+                attachments_dir, ext_from_mime, register_attachment,
+            )
+
+            iid_now = get_app_instance_id() or instance_id
+            sha = _hash.sha256(data).hexdigest()
+            dest = attachments_dir(iid_now) / f"{sha[:16]}.{ext_from_mime('image/' + ext.lstrip('.'))}"
+            if not dest.exists():
+                import shutil as _sh
+
+                _sh.copy2(target, dest)
+            att = register_attachment(
+                instance_id=iid_now, source="upload",
+                source_key=f"{day}/{target.name}", mime="image/" + ext.lstrip("."),
+                local_path=str(dest), size_bytes=len(data), sha256=sha,
+            )
+            attachment_id = att.attachment_id
+        except Exception:
+            logger.warning("upload 登记附件失败（非阻塞）", exc_info=True)
+    return web.json_response({
+        "ok": True, "path": rel, "name": safe_name, "kind": kind,
+        "size": len(data), "attachment_id": attachment_id,
+    })
+
+
+async def _handle_voice_upload_read(request: web.Request) -> web.Response:
+    """GET /internal/voice/uploads?instance=&p= —— 只读回显（历史气泡预览）。
+
+    p 为绝对路径（或 uploads 内相对路径），白名单同上：必须落在该实例
+    uploads/ 内，越界 403。
+    """
+    from pathlib import Path
+
+    instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    raw = request.query.get("p") or ""
+    try:
+        p = Path(raw).expanduser().resolve()
+        p.relative_to(_uploads_root(instance_id))
+    except Exception:
+        return web.json_response({"ok": False, "error": "路径越界"}, status=403)
+    if not p.is_file():
+        return web.json_response({"ok": False, "error": "not found"}, status=404)
+    ctype = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+        ".pdf": "application/pdf", ".md": "text/markdown", ".txt": "text/plain",
+    }.get(p.suffix.lower(), "application/octet-stream")
+    return web.Response(body=p.read_bytes(), content_type=ctype)
+
+
+async def _handle_voice_eval(request: web.Request) -> web.Response:
+    """声纹评测集（2026-11-02 zhp"要评测集区分效果"）：
+
+    GET  /internal/voice/eval —— 数据集状态 + 提词文本 + 评测快照
+    POST /internal/voice/eval/sample?kind=user|noise —— 上传录音（binary PCM 16k）
+    POST /internal/voice/eval/run?regenerate=1 —— 后台跑评测
+    """
+    from infrastructure.perception import voice_eval
+
+    instance_id = (request.query.get("instance") or "").strip()
+    if not instance_id:
+        instance_id = _default_web_voice_instance()
+    if not instance_id:
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+
+    if request.method == "GET":
+        return web.json_response({
+            "ok": True,
+            "script": voice_eval.EVAL_SCRIPT_USER,
+            "dataset": voice_eval.dataset_status(),
+            "eval": voice_eval.get_evaluator(instance_id).snapshot(),
+        })
+
+    if request.path.endswith("/sample"):
+        kind = (request.query.get("kind") or "user").strip()
+        if kind not in ("user", "noise", "other"):
+            return web.json_response({"ok": False, "error": "kind 必须 user|noise|other"}, status=400)
+        body = await request.read()
+        if len(body) < 16000 * 2 * 5:
+            return web.json_response({"ok": False, "error": "音频太短（至少 5 秒）"}, status=400)
+        d = voice_eval.eval_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        fname = {"user": "user_clean.raw", "noise": "noise.raw",
+                 "other": "other.raw"}[kind]
+        (d / fname).write_bytes(body)
+        return web.json_response({"ok": True, "seconds": round(len(body) / 32000, 1),
+                                  "dataset": voice_eval.dataset_status()})
+
+    if request.path.endswith("/label"):
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        ok = voice_eval.add_label(body or {})
+        return web.json_response({"ok": ok,
+                                  "dataset": voice_eval.dataset_status()})
+
+    if request.path.endswith("/run"):
+        regenerate = (request.query.get("regenerate") or "").strip() in ("1", "true")
+        started = voice_eval.get_evaluator(instance_id).start(
+            regenerate_impostors=regenerate)
+        return web.json_response({"ok": started,
+                                  "eval": voice_eval.get_evaluator(instance_id).snapshot()})
+
+    return web.json_response({"ok": False, "error": "unknown eval route"}, status=404)
+
+
+async def _handle_voice_session_control(request: web.Request) -> web.Response:
+    """POST /internal/voice/session_control —— worker 进程跨进程操作语音会话。
+
+    语音工具在 worker 进程执行，WebVoiceSession 挂在本（master）进程；
+    worker 内 hub._session 必空 → 工具走 HTTP 回环到这里调会话真实方法
+    （enter_silent_period / end_silent_period / _silent_buf /
+    latest_input_snapshot，2026-11-05 修复 set_silent_period 误报
+    "当前没有活跃的语音会话"）。
+
+    body = {"instance": <iid>,
+            "action": "set_silent_period" | "end_silent_period"
+                      | "get_silent_log" | "get_latest_input",
+            "params": {...}}
+    返回该动作的原始事实（keywords/collected/in_silent/entries/snapshot），
+    文案组装留在 worker 侧工具（单一来源）；无活跃会话 →
+    {"ok": False, "error": "当前没有活跃的语音会话"}。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+    iid = str(body.get("instance") or "").strip()
+    action = str(body.get("action") or "").strip()
+    params = body.get("params") or {}
+    if not iid or not action:
+        return web.json_response({"ok": False, "error": "instance/action required"}, status=400)
+
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    hub = get_web_voice_hub()
+    session = hub._session
+    live_iid = getattr(session, "instance_id", "") if session is not None else ""
+    if action == "stop_playback":
+        # 打断无实例门（2026-11-09 zhp"右上角打断只停一句/根本不停"根因）：
+        # 打断="让正在响的声音停下"，对象是活跃语音会话本身。"切实例不动
+        # 语音"设计下页面选中实例≠语音绑定实例是常态，按 body.instance
+        # 匹配会把该场景全部 no_session 静默拒掉（实证 14:39:20 连点 4 次
+        # 全 200 但 stop 从未执行）。绑定实例优先，body.instance 仅兜底；
+        # 纪元桶也必须落会话真身——iid 用页面选中值会写错桶。
+        from infrastructure.perception import voice_output
+
+        target = live_iid or iid
+        stopped_local = voice_output.stop_playback(instance_id=target)
+        stopped_web = hub.stop_web_tts(target)
+        return web.json_response({"ok": True, "local": bool(stopped_local),
+                                  "web": bool(stopped_web),
+                                  "bound_instance": live_iid,
+                                  "requested_instance": iid})
+    if session is None or live_iid != iid:
+        # code=no_session：worker 侧据此回落各工具原"无会话"错误文案
+        return web.json_response(
+            {"ok": False, "error": "当前没有活跃的语音会话", "code": "no_session"}
+        )
+    try:
+        if action == "set_silent_period":
+            session.enter_silent_period(
+                minutes=float(params.get("minutes") or 0),          # 0=无限期
+                # keywords 已废除（2026-11-10 zhp：唤醒词与实例「唤醒词」合体
+                # =perception.wake_words），params 里的 keywords 一律忽略
+                reason=str(params.get("reason") or "模型设置"),
+                persist=bool(params.get("persist")),                # 值守模式（2026-11-05 zhp）
+            )
+            return web.json_response({"ok": True, "keywords": list(session._silent_keywords),
+                                      "persist": session._silent_persist})
+        if action == "end_silent_period":
+            if not session._in_silent():
+                return web.json_response({"ok": True, "in_silent": False})
+            collected = len(session._silent_buf)
+            session.end_silent_period(trigger=str(params.get("trigger") or "模型手动结束"))
+            if collected:
+                session._silent_flush("（模型手动结束静默期）")
+            return web.json_response({"ok": True, "in_silent": True, "collected": collected})
+        if action == "get_silent_log":
+            import time as _time
+            last_n = int(params.get("last_n") or 100)
+            buf = session._silent_buf[-last_n:]
+            return web.json_response({
+                "ok": True,
+                "in_silent": session._in_silent(),
+                "total": len(session._silent_buf),
+                "entries": [
+                    {"time": _time.strftime("%H:%M:%S", _time.localtime(ts)), "text": t}
+                    for ts, t in buf
+                ],
+            })
+        if action == "get_latest_input":
+            attention_note = ""
+            want = str(params.get("attention") or "").strip()
+            if want:
+                attention_note = session.set_attention_speaker(want)
+            snapshot = session.latest_input_snapshot()
+            try:
+                attending = session.attention_label()
+            except Exception:
+                attending = ""
+            return web.json_response({
+                "ok": True, "snapshot": snapshot,
+                "attending": attending, "attention_note": attention_note,
+            })
+        return web.json_response({"ok": False, "error": f"unknown action: {action}"}, status=400)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)[:120]})
+
+
+def _clean_sender(name: object) -> str:
+    """读侧去「用户」抽象标签（zhp 2026-11-06）：模型与界面要见具体是谁——
+    "用户"/"用户（zhp）" → "zhp"；无名字 → "对方"。存量落账数据不改，投影时净化。"""
+    n = str(name or "").strip()
+    if n.startswith("用户"):
+        inner = n[2:].strip("（）()")
+        n = inner or "对方"
+    return n or "对方"
+
+
+async def _handle_voice_channel_history(request: web.Request) -> web.Response:
+    """GET /internal/voice/channel_history?instance=<iid>&after=<id>
+
+    语音通道库投影（2026-11-05 zhp 通道抽象定稿）：对话窗口=本通道 IM，
+    渲染=库的投影。通道=当前实例 voice 平台最近一条的 conversation_id
+    （in/out 同通道；输出工具落库时按当前对话场域 chat_id 归属）。
+    after=id 游标做增量；无 voice 记录返回空列表。
+
+    内部 IM 语义（2026-11-07 zhp 定案）：壳单聊窗口只渲染 voice 通道，
+    飞书等外部 IM 的私聊账不并入——那边在飞书里看。
+    """
+    from infrastructure.config import (
+        reset_current_instance_id,
+        set_current_instance_id,
+    )
+    from domain.lifecycle.conversation_log import read_conversation
+
+    instance_id = str(request.query.get("instance") or "").strip()
+    try:
+        after = int(request.query.get("after") or 0)
+    except ValueError:
+        after = 0
+
+    cfg_token = set_current_instance_id(instance_id) if instance_id else None
+    try:
+        rows = read_conversation(platform="voice", limit=200, offset=0)
+    finally:
+        if cfg_token is not None:
+            reset_current_instance_id(cfg_token)
+
+    # 主通道=voice 最近一条的 conversation_id（in/out 同通道）。真通道（当前场域
+    # chat_id）出现后只渲染它；尚无真通道记录时回落旧 voice_local_speaker
+    # 保持历史连续（首次真通道落地即一次性切换，旧脏数据退出窗口）。
+    # 投影键=通道 ID 本身（2026-11-09 zhp 拍板）：主通道只认单聊家族
+    # （customer:*，通道 ID 自带语义；platform 仅作 SQL 窗口优化不作投影键
+    # ——写侧 platform 本就是从通道 ID 派生的家族属性）。群（app:group:*）
+    # 与外部 IM 各有独立房间，不进本窗口。
+    channel = ""
+    legacy = ""
+    for r in rows:
+        cid = str(r.get("conversation_id") or "")
+        if not cid:
+            continue
+        if cid.startswith("customer:"):
+            channel = cid
+            break
+        if not legacy:
+            legacy = cid
+    if not channel:
+        channel = legacy
+    items = []
+    for r in rows:
+        if str(r.get("conversation_id") or "") != channel or int(r.get("id") or 0) <= after:
+            continue
+        _m = r.get("meta") or {}
+        _meta_out: dict = {}
+        if isinstance(_m, dict):
+            if _m.get("media"):
+                _meta_out["media"] = _m["media"]
+            if isinstance(_m.get("card"), dict):
+                _meta_out["card"] = _m["card"]   # 出生引导交互卡（渲染类型+状态）
+            _rest = {k: v for k, v in _m.items() if k != "media" and k != "card"}
+            if _rest:
+                _meta_out["silent"] = _rest
+        items.append({
+            "id": r.get("id"),
+            "direction": r.get("direction"),
+            "text": r.get("text"),
+            "sender_name": _clean_sender(r.get("sender_name")),
+            "created_at": r.get("created_at"),
+            # meta 带出来源（media=text=打字）与静默注入折叠（silent）：
+            # 前端 tickHist 会话中分支据此只渲染文字行（语音行由 ws 实时
+            # 上屏，重复渲染即"跳"）；无 meta 的存量行={} 退回旧式整段渲染
+            "meta": _meta_out,
+        })
+    # read_conversation 按 created_at DESC（最新在前）——投影必须按 id 升序出：
+    # ① 前端顺序渲染=时间线正挂；② after 游标取 items 末条=最新 id，增量才不
+    # 重复回放（2026-11-05 zhp 实测：倒序投影导致旧消息在下+每轮重复渲染"一直跳"）
+    items.sort(key=lambda x: int(x["id"] or 0))
+    return web.json_response({"ok": True, "channel": channel, "items": items})
+
+
+async def _handle_local_models(request: web.Request) -> web.Response:
+    """GET /internal/voice/local_models —— 三档本地语音模型状态（zhp 2026-11-07 产品：
+    选中档→右侧下载按钮+预计体积→下载完成自动配置生效）。"""
+    from infrastructure.perception.local_speech import MODELS, get_model_downloader
+
+    dl = get_model_downloader()
+    items = {}
+    for kind, m in MODELS.items():
+        items[kind] = {
+            "label": m["label"],
+            "size_mb": m["size_mb"],
+            "installed": dl.installed(kind),
+            **dl.status(kind),
+        }
+    # 本地引擎可用性（依赖面）——前端据此禁用对应档
+    deps = {}
+    try:
+        import sherpa_onnx  # noqa: F401
+        deps["sherpa"] = True
+    except Exception:
+        deps["sherpa"] = False
+    try:
+        import mlx_audio  # noqa: F401
+        deps["mlx"] = True
+    except Exception:
+        deps["mlx"] = False
+    return web.json_response({"ok": True, "models": items, "deps": deps})
+
+
+async def _handle_local_model_download(request: web.Request) -> web.Response:
+    """POST /internal/voice/local_models/download  body={"kind":"tts_vits"}——后台下载。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    from infrastructure.perception.local_speech import get_model_downloader
+
+    r = get_model_downloader().start(str(body.get("kind") or ""))
+    return web.json_response({"ok": r.get("ok", False), **r})
+
+
+async def _handle_local_model_sample(request: web.Request) -> web.Response:
+    """GET /internal/voice/local_models/sample?kind=xxx —— 档位试听样音（动态合成，
+    听到的就是装上后的真实效果）。未装的档返回 412 提示先下载。"""
+    kind = request.query.get("kind", "")
+    text = "你好，我是小满。这是我的声音，本地合成也能很自然。"
+    try:
+        if kind == "tts_say":
+            import subprocess, tempfile
+            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir="/tmp")
+            tmp.close()
+            subprocess.run(["say", "-v", "Tingting", "-o", tmp.name,
+                            "--data-format=LEI16@24000", text], check=True, timeout=30)
+            with open(tmp.name, "rb") as f:
+                data = f.read()
+        elif kind == "tts_vits":
+            from infrastructure.perception.local_speech import get_local_vits
+            data = get_local_vits().synthesize(text, 2)
+        elif kind == "tts_qwen3":
+            from infrastructure.perception.local_speech import get_local_tts
+            data = get_local_tts().synthesize(text)
+        else:
+            return web.json_response({"ok": False, "error": f"未知 kind：{kind}"}, status=400)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"},
+                                 status=412)
+    return web.Response(body=data, content_type="audio/wav")
+
+
+def add_voice_ws_routes(app: web.Application) -> None:
+    """注册网页语音会话路由到 master HTTP server。"""
+    app.router.add_get("/voice", _handle_voice_page)
+    app.router.add_get("/voice/panel", _handle_voice_panel_page)
+    app.router.add_get("/app", _handle_app_shell_page)
+    app.router.add_get("/settings", _handle_settings_page)
+    app.router.add_get("/guide", _handle_guide_page)
+    app.router.add_get("/internal/voice/local_models", _handle_local_models)
+    app.router.add_post("/internal/voice/local_models/download", _handle_local_model_download)
+    app.router.add_get("/internal/voice/local_models/sample", _handle_local_model_sample)
+    app.router.add_get("/internal/voice/ws", _handle_voice_ws)
+    app.router.add_get("/internal/voice/settings", _handle_voice_settings)
+    app.router.add_post("/internal/voice/settings", _handle_voice_settings)
+    app.router.add_get("/internal/voice/events", _handle_voice_events)
+    app.router.add_get("/internal/voice/history", _handle_voice_history)
+    app.router.add_get("/internal/voice/channel_history", _handle_voice_channel_history)
+    app.router.add_post("/internal/voice/enroll", _handle_voice_enroll)
+    app.router.add_get("/internal/voice/session_state", _handle_voice_session_state)
+    app.router.add_post("/internal/voice/enroll-ctl", _handle_voice_enroll_ctl)
+    app.router.add_get("/internal/voice/enroll", _handle_voice_enroll_status)
+    app.router.add_post("/internal/voice/message", _handle_voice_message)
+    app.router.add_post("/internal/voice/upload", _handle_voice_upload)
+    app.router.add_get("/internal/voice/uploads", _handle_voice_upload_read)
+    app.router.add_post("/internal/voice/push_tts", _handle_voice_push_tts)
+    app.router.add_post("/internal/voice/push_event", _handle_voice_push_event)
+    app.router.add_post("/internal/voice/session_control", _handle_voice_session_control)
+    app.router.add_delete("/internal/voice/enroll", _handle_voice_enroll_status)
+    app.router.add_get("/internal/voice/speakers", _handle_speakers)
+    app.router.add_post("/internal/voice/speakers", _handle_speakers)
+    app.router.add_delete("/internal/voice/speakers", _handle_speakers)
+    app.router.add_get("/internal/voice/eval", _handle_voice_eval)
+    app.router.add_post("/internal/voice/eval/sample", _handle_voice_eval)
+    app.router.add_post("/internal/voice/eval/label", _handle_voice_eval)
+    app.router.add_post("/internal/voice/eval/run", _handle_voice_eval)
+    logger.info("Voice web console registered: GET /voice + WS /internal/voice/ws + settings API")

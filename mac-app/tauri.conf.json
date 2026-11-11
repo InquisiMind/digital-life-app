@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/nicktauri/tauri/dev/crates/tauri-config-schema/schema.json",
+  "productName": "Digital Life",
+  "version": "1.5.23",
+  "identifier": "com.zhp.digital-life",
+  "build": {
+    "frontendDist": "../interfaces/web/app-shell"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "macOSPrivateApi": true,
+    "security": {
+      "csp": null
+    },
+    "trayIcon": {
+      "iconPath": "icons/icon.png",
+      "iconAsTemplate": true,
+      "tooltip": "Digital Life · 小满"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "dmg",
+      "app"
+    ],
+    "resources": {
+      "resources/engine": "engine",
+      "resources/runtime": "runtime",
+      "resources/deps": "deps",
+      "resources/apps-template": "apps-template",
+      "resources/config-template": "config-template",
+      "resources/VERSION": "VERSION"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "entitlements": "entitlements.plist",
+      "infoPlist": "Info.plist"
+    }
+  }
+}

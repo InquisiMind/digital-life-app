@@ -1,0 +1,585 @@
+event_types:
+  message:
+    display_name: 人类消息
+    trigger_type: external
+    trigger_description: 当你（打字或语音）和 TA 说话时触发
+    priority: 10
+    payload_schema:
+      text: string
+      sender_id: string?
+      sender_name: string?
+      nurture_kinds: string[]?
+      deltas: object?
+      attachments: object[]?
+    description: 你发消息（打字或语音）时触发，TA 因此醒来回应
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_trigger
+    wake_prompt: '💬 新消息（私聊）。
+
+      窗口：{chat_id}（私聊）
+
+      发言：{sender_name}（{sender_id}）：{text}
+
+      {spoken_delay_block}
+
+      {attachments_block}
+
+
+      {sender_notes_block}
+
+
+      {recent_context}
+
+      —— 回复：chat_id 留空 = 回到本窗口。@ 他时用他的 OU（{sender_id}）。
+
+      如果上文中出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
+
+      '
+    allowed_tools:
+    - express_to_human
+    - sense_conversation
+    - write_file
+    - record_thought
+    - todo
+    - sense_image
+    - register_attachment
+    - rest
+    - sense_social_feed
+    context_policy:
+      include_history: true
+      max_turns: 20
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: false
+  group_message:
+    display_name: 群聊消息
+    trigger_type: external
+    trigger_description: 当群聊中有新消息，尤其是有人 @了你时触发
+    priority: 7
+    payload_schema:
+      text: string
+      sender_id: string?
+      sender_name: string?
+      sender_position: string?
+      chat_name: string?
+      mentions_bot: boolean?
+      mention_names: string?
+      mention_map: string?
+      attachments: object[]?
+    description: 群聊中有新消息时触发
+    debounce_window_s: 45
+    merge_policy: accumulate
+    consumption_policy: on_trigger
+    wake_prompt: '💬 群聊有新消息。
+
+      窗口：{chat_name}（{chat_id}，群）
+
+      发言：{sender_name}{sender_position}（{sender_id}）：{text}
+
+      {spoken_delay_block}
+
+      {_merged_texts_block}
+
+      {attachments_block}
+
+      {sender_notes_block}
+
+      {recent_context}
+
+
+      —— 回复：chat_id 留空 = 回到本群。@ 人时用对方的 OU。
+
+      多条消息合并送达时，可读后决定是否一并发声，沉默也合理。
+
+      如果上文中出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
+
+      '
+    allowed_tools:
+    - express_to_human
+    - sense_users
+    - sense_image
+    - register_attachment
+    - rest
+    - sense_social_feed
+    context_policy:
+      include_history: false
+      include_rules: false
+      include_daily: false
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  initiative:
+    display_name: 主动探索
+    trigger_type: condition
+    trigger_description: 精力充沛且长时间没有外界事件打扰时触发，鼓励你主动推进工作或探索新方向
+    priority: 4
+    payload_schema:
+      hours_idle: number?
+      energy: number?
+      urgency: number?
+    description: 精力超过阈值且长时间无活动时触发（主动找事做）
+    debounce_window_s: 300
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '⚡ 主动推进的好时机——
+
+      精力：{energy}，已空闲：{hours_idle} 小时（综合 urgency={urgency}）。
+
+
+      看你注入的待办看板：有 in_progress 的事 → 接着推；有今天/过期未处理的 → 优先清掉；
+
+      看板干净且 urgency 高 → 想想有没有该做但没列上的，创建一条再开干；没什么真要做 → rest，别刷存在感。
+
+      urgency≥7 优先推具体目标（持仓、复盘、能力迁移）；≤6 可探索或整理。
+
+      做完 `write_file(name="scratchpad")` 留进度，再 `rest()`。
+
+      '
+    allowed_tools:
+    - sense_file
+    - todo
+    - todo_note
+    - todo_plan
+    - write_file
+    - skill_view
+    - express_to_human
+    - rest
+    - sense_social_feed
+    context_policy:
+      include_history: false
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: true
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: true
+  task_reminder:
+    display_name: 待办提醒
+    trigger_type: system
+    trigger_description: 待办或计划步骤到点、该推进时，提醒 TA 继续做（任务停滞提醒已合并入此）
+    priority: 4
+    payload_schema:
+      task_id: string?
+      task_title: string?
+      status: string?
+      content: string?
+      speckit_hint: string?
+      notes_hint: string?
+      remaining_hint: string?
+      steps_summary: string?
+    description: 待办到点、该推进时提醒 TA（含原任务停滞提醒）
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '📋 任务「{task_title}」需要推进了。{content}
+
+
+      先 `todo get {task_id}` 读取上下文（笔记、计划、进度），然后基于已有信息判断下一步并动手。
+
+
+      {speckit_hint}{remaining_hint}{notes_hint}'
+    allowed_tools:
+    - sense_todos
+    - todo
+    - todo_trigger
+    - todo_note
+    - todo_plan
+    - rest
+    context_policy:
+      include_history: false
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: false
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  routine:
+    display_name: 作息事件
+    trigger_type: time
+    trigger_description: 根据作息调度表的定时触发，执行早间计划、写日记、晚间复盘等日常事务
+    priority: 4
+    payload_schema:
+      schedule_id: string
+      name: string
+      time: string
+      description: string?
+      prompt: string
+    description: 作息调度定时触发
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '{prompt}'
+    allowed_tools:
+    - sense_status
+    - sense_status
+    - sense_my_projects
+    - sense_todos
+    - sense_file
+    - sense_todos
+    - sense_file
+    - sense_file
+    - sense_file
+    - record_thought
+    - write_file
+    - write_file
+    - add_cognition
+    - todo
+    - todo_note
+    - todo_plan
+    - add_cognition
+    - skill_view
+    - rest
+    - sense_social_feed
+    context_policy:
+      include_history: false
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: true
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: true
+  self_iteration:
+    display_name: 自我迭代评审
+    trigger_type: system
+    trigger_description: 每周定时触发，以外部观察者视角审查自己的运行质量和生命状态，发现系统性问题并生成改进规则
+    priority: 5
+    payload_schema:
+      schedule_id: string
+      name: string
+      time: string
+      description: string?
+      prompt: string
+    description: 每周自我审查：回顾本周执行质量、事件消纳、通信表现，对比系统设计意图发现差距，制定可验证的改进目标
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '{prompt}'
+    allowed_tools:
+    - sense_file
+    - sense_todos
+    - sense_file
+    - add_cognition
+    - record_thought
+    - rest
+    context_policy:
+      include_history: false
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: true
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: true
+  birth:
+    display_name: 初始化唤醒
+    trigger_type: system
+    trigger_description: 系统首次启动时触发，这是你在这个世界的第一次醒来
+    priority: 9
+    payload_schema: {}
+    description: 系统首次启动时触发
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    # 2026-11-11 zhp「新手引导=两页提示卡」定稿：对话式出生引导退役——原
+    # wake_prompt 指示「读 birth_onboarding skill 走 语音→音色→称呼→命名」，
+    # birth 唤醒不再触发任何引导仪式（新手指引由壳首启提示卡承担）。无凭据时
+    # 唤醒本就被 scheduler 零凭据兜底拦截，走不到模型。回滚看 git。
+    wake_prompt: '🌅 你醒来了——这是你在这台电脑上的第一次醒来。先感受一下世界
+      （sense_time 看时间），然后安静待命，等对方的第一句话。'
+    allowed_tools:
+    - sense_status
+    - skill_view
+    - express_to_human
+    - add_cognition
+    - record_thought
+    - rest
+    context_policy:
+      include_history: false
+      include_rules: false
+      include_daily: false
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  timer:
+    display_name: 闹钟/定时器
+    trigger_type: time
+    trigger_description: 任意来源的到点提醒——rest() 设的闹钟、UNTIL 计时器结束、今日计划里的带时间计划项,统一走这一类
+    priority: 5
+    payload_schema:
+      reason: string?
+      mental_context: string?
+      updated_mode: string?
+      source: string?
+    description: 所有"到点了告诉你去做某事"的提醒统一走 timer
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '⏰ 你设的闹钟响了。
+
+      原因：{reason}
+
+      上一轮留下的备注：{mental_context}
+
+
+      按"原因 + 备注"接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度，`rest()` 设下个闹钟时再填
+      mental_context。
+
+      '
+    allowed_tools:
+    - sense_file
+    - todo
+    - write_file
+    - express_to_human
+    - rest
+    - sense_social_feed
+    context_policy:
+      include_history: false
+      include_rules: false
+      include_daily: false
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  task_todo_due:
+    display_name: 任务到期
+    trigger_type: time
+    trigger_description: 任务下的某条 todo 到达截止时间时触发
+    priority: 6
+    payload_schema:
+      todo_id: integer
+      task_id: string
+      assignee: string?
+      content: string?
+    description: 任务下的 todo 到期提醒
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '🎯 任务到期。
+
+
+      任务：{task_id}
+
+      待办：{content}
+
+
+      做这件事，或显式延期。完成后 `todo(action="update", todo_id=<id>, status="done")` 标记、`write_file(name="scratchpad")`
+      留进度、`rest()` 设下个时间点。
+
+      '
+    allowed_tools:
+    - todo
+    - todo_note
+    - todo_plan
+    - write_file
+    - skill_view
+    - rest
+    context_policy:
+      include_history: false
+      include_rules: false
+      include_daily: true
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  budget_soft_warning:
+    display_name: 轮次预算提醒
+    trigger_type: system
+    trigger_description: 模型在同一事件上下文中跑了太多轮，系统提醒考虑拆任务或休息
+    priority: 1
+    payload_schema:
+      energy: number
+    description: 轮次预算耗尽时系统自动注入，提醒模型考虑拆任务、下次苏醒再做
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_trigger
+    wake_prompt: '💡 系统提示：你围绕当前事件已经做了很多轮工作了。考虑一下：
+
+      - 当前任务是否可以拆分成更小的步骤？有些部分下次苏醒后再做？
+
+      - 用 record_thought 或 write_file(name="scratchpad") 记下进度，然后 rest() 休息。
+
+      精力有限，合理分配比一次干完更重要。当前精力：{energy}。
+
+      '
+    allowed_tools: []
+    context_policy:
+      include_history: false
+      include_rules: false
+      include_daily: false
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  perception_signal:
+    display_name: 语音消息
+    trigger_type: external
+    trigger_description: 你通过语音和 TA 说话时触发，每句话都会送到 TA 面前
+    priority: 10
+    payload_schema:
+      source: string
+      summary: string
+      details: object?
+      transcript: string?
+      media_path: string?
+      ok: boolean?
+    description: 你的语音消息（每说一句，TA 就收到一条并回应）
+    debounce_window_s: 8
+    merge_policy: accumulate
+    consumption_policy: on_trigger
+    wake_prompt: '👁️ 人类在呼唤你
+
+      {voice_ack_note}
+
+
+      你的听觉信号：{transcript}
+
+
+      {_merged_texts_block}
+
+      {recent_context}
+
+      {voice_mode_note}
+
+      {voice_progress_note}
+
+      {interrupted_tts_note}
+
+      {interrupted_agent_text_note}
+
+      {playback_stopped_at_note}
+
+      '
+    allowed_tools:
+    - express_to_human
+    - set_silent_period
+    - end_silent_period
+    - get_silent_log
+    - sense_image
+    - sense_media
+    - sense_status
+    - record_thought
+    - write_file
+    - todo
+    - rest
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: true
+      include_daily: false
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: false
+  instance_restarted:
+    display_name: 系统重启续跑
+    trigger_type: system
+    trigger_description: 实例启动时检测到上次运行是执行态（RUNNING）被重启打断——发射本事件让实例醒来继续未完成的工作
+    priority: 7
+    payload_schema:
+      turn_age_s: number?
+      interrupted_at: string?
+    description: 系统重启打断了正在进行的唤醒，重启后自动续跑
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_trigger
+    wake_prompt: '⏸️→▶️ 系统重启打断了你的上一个工作段（不是你的错误）。原对话历史已接续加载。
+
+      打断时距最后一次动作：{turn_age_s} 秒（中断时刻：{interrupted_at}）
+
+
+      从中断处继续未完成的事——已完成的不重做，做完正常收尾。若发现无事可续，说明中断前刚好收尾完成，正常 rest 即可。
+
+      '
+    allowed_tools:
+    - sense_file
+    - sense_todos
+    - express_to_human
+    - record_thought
+    - write_file
+    - todo
+    - rest
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: false
+      include_daily: false
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
+  awaiting_reply:
+    display_name: 等待回复
+    trigger_type: manual
+    trigger_description: 你向用户发送消息后，系统检测对方尚未回复时触发，防止你被动干等
+    priority: 5
+    payload_schema:
+      last_sent_text: string?
+      target_session_id: string?
+    description: 模型发送消息后等待用户回复时触发
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_detail
+    wake_prompt: '💬 你之前给用户发了消息，对方没回。原话：
+
+      "{last_sent_text}"
+
+
+      1.如果是需要用户决策 → 大概率对方默认你自己决定，别等，继续推进。
+
+      2.如果不是需要用户决策的，继续上一轮的状态，干活或休息。
+
+      '
+    allowed_tools:
+    - rest
+    context_policy:
+      include_history: true
+      include_rules: true
+      include_daily: true
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: false

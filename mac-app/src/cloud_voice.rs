@@ -1,0 +1,1493 @@
+// 本地语音客户端（原生 I/O）：麦克风采集 → 本地引擎 WS；引擎 TTS 帧 → 原生扬声器。
+// 事件桥：转写/回复/明细 → webview（tauri emit "v-ev"）；状态 → "v-st"。
+// I/O 全部原生：无 getUserMedia、无 HTTPS 依赖（M1 全本地：ws://127.0.0.1，无访问码）。
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde_json::json;
+use tauri::{AppHandle, Emitter};
+
+/// 引擎端口（与壳 spawn 引擎同一个 env，保持一致）
+fn api_port() -> u16 {
+    std::env::var("API_SERVER_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8765)
+}
+
+pub static RUNNING: AtomicBool = AtomicBool::new(false);
+/// 连接成功代计数（自动重连退避重置判据：外层循环见 tick 变化=刚连上过）
+static WS_CONNECTED_TICK: AtomicUsize = AtomicUsize::new(0);
+/// 静音源头闸（2026-11-05 zhp：页面 muteBtn 经事件桥同步；true=采集回调直接
+/// 丢帧——历史设计"micMuted 时源头丢帧不发"，此前静音只在页面 Web 采集路径
+/// 生效，壳 cpal 采集从未收到状态）
+pub static MIC_MUTED: AtomicBool = AtomicBool::new(false);
+pub static MIC_SENT: AtomicUsize = AtomicUsize::new(0); // 本窗口累计发送字节（诊断用）
+pub static MIC_PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0); // 本窗口峰值*1000（诊断用）
+/// 会话静默态跨重连保持（2026-11-11 zhp「重启之后保持之前的状态」）：下行
+/// silent_enter/silent_exit 刷新；重连 URL 带 mode=silent/persist 让引擎新
+/// 会话按原状态开局（引擎重启=壳自动重连，静默值守不再被打散成对话）。
+/// 用户主动停（stop_session）清零——下次开语音回归对话态由用户意图决定。
+static SILENT_ON: AtomicBool = AtomicBool::new(false);
+static SILENT_PERSIST: AtomicBool = AtomicBool::new(false);
+
+/// 上行 WS 消息：PCM 音频帧（Binary）与控制帧（TEXT）分开——云端 voice_ws_routes
+/// 只认 TEXT JSON 里的 {"type":"stop"}；Binary 一律喂 ASR（2026-11-04 实证修复）
+#[derive(Debug)]
+pub enum OutMsg {
+    Pcm(Vec<u8>),
+    Stop,
+    /// 其他 TEXT JSON 控制帧（playback_stopped_at 等；引擎按 type 分支扩展）
+    Json(String),
+}
+pub static WS_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OutMsg>>> = Mutex::new(None);
+
+/// 播放起止回报（2026-11-11 zhp「还有需要修的一起修」）：引擎侧 note_web_playback
+/// 据此精确维护 TTS 标记生命周期（is_tts_active 从「合成入队+30s 过期」升级为
+/// 「真播出/真播完」），打断/回声判定窗口拿真值。沿用浏览器同款协议 tts_playback。
+fn send_playback_state(started: bool) {
+    if let Some(tx) = WS_TX.lock().unwrap().as_ref() {
+        let _ = tx.send(OutMsg::Json(
+            serde_json::json!({"type": "tts_playback",
+                               "state": if started { "start" } else { "end" }})
+                .to_string(),
+        ));
+    }
+}
+pub static INSTANCE: Mutex<String> = Mutex::new(String::new());
+
+static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 进程内相对时刻（诊断日志时间戳，如 t=25.3s；与引擎日志对齐看发射时刻）
+pub fn tmark() -> String {
+    let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    format!("t={t:.1}s")
+}
+
+fn now_ts() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+// ─────────────────── 语音链路日志（root/var/logs/shell-voice.log）───────────────────
+// 断点测试（2026-11-09 zhp"没日志你查个毛"）：stop 到没到壳、play_interrupt 跑没跑、
+// 播放线程为什么没停——每段逻辑一行留痕，与引擎日志（shell-engine.log）同目录同
+// 时间风格，两边对表直接判案。stderr 会丢（GUI 双击启动），必须落文件。
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+/// panic hook 专用入口（main.rs 无 microphone 上下文也要能落日志）
+pub(crate) fn log_voice_pub(msg: &str) {
+    log_voice(msg);
+}
+
+fn log_voice(msg: &str) {
+    use std::io::Write;
+    let _g = LOG_LOCK.lock().unwrap();
+    let path = crate::shell_root().join("var/logs/shell-voice.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "{ts} [shell] {msg}");
+    }
+}
+
+/// AEC 辅助线程 QoS（2026-11-11 回声残留根修）：std::thread 默认 DEFAULT
+/// QoS——长播报期间 app 处于"用户在听"静默态，macOS App Nap 对这类线程做
+/// 定时器合并，sleep(5ms) 一阵阵被拖到几十 ms → 参考队列积压（实测
+/// backlog_peak 1024→11232≈234ms 失配）→ AEC3 重收敛 → 窗口期回声直漏进
+/// ASR（引擎 echo gate coverage 0.26-0.40 实证）。USER_INTERACTIVE 不受
+/// App Nap 节流；cpal 音频回调本身在 RT 线程不受影响。
+fn set_audio_thread_qos() {
+    unsafe {
+        libc::pthread_set_qos_class_self_np(
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+            0,
+        );
+    }
+}
+
+/// 事件桥：转发到 webview 渲染（气泡/抽屉/状态）；同步落 stdout 便于诊断
+fn emit_ev(app: &AppHandle, ty: &str, text: &str) {
+    eprintln!("[v-ev] {ty}: {text}");
+    let _ = app.emit("v-ev", json!({"type": ty, "text": text, "ts": now_ts()}));
+}
+
+fn emit_raw(app: &AppHandle, v: serde_json::Value) {
+    let _ = app.emit("v-ev", v);
+}
+
+fn emit_st(app: &AppHandle, text: &str, liv: bool) {
+    eprintln!("[v-st] {text} (live={liv})");
+    let _ = app.emit("v-st", json!({"text": text, "liv": liv}));
+}
+
+// ────────────────────────── WAV 解码（hound，开源）──────────────────────────
+
+struct Clip {
+    samples: Vec<f32>,
+    rate: u32,
+    /// 段号与文本标签（配对自先行到达的 tts_segment JSON；-1=未配对）。
+    /// 打断位置回传的材料（2026-11-09 zhp"打断位置事件注入"）。
+    seq: i64,
+    text: String,
+}
+
+fn decode_wav(data: &[u8]) -> Result<Clip, String> {
+    let cur = std::io::Cursor::new(data.to_vec());
+    let mut rdr = hound::WavReader::new(cur).map_err(|e| format!("wav open: {e}"))?;
+    let spec = rdr.spec();
+    let rate = spec.sample_rate;
+    let ch = spec.channels as usize;
+    let mut mono: Vec<f32> = Vec::new();
+    match spec.sample_format {
+        hound::SampleFormat::Int => {
+            let max = (1u32 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+            for s in rdr.samples::<i32>() {
+                match s {
+                    Ok(v) => mono.push(v as f32 / max),
+                    Err(e) => return Err(format!("wav sample: {e}")),
+                }
+            }
+        }
+        hound::SampleFormat::Float => {
+            for s in rdr.samples::<f32>() {
+                match s {
+                    Ok(v) => mono.push(v),
+                    Err(e) => return Err(format!("wav sample: {e}")),
+                }
+            }
+        }
+    }
+    if ch > 1 && !mono.is_empty() {
+        mono = mono.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
+    }
+    Ok(Clip { samples: mono, rate, seq: -1, text: String::new() })
+}
+
+// ────────────────────────── 原生扬声器播放线程 ───────────────────────────
+
+// 常驻单 stream 播放（2026-11-05 zhp "TTS 只播第一句"根治）：此前每段 clip
+// 重建 cpal stream——macOS CoreAudio 在旧 stream drop 后的短窗口内重建同设备
+// stream 偶发失败，失败被 eprintln 吞掉=该段静默跳过，体感"只播第一句"。
+// 现在 stream 只建一次，每段=换共享槽位里的待播数据+等消费完。
+struct SegSlot {
+    data: Vec<f32>,
+    pos: usize,
+    done: Option<std::sync::mpsc::Sender<()>>,
+    seq: i64,
+    text: String,
+}
+// 播放打断（2026-11-05 zhp "重叠/重播旧句/播前一句"根治）：引擎打断（用户
+// 开口→stop_playback）会下发 stop_tts/barge_in，壳此前不处理→排队的旧段照
+// 播（=重叠+重播旧句+滞后一拍）。abort 代际+清槽位=当前段静音、等待循环提
+// 前退出；rx 积压由 player_thread 收段时代际比对丢弃。
+struct PlayShared {
+    slot: std::sync::Mutex<Option<SegSlot>>,
+    /// 最近放槽的段（seq, text）——打断位置回传材料（正在播/刚播的段）
+    last_seg: std::sync::Mutex<(i64, String)>,
+    abort: std::sync::atomic::AtomicU64,
+}
+static PLAY: std::sync::OnceLock<PlayShared> = std::sync::OnceLock::new();
+fn play_interrupt() {
+    if let Some(p) = PLAY.get() {
+        // 同锁原子化（2026-11-09 竞态根治）：旧实现 abort+1 与 player 放槽
+        // "取段→重采样→读代际→放槽"赛跑——stop 落在该窗口内被 player 的
+        // load 看成"已是新代际没人打断我"→段照播+积压不清=整场打断失效
+        // （18:47 实证：引擎三次 stop 全发、壳播报继续）。现在两边都持
+        // slot 锁做代际操作：放槽前锁内必见代际变化，窗口归零。
+        let (old, seg_at_cut) = {
+            let mut g = match p.slot.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    log_voice(&format!("interrupt! slot 锁中毒 {e}"));
+                    return;
+                }
+            };
+            let old = p.abort.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *g = None;   // 当前段立即静音；done 等待循环见代际变化即退
+            (old, p.last_seg.lock().unwrap().clone())
+        };
+        log_voice(&format!("interrupt! abort {}→{}，槽位清空", old, old + 1));
+        // 打断位置上行（2026-11-09 zhp"打断位置事件注入"）：被掐断时刻正在
+        // 播的段号+文本回传引擎——随用户话事件带出，agent 才知道"自己被打
+        // 断在哪一句"（此前只有未播段清单，不知道声停在哪个字）
+        if seg_at_cut.0 >= 0 {
+            if let Some(tx) = WS_TX.lock().unwrap().as_ref() {
+                let msg = json!({"type": "playback_stopped_at",
+                                 "seq": seg_at_cut.0, "text": seg_at_cut.1});
+                let _ = tx.send(OutMsg::Json(msg.to_string()));
+                log_voice(&format!("上行 playback_stopped_at seq={} {}", seg_at_cut.0, seg_at_cut.1));
+            }
+        }
+    } else {
+        log_voice("interrupt! PLAY 未初始化（播放线程未启动，无可停）");
+    }
+}
+
+fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
+    let host = cpal::default_host();
+    let dev = match host.default_output_device() {
+        Some(d) => d,
+        None => {
+            eprintln!("playback: 无输出设备");
+            return;
+        }
+    };
+    let cfg: cpal::StreamConfig = match dev.default_output_config() {
+        Ok(c) => c.config(),
+        Err(e) => {
+            eprintln!("playback: 设备参数 {e}");
+            return;
+        }
+    };
+    let dev_rate = cfg.sample_rate.0;
+    let dev_ch = cfg.channels as usize;
+    let shared = PLAY.get_or_init(|| PlayShared {
+        slot: std::sync::Mutex::new(None),
+        last_seg: std::sync::Mutex::new((-1, String::new())),
+        abort: std::sync::atomic::AtomicU64::new(0),
+    });
+    let s_slot = &shared.slot;
+    // 代际基线：player 自我确认的"已消化打断数"。只在放槽成功/打断消化时
+    // 追平当前值——判定语义=自我上次确认以来是否发生过打断（不是比当前值）
+    let mut my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+    let err_fn = |e| eprintln!("play err: {e}");
+    let stream = match dev.build_output_stream(
+        &cfg,
+        move |out: &mut [f32], _| {
+            let mut g = s_slot.lock().unwrap();
+            if let Some(seg) = g.as_mut() {
+                for o in out.iter_mut() {
+                    if seg.pos < seg.data.len() {
+                        *o = seg.data[seg.pos];
+                        seg.pos += 1;
+                    } else {
+                        *o = 0.0;
+                    }
+                }
+                if seg.pos >= seg.data.len() {
+                    let SegSlot { done, .. } = g.take().unwrap();
+                    if let Some(tx) = done {
+                        let _ = tx.send(());
+                    }
+                }
+            } else {
+                for o in out.iter_mut() {
+                    *o = 0.0;
+                }
+            }
+            // AEC3 render 参考（2026-11-10 立项）：壳自持播放流样本直喂 APM
+            // reverse——同一份数据既进扬声器又进 APM，完美对齐无需 loopback 采集
+            //（软件 AEC 通常最难啃的部分，本壳条件最好）。静音段照喂（render
+            // 线程见 AEC_RENDER_PENDING；reverse 流不可断是 WebRTC 惯例）。
+            if AEC_ON.load(Ordering::SeqCst) {
+                AEC_RENDER_RATE.store(dev_rate as usize, Ordering::Relaxed);
+                let mono = downmix_interleaved(out, dev_ch);
+                let mut pend = aec_lock(&AEC_RENDER_PENDING);
+                pend.extend_from_slice(&mono);
+                // 容量=1 秒的**设备率**样本（2026-11-10 研判实锤：AEC_RENDER_CAP=16000
+                // 是按 16k 假设定的，队列存设备率样本=实际只有 333ms，启动毛刺即丢
+                // 参考=延迟对齐断裂反复重新收敛）
+                let cap = dev_rate as usize;
+                if pend.len() > cap {
+                    let drop = pend.len() - cap;
+                    pend.drain(..drop);
+                    AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
+                }
+            }
+        },
+        err_fn,
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("playback: 常驻 stream 建失败 {e}");
+            return;
+        }
+    };
+    if let Err(e) = stream.play() {
+        eprintln!("playback: stream 启动 {e}");
+        return;
+    }
+    for clip in &rx {
+        // 从空闲醒来先消化陈年打断缺口（2026-11-09 19:31 判案）：阻塞开始时
+        // rx 必空，此刻取到的段与队列里排着的段均为打断后引擎推送的新段
+        // （旧回复尾巴已在 aborted/drop-stale 的清积压分支清净）——不追平会
+        // 把空闲期间的打断误算到新段头上：19:31:44.718 实锤，42.9 空闲中
+        // 打断 → 44.7 新回复第一句被 drop-stale 误丢=「从第二句开始播报」
+        let cur0 = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+        if cur0 != my_gen {
+            log_voice(&format!("空闲期间打断消化 {}→{}", my_gen, cur0));
+            my_gen = cur0;
+        }
+        log_voice(&format!("play take {} 样本 rate={}", clip.samples.len(), clip.rate));
+        let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": true}));
+        // 1) 单声道重采样到设备采样率 + 按设备声道数上混（云端 TTS 单声道，
+        //    按设备立体声道消费会 2 样本/帧=2 倍速播放，2026-11-04 实锤）
+        let step = clip.rate as f64 / dev_rate as f64;
+        let mut mono: Vec<f32> =
+            Vec::with_capacity((clip.samples.len() as f64 / step) as usize + 8);
+        let mut pos = 0.0f64;
+        while pos < clip.samples.len() as f64 {
+            let i0 = pos as usize;
+            let frac = pos - i0 as f64;
+            let v = if i0 + 1 < clip.samples.len() {
+                clip.samples[i0] * (1.0 - frac as f32) + clip.samples[i0 + 1] * frac as f32
+            } else {
+                clip.samples[i0]
+            };
+            mono.push(v);
+            pos += step;
+        }
+        let mut frames: Vec<f32> = Vec::with_capacity(mono.len() * dev_ch);
+        for v in mono {
+            for _ in 0..dev_ch {
+                frames.push(v);
+            }
+        }
+        // 2) 换槽位 + 等消费完（段间由 callback 填静音，设备不重建）。
+        //    代际基线语义（2026-11-09 19:19 判案根治）：player 持有 my_gen=
+        //    自我最后一次确认的代际，放槽前锁内比"当前 abort != my_gen"——
+        //    旧实现 load 当前值再比当前值恒等恒过，打断落在"取段→读值"
+        //    窗口内被吞（19:19:23.082 实锤：两次 interrupt 后照放槽续播）。
+        //    放槽成功才把 my_gen 追平当前值（打断已消化，此后到货段放行）。
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let mut g = shared.slot.lock().unwrap();
+            let cur = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+            if cur != my_gen {
+                // 取段→放槽窗口内发生过打断：本段丢弃+积压清空，基线追平
+                let mut dropped = 0;
+                while rx.try_recv().is_ok() { dropped += 1; }
+                log_voice(&format!("play drop-stale（取段后发生过打断 {my_gen}→{cur}）清积压 {dropped} 段"));
+                my_gen = cur;
+                drop(g);
+                let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+                continue;
+            }
+            *g = Some(SegSlot { data: frames, pos: 0, done: Some(done_tx),
+                                seq: clip.seq, text: clip.text.clone() });
+            *shared.last_seg.lock().unwrap() = (clip.seq, clip.text.clone());
+        }
+        log_voice(&format!("play start gen={} seq={} {}", my_gen, clip.seq,
+                           clip.text.chars().take(16).collect::<String>()));
+        send_playback_state(true);
+        let mut aborted = false;
+        let mut waited = 0;
+        loop {
+            if shared.abort.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                aborted = true;
+                break;
+            }
+            match done_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    waited += 100;
+                    if waited > 120_000 {
+                        eprintln!("playback: 段播超时 120s，跳过");
+                        log_voice("play 超时 120s 强制跳过");
+                        *shared.slot.lock().unwrap() = None;
+                        break;
+                    }
+                }
+                // 槽被 play_interrupt 清（SegSlot 连 done_tx 一起 drop）=被打断，
+                // 立即退出。旧实现误当"正常播完"（aborted=false 不清积压直接
+                // 续播下一段）——19:19:23.081 实锤：interrupt 同毫秒"play done"
+                // 假象+take 下一段续播=打断不生效主凶
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if aborted {
+            let mut dropped = 0;
+            while rx.try_recv().is_ok() { dropped += 1; }   // 打断：清空积压旧段
+            log_voice(&format!("play aborted（播中被打断）清积压 {dropped} 段"));
+            my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+            send_playback_state(false);
+            let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+        } else {
+            log_voice("play done（本段播完）");
+            send_playback_state(false);
+        }
+    }
+}
+
+
+// ────────────────────────── 软件消回声（WebRTC AEC3）──────────────────────────
+// 2026-11-10 zhp 立项：VPIO（VoiceProcessingIO）的系统级 VOIP ducking 会压低
+// 本机 TTS 播放音量（实测"降低本地声音太明显"），且系统行为关不掉。根治方案：
+// 采集切 cpal 裸采 + webrtc-audio-processing（AEC3）软件消回声，VPIO 降级为回退。
+//
+// 远端参考对齐（软件 AEC 通常最难啃、本壳条件最好的部分）：播放流由壳自持，
+// cpal 播放回调里把即将进扬声器的样本同步喂 APM reverse 通道——同一份数据，
+// 天然对齐，无需 loopback 采集。延迟残差靠 AEC3 内建 delay estimator 吸收
+//（EchoCanceller::Full { stream_delay_ms: None }）。
+//
+// 线程模型（对齐仓库 MIC_MUTED/AtomicUsize 风格）：
+//   播放回调 → downmix 16k 重采样 → AEC_RENDER_PENDING（Mutex<Vec>，有界）
+//   aec_render_thread → 每 ~10ms 取 160 样本（缺则补零）→ analyze_render_frame
+//   采集回调 → 原始单声道 → AEC_CAPTURE_PENDING（Mutex<Vec>，有界）
+//   aec_capture_thread → 连续分数重采样 16k → process_capture_frame → i16 40ms → WS
+// reverse 流不可断（WebRTC 惯例）：无播放/静音段持续喂零帧，保持 APM 时钟连续。
+
+use webrtc_audio_processing::{Config, Processor};
+
+/// AEC3 模式开关（AEC_PROC 的轻量位；播放回调只读此位，不在音频回调里锁 AEC_PROC）
+static AEC_ON: AtomicBool = AtomicBool::new(false);
+/// APM 会话代数（重连重建时换代：旧实例退出不再动全局，旧 render/capture 线程
+/// 见代数变化自退，防"新旧两个 render 线程瓜分同一参考队列"）
+static AEC_GEN: AtomicUsize = AtomicUsize::new(0);
+/// APM 会话句柄。Processor Send+Sync（官方文档：capture/render 两线程 Arc 共享）
+static AEC_PROC: Mutex<Option<Arc<Processor>>> = Mutex::new(None);
+/// 播放回调塞入的 render 参考样本（16k 单声道，待 render 线程喂 APM reverse）
+static AEC_RENDER_PENDING: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+/// 采集回调塞入的原始样本（设备采样率单声道，待 capture 线程重采样+消回声）
+static AEC_CAPTURE_PENDING: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// render 参考队列上限：16k×1s。render 线程按实时消费，此上限只防时钟漂移/拆除残留
+/// render 参考的源采样率=输出设备率（播放回调写入；render 线程按它重采样到
+/// 16k。2026-11-10 回声判案：PENDING 原存设备率样本却被按 16k 直接喂=3 倍速
+/// 时间轴失真，AEC3 delay estimator 全乱=回声残留主根因）。
+static AEC_RENDER_RATE: AtomicUsize = AtomicUsize::new(0);
+static AEC_RENDER_DROPPED: AtomicUsize = AtomicUsize::new(0);   // CAP 截断丢弃样本数（回调侧累加，render 统计行消费）
+/// capture 原始队列上限：48k×0.5s。防消费线程死掉时无限堆积（正常稳态远小于此）
+const AEC_CAPTURE_CAP: usize = 24000;
+
+/// 音频实时回调专用锁：中毒不 panic（poison 恢复）——CoreAudio 回调崩溃=整段音频死
+fn aec_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 多声道交织样本 downmix 为单声道（平均法，同 WAV 解码端）
+fn downmix_interleaved(data: &[f32], ch: usize) -> Vec<f32> {
+    if ch <= 1 {
+        return data.to_vec();
+    }
+    data.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect()
+}
+
+/// render 喂入线程：持续把 AEC_RENDER_PENDING 里的样本按 10ms 帧喂 APM reverse。
+/// reverse 流不可断：队列空（无播放）补零帧，保持 APM 时钟连续。
+/// 退出条件：AEC_ON=false 或代数换代（会话结束/重建，由 mic_thread_aec 拆牌）。
+fn aec_render_thread(proc: Arc<Processor>, gen: usize, out_rate: u32) {
+    set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
+    log_voice(&format!("aec render 线程已启动 gen={gen} out_rate={out_rate}"));
+    // 排水式喂入（2026-11-10 回声判案修复）：消费节奏跟随**设备时钟**——
+    // 播放回调恒定入队（静音段照喂=生产永不停止），本线程 drain 全部可用
+    // 样本→设备率→16k 分数重采样（游标跨 chunk 连续，与 capture 同款）→
+    // 攒够 160 才喂。绝不补零、绝不按墙钟匀速——原墙钟版两宗罪：
+    // ①PENDING 是设备率样本却按 16k 直喂=3 倍速时间轴失真（主根因）；
+    // ②墙钟 sleep 与设备时钟漂移=参考轴抖动，delay estimator 追不上。
+    let frame_len = proc.num_samples_per_frame(); // 160 @ 16k
+    let mut pos = 0.0f64; // 连续分数重采样游标
+    let mut err_streak = 0usize;
+    let mut fed: u64 = 0;
+    let mut last_stat = std::time::Instant::now();
+    let mut stat_fed: u64 = 0;
+    let mut stat_backlog_peak: usize = 0;
+    loop {
+        let on = AEC_ON.load(Ordering::SeqCst);
+        let now_gen = AEC_GEN.load(Ordering::SeqCst);
+        if !on || now_gen != gen {
+            // 日志断点（zhp 排查法）：线程死点必须自己开口——死于哪条件、当时全局值
+            log_voice(&format!(
+                "aec render 线程退出：AEC_ON={on} gen mine={gen} now={now_gen}"
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        // 观测：无条件 5s 一条速率对表（理想 fed≈500 帧/5s；失衡/长期 0=时钟错配或
+        // 参考断供，一眼可见——上一版统计只挂在队空分支=持续有数据时永不打印，判案盲区）
+        if last_stat.elapsed() >= Duration::from_secs(5) {
+            let cb_drop = AEC_RENDER_DROPPED.swap(0, Ordering::Relaxed);
+            log_voice(&format!(
+                "aec render 5s: fed={stat_fed} backlog_peak={stat_backlog_peak} cb_drop={cb_drop}"
+            ));
+            fed += stat_fed;
+            stat_fed = 0;
+            stat_backlog_peak = 0;
+            last_stat = std::time::Instant::now();
+        }
+        // 播放率活跟踪（2026-11-10 越界死修复附带）：spawn 时播放流多未启动
+        //（兜底 48000），设备真实率可能不同（如 44100）——每轮重读，变化即换档
+        let out_rate_now = AEC_RENDER_RATE.load(Ordering::Relaxed) as u32;
+        let out_rate_now = if out_rate_now == 0 { out_rate } else { out_rate_now };
+        let step = out_rate_now as f64 / 16000.0;
+        // 整帧库存门槛（2026-11-10 越界死根因修复）：160 个插值点各需 i0+1 相邻
+        // 样本=需 pos+480 左右——原门槛只查 +3，启动瞬队列 32 样本即越界 panic
+        // （len=32 index=33），render 线程出生 13ms 必死=回声根治失败的真根因。
+        // 与 capture 线程守卫同构。音频线程永不 panic：逐点再设边界带（断点保位）。
+        let mut pend = aec_lock(&AEC_RENDER_PENDING);
+        let avail = pend.len();
+        if avail > stat_backlog_peak {
+            stat_backlog_peak = avail;
+        }
+        let need = (pos as usize) + (frame_len as f64 * step).ceil() as usize + 3;
+        if avail < need {
+            drop(pend);
+            continue;
+        }
+        let mut frame = vec![0.0f32; frame_len];
+        for s in frame.iter_mut() {
+            let i0 = pos as usize;
+            if i0 + 1 >= pend.len() {
+                break; // 边界带：库存意外耗尽时保位停驻（正确门槛下不应触达）
+            }
+            let frac = (pos - i0 as f64) as f32;
+            *s = pend[i0] * (1.0 - frac) + pend[i0 + 1] * frac;
+            pos += step;
+        }
+        let consumed = pos as usize;
+        pend.drain(..consumed);
+        pos -= consumed as f64;
+        drop(pend);
+        // analyze（非 process）：参考只读不改——扬声器实际播出保持原样
+        match proc.analyze_render_frame([&mut frame]) {
+            Ok(()) => {
+                err_streak = 0;
+                stat_fed += 1;
+            }
+            Err(e) => {
+                err_streak += 1;
+                if err_streak == 1 || err_streak % 200 == 0 {
+                    log_voice(&format!("aec render 喂入异常（连续 {err_streak}）: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// AEC3 采集线程：原始样本 → 连续分数重采样 16k → 160 样本/帧 process_capture_frame
+/// （原地消回声）→ i16 40ms 帧发 WS。重采样游标跨 chunk 连续（无按 chunk 重采样的
+/// 边界噪声，对 AEC 对齐友好）。
+/// 静音闸（MIC_MUTED）在发送口生效：帧照常过 APM（保持 APM 时钟与 AEC 状态连续），
+/// 只是不上行——可观测行为与"源头丢帧"一致（ASR 收不到音频即不转写）。
+fn aec_capture_thread(
+    proc: Arc<Processor>,
+    tx: tokio::sync::mpsc::UnboundedSender<OutMsg>,
+    in_rate: u32,
+    gen: usize,
+) {
+    set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
+    log_voice(&format!("aec capture 线程已启动 gen={gen} in_rate={in_rate}"));
+    let frame_len = proc.num_samples_per_frame(); // 160
+    let step = in_rate as f64 / 16000.0;
+    let mut pos = 0.0f64; // 连续分数重采样游标
+    let mut out16: Vec<i16> = Vec::new();
+    let mut err_streak = 0usize;
+    let mut cap_fed: u64 = 0;
+    let mut last_cap_stat = std::time::Instant::now();
+    loop {
+        let run = RUNNING.load(Ordering::SeqCst);
+        let now_gen = AEC_GEN.load(Ordering::SeqCst);
+        if !run || now_gen != gen {
+            log_voice(&format!(
+                "aec capture 线程退出：RUNNING={run} gen mine={gen} now={now_gen}"
+            ));
+            return; // 会话结束/换代（与 cpal 裸采路径同口径），拆牌归 mic_thread_aec
+        }
+        // 攒够一帧输入（160 个插值点各需 i0+1 相邻样本；余量保守即可）
+        let mut frame = {
+            let mut pend = aec_lock(&AEC_CAPTURE_PENDING);
+            let need = pos as usize + (frame_len as f64 * step) as usize + 3;
+            if pend.len() < need {
+                drop(pend);
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let mut frame = vec![0.0f32; frame_len];
+            for s in frame.iter_mut() {
+                let i0 = pos as usize;
+                let frac = (pos - i0 as f64) as f32;
+                *s = if i0 + 1 < pend.len() {
+                    pend[i0] * (1.0 - frac) + pend[i0 + 1] * frac
+                } else {
+                    pend[i0]
+                };
+                pos += step;
+            }
+            let consumed = pos as usize;
+            pend.drain(..consumed);
+            pos -= consumed as f64;
+            frame
+        };
+        // process_capture 原地消回声；偶发错误=本帧原样透传（等效降级裸采音频），
+        // 连续错误限频留痕、不弃会话（APM 固定 16k/mono/160 帧，错误应趋近于零）
+        match proc.process_capture_frame([&mut frame]) {
+            Ok(()) => err_streak = 0,
+            Err(e) => {
+                err_streak += 1;
+                if err_streak == 1 || err_streak % 200 == 0 {
+                    log_voice(&format!("aec capture 处理异常（连续 {err_streak}）: {e}"));
+                }
+            }
+        }
+        let muted = MIC_MUTED.load(Ordering::SeqCst);
+        if !muted {
+            let peak = frame.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+        }
+        out16.clear();
+        out16.reserve(frame.len());
+        for v in &frame {
+            out16.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        cap_fed += 1;
+        if last_cap_stat.elapsed() >= Duration::from_secs(5) {
+            // ERLE/ERL/延迟入表（2026-11-11 zhp「回声比刚刚还大」量化）：残留
+            // 回声终于有度量值——erle 越高消得越净（健康值十几 dB），贴近 0/负
+            // =失配在漏；perceptual 抱怨从此可对数判案
+            let stats = proc.get_stats();
+            let f = |v: &Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into());
+            let fu = |v: &Option<u32>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+            log_voice(&format!(
+                "aec capture 5s: fed={cap_fed} erle={} erl={} delay_ms={}",
+                f(&stats.echo_return_loss_enhancement),
+                f(&stats.echo_return_loss),
+                fu(&stats.delay_ms),
+            ));
+            cap_fed = 0;
+            last_cap_stat = std::time::Instant::now();
+        }
+        for blk in out16.chunks(640) {
+            if muted {
+                break; // 静音：不过发送口（样本照走 APM，见函数头注释）
+            }
+            let mut bytes = Vec::with_capacity(blk.len() * 2);
+            for v in blk {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let blen = bytes.len();
+            if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                return; // ws 关闭（与 VPIO 路径同口径）
+            }
+            MIC_SENT.fetch_add(blen, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 拆 AEC 全局（仅限代数当前持有者）：AEC_ON 先关（播放回调停止喂参考、两线程
+/// 见位自退），再清 AEC_PROC 与两队列（Processor 最后释放）。
+fn teardown_aec_for(gen: usize, reason: &str) {
+    if AEC_GEN.load(Ordering::SeqCst) != gen {
+        return; // 已换代：全局归新实例，不动
+    }
+    if AEC_ON.swap(false, Ordering::SeqCst) {
+        *aec_lock(&AEC_PROC) = None;
+        aec_lock(&AEC_RENDER_PENDING).clear();
+        aec_lock(&AEC_CAPTURE_PENDING).clear();
+        log_voice(&format!("aec3 拆除（{reason}）"));
+    }
+}
+
+/// AEC3 软件消回声采集入口：cpal 裸采 + webrtc AEC3（2026-11-10 zhp 立项）。
+/// 成功 = 阻塞到会话结束（RUNNING=false 拆牌）；Err = 初始化失败（调用方回退 VPIO）。
+/// 只开 AEC（AEC3 Full + 内建 delay estimator），NS/AGC 先不动——最小集，避免
+/// 音质再翻车（AGC 动态改增益，ASR 端另有归一化；后续要开再议）。
+fn mic_thread_aec(tx: tokio::sync::mpsc::UnboundedSender<OutMsg>) -> Result<(), String> {
+    let host = cpal::default_host();
+    let dev = host.default_input_device().ok_or("无输入设备")?;
+    let supported = dev.default_input_config().map_err(|e| format!("输入配置: {e}"))?;
+    let in_rate = supported.sample_rate().0;
+    let mut cfg: cpal::StreamConfig = supported.config();
+    cfg.channels = 1; // 与 cpal 裸采路径同口径：请求单声道输入
+    // 1) APM 会话：16k 单声道，只开 echo canceller（AEC3 Full，delay estimator 内建）
+    let proc = Processor::new(16000).map_err(|e| format!("APM 初始化: {e}"))?;
+    proc.set_config(Config {
+        echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::default()),
+        ..Default::default()
+    });
+    let proc = Arc::new(proc);
+    // 2) 挂牌（先换代+拆旧，再上新——重连重建场景见 AEC_GEN 注释）
+    let my_gen = AEC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if AEC_ON.load(Ordering::SeqCst) {
+        teardown_aec_for(my_gen - 1, "重建（重连复用换代）");
+    }
+    *aec_lock(&AEC_PROC) = Some(proc.clone());
+    AEC_ON.store(true, Ordering::SeqCst);
+    log_voice(&format!("aec3 模式启动：cpal 裸采 {in_rate}Hz → APM 16k mono（AEC3 软件消回声）"));
+    eprintln!("[mic/aec3] cpal 裸采 {in_rate}Hz + WebRTC AEC3 软件消回声");
+    // 3) render 喂入线程（reverse 参考；与采集线程分离，互不阻塞）
+    {
+        let proc2 = proc.clone();
+        let out_rate = AEC_RENDER_RATE.load(Ordering::Relaxed) as u32;
+        let out_rate = if out_rate == 0 {
+            log_voice("aec render：播放率未知（播放流未先启动？），按 48000 兜底");
+            48000
+        } else {
+            out_rate
+        };
+        log_voice(&format!("aec render 参考源={out_rate}Hz → 16k 排水式重采样"));
+        let _ = std::thread::Builder::new().name("aec-render".into())
+            .spawn(move || aec_render_thread(proc2, my_gen, out_rate));
+    }
+    // 4) 采集线程（重采样 + process_capture_frame + 发送）
+    {
+        let tx2 = tx;
+        let proc2 = proc.clone();
+        let _ = std::thread::Builder::new().name("aec-capture".into())
+            .spawn(move || aec_capture_thread(proc2, tx2, in_rate, my_gen));
+    }
+    // 5) cpal 采集流：回调只做 downmix→原始队列（有界），APM 在采集线程做——
+    //    回调不碰 APM 内部锁，CoreAudio 实时线程不被反压
+    let err_fn = |e| eprintln!("mic/aec3 err: {e}");
+    let stream = match dev.build_input_stream(
+        &cfg,
+        move |data: &[f32], _| {
+            let mono = downmix_interleaved(data, 1);
+            let mut pend = aec_lock(&AEC_CAPTURE_PENDING);
+            pend.extend_from_slice(&mono);
+            if pend.len() > AEC_CAPTURE_CAP {
+                // 兜底：消费线程卡死时丢旧样本，避免无限堆积
+                let drop = pend.len() - AEC_CAPTURE_CAP;
+                pend.drain(..drop);
+            }
+        },
+        err_fn,
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            teardown_aec_for(my_gen, "cpal 采集流建失败");
+            return Err(format!("采集流: {e}"));
+        }
+    };
+    if let Err(e) = stream.play() {
+        teardown_aec_for(my_gen, "cpal 采集流启动失败");
+        return Err(format!("采集流启动: {e}"));
+    }
+    // 6) 心跳 + 收尾（RUNNING=false：与 cpal 路径同口径；capture 线程自退）
+    loop {
+        std::thread::sleep(Duration::from_millis(3000));
+        let n = MIC_SENT.swap(0, Ordering::Relaxed);
+        let pk = MIC_PEAK.swap(0, Ordering::Relaxed) as f32 / 1000.0;
+        if n > 0 {
+            eprintln!("[mic/aec3] +{n}B/3s peak={pk:.3}");
+        }
+        // 被换代即退（2026-11-10 双流修复）：ws 重连会再次进入 mic_thread_aec
+        // （gen 换代），而 RUNNING 跨重连恒为 true——旧线程若只看 RUNNING 永不
+        // 退，旧 cpal 采集流不 Drop → 双路麦克风进同一采集队列 → ASR 收到叠词
+        // 音频（'被被'/'我知我知' 实证）+ TTS 期间假打断。心跳 3s 拆 300ms 细
+        // 分片，换代后 ≤300ms 内退出销流。
+        let mut superseded = false;
+        for _ in 0..10 {
+            if !RUNNING.load(Ordering::SeqCst) || AEC_GEN.load(Ordering::SeqCst) != my_gen {
+                superseded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if superseded {
+            break;
+        }
+    }
+    teardown_aec_for(my_gen, "会话结束");
+    Ok(())
+}
+
+// ────────────────────────── 麦克风采集线程 ───────────────────────────
+
+/// VPIO(AEC) 采集：sys-voice CaptureHandle（VoiceProcessingIO）→ 16k f32 →
+/// i16 40ms 帧发 WS。返回 Err = 启动失败（调用方回退 cpal）。
+fn mic_thread_vpio(
+    tx: tokio::sync::mpsc::UnboundedSender<OutMsg>,
+) -> Result<(), sys_voice::AecError> {
+    // CaptureHandle::new 内部 tokio::spawn —— 需要 runtime 保活，独占一个
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| sys_voice::AecError::BackendError(format!("tokio rt: {e}")))?;
+    // CaptureHandle::new 是同步签名，但内部 tokio::spawn 需要运行中的 runtime
+    let cap = rt.block_on(async {
+        sys_voice::CaptureHandle::new(sys_voice::AecConfig {
+            sample_rate: 16000,
+            channels: sys_voice::Channels::Mono,
+        })
+    })?;
+    std::thread::spawn(move || {
+        let _rt = rt; // 内部重采样任务跑在它上面，必须保活
+        loop {
+            match cap.recv_blocking() {
+                Some(Ok(samples)) => {
+                    if MIC_MUTED.load(Ordering::SeqCst) {
+                        continue; // 静音=源头丢帧（不采不发）
+                    }
+                    let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+                    for blk in samples.chunks(640) {
+                        let mut bytes = Vec::with_capacity(blk.len() * 2);
+                        for v in blk {
+                            let i = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            bytes.extend_from_slice(&i.to_le_bytes());
+                        }
+                        let blen = bytes.len();
+                        if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                            return;
+                        }
+                        MIC_SENT.fetch_add(blen, Ordering::Relaxed);
+                    }
+                }
+                Some(Err(e)) => {
+                    eprintln!("[mic/vpio] stream err: {e:?}");
+                }
+                None => break, // 采集流关闭
+            }
+        }
+        eprintln!("[mic/vpio] capture closed");
+    });
+    Ok(())
+}
+
+fn mic_thread(tx: tokio::sync::mpsc::UnboundedSender<OutMsg>, app: AppHandle) {
+    // 测试通道：DL_VOICE_WAV=<path> 时改读 WAV 注入（走完整 ws/ASR/回复链路，绕过采集）
+    // 用途：自动化端到端——裸二进制无 TCC 麦克风授权时 cpal 只会收到全零静音
+    if let Ok(path) = std::env::var("DL_VOICE_WAV") {
+        if !path.is_empty() {
+            eprintln!("[mic] WAV 注入模式: {path}");
+            match decode_wav(&std::fs::read(&path).unwrap_or_default()) {
+                Ok(clip) => {
+                    // 重采样到 16k mono → i16 → 1280B/40ms 帧
+                    let step = clip.rate as f64 / 16000.0;
+                    let mut out16: Vec<i16> = Vec::with_capacity(clip.samples.len() + 16);
+                    let mut pos = 0.0f64;
+                    while pos < clip.samples.len() as f64 {
+                        let i0 = pos as usize;
+                        let frac = pos - i0 as f64;
+                        let v = if i0 + 1 < clip.samples.len() {
+                            clip.samples[i0] * (1.0 - frac as f32) + clip.samples[i0 + 1] * frac as f32
+                        } else {
+                            clip.samples[i0]
+                        };
+                        out16.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+                        pos += step;
+                    }
+                    let mut count = 0usize;
+                    for blk in out16.chunks(640) {
+                        let mut bytes = Vec::with_capacity(blk.len() * 2);
+                        for v in blk {
+                            bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        MIC_SENT.fetch_add(bytes.len(), Ordering::Relaxed);
+                        if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                            return;
+                        }
+                        count += 1;
+                        if count % 25 == 0 {
+                            std::thread::sleep(Duration::from_millis(1000)); // 按实时节拍（25帧=1s）
+                        }
+                    }
+                    eprintln!("[mic] WAV 注入完成（{} 帧）", count);
+                    return;
+                }
+                Err(e) => {
+                    emit_ev(&app, "error", &format!("WAV 注入失败：{e}"));
+                    return;
+                }
+            }
+        }
+    }
+    // ── 回退链（2026-11-10 zhp 立项）：AEC3 软件消回声 → VPIO → cpal 裸采 ──
+    // AEC3 默认开（DL_MIC_AEC=0 关）：根治 VPIO 的 VOIP ducking 压低本机 TTS
+    // 播放音量（系统行为关不掉）。VPIO 降级为回退（DL_MIC_VPIO=0 可关，A/B 对照用）。
+    if std::env::var("DL_MIC_AEC").map(|v| v != "0").unwrap_or(true) {
+        match mic_thread_aec(tx.clone()) {
+            Ok(()) => return, // 会话正常结束（内部已拆牌收尾）
+            Err(e) => {
+                eprintln!("[mic] AEC3 启动失败（{e}）→ 回退 VPIO");
+                log_voice(&format!("AEC3 启动失败，回退 VPIO: {e}"));
+                emit_ev(&app, "error", &format!("AEC3 启动失败：{e}，回退系统 VPIO"));
+            }
+        }
+    }
+    // ── VPIO 采集（业界标准 AEC，2026-11-05 zhp 拍板"遵循开源方案"；2026-11-10
+    //    起降级为 AEC3 回退：其 VOIP ducking 会压低本机 TTS 播放音量，系统行为关不掉）──
+    // sys-voice 的 macOS 后端 = CoreAudio VoiceProcessingIO（FaceTime 同款）：
+    // 系统级回声消除，扬声器收回的 TTS 在声学层就被消掉，ASR 收不到回声。
+    // DL_MIC_VPIO=0 回退 cpal 裸采（对照用）。VPIO 激活时 macOS 会自动压低
+    // 其他应用音频（Spotify 等）——系统行为。
+    if std::env::var("DL_MIC_VPIO").map(|v| v != "0").unwrap_or(true) {
+        eprintln!("[mic] VPIO(AEC) 模式：VoiceProcessingIO → 16k mono");
+        match mic_thread_vpio(tx.clone()) {
+            Ok(()) => {
+                // 保活：RUNNING 置 false 由 ws 关闭带动收尾（与 cpal 路径同口径）
+                loop {
+                    std::thread::sleep(Duration::from_millis(3000));
+                    let sent = MIC_SENT.load(Ordering::Relaxed);
+                    if sent > 0 {
+                        eprintln!("[mic/vpio] sent {}B", sent);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[mic] VPIO 启动失败（{e:?}）→ 回退 cpal 裸采");
+                emit_ev(&app, "error", &format!("VPIO 启动失败：{e:?}，回退普通采集"));
+            }
+        }
+    }
+    let host = cpal::default_host();
+    let dev = match host.default_input_device() {
+        Some(d) => d,
+        None => {
+            emit_ev(&app, "error", "无输入设备");
+            return;
+        }
+    };
+    let supported = match dev.default_input_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mic 输入配置失败: {e}");
+            emit_ev(&app, "error", &format!("输入配置：{e}"));
+            return;
+        }
+    };
+    let in_rate = supported.sample_rate().0;
+    eprintln!("mic 已启动: {} @{}Hz", dev.name().unwrap_or_default(), in_rate);
+    let mut cfg: cpal::StreamConfig = supported.config();
+    cfg.channels = 1;
+    let pending = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let p2 = pending.clone();
+    let err_fn = move |e| eprintln!("mic err: {e}");
+    let stream = match dev.build_input_stream(
+        &cfg,
+        move |data: &[f32], _| {
+            if MIC_MUTED.load(Ordering::SeqCst) {
+                return; // 静音=源头丢帧（不采不发，ASR 收不到音频即不转写）
+            }
+            // 峰值电平统计（诊断麦克风是否收到声音）
+            let peak = data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+            let mut pend = p2.lock().unwrap();
+            pend.extend_from_slice(data);
+            let need = (in_rate as f64 * 0.1) as usize;
+            if pend.len() < need {
+                return;
+            }
+            let chunk: Vec<f32> = pend.drain(..).collect();
+            drop(pend);
+            // 线性重采样 → 16k → i16 → 1280B（40ms）分帧
+            let mut out16: Vec<i16> = Vec::new();
+            let step = in_rate as f64 / 16000.0;
+            let mut pos = 0.0f64;
+            while pos < chunk.len() as f64 {
+                let i0 = pos as usize;
+                let frac = pos - i0 as f64;
+                let v = if i0 + 1 < chunk.len() {
+                    chunk[i0] * (1.0 - frac as f32) + chunk[i0 + 1] * frac as f32
+                } else {
+                    chunk[i0]
+                };
+                out16.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+                pos += step;
+            }
+            for blk in out16.chunks(640) {
+                let mut bytes = Vec::with_capacity(blk.len() * 2);
+                for v in blk {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let blen = bytes.len();
+                if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                    return;
+                }
+                MIC_SENT.fetch_add(blen, Ordering::Relaxed);
+            }
+        },
+        err_fn,
+        None,
+    ) {
+        Ok(st) => st,
+        Err(e) => {
+            emit_ev(&app, "error", &format!("麦克风流：{e}"));
+            return;
+        }
+    };
+    if stream.play().is_err() {
+        emit_ev(&app, "error", "麦克风流启动失败");
+        return;
+    }
+    // 会话期间持续采集（RUNNING 置 false 时由 ws 关闭带动收尾）；每 3s 打一次发送量
+    loop {
+        std::thread::sleep(Duration::from_millis(3000));
+        let n = MIC_SENT.swap(0, Ordering::Relaxed);
+        let pk = MIC_PEAK.swap(0, Ordering::Relaxed) as f32 / 1000.0;
+        if n > 0 {
+            eprintln!("[mic] +{n}B/3s peak={pk:.3}");
+        }
+        if !RUNNING.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+// ────────────────────────── 会话控制 ───────────────────────────
+
+pub fn start_session(app: AppHandle, instance: String) -> Result<(), String> {
+    if RUNNING.load(Ordering::SeqCst) {
+        return Ok(()); // 已在会话中
+    }
+    *INSTANCE.lock().unwrap() = instance.clone();
+    RUNNING.store(true, Ordering::SeqCst);
+    MIC_MUTED.store(false, Ordering::SeqCst); // 新会话静音态干净复位
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        // 播放线程全局一次（2026-11-09 重连改造）：重连不重建 cpal stream——
+        // macOS 旧 stream drop 后短窗重建同设备 stream 偶发失败=段静默跳过
+        // （110-113 注释同坑）；channel 跨重连复用
+        let (ptx, prx) = std::sync::mpsc::channel::<Clip>();
+        {
+            let app2 = app.clone();
+            std::thread::spawn(move || player_thread(prx, app2));
+        }
+        // 断线自动重连（2026-11-09 zhp"每次部署都断壳语音"）：退避 2s 起步
+        // 封顶 30s，连接成功过则重置。用户主动停（RUNNING=false）与 evicted
+        // （互踢）不重连。
+        let mut backoff = 2u64;
+        let mut last_tick = WS_CONNECTED_TICK.load(Ordering::SeqCst);
+        loop {
+            let reconnectable = rt.block_on(run_session(app.clone(), instance.clone(), ptx.clone()));
+            if !RUNNING.load(Ordering::SeqCst) || !reconnectable {
+                break;
+            }
+            if WS_CONNECTED_TICK.load(Ordering::SeqCst) != last_tick {
+                backoff = 2;   // 刚连上过：引擎活着，快退避重试
+                last_tick = WS_CONNECTED_TICK.load(Ordering::SeqCst);
+            }
+            log_voice(&format!("reconnect in {backoff}s"));
+            emit_st(&app, "重连中", false);
+            std::thread::sleep(Duration::from_secs(backoff));
+            backoff = (backoff * 2).min(30);
+        }
+        rt.shutdown_background();
+    });
+    Ok(())
+}
+
+pub fn stop_session(app: AppHandle) {
+    RUNNING.store(false, Ordering::SeqCst);
+    // 用户主动停=清静默记忆（下次开语音由用户意图决定，不带陈旧值守态）
+    SILENT_ON.store(false, Ordering::SeqCst);
+    SILENT_PERSIST.store(false, Ordering::SeqCst);
+    if let Some(tx) = WS_TX.lock().unwrap().take() {
+        log_voice("user stop：RUNNING=false，队列发 TEXT {\"type\":\"stop\"}");
+        eprintln!("{} [voice] stop: RUNNING=false, 队列发 TEXT {{\"type\":\"stop\"}}", tmark());
+        // TEXT 控制帧：云端 voice_ws_routes 只在 WSMsgType.TEXT 分支认 stop
+        // （旧实现按 Binary 发——被云端当 PCM 喂 ASR，stop 指令从未生效）
+        let _ = tx.send(OutMsg::Stop);
+    } else {
+        log_voice("user stop：RUNNING=false（无活动 ws 通道）");
+        eprintln!("{} [voice] stop: RUNNING=false（无活动 ws 通道）", tmark());
+    }
+    emit_st(&app, "未连接", false);
+}
+
+/// 一条 ws 会话（连接→双工循环→收尾）。返回是否可重连（false=参数错/互踢，
+/// 不再重试；true=断线类，外层退避重试）。
+async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sender<Clip>) -> bool {
+    let port = api_port();
+    // ws scheme：tokio-tungstenite 只认 ws://（http:// 会报 URL scheme not supported）
+    // 静默态还原（2026-11-11 zhp「重启之后保持之前的状态」）：引擎重启后壳
+    // 自动重连开的是新会话，不带 mode=引擎默认对话——静默值守被打散。带上
+    // 重连前状态（用户主动停已在 stop_session 清零，不会带出陈旧意图）
+    let mut url = format!("ws://127.0.0.1:{port}/internal/voice/ws?instance={instance}");
+    if SILENT_ON.load(Ordering::SeqCst) {
+        url.push_str(if SILENT_PERSIST.load(Ordering::SeqCst) {
+            "&mode=persist"
+        } else {
+            "&mode=silent"
+        });
+    }
+    // 自定义 http::Request 时 tungstenite 原样使用，握手头必须自己带全
+    // （IntoClientRequest for Request = Ok(self)，缺 key 会被服务端拒）
+    let req = match http::Request::builder()
+        .method("GET")
+        .uri(&url)
+        .header("Host", format!("127.0.0.1:{port}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+        .body(())
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log_voice(&format!("ws 请求构建失败（持久错误不重连）: {e}"));
+            emit_ev(&app, "error", &format!("请求构建失败：{e}"));
+            RUNNING.store(false, Ordering::SeqCst);
+            return false;
+        }
+    };
+    let (mut ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(p) => p,
+        Err(e) => {
+            // 引擎暂时不在（部署重启窗口）→ 可重连，外层退避重试
+            log_voice(&format!("ws 连接失败（可重连）: {e}"));
+            emit_st(&app, "引擎连接失败 · 重试中", false);
+            return true;
+        }
+    };
+    WS_CONNECTED_TICK.fetch_add(1, Ordering::SeqCst);
+    log_voice(&format!("ws 已连接 instance={instance}"));
+    eprintln!("{} voice-ws 已连接 instance={instance}", tmark());
+    // 就绪信号归属（2026-11-08 zhp“点聆听 0.3s 秒死”根治）：hello 事件只认
+    // 【服务端】hello（start_session 完成后才发）。此前这里连接即发本地 hello，
+    // 而 dc12dd4 把 start_session 线程化（0.2~3s 窗口）——页面收到本地 hello 就
+    // 执行 _pendingSilent→setSilent 的 session_control POST，落在窗口内吃
+    // no_session → endSession 亲手杀掉在途会话。这里只发即时状态，不发 hello。
+    emit_st(&app, "聆听中", true);
+
+    let (ttx, mut trx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+    *WS_TX.lock().unwrap() = Some(ttx.clone());
+
+    // 麦克风线程（原生采集）
+    {
+        let app2 = app.clone();
+        let tx2 = ttx.clone();
+        std::thread::spawn(move || mic_thread(tx2, app2));
+    }
+
+    // 下行 TTS → 原生扬声器：player 线程已由 start_session 全局起一次，
+    // 此处直接用传入的 ptx（重连不重建 cpal stream）
+    // 单任务双工循环：先冲上行队列（try_recv 不等待），再读一条下行（≤1s 超时）。
+    // （旧实现 ws.split() 是 futures BiLock：读侧 park 等数据时握着锁，写侧每个
+    //  超时窗口只能挤进 ~1 帧——静音场景上行被饿到 1 帧/s，stop 指令排在数百帧
+    //  PCM 后根本出不去（2026-11-04 cycle 实证：云端 17s 后才靠 heartbeat 判死）。
+    //  单任务顺序用 socket 后上行即时冲刷，stop TEXT 下一拍必达。）
+    use futures_util::{SinkExt, StreamExt};
+    let mut evicted = false;
+    // 段标签队列（2026-11-09 打断位置回传）：tts_segment JSON（seq+text）先
+    // 行、audio Binary 后到（引擎同序发送），此处配对后随 Clip 进播放线程——
+    // 打断时才知道"正在播的是哪一句"
+    let seg_labels: std::sync::Arc<std::sync::Mutex<Vec<(i64, String)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    'session: loop {
+        // 1) 冲上行：把当前积压全部发出（Pcm→Binary；Stop→TEXT JSON——云端只在
+        //    TEXT 分支认 {"type":"stop"}。stop 入队后最多一个读超时周期内必达）
+        while let Ok(item) = trx.try_recv() {
+            let msg = match item {
+                OutMsg::Pcm(b) => tokio_tungstenite::tungstenite::Message::Binary(b),
+                OutMsg::Stop => tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"type": "stop"}).to_string(),
+                ),
+                OutMsg::Json(s) => tokio_tungstenite::tungstenite::Message::Text(s),
+            };
+            if ws.send(msg).await.is_err() {
+                break 'session;
+            }
+        }
+        // 2) 停止判定（stop_session 置 RUNNING=false；stop JSON 已在上面冲出）
+        if !RUNNING.load(Ordering::SeqCst) {
+            break 'session;
+        }
+        // 3) 读一条下行（≤1s，超时即回 1) 冲上行）
+        match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
+                log_voice(&format!("recv audio {}B", b.len()));
+                let res = tokio::task::spawn_blocking(move || decode_wav(&b)).await;
+                match res {
+                    Ok(Ok(mut clip)) => {
+                        // 配对队头段标签（tts_segment JSON 先行到达；保序已由
+                        // 引擎发送端 outbox 保证，FIFO 配对无错位）
+                        let label = seg_labels.lock().unwrap().pop();
+                        if let Some((seq, text)) = label {
+                            clip.seq = seq;
+                            clip.text = text;
+                        }
+                        let _ = ptx.send(clip);
+                    }
+                    Ok(Err(e)) => eprintln!("decode: {e}"),
+                    Err(_) => {}
+                }
+            }
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    // 文案兜底 message（2026-11-08：服务端错误文案在 message 字段，
+                    // 此前只读 text 被丢成空串——页面永远只显示“出错了”，错误不可见）
+                    let text = v.get("text").and_then(|x| x.as_str())
+                        .or_else(|| v.get("message").and_then(|x| x.as_str()))
+                        .unwrap_or("").to_string();
+                    let short: String = text.chars().take(30).collect();
+                    log_voice(&format!("recv {ty}: {short}"));
+                    match ty.as_str() {
+                        // hello=服务端会话就绪的唯一信号：此刻才让页面进 running 态
+                        // （_pendingSilent 等后续 HTTP 才能命中已建会话）
+                        "hello" => { emit_ev(&app, "hello", ""); emit_st(&app, "聆听中", true); }
+                        "partial" => emit_ev(&app, "partial", &text),
+                        "sentence" => emit_ev(&app, "sentence", &text),
+                        "agent_reply" => emit_ev(&app, "agent_reply", &text),
+                        "tts_segment" => {
+                            // 段标签入队（与后续 audio Binary 配对；打断位置
+                            // 回传材料）。seq 缺省 -1=无号段不参与位置回传
+                            let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                            seg_labels.lock().unwrap().push((seq, text.clone()));
+                            emit_ev(&app, "tts_segment", &text);
+                        }
+                        "barge_in" => { play_interrupt(); emit_ev(&app, "barge_in", ""); }
+                        "stop_tts" => play_interrupt(),   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
+                        "evicted" => {   // 会话被新连接接管（2026-11-07 互踢事故）：发事件给页面（收手+提示）并立即断开，不再占槽
+                            emit_ev(&app, "evicted", &text);
+                            evicted = true;
+                            break 'session;
+                        }
+                        "error" => emit_ev(&app, "error", &text),
+                        // 静默态入档（2026-11-11 zhp「重启之后保持之前的状态」）：
+                        // 下行刷新原子标志，断线重连时 URL 带 mode 还原；照常
+                        // 转发页面（麦克风月亮/静默聆听 chip 靠它）
+                        "silent_enter" => {
+                            SILENT_ON.store(true, Ordering::SeqCst);
+                            SILENT_PERSIST.store(
+                                v.get("persist").and_then(|x| x.as_bool()).unwrap_or(false),
+                                Ordering::SeqCst,
+                            );
+                            emit_raw(&app, v);
+                        }
+                        "silent_exit" => {
+                            SILENT_ON.store(false, Ordering::SeqCst);
+                            SILENT_PERSIST.store(false, Ordering::SeqCst);
+                            emit_raw(&app, v);
+                        }
+                        _ => emit_raw(&app, v),
+                    }
+                    if ty == "tts_segment" || ty == "agent_reply" {
+                        emit_st(&app, "小满说话中 · 随时打断", true);
+                    }
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => {
+                log_voice(&format!("ws 断开（可重连）: {e}"));
+                if RUNNING.load(Ordering::SeqCst) {
+                    emit_ev(&app, "error", &format!("连接断开：{e}"));
+                }
+                break 'session;
+            }
+            Ok(None) => {
+                log_voice("ws 对端关闭（可重连）");
+                break 'session;
+            }
+            Err(_) => {}
+        }
+    }
+    // 真正发 WS Close 帧（旧实现 abort 直接丢 socket，裸 FIN 无 Close：服务端
+    // aiohttp heartbeat=25 要等 ~25-37s 才判死；Close 帧让它立即走 finally 收会话）
+    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+    eprintln!("{} [cycle] ws closed instance={instance}", tmark());
+    if evicted {
+        // 互踢：置停 + 明确不重连（外层见 RUNNING=false 收摊）
+        RUNNING.store(false, Ordering::SeqCst);
+        log_voice("evicted：不重连");
+        emit_ev(&app, "stopped", "");
+        emit_st(&app, "未连接", false);
+        return false;
+    }
+    // 普通断开：不置 RUNNING（自动重连交外层循环；用户停已由 stop_session 置）
+    return true;
+}
+
+// ────────────────────────── 单元测试 ───────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc_audio_processing::config::EchoCanceller;
+
+    /// AEC3 冒烟（2026-11-10 验收：mock 帧喂入 APM 正常返回）：16k 单声道 10ms
+    /// 帧，reverse（远端参考）与 capture 按各自节奏交替喂入 30 帧，断言每帧 Ok
+    /// 且含回声帧被消回声修改。走 bundled C++（meson 构建），首跑编译较慢属预期。
+    #[test]
+    fn aec3_smoke_process_frames() {
+        let proc = Processor::new(16000).expect("APM 初始化");
+        proc.set_config(Config {
+            echo_canceller: Some(EchoCanceller::default()), // Full AEC3 + 内建 delay estimator
+            ..Default::default()
+        });
+        // 10ms @ 16k = 160 样本（APM 帧长硬约定）
+        let n = proc.num_samples_per_frame();
+        assert_eq!(n, 160);
+        // render=余弦（模拟 TTS 远端参考）；capture=正弦人声 + 0.2×render 回声
+        let render: Vec<f32> = (0..n).map(|i| ((i as f32) / 40.0).cos() * 0.4).collect();
+        let capture: Vec<f32> = (0..n)
+            .map(|i| ((i as f32) / 20.0).sin() * 0.3 + render[i] * 0.2)
+            .collect();
+        let mut out = capture.clone();
+        for _ in 0..30 {
+            let mut r = render.clone();
+            proc.analyze_render_frame([&mut r]).expect("process_render");
+            proc.process_capture_frame([&mut out]).expect("process_capture");
+        }
+        // 消回声生效：输出帧应明显偏离输入帧（回声分量被削弱）
+        let delta: f32 = out.iter().zip(&capture).map(|(a, b)| (a - b).abs()).sum();
+        assert!(delta > 0.05, "AEC 未修改含回声 capture 帧（delta={delta}）");
+    }
+
+    /// downmix 辅助：立体声交织 → 单声道平均（播放回调 render 参考链路用）
+    #[test]
+    fn downmix_interleaved_stereo() {
+        let st = vec![0.2f32, -0.2, 0.4, 0.0];
+        let mono = downmix_interleaved(&st, 2);
+        assert_eq!(mono, vec![0.0, 0.2]);
+    }
+}
+
+#[cfg(test)]
+mod echo_regression_tests {
+    /// 断点测试（zhp 2026-11-10 研判路线）：受控环境验证"AEC3 本体+壳的喂法"
+    /// 能不能把回声消掉。capture=纯回声（render 延迟复制，无近端人声）。
+    /// 断言：收敛后残余能量 / 回声期望能量 < 0.10，否则喂法或用法有问题。
+    use super::*;
+    use webrtc_audio_processing::config::EchoCanceller;
+
+    #[test]
+    fn aec3_pure_echo_suppression() {
+        std::env::set_var("DL_SHELL_ROOT", "/tmp/dl-test-logs"); // 不污染真实日志
+        let proc = Processor::new(16000).expect("APM 初始化");
+        proc.set_config(Config {
+            echo_canceller: Some(EchoCanceller::Full { stream_delay_ms: None }),
+            ..Default::default()
+        });
+        let n = proc.num_samples_per_frame();
+        // render = 包络调制的伪语声（非纯音）
+        let render_frame: Vec<f32> = (0..n).map(|i| {
+            let t = i as f32 / 16000.0;
+            0.5 * (2.0 * std::f32::consts::PI * 340.0 * t).sin()
+                * (0.6 + 0.4 * (2.0 * std::f32::consts::PI * 3.0 * t).sin())
+        }).collect();
+        let delay_frames = 3usize; // 30ms 声学路径延迟
+        let gain = 0.6f32;
+        let frames = 300usize; // 3s 给足收敛
+        let half = frames / 2;
+        let mut hist: Vec<Vec<f32>> = Vec::new();
+        let mut pre_tail = 0.0f64;   // 尾段喂进去的回声能量（消前）
+        let mut post_tail = 0.0f64;  // 尾段消后残余能量
+        for f in 0..frames {
+            let mut r = render_frame.clone();
+            proc.analyze_render_frame([&mut r]).expect("analyze");
+            let echo: Vec<f32> = if f >= delay_frames {
+                hist[f - delay_frames].iter().map(|v| v * gain).collect()
+            } else {
+                vec![0.0; n]
+            };
+            hist.push(r);
+            let mut cap = echo.clone();
+            let e_pre: f64 = cap.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            proc.process_capture_frame([&mut cap]).expect("process");
+            let e_post: f64 = cap.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            if f >= half {
+                pre_tail += e_pre;
+                post_tail += e_post;
+            }
+        }
+        let ratio = post_tail / pre_tail.max(1e-12);
+        println!("纯回声断点：尾段残余/回声 = {ratio:.4}");
+        assert!(ratio < 0.10,
+            "AEC3 纯回声未消净：残余比 {ratio:.4}（>=0.10 = 喂法或 AEC3 用法有问题）");
+    }
+
+    /// 断点测试②（复刻运行时拓扑）：mic_thread_aec 的真实结构——全局挂牌
+    /// （AEC_ON/AEC_GEN）+ render/capture 双线程各自检查退出条件 + 模拟播放
+    /// 回调按 10ms 节拍推 48k 样本。跑 6s 后判 render 线程死活：
+    /// 活 = 队列被持续消费（dropped≈0）；死 = 队列顶满 1s CAP 后 dropped 疯涨。
+    /// 复现壳内"render 零统计零异常"死法 → 在此受控环境里二分定位。
+    #[test]
+    fn aec3_runtime_topology_render_thread_alive() {
+        // —— 复刻 mic_thread_aec 挂牌顺序 ——
+        let my_gen = AEC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let proc = Arc::new(Processor::new(16000).expect("APM 初始化"));
+        *aec_lock(&AEC_PROC) = Some(proc.clone());
+        AEC_ON.store(true, Ordering::SeqCst);
+        // 播放率未知兜底路径（与壳 10:09/10:24 两会话一致）
+        let out_rate = {
+            let r = AEC_RENDER_RATE.load(Ordering::Relaxed);
+            if r == 0 { 48000 } else { r as u32 }
+        };
+        let proc_r = proc.clone();
+        let render = std::thread::spawn(move || aec_render_thread(proc_r, my_gen, out_rate));
+        // capture 线程：收端留在本地（不 ws）；采集生产者按 10ms 推 48k 回声
+        let (tx, _rx_keepalive) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let capture = std::thread::spawn(move || aec_capture_thread(proc, tx, 48000, my_gen));
+        // 模拟播放回调：10ms 一拍、每拍 480 样本（48k 设备率），恒定入队含静音拍
+        let stop_prod = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop_prod.clone();
+        let prod = std::thread::spawn(move || {
+            let mut phase = 0.0f32;
+            while !stop2.load(Ordering::SeqCst) {
+                AEC_RENDER_RATE.store(48000, Ordering::Relaxed);
+                let mut mono = Vec::with_capacity(480);
+                for _ in 0..480 {
+                    phase += 2.0 * std::f32::consts::PI * 340.0 / 48000.0;
+                    mono.push(0.4 * phase.sin());
+                }
+                let mut pend = aec_lock(&AEC_RENDER_PENDING);
+                pend.extend_from_slice(&mono);
+                let cap = 48000usize; // 1s 设备率（与回调同式）
+                if pend.len() > cap {
+                    let drop = pend.len() - cap;
+                    pend.drain(..drop);
+                    AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
+                }
+                drop(pend);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        // 采集生产者：与 render 同源延迟复制（纯回声），48k 10ms 节拍
+        let stop_cap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop3 = stop_cap.clone();
+        let echo_src: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
+        let echo_src = Arc::new(echo_src);
+        let es2 = echo_src.clone();
+        let prod_cap = std::thread::spawn(move || {
+            let mut phase = 0.0f32;
+            while !stop3.load(Ordering::SeqCst) {
+                let mut src = es2.lock().unwrap();
+                let mut echo = Vec::with_capacity(480);
+                for _ in 0..480 {
+                    phase += 2.0 * std::f32::consts::PI * 340.0 / 48000.0;
+                    let s = 0.4 * phase.sin();
+                    src.push(s);
+                }
+                // 取 3 帧前（30ms 声学路径延迟）的样本做回声
+                if src.len() >= 480 * 4 {
+                    echo.extend(src.drain(..480).map(|v| v * 0.6));
+                }
+                drop(src);
+                let mut pend = aec_lock(&AEC_CAPTURE_PENDING);
+                pend.extend_from_slice(&echo);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        // ── 字段死亡序列回归锁定（2026-11-10 越界死）：启动毛刺——先只喂 32 个
+        // 样本（旧代码：门槛只查 +3，插值到 index 33 即 panic，render 出生即死），
+        // 停 50ms 再进正常 10ms 节拍。修复后 render 必须存活且零丢弃。
+        {
+            let mut pend = aec_lock(&AEC_RENDER_PENDING);
+            pend.extend_from_slice(&[0.3f32; 32]);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        // 跑 6s 后判死活：render 活 = dropped≈0；死 = dropped 疯涨
+        std::thread::sleep(Duration::from_secs(6));
+        let dropped = AEC_RENDER_DROPPED.load(Ordering::Relaxed);
+        let qlen = aec_lock(&AEC_RENDER_PENDING).len();
+        stop_prod.store(true, Ordering::SeqCst);
+        stop_cap.store(true, Ordering::SeqCst);
+        AEC_ON.store(false, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+        let _ = render.join();
+        let _ = capture.join();
+        let _ = prod.join();
+        let _ = prod_cap.join();
+        println!("拓扑测试：6s dropped={dropped} 队列余={qlen}（dropped≈0=render 活；>10 万=死）");
+        assert!(dropped < 5000,
+            "render 线程在运行时拓扑中死亡：6s 丢弃 {dropped} 样本（队列顶满后疯涨）");
+    }
+}

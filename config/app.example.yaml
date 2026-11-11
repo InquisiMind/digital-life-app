@@ -1,0 +1,56 @@
+# ============================================================
+# 数字生命 实例配置模板
+# 复制本文件到 apps/<uuid>/config/app.yaml 后修改。
+# 密钥放同目录的 secrets.env（不入 git）。
+# ============================================================
+
+# ── 实例信息 ──
+display_name: zero                         # 实例显示名
+
+# ── 模型 ──
+model:
+  name: glm-5.2                            # 模型名称
+  provider: glm                             # 提供方
+  base_url: https://open.bigmodel.cn/api/coding/paas/v4   # API 地址
+  # api_key 从实例 secrets.env 的 LLM_API_KEY 读取（旧名 GLM_API_KEY 也兼容）
+
+# ── 消息通道（多通道并列）──
+# 所有通道字段统一在 channels.<type> 下（与 adapter/registry 读取侧一致）。
+channels:
+  feishu:
+    type: feishu                              # 通道类型（registry 据此选 adapter 工厂）
+    feishu_domain: https://open.feishu.cn     # 国内默认，国际版改 https://open.larksuite.com
+    app_id: "cli_xxxxxxxxxxxxx"               # 飞书机器人 App ID
+    # app_secret 从实例 secrets.env 的 FEISHU_APP_SECRET 读取
+  wechat:
+    type: wechat_clawbot
+    domain: https://ilinkai.weixin.qq.com     # ClawBot iLink API 域名
+    # bot_token 从 secrets.env 的 WECHAT_BOT_TOKEN 读取（控制台扫码登录自动写入）
+
+# ── 群聊行为 ──
+group_chat:
+  attention_keywords: ["zero", "Zero"]      # 含这些词的群消息立即响应
+  owner_names: ["zhp"]                    # 这些人发言立即响应
+
+# ── 已注册技能 ──
+skills:
+  - daily_planner
+  - proactive
+  - self_review
+  - project_management
+  - project_bootstrap
+  - entity_curation
+  - todo_execution
+  - todo_planning
+
+# ── perception：本地录音 + ASR（Cmd+Shift+P/H 快捷键链路）──
+# asr_provider: iflytek（讯飞 IAT，每日 500 次免费额度）｜ glm（备选，账户需有余额）
+# 凭据来源：console.xfyun.cn → 我的应用 → appid 详情页复制三件套
+perception:
+  enabled: true
+  asr_provider: iflytek
+  iflytek:
+    app_id: "your_xfyun_app_id"
+    api_key: "your_xfyun_api_key"
+    api_secret: "your_xfyun_api_secret"
+  hotkey: cmd+shift+h   # 语音备忘键；另有 cmd+shift+p 视觉+语音「看看这个」键

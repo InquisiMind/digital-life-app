@@ -1,0 +1,4319 @@
+"""网页全双工语音会话：浏览器 PCM ⇄ 火山豆包流式 ASR ⇄ 实例事件。
+
+设计（2026-10-28，spec：语音对话入口前端化）：
+  - 转写与断句全部交给火山豆包 Seed-ASR 双向流式（volc_sauc.py）：partial
+    推给浏览器做实时字幕，definite 确认句即断句点 → 注入目标实例。
+  - 注入复用 voice_router.emit_segment_to_instance（perception_signal +
+    reply_channel=voice），额外带 quick_first_reply 标记让唤醒首轮降档速答
+    （scheduler/agent 侧消费）。
+  - 回声闸门：小满的 TTS 播在本地扬声器，会被浏览器麦克风收回去转写成
+    "假句子"。worker 播放时写 var/run/voice/tts_active_<iid> 标记（见
+    voice_output._register_playback），本模块在注入前查标记——播放中确认句
+    直接丢弃。打断场景（真人压过 TTS 说话）由 barge-in 停播 → 标记立即
+    消失 → 句子照样注入。
+  - 单槽位：同一时刻只允许一个网页语音会话（对齐 AudioSenseService 的
+    _voice_session 惯例）；第二个连接收到 busy 后关闭。
+
+线程模型：feed_pcm 可从 aiohttp event loop 直接调（只入队，不阻塞）；
+回调在 RTASR 接收线程里执行，下行推送由调用方注入的 push_client 负责
+（routes 层用 loop.call_soon_threadsafe 编排回 event loop）。
+
+下行 JSON 消息类型（voice_ws_routes.py 文档化，前端 voice-console 消费）：
+  hello / partial / sentence / barge_in / echo_dropped / other_speaker /
+  asr_error / event_sent(+text) / agent_step / thinking_delta / thinking_end /
+  agent_reply / tts_segment / stop_tts / error
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from domain.lifecycle.conversation_log import resolve_bound_voice_channel
+from infrastructure.perception.config import PerceptionConfig
+
+logger = logging.getLogger(__name__)
+
+# TTS 标记视为新鲜的窗口（秒）：超过即当作残留（worker 崩溃没清）
+TTS_MARKER_MAX_AGE_S = 30.0
+
+# 对话历史环形缓冲容量（hub 级，跨会话存活：页面刷新后对话流可恢复）
+HISTORY_MAX_ITEMS = 200
+
+
+def tts_marker_path(instance_id: str) -> Path:
+    """worker 播放 TTS 时写的标记文件路径（var/run/voice/tts_active_<iid>）。"""
+    from infrastructure.config import get_project_root
+
+    return get_project_root() / "var" / "run" / "voice" / f"tts_active_{instance_id}"
+
+
+def is_tts_active(instance_id: str) -> bool:
+    """目标实例的本地 TTS 是否正在播（标记存在且新鲜）。"""
+    marker = tts_marker_path(instance_id)
+    try:
+        if not marker.exists():
+            return False
+        return (time.time() - marker.stat().st_mtime) < TTS_MARKER_MAX_AGE_S
+    except OSError:
+        return False
+
+
+class _UtteranceBuffer:
+    """转写队列（2026-11-06 队列化重构，zhp"这就是一个队列"定稿）。
+
+    豆包语义的正解映射：
+      - definite（句级定稿全量）= 队列元素：逐句 append，句本身就是天然
+        队列边界——出队即移除，无偏移算术、无对齐分支、无 compact。
+      - partial（流级全量）= 字幕：feed_partial 时对齐"已消费+已定稿"
+        前缀（豆包流全量的前缀=已说内容，稳定可靠），live 槽只存未消费
+        增量——终断尾巴 = live 整条出队。
+      - 唯一的对齐点在 feed_partial 的前缀比对；对不齐（ASR 回改已定稿，
+        罕见）保守存整条 t，由 consume 整条出队——失败模式安全。
+
+    对外接口与旧实现签名一致：feed_partial / feed_sentence / live_delta /
+    consume / pending_content / is_fully_confirmed / compact / _strip /
+    _touch / first_pending_at / live_key。session 层零改动。
+    """
+
+    _SENT_END = "。？！!?；\n"
+    _PUNCT = "，。？！!?；、：: \n"
+
+    __slots__ = ("_done", "_sent_consumed", "_sent_base", "live", "live_key",
+                 "first_pending_at", "_delivered_tail")
+
+    def __init__(self) -> None:
+        from collections import deque
+
+        self._done: deque = deque()        # 已定稿句（原文含标点），待消费
+        self._sent_consumed: str = ""      # 当前豆包句内已出队原文（partial 对齐域）
+        self._sent_base: str = ""          # 当前豆包句级全量最新态（live 的切分基准）
+        self.live: str = ""                # 当前句未出队增量
+        self.live_key = ""                 # 活动句标识（ASR 句时间区间）
+        self.first_pending_at: float = 0.0
+        self._delivered_tail: str = ""     # 已投递尾迹（剥标点，滚动 240 字）——跨句修订对齐域
+
+    @classmethod
+    def _strip(cls, s: str) -> str:
+        return "".join(ch for ch in s if ch not in cls._PUNCT)
+
+    @classmethod
+    def _offset_of(cls, text: str, stripped_len: int) -> int:
+        """原文中"剥标点后第 stripped_len 个字符"的尾部边界位置。"""
+        n = 0
+        for i, ch in enumerate(text):
+            if ch not in cls._PUNCT:
+                n += 1
+                if n == stripped_len:
+                    return i + 1
+        return len(text)
+
+    def _touch(self) -> None:
+        if not self.first_pending_at and self.pending_content():
+            self.first_pending_at = time.time()
+
+    # ── 视图（供 session 层展示/判据）───────────────────────────────────
+
+    def pending_preview(self) -> str:
+        """未消费全文（定稿句串联 + live）——页面草稿/守卫判据用。"""
+        return "".join(self._done) + self.live
+
+    def pending_stripped(self) -> str:
+        return self._strip(self.pending_preview())
+
+    def has_confirmed(self) -> bool:
+        """本轮已有定稿句（杂音守卫：无定稿句 + 活动句过短 = 抖动不成段）。"""
+        return bool(self._done)
+
+    # ── 写入 ─────────────────────────────────────────────────────────────
+
+    def feed_partial(self, text: str, key: str = "") -> None:
+        """partial（豆包**句级**全量，句头起算）→ 对齐句内已出队前缀后覆盖 live。
+
+        对齐域=当前豆包句已出队的原文（_sent_consumed）：终断劈句时句已
+        部分出队，后续 partial 仍从句头全量——对齐后 live 只剩未出队增量，
+        劈多少段都不重复（2026-11-06 00:25 三连劈句根治）。豆包开新句
+        （key 变化）→ 句消费域清零、旧 live 残余保字入队。
+        """
+        t = (text or "").strip()
+        if not t:
+            return
+        if key and self.live_key and key != self.live_key:
+            # 豆包开新句：旧句 live 残余（未定稿未出队）保字入队
+            if self._strip(self.live):
+                self._done.append(self.live)
+            self._sent_consumed = ""
+            self._sent_base = ""
+            self.live = ""
+        if key:
+            self.live_key = key
+        ps, ts = self._strip(self._sent_consumed), self._strip(t)
+        self._sent_base = t               # 句级全量基准（live 消费时句域推进到此）
+        if ts == ps:
+            self.live = ""          # 与句内已出队一致（重复报全量）
+            br = "equal"
+        elif ps and ts.startswith(ps):
+            self.live = t[self._offset_of(t, len(ps)):]
+            br = "tail"
+        else:
+            # 句内回改（ASR 中段修订）：与旧 live 对齐取整条最新；再不行保守整条
+            self.live = t
+            br = "reset"
+        logger.info(
+            "[buf-trace] partial in=%r key=%s consumed=%r -> %s live=%r done=%d",
+            t[:24], (key or "-")[-8:], self._sent_consumed[:24],
+            br, self.live[:24], len(self._done),
+        )
+        self._touch()
+
+    def feed_sentence(self, text: str) -> None:
+        """definite（句级定稿全量）→ 定稿句入队。
+
+        对齐域=句内已出队（_sent_consumed）：定稿超出部分（尾差）入队；
+        前缀失配但出队域大半能在定稿尾部复现 → 同句头尾修订，不重发；
+        其余（新句）→ 定稿权威整句入队。
+        """
+        s = (text or "").strip()
+        if not s:
+            return
+        ss = self._strip(s)
+        # 同句定稿（豆包 definite=该句权威全量）：句内已出队内容不重推。
+        # 尾差=definite 超出句内已出队的部分；头尾修订（前缀失配）用最长
+        # 公共后缀判定——出队域大半复现即视为已投递。
+        # 对齐基准=句内已出队（_sent_consumed），与 live 无关：
+        # live 是未投递增量，definite 权威定稿直接覆盖它。
+        scs = self._strip(self._sent_consumed)
+        if scs and ss.startswith(scs):
+            extra = s[self._offset_of(s, len(scs)):]
+            br = "tail-extra"
+            if self._strip(extra):
+                self._done.append(extra)
+        elif len(scs) >= 12:
+            # 头尾修订（"啊？…听得"→"是啊，…听得到"）：逐位后缀比较会被
+            # 尾字修订打断，改找"已出队域的最长连续后缀仍出现在定稿中"
+            #（容忍头尾各漂几字）。出队域大半复现 = 同句修订而非新句：
+            # 页面已展示 partial 现场，残余 ≤3 字是修订噪声不重发；
+            # 残余 >3 字是真实新增，只补匹配点之后的增量。
+            found, match_end = 0, 0
+            for k in range(len(scs), 0, -1):
+                pos = ss.rfind(scs[-k:])
+                if pos >= 0:
+                    found = k
+                    match_end = pos + k
+                    break
+            if found >= len(scs) - 6:
+                rest = ss[match_end:]
+                if 0 < len(rest) <= 3:
+                    br = "revision-drop"     # 视为已投递，仅句域以定稿为准
+                else:
+                    extra = s[self._offset_of(s, match_end):]
+                    br = "revision-extra"
+                    if self._strip(extra):
+                        self._done.append(extra)
+            else:
+                br = self._enqueue_unmatched(s, ss)
+        else:
+            br = self._enqueue_unmatched(s, ss)
+        self._sent_consumed = s     # 句定稿=权威，句消费域重置为整句
+        self._sent_base = s
+        self.live = ""
+        self.live_key = ""
+        logger.info(
+            "[buf-trace] definite in=%r consumed=%r -> %s queue=%r done=%d",
+            s[:24], self._sent_consumed[:24], br,
+            "".join(self._done)[-40:], len(self._done),
+        )
+        self._touch()
+
+    def _align_delivered(self, ss: str) -> str | None:
+        """已投递修订对齐（2026-11-07 偶发重复根治）：豆包对早前已投递句子
+        的修订重发（新句 key，句域对齐域已失效）会整段重入队——同一句话
+        两次进对话、TA 答两遍。用已投递尾迹做模糊对齐（difflib），覆盖
+        ≥max(14, 0.6*窗口) 时返回公共块之后的剥标点增量；纯修订返回 ""；
+        对不上（真实新句）返回 None。已知取舍：用户原样复读刚说过的话会被
+        并入修订——重复的代价远大于漏。"""
+        tail = self._delivered_tail
+        if len(tail) < 24 or len(ss) < 12:
+            return None
+        window = tail[-160:]
+        sm = difflib.SequenceMatcher(None, window, ss, autojunk=False)
+        blocks = [b for b in sm.get_matching_blocks() if b.size >= 2]
+        if not blocks:
+            return None
+        covered = sum(b.size for b in blocks)
+        if covered < max(14, int(0.6 * len(window))):
+            return None
+        last = blocks[-1]
+        return ss[last.b + last.size:]
+
+    def _enqueue_unmatched(self, s: str, ss: str) -> str:
+        """句域对齐失败/无出队域的 definite 收口：先试跨句修订对齐——
+        已投递尾迹大半复现 = 旧句修订，只补增量；对不上 = 真实新句整句入队。
+        （增量换算：_done 存原空间文本，_align_delivered 返回剥标点空间的
+        尾巴长度，用 _offset_of 换回原句偏移。）"""
+        delta = self._align_delivered(ss)
+        if delta is None:
+            self._done.append(s)
+            return "enqueue"
+        extra = ""
+        if self._strip(delta):
+            extra = s[self._offset_of(s, len(ss) - len(delta)):]
+        if self._strip(extra):
+            self._done.append(extra)
+            return "delivered-revision-extra"
+        return "delivered-revision-drop"
+
+    # ── 消费 ─────────────────────────────────────────────────────────────
+
+    def pending_content(self) -> bool:
+        return bool(self._strip("".join(self._done)) or self._strip(self.live))
+
+    def has_unflushed(self) -> bool:
+        """只看已定稿未消费（done）——归属判定用。
+
+        pending_content 含 live（进行中转写）：连续说话时 live 几乎恒有
+        内容，以它做"新 utterance 起点"判据=归属更新死锁（2026-11-07 实测
+        五连命中 zhp 全标"未知说话人"：owner set 永不触发，flush 恒用初始
+        值）。utterance 归属只关心上一段定稿是否还没 flush。"""
+        return bool(self._strip("".join(self._done)))
+
+    def is_fully_confirmed(self) -> bool:
+        """无进行中转写（live 空）——终断升级判据用。"""
+        return not self._strip(self.live)
+
+    def live_delta(self, *, whole: bool = False, confirmed_only: bool = False,
+                   keep_last_sentence: bool = False) -> str:
+        """待消费增量（兼容旧口径）：
+        confirmed_only=True（默认消费边界）→ 已定稿句串联；
+        whole=True → 定稿句 + live 尾巴。
+        """
+        done = "".join(self._done)
+        if confirmed_only:
+            return done
+        if whole:
+            return done + self.live
+        # 未定稿视图（旧实现按句末标点切——现 live 即未定稿增量，整条返回）
+        return self.live
+
+    def consume(self, *, force: bool = False, with_unconfirmed: bool = False) -> str:
+        """出队即移除：弹走全部定稿句；force（会话停/显式终断）或
+        with_unconfirmed（静默兜底）连 live 尾巴一起带走。"""
+        parts: list[str] = []
+        while self._done:
+            parts.append(self._done.popleft())
+        if (force or with_unconfirmed) and self._strip(self.live):
+            parts.append(self.live)
+            self.live = ""
+        delta = "".join(parts)
+        if not delta:
+            return ""
+        logger.info(
+            "[buf-trace] consume force=%s unc=%s REMOVED=%r -> left live=%r done=%d",
+            force, with_unconfirmed, delta[:24], self.live[:24], len(self._done),
+        )
+        # 已投递尾迹滚动（跨句修订对齐域，2026-11-07 偶发重复根治）
+        self._delivered_tail = (self._delivered_tail + self._strip(delta))[-240:]
+        if self._strip(self.live) == "" and self._sent_base:
+            # live 已随本次出队（或本就为空）→ 当前句级全量整体视为已消费
+            self._sent_consumed = self._sent_base
+        if not self.pending_content():
+            self.first_pending_at = 0.0
+        return delta
+
+    def compact(self) -> None:
+        """队列天然有界（出队即移除）——保留空实现兼容旧调用。"""
+        return
+# 声纹注册照读文本（2026-11-07 zhp："一下子给一段话就好了"）：五句自然句
+# 连成一段一次下发，不逐句——逐句下发+开始播报让用户干等，且逐句数 definite
+# 会被 ASR 拆句/并句/转写出入卡住。完成判据=累计有效语音时长（bg→ed 区间），
+# 转写内容不参与判据；读够也可面板手动点「完成」收口。
+_ENROLL_TEXT = (
+    "今天天气不错，适合出门走一走。我每天早上八点起床，先喝一杯温水。"
+    "数字生活是我的伙伴，帮我打理日程和待办。声音是最自然的交互方式，"
+    "说话比打字更轻松。今晚想尝试一道新菜，也许会有惊喜。"
+)
+_ENROLL_NEED_S = 12.0   # 完成所需有效语音时长（秒）：全段读完约 25s，阈值留冗余
+_ENROLL_MAX_WAIT_S = 180.0   # 单次注册最长挂起（秒）：超时自动收口防占坑
+
+
+
+def split_silent_entries(entries: list[tuple[float, str]], now_ts: float,
+                         gap_s: float = 3.0) -> tuple[list, list]:
+    """静默收集分段（2026-11-07 zhp 规格）：从触发时刻往回走，相邻间隔
+    ≤gap_s 的连续段归「当前情况」（跟着唤醒句出现），其余归「背景」
+    （引用块展示）。返回 (background, recent)，各自按时间正序。"""
+    recent_rev: list[tuple[float, str]] = []
+    cursor = now_ts
+    for ts, text in reversed(entries):
+        if cursor - ts <= gap_s:
+            recent_rev.append((ts, text))
+            cursor = ts
+        else:
+            break
+    recent = list(reversed(recent_rev))
+    background = list(entries[:len(entries) - len(recent)])
+    return background, recent
+
+
+_SILENT_PUNCT = str.maketrans("", "", "，。！？,.!?;；:：、\"'“”‘’（）()[]【】 \t\n")
+
+
+def _silent_norm(text: str) -> str:
+    """触发句比对用归一化：剥「说话人：」前缀+去标点空白（definite 修订
+    与 in_progress 收集版常差一个句号/标点，逐字比对会漏）。"""
+    s = text.strip()
+    if "：" in s:
+        head, _, rest = s.partition("：")
+        if head and len(head) <= 12 and rest:
+            s = rest
+    return s.translate(_SILENT_PUNCT)
+
+
+def _silent_is_trigger_dup(entry_text: str, trigger_text: str) -> bool:
+    """队尾条目是否即触发句自身（含其 in_progress 分段）：触发句先被收集
+    （当时说话人=未知，前缀对不上识别后版本）、flush 再以识别后前缀单独
+    成行——zhp 真机截图实锤"最后两条一样，一个未知说话人一个我"。
+    仅做尾部连续剔除，停于第一条不匹配（保守，不动真背景）。"""
+    ent, trig = _silent_norm(entry_text), _silent_norm(trigger_text)
+    if not ent or not trig:
+        return False
+    if ent == trig:
+        return True
+    # 短碎片（<4 字归一化）只认全等——防误吞"帮我"这类真背景短句
+    if len(ent) < 4 or len(trig) < 4:
+        return False
+    return trig.startswith(ent) or ent.startswith(trig)
+
+
+class WebVoiceSession:
+    """一个浏览器连接 = 一个会话：PCM 上行 → RTASR；字幕/状态下行。"""
+
+    _next_token = 0
+
+    # 能量门控的说话态余晖（秒）：人声过门槛后这么久内的静音帧照常喂 ASR
+    # （断句需要句尾静音），持续安静超时才回拦截态挡杂音
+    SPEAK_HOLD_S = 8.0
+    # 云端流静默断流阈值（2026-11-08 zhp"静音也烧 ASR token"）：豆包时长版按
+    # 送入音频计费——真说话 1~2h/天仅 1~2 元，挂一天聆听的 24 元里 ~95% 是
+    # 静音烧的（门控已挡帧，但流常驻+4s 合成保活帧照发=照计费）。静默超此值
+    # 主动 finish；下个人声命中再重开（preroll 补句头）。10s>句间自然停顿
+    # （3~5s 不断流免重开握手），也 >说完落句（definite ~1s 到）的安全线。
+    STREAM_IDLE_CLOSE_S = 10.0
+    _REPLAY_MARGIN_B = 38400   # 重开回放往人声锚前多喂的字节（1.2s×32B/ms，盖 VAD 触发延迟）
+
+    # TTS 下发→播完的回声活动窗（2026-11-05 壳模式播放回报缺失的近似）：
+    # 段播放典型 2-8s，取 9s；每段下发刷新，误拒由 coverage≥0.6+≥6 字双条件兜底
+    _TTS_SENT_ECHO_WINDOW_S = 9.0
+
+    # 假打断恢复宽限（秒）：覆盖率级 barge-in 停播后，这么长时间内没有
+    # 后续人声文本（新 partial 字 / 新确认句）= 误判 → 续播被打断的剩余段。
+    # 停止指令（"停"）和白字即停不进入恢复——真人意图明确，续播是灾难。
+    RECOVERY_GRACE_S = 2.5
+
+    # 语音模式文案（wake prompt 的 {voice_mode_note}，2026-10-29 挂机收音）
+    MODE_NOTE_DIALOG = (
+        "注意：对方在通过语音和我交流（可能在等我说）。建议先简短回应一句表示收到，"
+        "让对方知道我在，然后再做事，做完再汇报结果。回复要口语化、简短，适合听。"
+        "⚠️ 一次回复只用一个 express_to_human 调用说完整段话（分句由系统自动切块"
+        "流式播出，不会等全文生成完）——多一次调用就多一整轮模型生成（约5秒/轮），"
+        "拆着说是延迟杀手，除非内容确实要分批产出。"
+    )
+    MODE_NOTE_AMBIENT = (
+        # 2026-11-02 zhp 定稿的简化结构（两条）：
+        # 1=回应门槛（判断权在模型）2=未知说话人=看内容不看标注。
+        # 进度状态（还在说/说完了）由 voice_progress_note 作为第 3 条动态
+        # 拼入——get_latest_input 的教学融进该条（终断时"无需再查"），
+        # 原第 2 条（先应一声）在 persona 已有同款、第 4 条（一次 express）
+        # 归 DIALOG 模式，不再重复。
+        "提示：\n"
+        "1. 只有对方明确要求我回复的时候，我再回复。很多时候对方没说完，"
+        "或者自己在讨论的时候，就不要插话。\n"
+        "2. 「未知说话人」不一定是旁人——嘈杂环境下声纹识别不稳，判断"
+        "要不要回应主要看内容是否在对我说话（问句/点名/延续我们的话题），"
+        "别只因为标注就忽略。\n"
+        "3. 只有当我判断环境经常是杂音、长时间没人找我（他去开会/外出了）"
+        "的时候，才调 set_silent_period 进入静默聆听（正常对话节奏绝不静默）："
+        "期间转写照常记录但不唤醒我，他喊唤醒词会汇总叫醒我，他开口说话会"
+        "直接切回对话模式。值守模式是对方的界面动作，与我无关。\n"
+    )
+
+    def __init__(
+        self,
+        instance_id: str,
+        *,
+        config: PerceptionConfig,
+        push_client: Callable[[dict[str, Any]], None],
+        barge_in_enabled: bool = True,
+        ambient: bool = False,
+    ) -> None:
+        # 会话所有权令牌：hub 逐旧接管后，旧连接的 stop 不能误杀新会话
+        WebVoiceSession._next_token += 1
+        self.token = WebVoiceSession._next_token
+        self.instance_id = instance_id
+        # 通道挂载（2026-11-05 zhp：方向是"当前语音挂载/关联到哪个通道"——
+        # 通道是联系人体系里的先在实体，会话建立时解析挂载；VAD/ASR/声纹/
+        # 终断整条感知链路带着它，链路各环节取 self.channel_id）
+        self.channel_id = resolve_bound_voice_channel(instance_id)
+        self.config = config
+        self._push_client = push_client
+        self.barge_in_enabled = barge_in_enabled
+        # 指令式打断（2026-11-01）：点名判据 = 实例 persona 名（"小满"）
+        self._agent_names = _persona_names(instance_id)
+        # 挂机收音模式（zhp 2026-10-29）：回复是判断题不是义务，点名才说
+        self.ambient = ambient
+        self.started_at = time.time()
+        self._sentences = 0
+        self._dropped_echo = 0
+        self._transcript_lines: list[str] = []
+        self._transcript_path = (
+            config and _transcript_file(instance_id)
+        )
+        # 打断（barge-in）状态：最近一次小满语音回复文本（partial 比对用）+
+        # 已确认真人打断标记（放行下一句，绕过回声闸门）+ 低覆盖连击计数
+        self._agent_recent_text = ""
+        self._user_interrupted = False
+        self._low_coverage_streak = 0
+        # 语末聚合（2026-10-28 连续说话被劈成两条的修复）：成句先扣住，
+        # hold 窗口内用户继续出字（新 partial/新句）就继续合并，真正停顿
+        # 才把累积的句子合成一条消息注入——模型拿到的一定是完整一段话。
+        self.sentence_hold_s = 1.2
+        self._buf = _UtteranceBuffer()      # 转写队列（推给模型=取走即移除）
+        self._last_emit_at = 0.0            # 最近一次出队时刻（滞留取证基准）
+        self._stuck_warned_at = 0.0         # 滞留 WARNING 限频
+        self._step_turn_no = 0             # 输出轮次号（气泡↔执行过程跳转锚点）
+        self._last_speech_at = 0.0
+        self._last_gate_open_at = 0.0      # 声学门最后开启时刻（终断静默锚点，门开即归零）
+        self._last_partial_text = ""
+        self._last_partial_new_at = 0.0   # ASR 最近一次吐新字（asr_active 判据）
+        self._partial_perf_n = 0            # [asr-perf] partial 计数
+        self._last_partial_perf_at = 0.0    # [asr-perf] 上一个 partial 时刻
+        self._first_partial_perf_at = 0.0   # [asr-perf] 首 partial 时刻（首字延迟基准）
+        self._perf_provider = "volc_sauc"  # 会话 start_session 时回填实际 provider
+        self._last_asr_activity_at = 0.0  # ASR 流最近活动（partial 新字/确认句都刷——静默强制出队判据）
+        self._voice_epoch_at = time.time()  # 语音会话纪元（自动静默零活动兜底：模型从未落账也从开麦起算）
+        # 对话活动锚（2026-11-11 zhp"唤醒即被拉回静默"根修）：关键词唤醒/本人
+        # 开口/对话提交都刷新它——自动静默基准看三方 max，否则模型在干活
+        # （>60s 没说话）时会被中途拉进静默、唤醒后 0.1s 内被关门
+        self._last_dialogue_voice_at = self._voice_epoch_at
+        self.asr_idle_s = 1.5             # 转写流静默超此值 → 立即出队送模型（最高优先级判据）
+        # 分段投递（2026-11-01）：长叙述不等终断，积压够长遇自然停顿先送一段
+        self._pending_speaker: str | None = None  # 当前队列归属的说话人（声纹 id；None=空）
+        # 静默期（2026-11-02 zhp 设计）；唤醒词唯一词表=实例「唤醒词」
+        # （perception.wake_words，2026-11-10 二次裁决与静默哨兵合体），
+        # 经 _persona_names 第三源吸收进 _agent_names；模型不得自定义
+        # （set_silent_period 不再收 keywords）
+        self._silent_until = 0.0
+        self._silent_buf: list[tuple[float, str]] = []
+        self._silent_keywords: list[str] = self._load_silent_wake_keywords()
+
+        self._silent_persist = False   # 值守模式（2026-11-05 zhp 新模式）：关键词命中不退静默
+        self._last_agent_spoke_at = 0.0
+        self._pending_speaker_att = False          # 归属段说话人是否在关注集合
+        self._current_speaker_att = False          # 最近一句说话人是否在关注集合
+        self._pending_speaker_label = "未知说话人"  # 显示名（主人/未知说话人/其他档案名）
+
+        self._utterance_open = False      # 本轮 utterance 进行中（首句→终断 flush）
+        self._last_loud_at = 0.0  # 能量门控：最近一次过门槛人声时刻
+        # Silero VAD（2026-10-30 业界标准声学层）：人声帧级判定。
+        # 可用时优先于能量门控，并接管语末计时刷新与 endpointing 快路。
+        from infrastructure.perception.vad import SpeechVAD
+        self._vad = SpeechVAD()
+        self._last_vad_speech_at = 0.0
+        self._vad_speech_started_at = 0.0  # 本轮人声起点（动态断句窗口用）
+        # 假打断恢复（2026-10-30）：_recovery_at>0 = 有待检查的恢复；
+        # 基线快照用于判定"停播后用户是否真的继续说话了"
+        self._recovery_at = 0.0
+        self._recovery_baseline_partial = ""
+        self._recovery_baseline_sentences = 0
+        self._recovery_baseline_activity = 0
+        self._sentence_total = 0
+        self._interrupted_at_seq: int | None = None  # 浏览器回报的打断段号
+        # 断点残局作废闸（2026-11-09 zhp）：同通道文字输入=用户视觉已覆盖
+        # 全文→关闭断点投递资格（close_breakpoint）；新打断重新武装
+        self._breakpoint_closed: bool = False
+        # 日常标注保留环（2026-11-09 zhp 闭环）：话语级 PCM 内存 ring，
+        # event_sent 带 aid → 前端 hover 标注（标注为某人/新建声纹）。
+        # 红线：只留内存不落盘，会话 stop 即清；容量 10 段
+        self._annotatables: dict[int, dict] = {}   # aid → {pcm, text, speaker, quality, at}
+        self._next_aid: int = 0
+        self._utt_pcm_chunks: list[bytes] = []   # 本 utterance 的句切片累积（flush 消费后清）
+        # 声纹注册模式（2026-11-06 zhp"放到系统设置入口"）：>0=注册中剩几句。
+        # 注册期句子只入档不进队列——agent 零打扰（口令触发已废除）。
+        # _enroll_left 为注册中哨兵（>0=在录）；完成判据=累计时长 _enroll_have
+        self._enroll_left: int = 0
+        self._enroll_target: str | None = None
+        self._enroll_label: str = ""
+        self._enroll_pending_fresh: bool = True
+        self._enroll_have: float = 0.0
+        self._enroll_started_at: float = 0.0
+        # TTS 回声基准（2026-11-01）：最近一次推送的 TTS 音频声纹嵌入——
+        # _on_sentence 先和它比，同一把声音 = 回声直接丢（文本覆盖率拦不住
+        # 意译碎片，声纹门禁对未注册声音放行——两个都堵不死，这个堵得死）
+        self._tts_echo_embed: Any = None
+        self._tts_echo_at = 0.0
+        # 声纹已匹配注册真人 → 跳过一切回声门（2026-11-01 顺序反转修复）
+        self._voiceprint_matched = False
+        # 轮次链路计时（2026-10-30 zhp：只算"输入→直接回话出声"，工具干活单列）
+        self._turn_timing: dict[str, Any] | None = None
+        self._work_s = 0.0            # 本轮工具干活累计（不计入链路）
+        self._tool_busy_at: float | None = None
+        self._timing_emit_at = 0.0    # 收表延迟：等"实际起播"回报最多 1.5s
+        self._timing_push_lock = threading.Lock()  # 收表原子性（起播回报线程 vs flush 线程竞态防重）
+        self._flush_thread: threading.Thread | None = None
+        # 最近一次浏览器播放信号时间（段间合成间隙防标记闪断，见 _on_sentence）
+        self._last_playback_signal_at = 0.0
+        self._last_tts_sent_at = 0.0      # 最近一次 TTS 段下发时刻（壳模式回声窗）
+        # 壳串播队列播完点估计（2026-11-11「打断不生效」根修）：壳把段排队
+        # 串播——13 段 4s 发完、播 65s，而标记(30s)/发送窗(9s)/说话锚(20s)
+        # 全按发送时刻起算，播放尾段是判定死区（21:44 实证：播到一半说话，
+        # partial 门 is_tts_active 已过期、definite 停播 _echo_recent_now
+        # 静默跳过=打断不生效）。每段下发时累计 max(当前,上段播完点)+时长
+        # +1s，判定层用它当"播放中"真源（精确值待壳上报 playback_state）。
+        self._shell_queue_end_at = 0.0
+        # 实时配置（hub 注入）
+        self.ambient = False
+        self._mode_note_override = ""
+        self.tts_rate = "+0%"
+        self._sens = dict(SENSITIVITY_PRESETS["mid"])
+        self._debug_events: list[dict[str, Any]] = []
+        # 已 flush 的完整 utterance 日志（listen_more 工具的等待基准）
+        self._utterance_log: list[tuple[int, str]] = []
+        self._utterance_seq = 0
+        # PCM 环形缓冲（声纹切片用）：RTASR 的 bg/ed 毫秒时间戳 → 环切本句音频
+        self._pcm_ring = bytearray()       # 最近 ~120 秒
+        self._pcm_dropped = 0              # 环首之前已丢弃的总字节数
+        self._pcm_ring_start_ms = 0.0      # 环首对应的会话内毫秒偏移
+        # 预滚缓冲（2026-11-01 zhp ⑤：首句"喂小满"→"这张"= VAD 门开延迟导致
+        # 音频前截断）。门控关闭期间攒最近 ~400ms PCM，门开瞬间先补喂——
+        # ASR 从句首听到句尾，专名不再丢头字。
+        self._preroll = bytearray()
+        self._gate_open = False
+        # 抢话抑制（2026-11-09 zhp 需求1+2 定稿）：用户说话中 agent TTS 一律
+        # 不出声（文字产出不受限），被扣段文本记账、随下一条用户话提交带出。
+        self._vad_is_user: bool | None = None   # 最近 VAD 人声帧的声纹判定缓存（True/False/None=判不了）
+        self._vp_cluster = False                # 多人区分测试开关（apply_settings 下发）
+        self._vp_tmp: dict[str, dict] = {}      # 临时聚类池：tid→{emb(list),label,n}
+        self._vp_tmp_n = 0
+        self._utt_matched_id = ""               # 本 utterance 命中的注册档案 id（标注自动负样用）
+        self._interrupted_agent_text: list[str] = []   # 被扣段文本（有界）
+        # ── 断流缝零丢失（2026-11-10 zhp 设计"人声锚+环账回放"）──────────
+        # 关流只发生在 ≥10s 确认静音后；断流期录音环照录（永不丢），VAD 标出
+        # 重开前首次人声的环内字节位，重开时从"人声起点-1.2s 余量"回放。
+        # 隔着 10s 确认静音，回放几何上碰不到已转写内容 → 零重复零丢失。
+        self._closed_onset_ring_pos: int | None = None  # 断流期首次人声环内字节位（None=未记录）
+        self._vad_true_run_ms: float = 0.0    # 连续 VAD 人声帧累计毫秒（开口武装去抖材料）
+        self._held_tts: list[tuple[bytes, str, int]] = []  # 抢话扣住待放的 TTS（有界，停嘴补播）
+        self._playback_stopped_at: tuple[int, str, float] | None = None   # 壳回报的打断位置
+        self._last_submit_ts = 0.0   # 最近一次用户话提交时刻
+        # 旧回复作废水位（2026-11-09 zhp"整段未播"根修）：armed（回复开始生成）
+        # 早于它的回复=旧尾巴，作废。分界=**用户本轮开口时刻**而非提交时刻——
+        # 打断唤醒的新回复 armed 于提交之前（打断即唤醒、提交要等成句），按
+        # 提交算会把整条新回复误当旧尾巴拦光（18:0x 实证"下一段整段未播放"）。
+        self._void_reply_ts = 0.0
+        # 最近一次语音提交（flush）时刻：开口观测的"提交后幽灵开口"嫌疑标记
+        self._last_flush_at = 0.0
+        # （下发排序已退役 2026-11-09：保序职责搬到 voice_output 发送端 outbox，
+        # master 收到即有序，收货点只做判定）
+        # 云端流按需开/断（2026-11-08 省计费刀）：流 None=静音断流态
+        self._stream_lock = threading.Lock()   # 流换血（重开赋值/断流摘除/stop 收尾）互斥
+        self._stream_creating = False          # 重开/断流线程在飞（唯一在飞闸）
+        self._stopped = False                  # stop() 落定（防 stop 与重开竞态复活流）
+        self._cloud_lazy = False               # 云端档置 True：流生命周期跟人声走
+        self._session_start = time.time()
+        # 思考流缓冲（2026-10-30 zhp：执行过程要看到"他在想什么"）：
+        # agent.py 的 SSE reasoning 增量逐 token 到达，攒批下行防刷屏
+        self._think_buf = ""
+        self._think_last_at = 0.0
+
+        # 流式 ASR（唯一通道，实例 app.yaml perception.stream_asr.provider）：
+        #   volc_sauc → 火山豆包 Seed-ASR 双向流式（凭据=TTS 同一套豆包两件套
+        #   perception.doubao，2026-11-01；2026-11-05 讯飞全线下线，zhp 拍板）
+        _provider = (getattr(config, "stream_asr_provider", "") or "volc_sauc").strip().lower()
+        # 纠错映射已废弃（2026-11-05 zhp：热词库是唯一增强机制，不做 A 问题
+        # 改 B 的替换表）；专有名词识别走 asr_hotwords / stream_asr_hotword_id。
+        self._stream_hotword_id = getattr(config, "stream_asr_hotword_id", "")
+        if _provider not in {"", "volc", "volc_sauc", "doubao", "sensevoice"}:
+            raise RuntimeError(f"未知的流式 ASR provider：{_provider}（volc_sauc / sensevoice）")
+        # 打断范围三档 + 应用默认静默值守（2026-11-06 zhp 两项拍板）
+        self._barge_scope = (getattr(config, "barge_in_scope", "") or "user").strip().lower()
+        if self._barge_scope not in {"user", "registered", "anyone"}:
+            self._barge_scope = "user"
+        self._local_asr_stream = None
+        self._local_finalize_inflight = False   # 转写 worker 在跑（tick 不叠发）
+        if _provider == "sensevoice":
+            # 本地 ASR（2026-11-07 三档产品，zhp"开源版免费好用"）：零凭据零外发，
+            # 终断后整段转写（无 partial 草稿——说完直接出全文），下游 on_sentence
+            # 零改动（队列/声纹/分段/注入全复用）。模型未下载 → 会话能开但无转写
+            #（前端报错提示），不 raise 防止选了档没下模型把语音入口搞死。
+            from infrastructure.perception.local_speech import get_local_asr, get_local_stream
+
+            self._local_asr = get_local_asr()
+            self._stream = get_local_stream(self)
+            self._local_asr_stream = self._stream
+            self._doubao_ready = False
+            if not self._local_asr.available():
+                logger.warning("sensevoice 模型未下载——本会话无转写，请到设置页下载")
+        else:
+            from infrastructure.perception.voice_output import _doubao_creds
+
+            app_id, access_token = _doubao_creds(instance_id)
+            self._doubao_ready = bool(str(app_id or "").strip() and str(access_token or "").strip())
+            # ── 按需开流（2026-11-08 zhp"静音也在烧 ASR token"拍板落地）：
+            # 云端流不再常驻——豆包时长版按送入音频计费，流常驻时 volc_sauc
+            # 的 4s 合成静音保活帧静默期照发=照计费（挂一天聆听 ≈24 元，其中
+            # ~95% 是静音）。流生命周期跟人声走：首个 VAD 命中才 start
+            # （preroll 补句头，握手期帧照攒），静默超 STREAM_IDLE_CLOSE_S
+            # 主动 finish。会话打开即开流改成命中即开，凭据闸保留存在性检查
+            # fail fast（握手失败延到首个人声，走 asr_error 报页面）。
+            self._cloud_lazy = True
+            self._stream = None
+
+    def _new_cloud_stream(self):
+        """新建云端 ASR 流（volc_sauc）——按需开流的重开路径复用同一构造。"""
+        from infrastructure.perception.voice_output import _doubao_creds
+
+        from infrastructure.perception.volc_sauc import VolcSaucStream
+
+        app_id, access_token = _doubao_creds(self.instance_id)
+        return VolcSaucStream(
+            app_id=app_id,
+            access_key=access_token,
+            on_partial=self._on_partial,
+            on_sentence=self._on_sentence,
+            on_error=self._on_stream_error,
+            hotword_id=self._stream_hotword_id,
+        )
+
+    # ── 生命周期 ────────────────────────────────────────────────────────────
+
+    def start(self, silent_intent: str | None = None) -> bool:
+        if self._cloud_lazy:
+            # 懒开流：会话期不 start，首个人声命中才开（见 __init__ 注释）。
+            # 凭据缺失照旧 fail fast（原来靠 start 握手失败，前移为存在性检查）
+            if not self._doubao_ready:
+                return False
+        elif not self._stream.start():
+            return False
+        self._last_speech_at = time.time()
+        self._flush_thread = threading.Thread(
+            target=self._flush_loop, name="voice-utterance-flush", daemon=True
+        )
+        self._flush_thread.start()
+        # 后台预加载声纹模型（71MB ONNX 首次加载 ~1s；不预加载会在
+        # 首句成句时阻塞 RTASR 接收线程导致超时断连）
+        threading.Thread(
+            target=self._prewarm_voiceprint, name="voice-vp-prewarm", daemon=True
+        ).start()
+        # 应用打开默认静默值守（2026-11-06 zhp）：ASR+TTS（豆包两件套共用）
+        # 已配且开关开 → 语音会话一建立即静默值守。说话只收集不插话，喊
+        # 名字/关键词才唤醒；退出=agent 显式 end / 关掉设置开关。
+        self._apply_startup_silent_intent(silent_intent)
+        return True
+
+    def _apply_startup_silent_intent(self, silent_intent: str | None) -> None:
+        """会话建立时的静默意图（2026-11-09 双勾+自动值守根修，zhp 实证
+        "点了对话自动变成值守"）。
+
+        前端握手显式带 mode（/internal/voice/ws?mode=）——**用户点击是唯一
+        事实源**：点"对话"绝不进值守，此前引擎无条件自动值守覆盖选择即本 bug
+        根因一。意图缺省=不进静默（11-09 zhp 拍板："打开即聆听"是冗余配置
+        已删——初始状态就是关闭的，后续由前端恢复上次关闭态）。"""
+        if silent_intent in ("silent", "persist"):
+            if not self._in_silent():
+                self.enter_silent_period(
+                    minutes=0, keywords=None, reason="人类手动设置",
+                    persist=(silent_intent == "persist"),
+                )
+
+    @staticmethod
+    def _prewarm_voiceprint() -> None:
+        try:
+            from infrastructure.perception.voiceprint import _get_extractor
+            _get_extractor()
+        except Exception:
+            pass
+
+    def set_binary_push(self, fn: Callable[[bytes], None]) -> None:
+        """注入二进制下行通道（routes 层提供，音频走 WS binary 帧）。"""
+        self._push_binary = fn
+
+    def user_speaking_window(self) -> bool:
+        """抢话窗口：VAD 门开+声纹非明确旁人（本人/判不了都算）+本轮未提交。
+
+        生效条件=**有声音就算**（zhp 2026-11-09 拍板）：声学事实不拖累
+        识别快慢——ASR 流慢/回声门拦字都不影响扣段；旁人（False）不算。
+        关闭条件=**提交即关**（需求2）：本轮人声已成句提交
+        （_vad_speech_started_at 被 flush 封口清零）→ 窗口立刻关，新回应
+        全段放行——VAD 余晖（~8s）比提交晚关 6s+，若跟着门走，新回应
+        首句撞进错位被扣、尾句漏放（17:58 实证：首句"好，那我继续说哈"
+        被扣，播出的从中间开始）。
+        """
+        if not self._gate_open or self._vad_is_user is False:
+            return False
+        _start = getattr(self, "_vad_speech_started_at", 0.0)
+        return bool(_start) and _start > self._last_submit_ts
+
+    def note_interrupted_tts(self, text: str) -> None:
+        """抢话期间被扣的 agent 段文本记账（需求2：随下一条用户话提交带出）。"""
+        self._interrupted_agent_text.append(text)
+        del self._interrupted_agent_text[:-12]   # 有界：只留最近 12 段
+
+    def hold_tts_audio(self, wav_bytes: bytes, text: str, seq: int,
+                       reply_ts: float = 0.0) -> None:
+        """抢话扣住待放（2026-11-10 zhp B：扣而不吞）。
+
+        停嘴 2s 无真声即由 feed_pcm 触发 _release_held_tts 补播；有界 6 段，
+        溢出丢最旧（文本已在 note_interrupted_tts 记账，不丢内容只丢音频）。
+        reply_ts 随段入档：作废水位已改由确认句抬升（2026-11-11），扣住时没
+        抬、补播时抬了的段=开口前 armed 的旧尾巴，补播口复查拦截。
+        """
+        self._held_tts.append((wav_bytes, text, seq, reply_ts))
+        while len(self._held_tts) > 6:
+            self._held_tts.pop(0)
+
+    def _release_held_tts(self) -> int:
+        """窗口残烟散尽后的补播出口：按扣住顺序原样下发。
+
+        补播前复查作废水位（2026-11-11 根修配套）：水位由确认句抬升后，扣住
+        早于抬升时刻的段补播时会漏网播出，此处按 reply_ts 复查丢弃。
+        """
+        held, self._held_tts = self._held_tts, []
+        skipped = 0
+        for wav_bytes, text, seq, reply_ts in held:
+            if reply_ts and reply_ts < self._void_reply_ts:
+                skipped += 1
+                logger.info(
+                    "web tts held drop (stale after confirm) seq=%s "
+                    "reply_ts=%.2f < void=%.2f: %r",
+                    seq, reply_ts, self._void_reply_ts, text[:24],
+                )
+                continue
+            try:
+                self.push_tts_audio(wav_bytes, text, seq)
+            except Exception:
+                logger.warning("held tts release failed seq=%s", seq, exc_info=True)
+        if held:
+            logger.info("web tts 补播 held release n=%d skip=%d", len(held), skipped)
+        return len(held) - skipped
+
+    def drain_interrupted_tts(self) -> str:
+        """取出并清空被扣段文本（提交点一次带出）。"""
+        if not self._interrupted_agent_text:
+            return ""
+        buf, self._interrupted_agent_text = self._interrupted_agent_text, []
+        return "".join(buf)
+
+    def note_playback_stopped_at(self, seq, text: str) -> None:
+        """壳回报的打断位置（正在播的段号+文本）：随下一条用户话提交带出。
+
+        2026-11-09 zhp"打断位置事件注入"：agent 收到打断信号但不知道外面
+        播到哪个字——壳在 play_interrupt 时上行 playback_stopped_at，此处
+        记账，提交点（_flush_pending）附进 extra_payload。
+        """
+        try:
+            self._playback_stopped_at = (int(seq), text[:80], time.time())
+        except (TypeError, ValueError):
+            self._playback_stopped_at = (-1, text[:80], time.time())
+        self.note_agent_voice_play_end(time.time())   # 「他说完了」真时刻=被打断（壳上行，2026-11-11 zhp）
+        logger.info("打断位置入账 seq=%s %r", self._playback_stopped_at[0],
+                    self._playback_stopped_at[1][:20])
+
+    def drain_playback_stopped_at(self) -> tuple[int, str] | None:
+        """取出并清空打断位置（提交点一次带出；None=无壳回报/已过期）。
+
+        新鲜度 30s：打断后用户没说完（沉默关流、没提交）时，位置不能
+        留着污染下一轮正常对话的提交。
+        """
+        pos = getattr(self, "_playback_stopped_at", None)
+        self._playback_stopped_at = None
+        if pos and time.time() - pos[2] <= 30:
+            return (pos[0], pos[1])
+        return None
+
+    def note_submit(self) -> None:
+        """用户话提交（打字路径）：作废水位刷新（打字没有声学开口时刻）。
+
+        语音成句不调它——语音的作废水位=本轮开口时刻（_void_reply_ts 写点
+        在 VAD 人声起点），按提交刷新会把打断唤醒的新回复误当旧尾巴。
+        """
+        now = time.time()
+        self._last_submit_ts = now
+        self._void_reply_ts = now
+
+    def push_tts_audio(self, wav_bytes: bytes, text: str, seq: int = -1) -> bool:
+        """一段 TTS 下发入口：直推（顺序已由发送端串行化保证）。
+
+        2026-11-09 排序搬家：master 侧排序缓冲/锚定/超时强推全部退役——
+        乱序交付的根因在合成端 3 线程并行直发，已改为 voice_output 发送端
+        outbox 单线程按 seq 串行交付（发出去的段收不回，master 排序救不了：
+        18:47 实证锚定即播+晚到的真第一句被当重复静默丢弃）。此处只下发。
+        """
+        return self._push_tts_send(wav_bytes, text, seq)
+
+    def _push_tts_send(self, wav_bytes: bytes, text: str, seq: int = -1) -> bool:
+        """顺序段的真实下发：先发文字标签（前端按句标状态）再发 WAV。
+
+        前端据此把"每次回复调用"渲染成一组：哪些句子真的播了、哪些被打断
+        丢弃、哪些静音未播——中断机制可观测（2026-10-28 zhp 要求）。
+        ``seq``：流水线段序号——前端收到 stop_tts 时回报正在播的段号，
+        假打断恢复据此算"从哪一段续播"。
+        """
+        push_json = self._push_client
+        fn = getattr(self, "_push_binary", None)
+        if fn is None:
+            logger.info("TTS web push skip seq=%d（无二进制下行通道）: %r", seq, text[:20])
+            return False
+        try:
+            logger.info("TTS web push seq=%d %dKB: %r", seq, len(wav_bytes) // 1024, text[:20])
+            # 段落落 hub 历史（默认 played=True）：打断时 note_interrupted_at_seq
+            # 按 seq 回写未播状态——历史里"哪些播了哪些没播"可查（zhp 2026-11-08）
+            if seq is not None and seq >= 0:
+                self._record_history("agent_seg", text, seq=seq)
+            push_json({"type": "tts_segment", "text": text, "seq": seq})
+            fn(wav_bytes)
+            # ── 壳模式播放活动窗（2026-11-05 zhp"有回声很明显"根治）──
+            # TTS 播放发生在壳进程（cpal 扬声器），引擎本地播放标记和页面
+            # 回报两条路都不通 → _tts_echo_suspect 恒 False → 回声覆盖率门
+            # 整体静默，回声句全漏成事件。下发即置窗（每段刷新）：近似
+            # "播出中"，让已有覆盖率门在壳模式复活。
+            self._last_tts_sent_at = time.time()
+            # ── 自动静默基准=「他说完了」锚（2026-11-11 zhp：以 TTS 播完/
+            # 打断为时机，非模型吐字时刻）──每段下发时把锚刷到「现在+本段
+            # 时长+1s 壳缓冲余量」。合成发送与播放大体同速（outbox 串行、
+            # 壳缓冲仅数段），末段的估计≈真播完；守卫 `now-锚<阈值` 对未来
+            # 值天然成立，无需定时器。打断/真人开口以真时刻覆盖（锚只前进）。
+            try:
+                import io as _io
+                import wave as _wp
+
+                with _wp.open(_io.BytesIO(wav_bytes)) as _w:
+                    _dur = _w.getnframes() / float(_w.getframerate() or 1)
+                # 壳串播队列累计（2026-11-11「打断不生效」根修）：段是排队
+                # 串播的，播完点=上段播完点+本段时长，不是本段发送时刻——
+                # 发送 4s 播 65s 的长回复，尾段几十秒内判定层必须仍认为
+                # "在播"（见 _shell_queue_end_at 注释）
+                self._note_shell_queue_segment(_dur)
+            except Exception:
+                logger.debug("voice-play-end estimate failed", exc_info=True)
+            # ── 回声比对窗单源化（2026-11-05 zhp 实测回声依旧穿透）──
+            # 此前窗口只靠 note_agent_reply（express 全文）/ prespeak 登记——
+            # 发送链任何一环漏调（实测 23:10 轮 express 未登记）→ 窗口空 →
+            # coverage=0.00 → 文本闸形同虚设。改定：**声音真实下发的文本**
+            # 就是要比对的原文（扬声器收回来的只会是它），在此单点登记，
+            # 不依赖上游工具自觉。note_agent_reply 全文兜底保留。
+            try:
+                if (text or "").strip():
+                    self._agent_recent_text = (
+                        (self._agent_recent_text + "\n" + text)[-2400:]
+                    )
+            except Exception:
+                logger.debug("echo window note on push failed", exc_info=True)
+            # ── TTS 回声基准（2026-11-01 zhp"回声问题非常大"根治）──
+            # 扬声器模式下 mic 会收回小满自己的声音，转写回来后文本覆盖率
+            # 闸门拦不住意译碎片（实测 0.36-0.50 漏网触发"白字即停"，它一直
+            # 在打断它自己；声纹门禁对未注册声音也放行）。声纹是比文本硬
+            # 得多的判据：这里顺手留一段刚播音频的嵌入，_on_sentence 先和
+            # 它比——同一把声音 = 回声，直接丢。
+            # ⚠ 采样率坑（实测）：TTS WAV 有 16k(v2)/24k(超拟人·say) 两种，
+            # embed 固定按 16k 喂——24k 当 16k 喂会把基频扭曲成内容噪声
+            # （同声音 cos 掉到 0.1x），必须先线性重采样。
+            try:
+                import io as _io
+                import wave as _wave
+
+                import numpy as _np
+
+                with _wave.open(_io.BytesIO(wav_bytes)) as w:
+                    rate = w.getframerate()
+                    pcm = w.readframes(w.getnframes())
+                x = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32)
+                if x.size >= rate:  # ≥1s 才值得提
+                    if rate != 16000:
+                        n = int(len(x) * 16000 / rate)
+                        x = _np.interp(
+                            _np.linspace(0, len(x) - 1, n), _np.arange(len(x)), x
+                        )
+                    from infrastructure.perception.voiceprint import embed as _embed
+
+                    emb = _embed(x.astype(_np.int16).tobytes())
+                    if emb is not None:
+                        self._tts_echo_embed = emb
+                        self._tts_echo_at = time.time()
+                        # ── agent 回声档（2026-11-01 12:31 zhp"你的声音一定要
+                        #    被拦截"）：播报即喂声纹库，回声与真人走同一条
+                        #    identify 链路，命中 background 档自动拦。──
+                        try:
+                            from infrastructure.perception.speaker_registry import (
+                                get_speaker_registry as _gsr,
+                            )
+                            _gsr(self.instance_id).enroll_agent(_np.asarray(emb, dtype=_np.float32))
+                        except Exception:
+                            logger.debug("agent enroll failed", exc_info=True)
+            except Exception:
+                logger.debug("tts echo embed failed", exc_info=True)
+            # ── 链路计时锚点⑥：首块音频推达浏览器。不立即收表——留 1.5s 等
+            # "实际起播"回报（锚点⑦），等不到再出（播放回报丢失的兜底）。
+            t = self._turn_timing
+            if t is not None and "push" not in t:
+                if t.get("wake") is None:
+                    t["wake"] = t.get("flush", t.get("asr"))  # prespeak 先于 agent 事件
+                t["push"] = time.time()
+                self._timing_emit_at = time.time() + 1.5
+            return True
+        except Exception:
+            logger.debug("push_tts_audio failed (client gone?)", exc_info=True)
+            return False
+
+    def _push_turn_timing(self) -> None:
+        """链路七段分解下发（一轮一次，收表即清）。
+
+        锚点链：speech_end →(ASR)→ asr →(断句聚合)→ flush →(事件写入)→ event
+                →(模型消费)→ wake →(首句可解析,扣干活)→ speak →(合成推送)→ push
+                →(起播)→ play
+        """
+        # 收表原子化：起播回报线程与 flush 兜底线程会并发到这里，裸
+        # "读后置None"在 GIL 下仍可被切换（14:17 实测日志翻倍根因）
+        with self._timing_push_lock:
+            t = self._turn_timing
+            self._turn_timing = None
+            self._timing_emit_at = 0.0
+            self._tool_busy_at = None
+        if not t or "push" not in t:
+            return
+
+        def seg(a: str, b: str) -> float:
+            if a in t and b in t and t[b] >= t[a]:
+                return round(t[b] - t[a], 2)
+            return 0.0
+
+        work = self._work_s
+        self._work_s = 0.0
+        gen = seg("wake", "speak")
+        payload = {
+            "type": "turn_timing",
+            "asr": seg("speech_end", "asr"),        # 语音完成→ASR确认句
+            "endpoint": seg("last_asr" if "last_asr" in t else "asr", "flush"),  # 断句聚合窗（自最后确认句起）
+            "event": seg("flush", "event"),          # 事件写入
+            "consume": seg("event", "wake"),         # 模型消费/调度
+            "gen": round(max(0.0, gen - work), 2),   # 模型输出首条可解析（扣干活）
+            "synth": seg("speak", "push"),           # TTS 调用→首块推达
+            "play": seg("push", "play"),             # 推达→实际起播
+            "work": round(work, 2),                  # 工具干活（未计入 gen）
+        }
+        end = t.get("play") or t["push"]
+        payload["total"] = round(max(0.0, end - t["speech_end"]), 2)
+        self._push(payload)
+        self.debug_log("turn_timing", **payload)
+        logger.info(
+            "web-voice turn timing: 说完→起播 %.2fs = ASR %.2f + 断句 %.2f + 事件 %.2f "
+            "+ 消费 %.2f + 生成 %.2f + 合成 %.2f + 起播 %.2f ｜干活 %.2fs 未计",
+            payload["total"], payload["asr"], payload["endpoint"], payload["event"],
+            payload["consume"], payload["gen"], payload["synth"], payload["play"],
+            payload["work"],
+        )
+
+    _PCM_RING_MAX = 16000 * 2 * 120  # 120 秒 16k/16bit/mono
+
+    def _tts_echo_suspect(self) -> bool:
+        """播报活跃窗：此刻麦克风里的"人声"可能是扬声器回声。
+
+        与 _on_sentence 的停播判定同口径：TTS 标记活跃，或最近 2s 内还有
+        推流信号（段间合成间隙、播放尾音）。窗口内 VAD 帧 / partial 新字
+        都不能单独当作"用户在说话"的证据——声学层分不出回声，文本层可以
+        （与刚播文案比对）。
+        """
+        return (
+            is_tts_active(self.instance_id)
+            or (
+                self._last_playback_signal_at > 0
+                and time.time() - self._last_playback_signal_at < 2.0
+            )
+            # 壳模式：播放不在引擎也不在页面（壳 cpal 扬声器），下发时刻起
+            # 的窗口近似"播出中"（2026-11-05，push_tts_audio 每段刷新）
+            or (
+                getattr(self, "_last_tts_sent_at", 0.0) > 0
+                and time.time() - self._last_tts_sent_at < self._TTS_SENT_ECHO_WINDOW_S
+            )
+            # 壳串播队列尾段（2026-11-11「打断不生效」根修）：排队串播的
+            # 播完点估计未到=还在播——发送窗 9s 只够盖住队头，长回复尾段
+            # 几十秒靠这条（精确值待壳上报 playback_state）
+            or (getattr(self, "_shell_queue_end_at", 0.0) > time.time())
+        )
+
+    def feed_pcm(self, pcm: bytes) -> None:
+        # 声纹切片：先写环缓再喂 RTASR
+        self._pcm_ring.extend(pcm)
+        excess = len(self._pcm_ring) - self._PCM_RING_MAX
+        if excess > 0:
+            del self._pcm_ring[:excess]
+            self._pcm_dropped += excess
+            self._pcm_ring_start_ms = self._pcm_dropped / 32.0  # 16000*2/1000 = 32 B/ms
+        # 扣住 TTS 补播（2026-11-10 zhp B"迟放好过吞"）：连续 2s 无真声=窗口
+        # 残烟散尽，把抢话期扣住的段按序补播。VAD 缺席时 _last_vad_speech_at
+        # 恒 0 → 差值巨大 → 空队列检查直过，无副作用。
+        if self._held_tts and time.time() - self._last_vad_speech_at > 2.0:
+            self._release_held_tts()
+        # ── PCM 门控（2026-10-30 zhp："说完了很久不转写完成"根治）──
+        # VAD 优先（业界标准声学层）：silero 帧级判人声——键盘/空调/人声频
+        # 杂音都进不了 ASR；人声后 SPEAK_HOLD_S 内全量放行（含句尾静音，
+        # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
+        vad_speech = self._vad.feed(pcm)
+        if vad_speech is not None:
+            if vad_speech:
+                # 刷新资格=声纹（2026-11-01 晚 zhp"背景音导致一直没有中断"：
+                # Silero 对炒菜声误报人声，无条件刷新致断句计时被噪音无限拖
+                # 延）。用户本人/判不了 → 刷新；明确非用户（旁人/噪音）→ 不刷
+                # 新（PCM 照喂转写照常有门禁，只是不延长"等他说完"）。
+                _vp = self._speaker_is_user_now()
+                self._vad_is_user = _vp   # 抢话窗口判定材料（收货点读，避免每段重跑声纹）
+                if _vp is not False:
+                    _frame_ms = len(pcm) / 32.0   # 16k/16bit mono = 32B/ms
+                    if vad_speech:
+                        self._vad_true_run_ms += _frame_ms
+                    # 开口武装去抖（2026-11-10 zhp B 修）：需连续 300ms 人声才算
+                    # "开口"。Silero 尾帧单帧误报曾把已提交（窗口已关）的抢话
+                    # 闸重新武装且永不再关——整条回复 TTS 扣死吞掉（11:23:59
+                    # seq=1/2/3 实证）。回填起点=本次连续人声的起头。
+                    if self._vad_speech_started_at <= 0 and self._vad_true_run_ms >= 300.0:
+                        self._vad_speech_started_at = time.time() - self._vad_true_run_ms / 1000.0
+                        # 作废水位不再跟开口走（2026-11-11 根修）：开口只证明
+                        # "有声音在响"，幽灵噪音/回声碎片的假开口曾把 armed 晚于
+                        # 开口的全新回复整条判旧尾巴（20:54 实证：seq=0-10 十一段
+                        # stale 静音=「第一次没播放」；「地点」碎片开口又杀
+                        # seq=13-20）。水位改由首个过闸确认句抬
+                        # （_confirm_void_watermark），开口此处只留观测。
+                        _post_flush = (
+                            time.time() - getattr(self, "_last_flush_at", 0.0) < 15.0
+                        )
+                        logger.info(
+                            "web-voice utterance open at %.2f (post_flush_suspect=%s)"
+                            " — void watermark NOT raised",
+                            self._vad_speech_started_at, _post_flush,
+                        )
+                        # 本地 ASR 档：本轮人声起点 → 重开转写缓冲（防跨轮混音）
+                        _ls = getattr(self, "_local_asr_stream", None)
+                        if _ls is not None:
+                            _ls.mark_speech_start()
+                    # 断流期首次人声锚（2026-11-10 zhp A 设计）：环内字节位记点。
+                    # 环在 feed_pcm 顶部无条件入账（真账本），锚点只取一次，
+                    # 重开回放喂完清零（喂流期间新帧不记——流活着无需回放）。
+                    if self._stream is None and self._closed_onset_ring_pos is None:
+                        self._closed_onset_ring_pos = max(
+                            0, self._pcm_dropped + len(self._pcm_ring) - len(pcm)
+                        )
+                    self._last_vad_speech_at = time.time()
+                    self._vad_end_logged = False   # 新人声帧：语末断点重开
+                    self._last_speech_at = time.time()
+                    # 锚点只跟真实人声帧（见下：余晖静音帧不刷新）
+                    self._last_gate_open_at = time.time()
+            else:
+                self._vad_true_run_ms = 0.0   # 人声断续：连续计帧清零（武装去抖复位）
+                # [vad-tl] 语末断点（2026-11-11 zhp 排障"从真实停嘴到提交"）：
+                # 静默满 0.25s（与 silero min_silence 同窗）记一次语末≈时刻。
+                # 停嘴锚(_last_vad_speech_at)若晚于它，差值=尾音/呼吸把 silero
+                # 人声帧拖住的程度——此前这段零测量，"体感慢"只剩这里盲区。
+                # 一次语末只记一条，新人声帧重开。
+                _q = time.time() - self._last_vad_speech_at
+                if (self._last_vad_speech_at > 0 and _q >= 0.25
+                        and not getattr(self, "_vad_end_logged", False)):
+                    self._vad_end_logged = True
+                    logger.info(
+                        "[vad-tl] speech end: quiet0.25 at %.3f true_stop=%.3f last_voice=%.3f",
+                        time.time(), time.time() - 0.25, self._last_vad_speech_at)
+            allows = vad_speech or (time.time() - self._last_vad_speech_at < self.SPEAK_HOLD_S)
+        else:
+            allows = self._energy_gate_allows(pcm)
+        if allows:
+            # 预滚补偿：门从关到开的瞬间，把攒的先补喂；云端流缺位（按需开流
+            # 断流态）就地请求重开，就绪前的帧继续攒（重开线程就绪后一次性补喂）
+            if not self._gate_open:
+                self._gate_open = True
+                self._gate_opened()
+            # 声学静默计时锚点（2026-11-05 zhp 终断语义）：终断从"用户说完
+            # 最后"起算——刷新权只给真实人声证据（VAD 人声帧 / 能量真过门，
+            # 各自在上方与 _energy_gate_allows 内刷新）。锚点此前挂在门开
+            # 上，被 8s 余晖的静音放行帧拖着刷：说完话还得等满余晖+端点窗
+            # ≈8.8s 才终断（20:20 实测成句后 8~17s 才出事件的根因）。
+            if self._stream is not None:
+                self._stream.feed(pcm)
+            else:
+                self._preroll_extend(pcm)
+                # 流缺位补开（2026-11-09 zhp"偶发一整句零转写"根修）：重开请求
+                # 只在门开的"沿"发一次，若恰逢关流窗口（_stream_creating=True）
+                # 被吞，门持续开着却再无人补发——这句话的音频在 3s 滚动 preroll
+                # 里全部流失（零 partial、气泡空白），说完停顿再来一句才恢复
+                # （"偶发一段一段"的形状）。门开+流缺位是持续状态，就该持续
+                # 触发：creating 期间调用零开销（守卫直接 return），creating
+                # 一结束下一帧（16ms）立刻补开。失败退避见 _kick_reopen。
+                if self._cloud_lazy:
+                    self._kick_reopen()
+        else:
+            # 门关着：攒预滚（32 B/ms × 400ms = 12800 B），旧的丢；
+            # 流缺位期放大到 3s（重开握手 0.3~1s 期间的句首也要保住）
+            self._preroll_extend(pcm)
+            self._gate_open = False
+        self._maybe_idle_close_stream()   # 每帧查（余晖期帧也走 allows 分支）
+
+    def _preroll_extend(self, pcm: bytes) -> None:
+        cap = 96000 if (self._cloud_lazy and self._stream is None) else 12800
+        self._preroll.extend(pcm)
+        if len(self._preroll) > cap:
+            del self._preroll[: len(self._preroll) - cap]
+
+    def _gate_opened(self) -> None:
+        """门开瞬间：补喂预滚；云端流缺位则按需重开（异步，不堵事件循环）。"""
+        if not self._cloud_lazy:
+            if self._preroll:
+                self._stream.feed(bytes(self._preroll))
+                self.debug_log("preroll_fed", bytes=len(self._preroll))
+                self._preroll.clear()
+            return
+        if self._stream is None:
+            self._kick_reopen()   # preroll 留存——重开线程就绪后一次性补喂
+            return
+        if self._preroll:
+            self._stream.feed(bytes(self._preroll))
+            self.debug_log("preroll_fed", bytes=len(self._preroll))
+            self._preroll.clear()
+
+    def _maybe_idle_close_stream(self) -> None:
+        """静默超阈值主动断云端流（省计费核心刀；本地档零计费不管）。
+
+        锚点=真实人声（用户锚）∪ ASR 活动（任何人的 partial/成句——旁人
+        说话转写照跑、只是不唤醒，不能只看用户锚把旁人句子拦腰掐断）。
+        """
+        if not self._cloud_lazy or self._stopped:
+            return
+        if self._stream is None or self._stream_creating:
+            return
+        idle_anchor = max(self._last_gate_open_at, self._last_asr_activity_at)
+        if time.time() - idle_anchor <= self.STREAM_IDLE_CLOSE_S:
+            return
+        self._kick_idle_close()
+
+    def _kick_reopen(self) -> None:
+        if self._stream_creating:
+            return
+        # 失败退避（补开是每帧级调用，失败不能 16ms 一轮地刷）：启动失败
+        # 2s 内静默不重试，既防 asr_error 气泡狂刷，也保住持续补开语义
+        # （凭据/网络恢复后 2s 内自动续上）。
+        if time.time() - getattr(self, "_last_reopen_fail_at", 0.0) < 2.0:
+            return
+        self._stream_creating = True
+        threading.Thread(target=self._reopen_stream, name="voice-asr-reopen", daemon=True).start()
+
+    def _reopen_stream(self) -> None:
+        try:
+            if self._stopped:
+                return
+            stream = self._new_cloud_stream()
+            if not stream.start():
+                # 与会话首开失败同语义：报页面（asr_error 气泡）
+                self._last_reopen_fail_at = time.time()
+                self._on_stream_error(getattr(stream, "_error", "") or "云端 ASR 流启动失败")
+                return
+            with self._stream_lock:
+                if self._stopped:
+                    orphan = stream        # stop 已收尾：新建的流就地 finish 防泄漏
+                else:
+                    orphan = None
+                    self._stream = stream
+                    # 环账回放（2026-11-10 zhp 设计"人声锚+环账回放"）：断流缝
+                    # 零丢失的主通道。从"断流期首次人声-1.2s 余量"起喂环账——
+                    # 余量盖 VAD 触发延迟；往前是 ≥10s 确认静音，几何上碰不到
+                    # 已转写内容（零重复）。preroll 内容 ⊂ 环账回放区间，清掉
+                    # 防双喂；仅当无锚点（VAD 缺席降级）才退回 preroll 旧路。
+                    onset = self._closed_onset_ring_pos
+                    self._closed_onset_ring_pos = None
+                    if onset is not None:
+                        start_b = max(0, onset - self._REPLAY_MARGIN_B) - self._pcm_dropped
+                        if start_b < 0:
+                            start_b = 0   # 环已淘汰锚点前内容：整环尽力回放
+                        if start_b < len(self._pcm_ring):
+                            data = bytes(self._pcm_ring[start_b:])
+                            stream.feed(data)
+                            self.debug_log("ring_replay_fed", bytes=len(data), start_b=start_b)
+                        self._preroll.clear()
+                    elif self._preroll:
+                        stream.feed(bytes(self._preroll))
+                        self.debug_log("preroll_fed_reopen", bytes=len(self._preroll))
+                        self._preroll.clear()
+            if orphan is not None:
+                orphan.finish()
+        finally:
+            self._stream_creating = False
+
+    def _kick_idle_close(self) -> None:
+        if self._stream_creating:
+            return
+        self._stream_creating = True
+        threading.Thread(target=self._idle_close_stream, name="voice-asr-idle-close", daemon=True).start()
+
+    def _idle_close_stream(self) -> None:
+        try:
+            with self._stream_lock:
+                stream, self._stream = self._stream, None
+            if stream is not None:
+                stream.finish()   # 主动 finish（不是饿死等 45000081），干净收尾
+                self.debug_log("stream_idle_closed")
+        finally:
+            self._stream_creating = False
+
+    def _energy_gate_dbfs(self, pcm: bytes) -> float:
+        """帧能量（dBFS）。16k/16bit/mono。"""
+        import numpy as _np
+
+        samples = _np.frombuffer(pcm, dtype=_np.int16)
+        if samples.size == 0:
+            return -100.0
+        rms = float(_np.sqrt(_np.mean((samples.astype(_np.float32) / 32768.0) ** 2)))
+        return 20.0 * _np.log10(max(rms, 1e-6))
+
+    def _energy_gate_allows(self, pcm: bytes) -> bool:
+        gate_db = float(self._sens.get("energy_gate_db", -45.0))
+        if gate_db <= -69.0:
+            return True  # 门控关闭
+        db = self._energy_gate_dbfs(pcm)
+        now = time.time()
+        if db >= gate_db:
+            self._last_loud_at = now
+            # 真声过门 → 终断静默锚点归零（余晖放行的静音帧不刷——
+            # 否则说完话锚点被余晖拖着走，终断要等满 8s 余晖）
+            self._last_gate_open_at = now
+            return True
+        # 说话态余晖：刚说过话的静音帧放行（ASR VAD 断句需要句尾静音）
+        return now - self._last_loud_at < self.SPEAK_HOLD_S
+
+    def _slice_sentence_pcm(self, bg_ms: int, ed_ms: int) -> bytes | None:
+        """按 RTASR bg/ed 时间戳从环缓切出本句的 PCM。不在范围内返回 None。"""
+        start_b = int(bg_ms * 32) - self._pcm_dropped
+        end_b = int(ed_ms * 32) - self._pcm_dropped
+        if start_b < 0 or end_b > len(self._pcm_ring) or end_b - start_b < 16000:
+            return None  # 已被环缓淘汰或太短
+        if end_b - start_b > 128000:  # >4s 裁尾（火山大段 definite 稀释声纹，实测 sim 0.32 全不中）
+            start_b = end_b - 128000
+        return bytes(self._pcm_ring[start_b:end_b])
+
+    # ── 日常标注（2026-11-09 zhp 闭环：话语级 PCM 保留 + hover 标注入档）──
+
+    _ANNOTATABLE_MAX = 10   # 保留段数（内存 ring，会话 stop 即清）
+
+    _VP_TMP_SIM = 0.55      # 聚类归并线（注册档 0.45 之上收紧：宁拆错不并错）
+    _VP_TMP_MAX = 6
+    _VP_TMP_LABELS = ("甲", "乙", "丙", "丁", "戊", "己")
+
+    def _vp_tmp_assign(self, emb) -> str:
+        """未知声纹临时聚类（测试功能）：返回「未知·甲」式标签；池满返回 ""。"""
+        import numpy as _np
+
+        v = _np.asarray(emb, dtype=_np.float32).flatten()
+        nv = max(1e-6, float(_np.linalg.norm(v)))
+        best_tid, best_sim = "", 0.0
+        for tid, rec in self._vp_tmp.items():
+            a = _np.asarray(rec["emb"], dtype=_np.float32)
+            sim = float(_np.dot(a, v) / (max(1e-6, float(_np.linalg.norm(a))) * nv))
+            if sim > best_sim:
+                best_sim, best_tid = sim, tid
+        if best_tid and best_sim >= self._VP_TMP_SIM:
+            rec = self._vp_tmp[best_tid]
+            a = _np.asarray(rec["emb"], dtype=_np.float32)
+            merged = a * rec["n"] + v          # list*int 是重复拼接，必须先转数组
+            rec["emb"] = (merged / (rec["n"] + 1)).tolist()
+            rec["n"] += 1
+            return rec["label"]
+        if len(self._vp_tmp) >= self._VP_TMP_MAX:
+            return ""
+        self._vp_tmp_n += 1
+        tid = f"tmp_{self._vp_tmp_n}"
+        self._vp_tmp[tid] = {"emb": v.tolist(),
+                             "label": f"未知·{self._VP_TMP_LABELS[self._vp_tmp_n - 1]}",
+                             "n": 1}
+        return self._vp_tmp[tid]["label"]
+
+    def _register_annotatable(self, text: str, speaker_label: str) -> tuple[int, str]:
+        """把本 utterance 累积的句切片登记为可标注段。返回 (aid, quality)。
+
+        无切片（bg/ed 全错位且环尾不足）→ (0, "unavailable")，前端不挂标注。
+        红线：只留内存不落盘；超容量淘汰最旧；stop 即清。"""
+        if not self._utt_pcm_chunks:
+            return 0, "unavailable"
+        pcm = b"".join(self._utt_pcm_chunks)[-960000:]   # 整段 30s 上限（留尾）
+        self._utt_pcm_chunks = []
+        try:
+            from infrastructure.perception.voiceprint import assess_quality
+
+            quality = assess_quality(pcm)
+        except Exception:
+            quality = "unavailable"
+        self._next_aid += 1
+        aid = self._next_aid
+        self._annotatables[aid] = {
+            "pcm": pcm, "text": text, "speaker": speaker_label,
+            "quality": quality, "at": time.time(),
+            "matched_id": self._utt_matched_id,   # 归属标注时给原误配档案自动记负样
+        }
+        while len(self._annotatables) > self._ANNOTATABLE_MAX:
+            self._annotatables.pop(next(iter(self._annotatables)))
+        return aid, quality
+
+    def annotate_utterance(self, aid: int, speaker_id: str = "",
+                           label: str = "", reject: str = "",
+                           reject_matched: bool = False) -> dict:
+        """标注语义唯一入口（能力层，前端/路由只传 aid+意图）。
+
+        归属语义（2026-11-11 zhp 定稿）：标注=「这句是 Y 说的」，一次动作双侧生效——
+        * Y=已有档案：好质量吸锚；嘈杂只生效标签（脏嵌入入池=污染档案，
+          质心漂移同病——吸样门保留，标注门取消）
+        * Y=新名字：建档；好质量立首锚；嘈杂建空档（identify 跳过空锚点，
+          来一句干净的就自然开始吸样）
+        * 原误配档案（entry.matched_id≠Y）自动记负样本（好质量才记——脏
+          负样本抬错边界）；仅「不是 TA」同此质量门
+        * reject_matched=True：「不是 TA」不指定是谁（2026-11-11 zhp：不该
+          强制选档案）——对原误配档案记负样，不吸锚不建档
+        """
+        entry = self._annotatables.get(int(aid)) if aid else None
+        if entry is None:
+            return {"ok": False,
+                    "reason": "这段的音频已不在保留窗内（仅保留最近 10 段）"}
+        quality = entry.get("quality") or "unavailable"
+        try:
+            from infrastructure.perception.speaker_registry import get_speaker_registry
+            from infrastructure.perception.voiceprint import embed
+
+            registry = get_speaker_registry(self.instance_id)
+            emb = embed(entry["pcm"]) if quality == "good" else None
+            if quality == "good" and emb is None:
+                quality = "unavailable"   # 有质量分但提不出嵌入 → 走标签档
+            matched_id = str(entry.get("matched_id") or "")
+            _noisy = "（音质一般，未吸样——不影响档案质量）"
+
+            def _neg_original(target_id: str) -> str:
+                """归属≠原误配 → 原档案自动吃负样本（好质量才记）。"""
+                if not (matched_id and target_id
+                        and matched_id != target_id and emb is not None):
+                    return ""
+                prof = registry.reject_for(matched_id, emb)
+                return f"；原误配「{prof.label}」已记负样本" if prof else ""
+
+            if reject_matched:
+                # 「不是 TA」不指定是谁（2026-11-11 zhp：不该强制选档案）——
+                # 对原误配档案记负样，不吸锚不建档。语义=「认错人了」的纠错。
+                if not matched_id:
+                    return {"ok": False,
+                            "reason": "这段当时没被认成任何档案（未知说话人），无需记负样本"}
+                if emb is None:
+                    return {"ok": False, "quality": quality,
+                            "reason": "这段音质一般，嵌入不可靠——负样本请挑干净的语音记"}
+                prof = registry.reject_for(matched_id, emb)
+                if prof is None:
+                    return {"ok": False, "reason": "档案不存在"}
+                return {"ok": True, "speaker_id": matched_id,
+                        "label": prof.label,
+                        "hint": f"已记负样本：这段不是「{prof.label}」，今后相似声音不再认成 TA"}
+            if reject:
+                if emb is None:
+                    return {"ok": False, "quality": quality,
+                            "reason": "这段音质一般，嵌入不可靠——负样本请挑干净的语音记"}
+                prof = registry.reject_for(reject, emb)
+                if prof is None:
+                    return {"ok": False, "reason": "档案不存在"}
+                return {"ok": True, "speaker_id": reject,
+                        "label": prof.label,
+                        "hint": f"已记负样本：这段不是「{prof.label}」，今后相似声音不再认成 TA"}
+            if speaker_id:
+                prof = registry.get(speaker_id)
+                if prof is None:
+                    return {"ok": False, "reason": "档案不存在"}
+                neg = _neg_original(speaker_id)
+                if emb is not None:
+                    mode, prof = registry.absorb(speaker_id, emb)
+                    if prof is None:
+                        return {"ok": False, "reason": "档案不存在"}
+                    hint = (f"已标注为「{prof.label}」"
+                            + ("，新增了一条声纹模式" if mode == "new_anchor"
+                               else "，融入了既有模式"))
+                else:
+                    mode = "labeled"   # 标签档（嘈杂未吸样）
+                    hint = f"已标注为「{prof.label}」{_noisy}"
+                return {"ok": True, "mode": mode, "speaker_id": prof.speaker_id,
+                        "label": prof.label, "hint": hint + neg}
+            if not label:
+                return {"ok": False, "reason": "新建声纹需要名字"}
+            if emb is not None:
+                prof = registry.enroll_speaker(emb, label=label)
+                hint = f"已新建声纹「{prof.label}」，要让它叫醒 TA 请去设置里设为主要"
+                mode = "new_anchor"
+            else:
+                prof = registry.ensure_profile(label)
+                hint = f"已新建声纹「{prof.label}」{_noisy}；TA 再说一句干净的语音就会开始吸样"
+                mode = "labeled"
+            neg = _neg_original(prof.speaker_id)
+            return {"ok": True, "mode": mode, "speaker_id": prof.speaker_id,
+                    "label": prof.label, "hint": hint + neg}
+        except Exception as exc:
+            logger.warning("annotate utterance failed", exc_info=True)
+            return {"ok": False, "reason": f"标注失败：{exc}"}
+
+    def stop(self) -> dict[str, Any]:
+        self._stopped = True
+        deadline = time.time() + 3.0
+        while self._stream_creating and time.time() < deadline:
+            time.sleep(0.05)   # 在建流收尾再摘，防 stop 与重开竞态漏 finish
+        self._silent_buf = []
+        self._silent_until = 0.0
+        with self._stream_lock:
+            stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.finish()
+        self._flush_pending(force=True)
+        summary = {
+            "instance_id": self.instance_id,
+            "seconds": round(time.time() - self.started_at, 1),
+            "sentences": self._sentences,
+            "dropped_echo": self._dropped_echo,
+        }
+        self._flush_transcript()
+        self._annotatables.clear()   # 隐私红线：标注音频只留内存，会话止即清
+        self._utt_pcm_chunks = []
+        return summary
+
+    # ── RTASR 回调（接收线程）──────────────────────────────────────────────
+
+    def _on_partial(self, text: str) -> None:
+        if self._enroll_left > 0:
+            return   # 注册模式：转写只入档，草稿/打断链路全部不走
+        # 杂音空转保护（2026-10-30 zhp：停嘴很久灰字还挂着、事件迟迟不发）：
+        # partial 是"当前句累积全量"——真人说话时每次 partial 都带新字；
+        # 文本为空/与上次相同 = 没有新语音内容（背景杂音触发的转写抖动），
+        # 不刷新语末计时，否则停嘴后杂音会把 hold 窗口无限重置。
+        t = (text or "").strip()
+        if t and t != self._last_partial_text:
+            now_perf = time.time()
+            gap = now_perf - self._last_partial_perf_at   # 与上一个带新字的 partial 的间隔（卡顿体感=此值大）
+            first = self._first_partial_perf_at == 0.0
+            logger.info(
+                "[asr-perf] provider=%s partial#%d gap=%.2fs %s len=%d text=%s",
+                getattr(self, "_perf_provider", "?"), self._partial_perf_n + 1, gap,
+                "首字" if first else "", len(t), t[:20],
+            )
+            self._partial_perf_n += 1
+            self._last_partial_perf_at = now_perf
+            if first:
+                self._first_partial_perf_at = now_perf
+            self._last_asr_activity_at = time.time()  # ASR 流活动（技术层活性，照刷）
+            self._last_partial_new_at = time.time()    # asr_active 判据（技术层）
+            # ── 断言语义层刷新资格（2026-11-02 zhp 注意力设计："还在说"
+            #    的延长信号只来自关注声纹——环境声/非关注人的转写字不刷
+            #    断句计时）── 两道资格：非回声 ∪ 关注声纹（实时缓存代理；
+            #    degraded/判不了=放行 fail-open，误切未说完的话比迟收更伤）。
+            if not (
+                self._tts_echo_suspect()
+                and _text_coverage(t, self._recent_echo_window())
+                >= float(self._sens.get("echo_cov", 0.6))
+            ):
+                _vp = self._speaker_is_user_now()  # 实时声纹（0.6s 限频，主动保新鲜
+                if _vp is not False:               # ——不能读缓存：非播报期 barge 不跑）
+                    self._last_speech_at = time.time()
+        if t:
+            self._last_partial_text = t
+        # 话轮开启（2026-11-05 终断 36s 事故根因）：partial 只走草稿链路
+        # 不设 _utterance_open，"杂音短句守卫"（confirmed_off==0 且
+        # live_delta 空 <4 字且非话轮中 → 不成段）会把**无句末标点的纯
+        # partial 话轮**每 0.1s 全部拦下，直到 definite 到达才放行——豆包
+        # 持续流 definite 憋 36s，事件就挂 36s。有草稿入队=话轮开着。
+        self._utterance_open = True
+        self._buf.feed_partial(t)   # 活动句草稿入转写队列
+        # 胶囊推队列视图而非 ASR 原始全量：已投递内容出队即从现场消失
+        #（zhp 2026-11-06 "形成事件出去时，删除掉已投递的"）
+        self._push({"type": "partial", "text": self._buf.pending_preview()})
+        self._maybe_barge_in(text)
+
+    # 实时声纹缓存（partial 级打断判据）：同一人声段 0.6s 内复用结论
+    _barge_vp_at = 0.0
+    _barge_vp_user: bool | None = None
+    _last_user_hit_at = 0.0     # 用户声纹最近命中时刻（连续性低门槛基准）
+
+    # 注意力默认值（apply_settings 可覆盖）：user=只听注册用户
+    attention = "user"
+
+    # 关注声纹集合（2026-11-02 zhp 注意力机制）：None=默认"全部声纹人"
+    # （注册表 user 档；多成员注册扩展后自然多人——张三李四交替=同一轮
+    # 连续内容，集体沉默才截断）；listen 指定后=单人集合（以 TA 的停顿做
+    # 截断，其他人说话不延长轮次）。session 级属性：页面重连重建会话
+    # =天然重置回默认。
+    attended_ids: set | None = None
+
+    def _attended_ids(self) -> set:
+        """当前关注声纹集合（默认全部注册声纹人）。"""
+        if self.attended_ids is not None:
+            return self.attended_ids
+        try:
+            from infrastructure.perception.speaker_registry import (
+                get_speaker_registry,
+            )
+
+            p = get_speaker_registry(self.instance_id).get_user_profile()
+            return {p.speaker_id} if p else set()
+        except Exception:
+            return set()
+
+    def set_attention_speaker(self, name: str) -> str:
+        """listen 指定关注声纹人（可覆盖；session 级，重连重置）。"""
+        name = (name or "").strip()
+        if not name or name.lower() in ("all", "全部", "默认"):
+            self.attended_ids = None
+            return "已恢复默认：听全部声纹人（集体沉默才截断）"
+        try:
+            from infrastructure.perception.speaker_registry import (
+                get_speaker_registry,
+            )
+
+            reg = get_speaker_registry(self.instance_id)
+            with reg._lock:
+                for p in reg._profiles.values():
+                    if name in (p.label or "", p.speaker_id):
+                        self.attended_ids = {p.speaker_id}
+                        return f"已只听「{p.label}」：以 TA 的停顿做截断，其他声音不延长轮次"
+                names = "、".join(p.label or p.speaker_id
+                                  for p in reg._profiles.values()
+                                  if p.role == "user" and p.speaker_id != "agent_tts")
+            return f"没有叫「{name}」的声纹人（可用：{names or '无'}）"
+        except Exception:
+            return f"指定失败：{name}"
+
+    def _in_attended(self, profile: Any) -> bool:
+        """说话人是否在关注集合。默认（未指定）= role user 档——与"全部
+        声纹人"集合的构建规则等价（集合即注册表 user 档），且对未来多成员
+        role 与测试桩天然兼容；指定模式 = 精确 id 匹配。"""
+        if self.attended_ids is not None:
+            return getattr(profile, "speaker_id", "") in self.attended_ids
+        return getattr(profile, "role", "") == "user"
+
+    def attention_label(self) -> str:
+        """当前关注集合的可读名（快照/工具返回用）。"""
+        ids = self._attended_ids()
+        if not ids:
+            return ""
+        try:
+            from infrastructure.perception.speaker_registry import (
+                get_speaker_registry,
+            )
+
+            reg = get_speaker_registry(self.instance_id)
+            with reg._lock:
+                labels = [p.label or p.speaker_id
+                          for p in reg._profiles.values() if p.speaker_id in ids]
+            return "、".join(labels)
+        except Exception:
+            return ""
+
+    def _vp_degraded(self) -> bool:
+        """声纹档案失效带（2026-11-02 打断失灵根治）：
+
+        距最近一次 user 命中超 10 分钟=声纹系统当前认不出用户（档案被
+        污染/域差/未重录）。此带内打断/VAD 刷新退化为放行（fail-open）——
+        错误代价不对称：打断误闷=用户对着空气说话失控（大），注意力门
+        保持严格不退化（误放=旁人污染对话（大），他有喊名兜底）。
+        """
+        return self._last_user_hit_at <= 0 or time.time() - self._last_user_hit_at > 600
+
+    def _speaker_is_user_now(self) -> bool | None:
+        """最近 ~2s 人声音频是否注册用户本人（partial 级无句切片，用 PCM 环
+        尾部实时提声纹）。None=判不了（模型/切片缺失/档案失效带）→ 调用方
+        保守放行。"""
+        if getattr(self, "_barge_scope", "user") == "anyone":
+            return None   # 任何人可打断：声纹层不设限（None=保守放行，覆盖率回声防线仍在）
+        now = time.time()
+        if now - self._barge_vp_at < 0.6:
+            return self._barge_vp_user
+        self._barge_vp_at = now
+        self._barge_vp_user = None
+        try:
+            seg = bytes(self._pcm_ring[-64000:])  # 最近 2s（16k/16bit）
+            if len(seg) < 32000:
+                return None
+            from infrastructure.perception.speaker_registry import (
+                get_speaker_registry,
+            )
+            from infrastructure.perception.voiceprint import embed
+
+            emb = embed(seg)
+            if emb is None:
+                return None
+            profile, sim = get_speaker_registry(self.instance_id).identify(emb)
+            _reg_ok = getattr(self, "_barge_scope", "user") == "registered"
+            hit = profile is not None and sim >= 0.45 and (_reg_ok or self._in_attended(profile))
+            if (
+                not hit and profile is not None and (_reg_ok or self._in_attended(profile))
+                and sim >= 0.30
+                and self._last_user_hit_at > 0
+                and time.time() - self._last_user_hit_at < 60
+            ):
+                # 会话连续性：最近 60s 命中过同一用户档案且 sim 贴近门槛——
+                # 正在说话的还是他（炒菜噪音让 sim 抖 0.2-0.6，单一 0.45 门槛
+                # 把本人误判成旁人 → 事件标"未知说话人" → 模型挂机心智不理
+                # 他——"不把结果给模型"的体感根源）
+                hit = True
+            if hit:
+                self._last_user_hit_at = time.time()
+                self._barge_vp_user = True
+            elif self._vp_degraded():
+                # 档案失效带：声纹整体认不出用户——判定层退化为"判不了"
+                # （打断/VAD 刷新按 None 语义保守放行，回声防线仍在文本层）
+                self._barge_vp_user = None
+                self.debug_log("vp_degraded_barge_open", sim=round(sim, 2))
+            else:
+                self._barge_vp_user = False
+        except Exception:
+            logger.debug("barge voiceprint check failed", exc_info=True)
+        return self._barge_vp_user
+
+    def _interrupt_triggered(self, text: str) -> bool:
+        """指令式打断资格（2026-11-01 zhp）：喊停指令 / 点名（实例名）/ 叫停词。
+
+        旁人闲聊、环境人声不含这些 → 无打断资格——播报照常走完。
+        """
+        c = (text or "").strip()
+        if not c:
+            return False
+        if _is_stop_command(c):
+            return True
+        if self._agent_names and any(n in c for n in self._agent_names):
+            return True
+        return any(w in c for w in _INTERRUPT_WORDS)
+
+    def _maybe_barge_in(self, partial: str) -> None:
+        """播报中检测真人打断：partial 与正在播的文案对不上 → 停 TTS。
+
+        为什么不用裸 VAD：扬声器模式下 TTS 回声也是"语音"，VAD 开口即触发
+        会把小满自己的声音当成打断，永远说不完一句。用文本相似度判别：
+        partial 能在最近播报文本里对上（子串/高相似）= 回声，忽略；
+        明显对不上 = 真人在说话 → 停播 + 放行下一句。延迟 ≈ 0.4-0.6s
+        （partial 出字 2 字即判定；2026-10-28 从"连续两次低覆盖+4字"收紧）。
+        """
+        clean = (partial or "").strip()
+        # 喊停快路：显式中止指令零门槛（不要求标记活跃——没在播时停也是无害 no-op）
+        if _is_stop_command(clean):
+            self._user_interrupted = True
+            self._cancel_recovery()  # 显式喊停 = 真人意图，绝不续播
+            try:
+                from infrastructure.perception.voice_output import (
+                    arm_cut_signal, stop_playback,
+                )
+
+                stop_playback(instance_id=self.instance_id)
+                arm_cut_signal(self.instance_id)   # 收声闸：喊停后别再生成
+            except Exception:
+                pass
+            logger.info("web-voice STOP-COMMAND: %r → immediate stop", clean[:20])
+            self._push({"type": "barge_in", "partial": clean, "stop_command": True})
+            return
+        if not self.barge_in_enabled or self._user_interrupted:
+            return
+        # 播放中判据双源（2026-11-11「打断不生效」根修）：标记 30s 只盖队头，
+        # 壳排队串播的尾段几十秒靠队列播完点估计（_tts_echo_suspect 内含）
+        if not (is_tts_active(self.instance_id) or self._tts_echo_suspect()):
+            return
+        # partial 门槛从 4 字降到 2 字：真人开口"等一下""不对"常只有 2-3 字，
+        # 旧门槛下这类打断永远进不了判定（2026-10-28 打断失灵）。2 字仍有
+        # 足够的覆盖率区分度（回声碎片也能对上）。
+        if len(clean) < 2:
+            return
+        # 声纹判据（2026-11-01 晚 zhp"回退：检测到我说话就打断；我说话
+        # 打断、其他人的不打断"）：partial 级用 PCM 环最近 2s 实时提声纹——
+        # 是用户本人才有打断资格；明确不是用户（未知/他人）→ 不打断；
+        # 判不了（None）→ 保守放行（声纹层不可用时退回"非回声即打断"）
+        _is_user = self._speaker_is_user_now()
+        if _is_user is False:
+            return
+        # 判别见 _text_coverage（滑动窗口字符重集重叠，意译回声容忍）
+        coverage = _text_coverage(clean, self._recent_echo_window())
+        if coverage >= float(self._sens.get("echo_cov", 0.6)):
+            self._low_coverage_streak = 0
+            self._last_barge_candidate = ""
+            return
+        # 播放中短碎片不进 streak（2026-11-11 与 definite 级同源对称）：声纹
+        # 判不了（None 才走到这）时，「地点」类 2 字残响两个异形 partial 即凑
+        # 满 streak 误打断；真本人（True）不吃这档。
+        if (
+            _is_user is None
+            and self._tts_echo_suspect()
+            and len(clean) < int(self._sens.get("imm_len", 6))
+            and coverage >= float(self._sens.get("imm_cov", 0.35))
+        ):
+            self._low_coverage_streak = 0
+            self._last_barge_candidate = ""
+            return
+        if len(clean) >= int(self._sens.get("imm_len", 6)) and coverage < float(self._sens.get("imm_cov", 0.35)):
+            pass  # 长且明显不同 = 真人，立即触发
+        else:
+            # 短(2-5字)或模糊(0.35-0.6)的 partial：回声碎片与真人开口都长这样，
+            # 等下一个 partial 确认（≈+0.3s）。这档是误杀与漏打断的平衡点。
+            # 递增候选去重（2026-11-05 zhp"打断过于敏感"）：同一句话的 partial
+            # 是递增的（"我有点"→"我有点，就是还在"）——同一证据不能计两次
+            # streak，否则一句话就被判成"两处打断"停播。
+            if (
+                getattr(self, "_last_barge_candidate", "")
+                and (clean.startswith(self._last_barge_candidate[:12])
+                     or self._last_barge_candidate.startswith(clean[:12]))
+            ):
+                # 同一句的延续默认不叠加证据；但延续超 1.2s 还在出字=真人在
+                # 持续说话（回声碎片是瞬时 blip 不会持续增长）→ 时间升级计一
+                # 次。短插话 ~1.2s 即达 streak，不必等第二句或 definite
+                # （2026-11-11 zhp"打断不敏感"：敏感度与回声防线的平衡点）
+                if time.time() - getattr(self, "_last_barge_candidate_at", 0.0) < 1.2:
+                    return
+            self._last_barge_candidate = clean
+            self._last_barge_candidate_at = time.time()
+            self._low_coverage_streak += 1
+            if self._low_coverage_streak < int(self._sens.get("streak", 2)):
+                return
+        self._user_interrupted = True
+        interrupted_something = False
+        try:
+            from infrastructure.perception.voice_output import (
+                arm_cut_signal, stop_playback,
+            )
+
+            interrupted_something = stop_playback(instance_id=self.instance_id)
+            # 收声闸（短时效）：partial 级存在误判（回声碎片），8s 留给假打断
+            # 恢复判定窗——误判则闸自然过期，真插话则 flush 后新回答流按
+            # since_ts 归属不受旧闸影响。
+            arm_cut_signal(self.instance_id, ttl_s=8.0)
+        except Exception:
+            logger.debug("barge-in stop_playback failed", exc_info=True)
+        # 覆盖率级判定可能误杀（回声碎片恰好对不上）：预约假打断恢复——
+        # 2.5s 内没有后续人声文本就续播被打断的剩余段（见 _maybe_fire_recovery）
+        if interrupted_something:
+            self._schedule_recovery()
+        logger.info(
+            "web-voice barge-in: user speech detected during TTS "
+            "(coverage=%.2f partial=%r) stopped=%s",
+            coverage, clean[:30], interrupted_something,
+        )
+        self._push({"type": "barge_in", "partial": clean})
+
+    # ── 假打断恢复（2026-10-30，LiveKit false_interruption 的文本层版本）──
+
+    def _schedule_recovery(self) -> None:
+        """覆盖率级 barge-in 停播后预约恢复检查。
+
+        基线快照：当前 partial 文本 + 确认句计数 + 播放活动计数。到点时
+        三者都没动 = 没有真人后续 = 误判 → 续播。动了任何一个（新字、
+        白字、回复自己继续播）= 放弃恢复。
+        """
+        from infrastructure.perception.voice_output import push_activity
+
+        self._recovery_at = time.time() + self.RECOVERY_GRACE_S
+        self._recovery_baseline_partial = self._last_partial_text
+        self._recovery_baseline_sentences = self._sentence_total
+        self._recovery_baseline_activity = push_activity()
+
+    def _cancel_recovery(self) -> None:
+        self._recovery_at = 0.0
+
+    def note_interrupted_at_seq(self, seq: int) -> None:
+        """浏览器回报：stop_tts 到达时正在播的段序号（恢复续播的起点）。"""
+        try:
+            s = int(seq)
+            self._interrupted_at_seq = s
+            self._interrupted_at = time.time()   # 打断时刻锚（注入路径的时效闸）
+            self.note_agent_voice_play_end(time.time())   # 「他说完了」真时刻=被打断（2026-11-11 zhp）
+            self._mark_history_played(s)   # 播放状态落账：>回报段号的段=未播
+            # 未播尾巴下发前端：原气泡灰色追加（zhp 11-09"原本 12345，4 打断，
+            # 5678 灰色"）；假打断恢复 tts_resume 会撤
+            try:
+                remaining, _mx = get_web_voice_hub().collect_unplayed_tail(0)
+                if remaining:
+                    self._push({"type": "reply_cut_text", "text": remaining})
+            except Exception:
+                logger.debug("reply_cut_text push failed", exc_info=True)
+        except (TypeError, ValueError):
+            pass
+        # 新打断重新武装断点投递（若曾被同通道文字输入关闭）
+        self._breakpoint_closed = False
+
+    def close_breakpoint(self) -> None:
+        """残局作废（2026-11-09 zhp"下一事件非语音→打断带的内容没价值，
+        可以清掉了"）：同通道文字输入即调——用户视觉已覆盖全文，剩余内容
+        对 agent 永久失去投递价值，即时清（不等 120s 时效）。只关投递资格，
+        不动 hub history 播放标记（UI 灰显是历史事实，保留）。"""
+        self._breakpoint_closed = True
+        self._interrupted_at_seq = None
+        self._interrupted_at = 0.0
+        try:
+            from infrastructure.perception.voice_output import consume_breakpoint
+
+            consume_breakpoint(self.instance_id)   # 只弃本实例桶（跨实例不清）
+        except Exception:
+            logger.debug("breakpoint discard failed", exc_info=True)
+
+    def _mark_history_played(self, interrupted_seq: int) -> None:
+        """打断回报 → hub 历史里 tts 段落的播放状态回写（zhp 2026-11-08：
+        历史里要能看到哪些播了、哪些被打断未播）。≤回报段号=已播（至少
+        播到一半），>回报段号=未播。"""
+        try:
+            get_web_voice_hub().mark_tts_played(interrupted_seq)
+        except Exception:
+            logger.debug("mark_tts_played failed", exc_info=True)
+
+    def _maybe_fire_recovery(self) -> None:
+        """恢复检查（_flush_loop 每 0.1s 兜）：到点且无人声后续 → 续播。"""
+        if self._recovery_at <= 0 or time.time() < self._recovery_at:
+            return
+        self._recovery_at = 0.0
+        if (
+            self._sentence_total != self._recovery_baseline_sentences
+            or self._last_partial_text != self._recovery_baseline_partial
+        ):
+            return  # 用户真的在说话（新白字/新 partial 字）
+        from infrastructure.perception import voice_output
+
+        try:
+            if voice_output.push_activity() != self._recovery_baseline_activity:
+                return  # 停播后已有新推送开始（回复自己继续了），不叠音
+        except Exception:
+            pass
+        texts = voice_output.collect_recovery_texts(self.instance_id, self._interrupted_at_seq)
+        self._interrupted_at_seq = None
+        if not texts:
+            return
+        try:
+            voice = web_tts_voice(self.instance_id)
+            if not voice:
+                voice = voice_output.get_tts_voice(self.instance_id)
+            rate = web_tts_rate()
+            spoke = sum(1 for t in texts if voice_output.speak(t, voice=voice, rate=rate, instance_id=self.instance_id))
+        except Exception:
+            logger.debug("recovery speak failed", exc_info=True)
+            return
+        logger.info(
+            "web-voice false-interrupt RECOVERY: resume %d/%d segments: %s",
+            spoke, len(texts), "".join(texts)[:40],
+        )
+        self._push({"type": "tts_resume", "count": len(texts)})
+
+    # ── listen_more 工具支撑（2026-10-29：模型"再看一眼手机"原语）──
+
+    def current_utterance_seq(self) -> int:
+        return self._utterance_seq
+
+    def latest_input_snapshot(self) -> dict[str, Any]:
+        """纯查询快照（2026-11-01 终稿三态）：最新转写 / ASR 进行中 / 说完了。
+
+        get_latest_input 工具的数据源。无等待、无副作用——listen 与 rest
+        解耦；内容永远走事件通知，这里只是"看一眼"。
+        """
+        now = time.time()
+        # utterance 年龄用 flush 时刻近似（seq 递增即新旧序）
+        since = round(now - self._last_speech_at, 1) if self._last_speech_at > 0 else None
+        speaking_now = since is not None and since <= 1.2
+        # ASR 进行中（2026-11-01 终稿②：录音/转写活跃标识；zhp 提醒"录音
+        # 可能是噪声"）——声学判据以 Silero VAD 人声帧为主（选它就是当
+        # 人声/噪声判别层）；partial 新字只有在 VAD 近期也见过人声时才算数
+        # （说话余晖窗内的杂音转写抖动不构成"用户还在说"）；事件滞后于真实
+        # 语音，VAD/partial 是更早的信号。
+        vad_recent = self._last_vad_speech_at > 0 and now - self._last_vad_speech_at <= 1.5
+        partial_recent = (
+            self._last_partial_new_at > 0
+            and now - self._last_partial_new_at <= 1.5
+            and self._last_vad_speech_at > 0
+            and now - self._last_vad_speech_at <= 3.0
+        )
+        asr_active = bool(speaking_now or vad_recent or partial_recent)
+        # "说完了"判定（2026-11-01 终稿）：客观间隔基准——从用户最后说话
+        # 时刻起算，沉默 >= done_silence_s（可配，默认 3s）。与模型何时
+        # 调用无关，判定者是聆听系统。
+        threshold = float(getattr(self, "done_silence_s", 3.0))
+        is_done = since is not None and since >= threshold
+        return {
+            "seconds_since_last_speech": since,
+            "asr_active": asr_active,
+            "done_threshold_s": threshold,
+            "is_done": is_done,
+        }
+
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        """hub 下发的实时配置（模式/提示词/灵敏度参数）。"""
+        self.ambient = bool(settings.get("ambient", False))
+        self._mode_note_override = str(settings.get("mode_note") or "")
+        self.tts_rate = str(settings.get("tts_rate") or "+0%")
+        # 注意力（2026-11-02 zhp"listen 关注谁，影响 ASR 结果后的事件断句"）：
+        # "user"（默认）= 只听注册用户——未识别句不进对话/不构成事件，喊实例
+        # 名的句子放行（点名必须响应）；"anyone" = 所有人放行进对话（旧行为）。
+        self.attention = str(settings.get("attention") or "user")
+        self._vp_cluster = bool(settings.get("vp_cluster"))   # 多人区分（测试功能）
+        # "说完"沉默阈值可配（2026-11-01 zhp）：默认 3s
+        try:
+            self.done_silence_s = float(settings.get("done_silence_s", 3.0))
+        except (TypeError, ValueError):
+            self.done_silence_s = 3.0
+        name = str(settings.get("barge_sensitivity") or "mid")
+        if name == "custom":
+            s = settings
+            self._sens = {
+                "min_chars": float(s.get("sens_min_chars", 2)),
+                "imm_len": float(s.get("sens_imm_len", 6)),
+                "imm_cov": float(s.get("sens_imm_cov", 0.35)),
+                "echo_cov": float(s.get("sens_echo_cov", 0.60)),
+                "streak": 2,
+                "hold_s": float(s.get("sens_hold_s", 1.2)),
+                "energy_gate_db": float(s.get("sens_energy_gate_db", -45.0)),
+            }
+        else:
+            self._sens = SENSITIVITY_PRESETS.get(name, SENSITIVITY_PRESETS["mid"])
+        self.sentence_hold_s = float(self._sens.get("hold_s", 1.2))
+
+    # ── 调试事件日志（前端"评估中断是否正常"的判定依据）──
+
+    def debug_log(self, kind: str, **fields: Any) -> None:
+        try:
+            self._debug_events.append({"t": round(time.time() - self.started_at, 1), "kind": kind, **fields})
+            if len(self._debug_events) > 60:
+                self._debug_events = self._debug_events[-60:]
+        except Exception:
+            pass
+
+    def recent_events(self) -> list[dict[str, Any]]:
+        return list(getattr(self, "_debug_events", []))
+
+    def note_browser_playback(self, started: bool) -> None:
+        """浏览器音频播放起止回报 → 精确维护 TTS 标记（闸门/打断的基准）。"""
+        self._last_playback_signal_at = time.time()
+        # ── 链路计时锚点⑦：实际起播（浏览器从静到播的跳变）→ 即刻收表出分解 ──
+        if started and self._turn_timing is not None and "push" in self._turn_timing \
+                and "play" not in self._turn_timing:
+            self._turn_timing["play"] = time.time()
+            self._push_turn_timing()
+        try:
+            from infrastructure.perception.voice_output import note_web_playback
+
+            note_web_playback(self.instance_id, started)
+        except Exception:
+            logger.debug("note_browser_playback failed", exc_info=True)
+
+    def note_turn_anchor(self, key: str) -> None:
+        """链路计时通用锚点（voice_output 的 speak/synth 经 hub 打进来）。
+        一轮只记第一次；表未开（轮外活动）静默忽略。"""
+        t = self._turn_timing
+        if t is not None and key not in t:
+            t[key] = time.time()
+
+    @staticmethod
+    def _brief(value: Any, limit: int = 140) -> str:
+        try:
+            import json as _json
+
+            s = _json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
+            return s[:limit] + ("…" if len(s) > limit else "")
+        except Exception:
+            return str(value)[:limit]
+
+    def note_agent_step(self, name: str, phase: str, args: Any = None, result: Any = None) -> None:
+        """执行过程事件下发 + 调试日志 + 轮次计时锚点。
+
+        turn_no（2026-11-01 zhp"每次输出要有跳转到执行输出的点"）：每次
+        express_to_human 开始分配新轮次号，本轮所有步骤（思考/工具/表达）
+        共享——前端据此把回复气泡与它的执行过程段互相关联（点气泡跳过程）。
+        """
+        if name == "express_to_human" and phase == "start":
+            self._step_turn_no += 1
+        self._push({
+            "type": "agent_step",
+            "name": name,
+            "phase": phase,
+            "args": self._brief(args) if args is not None else "",
+            "result": self._brief(result) if result is not None else "",
+            "turn_no": self._step_turn_no,
+            "ts": round(time.time(), 3),  # 执行过程时间戳（2026-11-02 zhp：前端逐卡显示）
+        })
+        self.debug_log(f"step_{phase}", name=name)
+        # ── 轮次计时（2026-10-30 zhp：输入→直接回话出声，干活不计）──
+        # 工具段（start→end）累计为 work_s，从链路里扣除；express/思考不算活。
+        t = self._turn_timing
+        if t is not None:
+            now = time.time()
+            if t.get("wake") is None:
+                t["wake"] = now  # 第一个 agent 活动即"已唤醒"信号
+            if name in ("express_to_human", "__thinking__"):
+                pass  # 直接输出/推理 = 链路的一部分，不算活
+            elif phase == "start":
+                if self._tool_busy_at is None:
+                    self._tool_busy_at = now
+            elif phase == "end" and self._tool_busy_at is not None:
+                self._work_s += now - self._tool_busy_at
+                self._tool_busy_at = None
+
+    def note_thinking_delta(self, text: str) -> None:
+        """LLM reasoning 流式增量 → 攒批下行（前端实时"他在想什么"）。
+
+        SSE reasoning 逐 token/短串到达，直接逐条推会把 WS 刷成思考流瀑布；
+        攒到一定字数或距上次下行超过窗口才冲一批。零思考的模型不会触发。
+        """
+        if not text:
+            return
+        if self._turn_timing is not None and self._turn_timing.get("wake") is None:
+            self._turn_timing["wake"] = time.time()  # 思考首 token = 已唤醒
+        self._think_buf += text
+        now = time.time()
+        if len(self._think_buf) >= 24 or now - self._think_last_at >= 0.6:
+            chunk, self._think_buf = self._think_buf, ""
+            self._think_last_at = now
+            self._push({"type": "thinking_delta", "text": chunk})
+
+    def note_thinking_end(self, text: str = "") -> None:
+        """一轮思考结束：冲掉残留缓冲 + 全文下发（前端收尾折叠卡）。
+
+        ``text`` 是本轮完整 reasoning（agent.py 从 reasoning_content /
+        extract_reasoning 拿）；截 4000 字防极端长思考撑爆前端。
+        """
+        if self._think_buf:
+            self._push({"type": "thinking_delta", "text": self._think_buf})
+            self._think_buf = ""
+        self._think_last_at = time.time()
+        self._push({"type": "thinking_end", "text": (text or "")[:4000]})
+
+    def _note_shell_queue_segment(self, dur: float) -> float:
+        """壳串播队列推进一段：播完点= max(当前,上段播完点)+本段时长+1s 余量。
+
+        壳把段排队串播（发送 4s、播 65s 的长回复实测），引擎侧所有"正在播"
+        判据若只看发送时刻会在播放尾段集体失明（21:44 打断不生效根因）。
+        累计值同时喂给「他说完了」锚（自动静默基准，只前进天然单调）。
+        精确值待壳上报 playback_state 后替换。
+        """
+        est = max(time.time(), getattr(self, "_shell_queue_end_at", 0.0)) + dur + 1.0
+        self._shell_queue_end_at = est
+        self.note_agent_voice_play_end(est)
+        return est
+
+    def note_agent_reply(self, text: str) -> None:
+        """express_to_human 语音回复落账（partial 比对 + 下行文字显示）。"""
+        self._last_agent_spoke_at = time.time()  # 临时锚=吐字时刻；「他说完了」真锚见 note_agent_voice_play_end
+        # 800→2400：800字窗口在长对话里把早前句子挤出去，回声对不上被判成
+        # 真人（11-01 "三分钟的事"回环根因）。比对取最近窗见 _recent_echo_window。
+        self._agent_recent_text = (self._agent_recent_text + "\n" + text)[-2400:]
+        self._low_coverage_streak = 0
+        self._push({"type": "agent_reply", "text": text})
+        self._record_history("agent", text)
+
+    def note_agent_voice_play_end(self, est_ts: float) -> None:
+        """「他说完了」锚=自动静默基准的语音侧真源（2026-11-11 zhp：以 TTS
+        播放完成/打断为时机，而非模型输出——吐字后 TTS 还会播几十秒，锚早
+        了自动静默提前关门）。est_ts 允许为未来时刻（估计播完点）：守卫
+        `now-锚<阈值` 对未来值天然成立，无需定时器。只前进不后退——陈旧
+        估计不许覆盖更新的真信号（打断/真人开口时刻）。"""
+        if est_ts > self._last_agent_spoke_at:
+            self._last_agent_spoke_at = est_ts
+
+    def _recent_echo_window(self) -> str:
+        """回声比对只看最近 ~200 字：窗口过大时早期句子稀释重集，
+        自身回声对不上被误判真人（zhp 11-01 指出"不能从最开始对比"）。"""
+        return self._agent_recent_text[-200:]
+
+    def _record_history(self, kind: str, text: str, *, seq: int | None = None) -> None:
+        """对话落 hub 历史环形缓冲（页面刷新后对话流恢复的数据源）。"""
+        item: dict[str, Any] = {"kind": kind, "text": text}
+        if seq is not None:
+            item["seq"] = int(seq)
+            item["played"] = True   # 打断时由 note_interrupted_at_seq 回写
+        try:
+            get_web_voice_hub().record_history(item)
+        except Exception:
+            logger.debug("record_history failed", exc_info=True)
+        # 通道账务已由 submit_voice_channel_message（通道统一入口）在投递时
+        # 落（三本账），此处只管 hub 内存投影（页面刷新恢复），不再落库防双写。
+
+    def _confirm_void_watermark(self) -> None:
+        """作废水位抬升=首个过闸确认句（2026-11-11 根修）。
+
+        旧设计在 VAD 开口即抬水位——开口只证明"有声音在响"，幽灵噪音/回声
+        碎片的假开口会把 armed 晚于开口的全新回复整条判旧尾巴（20:54 实证
+        「第一次没播放」）。改成文本过闸（echo gate 放行=确认是真人话）才
+        抬，抬到本轮开口时刻：打断语义不丢——开口后 armed 的新回复仍放行，
+        开口前 armed 的旧尾巴自过闸起全部作废，扣住段由 _release_held_tts
+        复查拦截。语音 flush 仍不抬水位（封口语义，18:0x 契约）。
+        """
+        raise_ts = self._vad_speech_started_at or time.time()
+        if raise_ts > self._void_reply_ts:
+            logger.info(
+                "web-voice void watermark raised %.2f → %.2f (first confirmed text)",
+                self._void_reply_ts, raise_ts,
+            )
+            self._void_reply_ts = raise_ts
+
+    def _echo_recent_now(self) -> bool:
+        """回声活动窗只读探测（停播判定用：窗内白字=确凿插话）。"""
+        return self._tts_echo_suspect() or (
+            getattr(self, "_last_agent_spoke_at", 0.0) > 0
+            and time.time() - self._last_agent_spoke_at < 20.0
+        )
+
+    def _echo_gate_blocks(self, text: str) -> bool:
+        """回声闸公共判据（True=此句是回声，应丢弃）。
+
+        两个出口共用（2026-11-05 zhp"回声进静默区"根治）：①_on_sentence
+        确认句；②_flush_pending 终断带出的 partial 尾巴——豆包把回声吞成
+        partial 不给 definite 时，尾巴是它唯一的出口，此前完全绕闸直落
+        事件/静默收集。递增熔断/覆盖率丢丢/基准更新都在这里做。
+        """
+        _last_fl = getattr(self, "_last_echo_gate_text", "")
+        if (
+            _last_fl
+            and self._tts_echo_suspect()
+            and (text.startswith(_last_fl[:10]) or _last_fl.startswith(text[:10]))
+        ):
+            keep = text if len(text) >= len(_last_fl) else _last_fl
+            self._last_echo_gate_text = keep
+            logger.info("web-voice incremental echo dropped: %s", text[:36])
+            self.debug_log("incr_echo_drop", text=text[:30])
+            return True
+        if not self._echo_recent_now():
+            return False
+        coverage = _text_coverage(text, self._recent_echo_window())
+        _live = self._tts_echo_suspect()
+        logger.info(
+            "web-voice echo gate check (coverage=%.2f live=%s): %s",
+            coverage, _live, text[:30],
+        )
+        _tts_recent = (
+            getattr(self, "_last_tts_sent_at", 0.0) > 0
+            and time.time() - self._last_tts_sent_at < self._TTS_SENT_ECHO_WINDOW_S
+        )
+        # 播放中短碎片严格档（2026-11-11「回声比刚刚还大」根修）：回声碎片就
+        # 是刚播文案的残响，与窗口重合必然非零（意译碎片实测 0.36-0.50）；真人
+        # 短插话（等一下/不对/停）说的是自己的词，重合≈0。声纹失效带（20:54
+        # 实测 zhp 本人 sim 0.26-0.41 全 UNKNOWN）把上游全闸退化成放行后，文本
+        # 层是唯一活着的判据——「地点」coverage=0.50 钻过 0.6 线 → 停播 seq=12
+        # +注入假事件（「未知说话人：地点」）双伤害。已确认本人（matched）不吃
+        # 这档：重录声纹后真人短引述（"比亚迪"）不受影响。
+        _imm_cov = float(self._sens.get("imm_cov", 0.35))
+        _imm_len = int(self._sens.get("imm_len", 6))
+        if (
+            _live
+            and not getattr(self, "_voiceprint_matched", False)
+            and len(text) < _imm_len
+            and coverage >= _imm_cov
+        ):
+            _drop = True
+        else:
+            _gate_on = (len(text) >= 6) or _tts_recent
+            _drop = _gate_on and coverage >= float(self._sens.get("echo_cov", 0.6))
+        if not _drop:
+            self._last_echo_gate_text = ""   # 真人句过闸：熔断基准清空
+            return False
+        self._dropped_echo += 1
+        logger.info("web-voice echo gate dropped (coverage=%.2f): %s",
+                    coverage, text[:40])
+        self.debug_log("echo_drop", coverage=round(coverage, 2), text=text[:30])
+        self._push({"type": "echo_dropped", "text": text})
+        self._last_echo_gate_text = text
+        return True
+
+    def _on_sentence(self, text: str, bg_ms: int = 0, ed_ms: int = 0) -> None:
+        """成句确认（= 前端白字出现）。处理链：声纹 → 白字上屏 → 停播判定 → 聚合注入。
+
+        声纹门禁在最前（2026-10-29 zhp：办公环境同事说话不该到 agent 那里）：
+        已注册声纹时，本句音频与注册声纹比对——不是你说的话 → 标灰丢弃全链路短路。
+        """
+        if self._enroll_left > 0:
+            self._enroll_absorb(text, bg_ms, ed_ms)
+            return   # 注册模式：句子只入档，绝不进队列/不投递（agent 零打扰）
+
+        # ── 渐进式声纹识别（2026-10-30 zhp：自动注册，不需要提前录）──
+        # 安全容器：声纹模型不可用/崩溃 → 直接跳过，绝不阻塞成句链路
+        self._current_speaker_id = ""
+        self._current_speaker_label = "未知说话人"
+        # TTS 回声在声纹段之后的公共路径有覆盖率门（echo gate dropped，
+        # :echo_cov 0.6 + ≥6 字）——单机版无声纹时同样可达，不在此重复设门。
+        if os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg():
+            pass  # 声纹禁用 → 跳过
+        else:
+          try:
+            from infrastructure.perception.speaker_registry import get_speaker_registry
+            from infrastructure.perception.voiceprint import embed
+
+            sentence_pcm = self._slice_sentence_pcm(bg_ms, ed_ms)
+            if sentence_pcm is None:
+                # 兜底必须在入口（2026-11-02 事故：原兜底写在 sentence_pcm
+                # 非空分支内部=死代码——长时间会话 bg/ed 超 PCM 环后切片
+                # 全 None → 声纹+注意力门整体静默跳过，句子全 pass-through）
+                tail = bytes(self._pcm_ring[-64000:])
+                if len(tail) >= 32000:
+                    sentence_pcm = tail
+            if sentence_pcm is not None:
+                # 日常标注保留（2026-11-09）：句切片进 utterance 累积，flush
+                # 时拼成整段登记 annotatable（前端 hover 标注的音频来源）
+                self._utt_pcm_chunks.append(sentence_pcm[:960000])   # 单句 30s 上限
+            if sentence_pcm is not None:
+                emb = embed(sentence_pcm)
+                if emb is not None:
+                    # ── 顺序反转（2026-11-01 12:25 zhp"把我的声音当回声"）──
+                    # 先 identify：已注册真人（sim≥阈值）优先放行，跳过下面
+                    # 所有回声判定——真人的声音永远不该被回声门拦。
+                    # 只有"库里没有的声音"才回头做 TTS 回声硬杀。
+                    registry = get_speaker_registry(self.instance_id)
+                    profile, sim = registry.identify(emb)  # 自动注册已关：无匹配→profile=None
+                    # 命中门槛 0.45（2026-11-01 交接 P2b：本人 25 样本仍不命中）：
+                    # 注册表 MATCH_THRESHOLD=0.55 对"注册样本 vs 实时麦克风句"跨
+                    # 通道相似度偏严。实测间隔宽阔（真人自比 ≈0.6-0.77 / TTS 对
+                    # 真人 ≈0.0-0.3），0.45 仍在安全带内；判定日志带 sim 可校准。
+                    # matched = 身份判定（identify 命中任何注册声纹）——只用于
+                    # 说话人分流（旁人拦 other_speaker）；打断资格在 _vp_ok 按
+                    # barge_scope 另算（2026-11-06 回归修复：篡改 matched 会把
+                    # background 旁人从 other_speaker 拦截漏成失效带放行）
+                    matched = profile is not None and sim >= 0.45
+                    _short_clip = (ed_ms - bg_ms) < 2500
+                    if (
+                        not matched and profile is not None
+                        and self._in_attended(profile)
+                        and (sim >= 0.30 or _short_clip)
+                        and self._last_user_hit_at > 0
+                        and time.time() - self._last_user_hit_at < 60
+                    ):
+                        # 句级连续性（2026-11-02，与 partial 级同款的不对称补齐）：
+                        # 60s 内本人命中过 + sim≥0.35 → 算本人。治"自言自语/
+                        # 低声短句被拦"（实测注册后正常说话 0.55-0.94 七连命中，
+                        # 含糊短句掉 0.3x——同一人多状态嵌入是一片分布，注册
+                        # 只覆盖正常模式）。不全局降 0.45 线：旁人分布 0.15-0.42
+                        # 会混进来；时间局部性是精准的放宽。
+                        # 极短句（<2.5s，喊名字）豁免 sim（2026-11-07 zhp"说了
+                        # 小满标未知"：两字切片嵌入崩坏 0.07-0.09，sim 是纯噪声
+                        # ——60s 内本人命中过 = 喊名字的就是刚说话的人）。
+                        matched = True
+                        self.debug_log("vp_continuity", sim=round(sim, 2),
+                                       short=_short_clip)
+                    self._voiceprint_matched = matched
+                    tts_window = (
+                        self._tts_echo_embed is not None
+                        and time.time() - self._tts_echo_at < 30.0
+                    )
+
+                    # ── TTS 回声硬杀（2026-11-01 zhp"你的声纹特征要过滤掉"）──
+                    # 已匹配真人不受影响；未匹配声音在 TTS 播放窗口内
+                    # 先与"刚播的 TTS 声音"比，cos≥0.45 = 回声，丢弃。
+                    if tts_window and not matched:
+                        import numpy as _np
+
+                        a = _np.asarray(self._tts_echo_embed, dtype=_np.float32).flatten()
+                        b = _np.asarray(emb, dtype=_np.float32).flatten()
+                        cos = float(
+                            _np.dot(a, b)
+                            / (max(1e-6, _np.linalg.norm(a)) * max(1e-6, _np.linalg.norm(b)))
+                        )
+                        if cos >= 0.45:
+                            self._push({"type": "other_speaker", "text": text,
+                                        "speaker": "小满(回声)", "sim": round(cos, 2)})
+                            self.debug_log("tts_echo", sim=round(cos, 2), text=text[:30])
+                            logger.info(
+                                "web-voice TTS-ECHO gate dropped (cos=%.2f): %s",
+                                cos, text[:30],
+                            )
+                            return
+                        # 近失观测（2026-11-11）：pass 侧 cos 一次可见——「地点」
+                        # 类碎片当时声学上到底像不像回声，不再只靠 coverage 反推
+                        logger.info(
+                            "web-voice tts-echo cos=%.2f below 0.45 (pass): %s",
+                            cos, text[:20],
+                        )
+
+                    # ── 说话人分流（2026-11-01 12:31 zhp：人类都放行，
+                    #    按说话人解耦标注"张三：xxx / 未知：xxx"）──
+                    # 说话人判定 info 化（2026-11-01 zhp"我明明录过声音为什么
+                    # 未知"）：sim 值+切片大小一次可见——切片 0B=bg/ed 时间戳
+                    # 与 PCM 环错位（换 ASR 后高发）；sim 贴门槛=阈值问题；
+                    # sim 极低=切片音频错位或提取问题。
+                    logger.info(
+                        "web-voice speaker check: %s sim=%.2f pcm=%dB",
+                        profile.speaker_id if matched else "UNKNOWN",
+                        sim, len(sentence_pcm),
+                    )
+                    if matched:
+                        self._current_speaker_id = profile.speaker_id
+                        self._utt_matched_id = profile.speaker_id   # 句级归属（标注自动负样用）
+                        self._current_speaker_label = profile.label or profile.speaker_id
+                        self._current_speaker_att = self._in_attended(profile)
+                        if not self._current_speaker_att:
+                            # 不在关注集合（旁人档 / 指定模式下的其他声纹人）
+                            # → 拦在对话外；指定模式下李四说话不延长张三的轮次
+                            self._push({"type": "other_speaker", "text": text,
+                                        "speaker": profile.label, "sim": round(sim, 2)})
+                            self.debug_log("unattended_speaker", speaker=profile.speaker_id, text=text[:30])
+                            logger.info("web-voice SPEAKER gate: %s(%s) filtered: %s",
+                                        profile.speaker_id, profile.role, text[:30])
+                            return
+                        # 关注集合内命中：刷新失效带基准（_vp_degraded 判据源）
+                        self._last_user_hit_at = time.time()
+                        registry.note_agent_interaction(profile.speaker_id)
+                        self.debug_log("speaker_pass", speaker=profile.speaker_id,
+                                       role=profile.role, sim=round(sim, 2))
+                        # 取证（2026-11-07 标签断点：五连命中标未知）——命中后
+                        # label/关注位实际值，与归属更新/flush 三点对账
+                        logger.info(
+                            "web-voice speaker label set: %r att=%s",
+                            self._current_speaker_label, self._current_speaker_att,
+                        )
+                    else:
+                        # 注意力门（2026-11-02 zhp"listen 关注谁，影响 ASR 结果
+                        # 后的事件断句"）：attention=user（默认）时未识别句不进
+                        # 对话——不构成事件、不刷新断句计时、不打断播报。
+                        # 嘈杂环境旁人闲聊/电视声不再灌进 agent。喊实例名的
+                        # 句子放行（点名必须响应，唯一越闸信号）；
+                        # attention=anyone → 旧行为（未知放行+标注）。
+                        called = bool(self._agent_names) and any(
+                            n in text for n in self._agent_names
+                        )
+                        # 失效带放行（2026-11-02）：声纹 10 分钟没认出过
+                        # 用户=判据不可信，注意力门基于不可信判据严格拦截
+                        # =把真用户关在门外。degraded 带退回文本层默认
+                        # （放行+标未知说话人），声纹恢复命中后带自动退出。
+                        if self._vp_degraded():
+                            self.debug_log("attention_degraded_pass", sim=round(sim, 2))
+                        elif self.attention != "anyone" and not called:
+                            self._push({"type": "other_speaker", "text": text,
+                                        "speaker": "注意力外", "sim": round(sim, 2)})
+                            self.debug_log("attention_gate",
+                                           sim=round(sim, 2), text=text[:30])
+                            logger.info(
+                                "web-voice ATTENTION gate dropped (sim=%.2f): %s",
+                                sim, text[:40],
+                            )
+                            return
+                        # 未知人类声音：放行（点名 or anyone 模式）。说话人标注在
+                        # utterance 级（flush 时前缀一次）——句级前缀会破坏出站
+                        # 精确差分。
+                        self._utt_matched_id = ""
+                        # 多人区分（2026-11-11 zhp 测试功能，默认关）：未知声纹临时
+                        # 聚类——余弦≥0.55 归入已有 未知·甲/乙/丙…（封顶 6 人），
+                        # 否则新建。几个人说话立即可见；hover 归属把临时身份转正。
+                        _tmp = self._vp_tmp_assign(emb) if self._vp_cluster else ""
+                        self._current_speaker_id = ""
+                        self._current_speaker_label = _tmp or "未知说话人"
+                        self._current_speaker_att = self._vp_degraded()
+                        self.debug_log("speaker_unknown_pass",
+                                       sim=round(sim, 2), called=called, text=text[:30])
+          except Exception:
+            logger.debug("speaker gate skipped", exc_info=True)
+        # ↓ 以下为原有链路（白字上屏 → 停播 → 聚合注入）
+        """成句确认（= 前端白字出现）。zhp 定规则：白字出现 = 用户在说话，
+        播报必须停。
+
+        - 停播判定不受 partial 级打断闩锁（``_user_interrupted``）限制：同一轮
+          播放中被闩锁挡住的第二次确认句照样停（2026-10-28 "行行行那你先
+          停吧"没停的根因之一）。
+        - 活跃窗口含段间合成间隙：标记在两段音频之间会闪断（浏览器队列排空
+          即报 end），用"最近 2s 内有播放信号"兜底——用户的话不能掉缝里。
+        - 覆盖率只决定"注入 or 回声丢弃"，不再决定停不停。
+        """
+        if self._echo_gate_blocks(text):
+            return
+        # 过闸确认句=真人话实锤：此刻才抬作废水位（2026-11-11 根修，见
+        # _confirm_void_watermark——开口不再抬，幽灵/回声假开口杀不掉新回复）
+        self._confirm_void_watermark()
+        # 同句修订合并（2026-11-05）：definite 完整版迟到（utterance 已终结）
+        # 与 10s 内已送文本高度重合 → 丢弃，不重复落账
+        # 声纹门槛（2026-11-01 晚 zhp"我说话打断，其他人的不打断"）：
+        # 回声窗内用户本人的句子 → 停播；未知/他人 → 不停播（照常上屏+注入，
+        # 说话人标注让模型自己判断理不理）。
+        # 失效带放行（2026-11-02）：声纹 10 分钟没认出过用户=档案废，
+        # 确认句（白字）是比 partial 更强的真人证据——停播 fail-open
+        _scope = getattr(self, "_barge_scope", "user")
+        _vp_ok = (
+            _scope == "anyone"
+            or (
+                getattr(self, "_voiceprint_matched", False)
+                and (_scope == "registered" or getattr(self, "_current_speaker_att", False))
+            )
+            or self._vp_degraded()
+        )
+        if self._echo_recent_now():
+            if _vp_ok:
+                stopped = False
+                try:
+                    from infrastructure.perception.voice_output import stop_playback
+
+                    stopped = stop_playback(instance_id=self.instance_id)
+                    # 收声闸（长时效）：白字成句=确凿插话，在飞 turn 立刻收声，
+                    # 别把整段生成完再让新句子漏出来盖过用户的话头
+                    arm_cut_signal(self.instance_id, ttl_s=30.0)
+                except Exception:
+                    logger.debug("interrupt stop failed", exc_info=True)
+                logger.info("web-voice sentence-stop user (stopped=%s): %s",
+                            stopped, text[:40])
+                self.debug_log("interrupt", stopped=stopped, text=text[:30])
+            else:
+                logger.info("web-voice sentence pass-through (non-user speaker): %s",
+                            text[:40])
+        # 用户本人的白字 = 确凿在插话：取消一切待恢复的续播（真人压过
+        # 恢复）；他人/未知白字不动恢复流程；失效带同样放行（同上）
+        if _vp_ok:
+            self._cancel_recovery()
+        # 白字上屏（显示不等聚合）；注入进聚合窗口
+        self._last_speech_at = time.time()
+        self._sentence_total += 1
+        # ── 链路计时锚点①：ASR 确认（说过回声/他人门禁的才是真人句）──
+        t = self._turn_timing
+        now = time.time()
+        # 新表判定：无表 / 45s 僵尸 / 上一轮已封口派出但 8s 内没等到回声
+        # （agent 哑了或被打断没出声——旧表作废，本轮重新开表）
+        if (
+            t is None
+            or ("push" not in t and now - t.get("asr", now) > 45)
+            or ("flush" in t and "push" not in t and now - t["flush"] > 8.0)
+        ):
+            self._turn_timing = {
+                "speech_end": self._last_vad_speech_at or self._last_speech_at,
+                "asr": now,
+            }
+            self._work_s = 0.0
+            self._tool_busy_at = None
+        else:
+            # 同一轮的后续句：刷新"最后一帧人声"。TTS 播放中 mic 会收到小满
+            # 自己的声音，VAD 时间戳被回声刷高——那不是用户语声，用句子到达
+            # 时刻近似（比真实语声结束晚 ~0.5s，可接受）
+            if is_tts_active(self.instance_id):
+                cand = now
+            else:
+                cand = self._last_vad_speech_at or now
+            self._turn_timing["speech_end"] = max(t.get("speech_end", 0.0), cand)
+            self._turn_timing["last_asr"] = now  # 断句口径锚点：最后确认句（2026-11-02 zhp）
+        self._last_asr_activity_at = time.time()  # 确认句也是 ASR 流活动
+        self._push({"type": "sentence", "text": text})
+        # ── 说话人切换硬隔断（2026-11-01 zhp："有明确间隔的应该硬隔断"）──
+        # 多人环境（旁人连续聊天）里，句级声纹的说话人切换点就是 utterance
+        # 边界：旁人接话瞬间把上一说话人的积压立即终断送出——用户的话不被
+        # 旁人的持续人声拖着不终断（灰字永挂根因），旁人的话也独立成段
+        # （带"未知说话人"前缀，要不要理由模型判断）。
+        _speaker = self._current_speaker_id
+        if (
+            self._buf.has_unflushed()
+            and self._pending_speaker is not None
+            and _speaker != self._pending_speaker
+            and not (self._pending_speaker_att and self._current_speaker_att)
+        ):
+            # 集合内成员间切换（张三→李四无缝接续）= 同一轮连续内容，不隔断
+            # （2026-11-02 zhp：默认"从李四和张三都没有话的时候截断"）；
+            # 集合外接话（旁人 / 指定模式外的人）照旧隔断——指定模式"以谁
+            # 做截断"：张三停了李四在说不延长，李四句到达即张三段成事件。
+            logger.info(
+                "web-voice speaker switch %r→%r: flush pending utterance",
+                self._pending_speaker or "未知", _speaker or "未知",
+            )
+            self._flush_pending(force=True)
+        if not self._buf.has_unflushed():
+            # 归属判据只看已定稿未消费（has_unflushed）——pending_content 含
+            # live，连续说话时恒真=归属更新死锁（2026-11-07 五连命中标未知根因）
+            self._pending_speaker = _speaker  # 无积压：新 utterance 归属本说话人
+            self._pending_speaker_label = self._current_speaker_label
+            self._pending_speaker_att = self._current_speaker_att
+            # 取证（2026-11-07 标签断点）：归属更新三点对账之二
+            logger.info(
+                "web-voice utterance owner set: %r label=%r att=%s",
+                self._pending_speaker, self._pending_speaker_label,
+                self._pending_speaker_att,
+            )
+        # definite 定稿入队（2026-11-05 回归修复：8afc9e0 perf 重构把
+        # _buf.feed_sentence(text) 挪进 feed_sentence 却漏了接线——确认句
+        # 从此不进队列，定稿锁/硬隔断/终断升级/静默哨兵全链路失效，12 个
+        # 存量测试红灯的根因）。开话轮判据取在入队之后（见下）。
+        self.feed_sentence(text)
+        # 空 definite 不重开话轮（2026-11-05 zhp 实测"明明有新内容却说他说
+        # 完了"）：终断已把 partial 尾巴带走后，迟到的确认句只是补录定稿
+        # （入队后队列仍空）——此时置 _utterance_open=True 会让空队列+话轮
+        # 开在下一轮 flush 误发"他说完了"空终断，agent 收到与刚发出的内容
+        # 事件相矛盾的噪声信号。只有确实带来新 pending 内容才开话轮。
+        if self._buf.pending_content():
+            self._utterance_open = True
+            self._sentences += 1
+    def _enroll_absorb(self, text: str, bg_ms: int, ed_ms: int) -> None:
+        """注册模式单句入档（2026-11-07 zhp 一段话版）：质量闸+入档+时长进度。
+
+        与对话链完全隔离——调用方在入口短路，队列/事件/打断全不经过。
+        完成判据=累计有效语音时长（definite 的 bg→ed 区间），转写内容不
+        参与判据——ASR 听错、拆句并句都不卡进度；用户也可随时手动点
+        「完成」收口（finish_enrollment）。达标/超时/质量闸拒绝时播报一次。
+        """
+        try:
+            from infrastructure.perception.speaker_registry import get_speaker_registry
+            from infrastructure.perception.voiceprint import embed
+
+            sentence_pcm = self._slice_sentence_pcm(bg_ms, ed_ms)
+            if sentence_pcm is None:
+                tail = bytes(self._pcm_ring[-64000:])
+                if len(tail) >= 32000:
+                    sentence_pcm = tail
+            if sentence_pcm is None:
+                self._push({"type": "enroll_progress", "left": 1,
+                            "have": round(self._enroll_have, 1),
+                            "need": _ENROLL_NEED_S,
+                            "error": "没采到这句的音频，请继续自然读那段话。",
+                            "text": text[:30]})
+                return
+            emb = embed(sentence_pcm)
+            if emb is None:
+                self._push({"type": "enroll_progress", "left": 1,
+                            "have": round(self._enroll_have, 1),
+                            "need": _ENROLL_NEED_S,
+                            "error": "这句太短/太轻，请再自然读几句。",
+                            "text": text[:30]})
+                return
+            registry = get_speaker_registry(self.instance_id)
+            # 质量闸（2026-11-02 污染事故）：注册句须与目标档已吸收句同源
+            # （相似 ≥0.60），混入他源 → 中断注册提示重录。本次注册首句豁免
+            # （_enroll_have==0）：fresh 清锚点发生在入档时，重录首句面对的
+            # 还是旧锚点（2026-11-07 回归：误删豁免致重录首句对旧样本被拒）。
+            _up = registry._profiles.get(self._enroll_target) if self._enroll_target else None
+            if (
+                _up is not None and _up.anchors
+                and self._enroll_have > 0
+                and _up.similarity(emb) < 0.60
+            ):
+                self._enroll_left = 0
+                _msg = ("这句和刚才录的不像同一个人，环境太吵了。"
+                        "请在系统设置里重新点「录制我的声纹」。")
+                self._push({"type": "enroll_progress", "left": 0,
+                            "error": _msg, "text": text[:30]})
+                logger.info(
+                    "web-voice enroll QUALITY gate: mixed source rejected sim=%.3f have=%.1fs",
+                    _up.similarity(emb), self._enroll_have,
+                )
+                from infrastructure.perception.voice_output import speak
+                speak(_msg, instance_id=self.instance_id)
+                return
+            p2 = registry.enroll_speaker(
+                emb, speaker_id=self._enroll_target, label=self._enroll_label,
+                fresh=self._enroll_pending_fresh)
+            self._enroll_pending_fresh = False   # fresh 只作用首句
+            self._enroll_target = p2.speaker_id  # 新建档回填 id（后续句并入同档）
+            self._enroll_have += max(0.0, (ed_ms - bg_ms) / 1000.0)
+            self._current_speaker_id = p2.speaker_id
+            self.debug_log("enroll", have=round(self._enroll_have, 1), text=text[:30])
+            if self._enroll_have >= _ENROLL_NEED_S:
+                self._finish_enrollment_common()
+            elif time.time() - self._enroll_started_at > _ENROLL_MAX_WAIT_S:
+                # 超时兜底：一直没读够（环境吵/人离开）自动收口并如实播报
+                self._enroll_left = 0
+                self._push({"type": "enroll_progress", "left": 0})
+                from infrastructure.perception.voice_output import speak
+                speak("录的时间有点长，先这样。识别效果可能一般，建议在安静环境重新录一次。",
+                      instance_id=self.instance_id)
+            else:
+                self._push({"type": "enroll_progress", "left": 1, "text": text[:30],
+                            "have": round(self._enroll_have, 1), "need": _ENROLL_NEED_S,
+                            "passage": _ENROLL_TEXT})
+        except Exception:
+            logger.exception("web-voice enroll absorb failed")
+            self._enroll_left = 0
+
+    def _finish_enrollment_common(self) -> None:
+        """注册收口公共路径（自动达标 / 手动点「完成」共用）：置完成态+播报。"""
+        self._enroll_left = 0
+        self._push({"type": "enroll_progress", "left": 0})
+        from infrastructure.perception.voice_output import speak
+        speak("好，声纹录完了，现在正常说话我就能认出你。",
+              instance_id=self.instance_id)
+
+
+    def feed_sentence(self, text: str) -> None:
+        """确认句后处理：定稿入队 + [asr-perf] 成句耗时日志 + 静默期句级哨兵。
+
+        2026-11-05 回归修复：8afc9e0 perf 重构把 _buf.feed_sentence(text)
+        从 _on_sentence 挪进本方法做耗时统计，但漏了接线（无人调用、
+        definite 不进队列）——恢复 _on_sentence 尾部调用并补回入队首行。
+        """
+        self._buf.feed_sentence(text)   # 写入转写队列（重复由队列结构消灭）
+        self._last_definite_at = time.time()   # 投递延迟打点：definite 到达时刻
+        dt_total = (time.time() - self._first_partial_perf_at) if self._first_partial_perf_at else 0.0
+        logger.info(
+            "[asr-perf] sentence done: provider=%s partial_n=%d 首字→成句=%.2fs text=%s",
+            getattr(self, "_perf_provider", "?"), self._partial_perf_n, dt_total, (text or "")[:30],
+        )
+        self._partial_perf_n = 0
+        self._first_partial_perf_at = 0.0
+        self.debug_log("sentence", text=text[:40])
+        # 静默期句级哨兵（2026-11-02 zhp：每句 ASR 之后查关键词——命中立即
+        # 结束静默期，全部收集汇总成一个事件触发；句级检查即时（不等断句窗））
+        _kw = self._silent_keyword_hit(text)
+        if _kw is not None:
+            self._last_dialogue_voice_at = time.time()
+            self._silent_flush(f"{self._current_speaker_label or '未知说话人'}：{text}")
+            # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
+            # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）
+            self._buf.consume(force=True)
+        elif (self._in_silent() and not self._silent_persist
+              and self._vad_is_user is not False):
+            # 聆听模式本人开口即转对话（2026-11-11 zhp 二次纠正定稿）：只
+            # 退静默切模式，**不走关键词汇总投递**——这句话照常留在队列里
+            # 由常规 flush（0.5s 闸）按正常对话管线送出，模型自己听、自己
+            # 决定要不要答（答=对话继续；不答=可能只是环境话，后续 60s 无
+            # 输出自动静默回聆听）。关键词唤醒才是"叫醒"语义（汇总投递）。
+            # 值守模式不切（应完继续值守）；静音壳侧不送音天然不触达。
+            # 声纹口径同 user_speaking_window：本人/判不了都算（判不准不卡死）。
+            # 已收集的环境背景不清不动，留给下次关键词唤醒随汇总带出。
+            logger.info("web-voice silent exit: 本人开口（聆听→对话，正常管线提交）")
+            self._last_dialogue_voice_at = time.time()
+            self.end_silent_period(trigger="本人开口")
+        self._push_draft_state()
+
+    def begin_enrollment(
+        self, target_id: str | None = None, label: str = "", fresh: bool = True,
+    ) -> None:
+        """声纹注册模式入口（系统设置按钮）：清队列残句、进入注册态。
+
+        2026-11-07 zhp 重定：一段话一次下发（不逐句）、无开始播报（TTS 占
+        通道让用户干等）；完成判据=累计有效语音时长≥_ENROLL_NEED_S，转写
+        与原文有出入不卡进度，读够也可手动「完成」收口。
+        2026-11-06 多声纹：target_id=None → 录制新档案；给定 → 重录该档
+        （fresh 清锚点从零吸收）。期间对话链完全静止。
+        """
+        self._enroll_target = target_id
+        self._enroll_label = label or ""
+        self._enroll_pending_fresh = bool(fresh)
+        self._enroll_left = 1                  # 哨兵：注册中
+        self._enroll_have = 0.0
+        self._enroll_started_at = time.time()
+        self._buf.consume(force=True)          # 入口清残句：注册期零投递
+        try:
+            from infrastructure.perception.voice_output import stop_playback
+            stop_playback(instance_id=self.instance_id)   # 录制时静音实例对话（zhp 2026-11-07）：TTS 残声混入
+            # PCM 环会污染注册锚点，也让用户戴着回声读照读段
+        except Exception:
+            pass
+        who = self._enroll_label or ("新声纹" if target_id is None else "该档案")
+        self._push({"type": "enroll_progress", "left": 1, "label": who,
+                    "passage": _ENROLL_TEXT, "have": 0.0, "need": _ENROLL_NEED_S})
+        logger.info("web-voice enrollment STARTED (ui entry) target=%s label=%s",
+                    target_id or "NEW", self._enroll_label)
+
+    def finish_enrollment(self) -> None:
+        """用户手动点「完成」（2026-11-07 zhp）：读够了自己收口，不等判据。"""
+        if self._enroll_left <= 0:
+            return
+        self._finish_enrollment_common()
+
+    def cancel_enrollment(self) -> None:
+        if self._enroll_left <= 0:
+            return
+        self._enroll_left = 0
+        self._push({"type": "enroll_progress", "left": 0, "cancelled": True})
+        logger.info("web-voice enrollment cancelled")
+
+    def _push_draft_state(self) -> None:
+        """转写现场状态下行（2026-11-05 zhp：ASR 结果状态可视化）。
+
+        页面 draft 暂存架数据源：pending=已成句未注入文本（_buf 消费锁之后
+        的待出队部分）、silent_n=静默期已收集条数——「未注入」与「静默累计」
+        分开呈现，不再让"我说了它怎么没反应"成为黑盒。
+        """
+        try:
+            pending = self._buf.pending_preview().strip()
+            in_silent = self._in_silent()
+            self._push({
+                "type": "draft_state",
+                "pending": pending[:300],
+                "silent": in_silent,
+                "silent_n": len(self._silent_buf) if in_silent else 0,
+                # 唤醒词随行（zhp 2026-11-05：页面三态展示"说「xx」可叫醒"需要它）
+                "silent_keywords": list(self._silent_keywords),
+                "persist": self._silent_persist,
+                # 收音明细（zhp：换行+时间戳）：_silent_buf 本就存了时刻，下行带上
+                "silent_texts": [
+                    {"ts": time.strftime("%H:%M", time.localtime(ts)), "text": t}
+                    for ts, t in self._silent_buf[-12:]
+                ] if in_silent else [],
+            })
+        except Exception:
+            logger.debug("push draft_state failed", exc_info=True)
+
+    def _maybe_local_finalize(self):
+        """本地 ASR 档（2026-11-07 三档）：发音停顿超窗 → 整段转写本轮缓冲 →
+        走 on_sentence 定稿链（队列/声纹/分段/注入全复用）。
+
+        证据源与 provider 无关：静默=终断锚点（_last_gate_open_at，feed_pcm
+        只给真实人声/能量过门刷新）。窗取 0.9s（比投递 pause_s 稍长——转写
+        成本高不做试切，一次收整轮）。模型未下载 → available False → 转写
+        返回空串，不产生事件。
+
+        推理下沉 worker 线程（2026-11-07 机器过载实证）：SenseVoice 推理
+        同步跑在聚合线程上时，过载时一次推理卡住整个 flush tick 数秒——
+        断句/投递/恢复全被拖住（16:2x 断句 21.5s）。tick 只做微秒级判定，
+        转写完成后 worker 直调 on_sentence（跨线程回调与豆包链同构，下游
+        零改动）。返回 worker 线程供测试 join（生产无等待）；无触发返回 None。
+        """
+        stream = getattr(self, "_local_asr_stream", None)
+        if stream is None or self._enroll_left > 0:
+            return None
+        if self._local_finalize_inflight:
+            return None          # 上一轮转写在跑：不叠（finalize_turn 已清缓冲）
+        if not stream.has_turn_audio():
+            return None
+        silence = (
+            time.time() - self._last_gate_open_at
+            if self._last_gate_open_at > 0
+            else None
+        )
+        if silence is None or silence < 0.9:
+            return None
+
+        def _finalize_work() -> None:
+            try:
+                try:
+                    text, bg_ms, ed_ms = stream.finalize_turn()
+                except Exception:
+                    logger.warning("local-asr finalize failed", exc_info=True)
+                    return
+                finally:
+                    self._local_finalize_inflight = False
+                if not text:
+                    return
+                logger.info("[local-asr] finalized %dms -> %r", ed_ms - bg_ms, text[:40])
+                self._last_asr_activity_at = time.time()
+                self._utterance_open = True   # 有内容成句 → 话轮开（与豆包 partial 同语义）
+                self._on_sentence(text, bg_ms, ed_ms)
+            except Exception:
+                logger.warning("local-asr finalize callback failed", exc_info=True)
+
+        worker = threading.Thread(target=_finalize_work, daemon=True,
+                                  name="local-asr-finalize")
+        self._local_finalize_inflight = True
+        worker.start()
+        return worker
+
+    def _flush_loop(self) -> None:
+        """聚合线程：说话停顿超过 hold 窗口 → 把累积句合成一条注入。"""
+        while True:
+            time.sleep(0.1)
+            try:
+                self._flush_tick()
+            except Exception:
+                # warning 落盘（2026-11-05 终断 36s 事故：吞 debug 导致
+                # flush 循环持续异常但零痕迹，STUCK 只能证明 pending 滞留）
+                logger.warning("utterance flush tick failed", exc_info=True)
+
+    def _flush_tick(self) -> None:
+        """单次聚合节拍（_flush_loop 每 0.1s 调一次；测试可直驱验证接线）。
+
+        自动静默检查挂在这里（2026-11-10 接线修复，zhp"自动值守没生效"
+        根因）：原实现只在 _silent_collect（用户说话投递时）顺带查——用户
+        不开口就永不检查，自动进入形同虚设。用户闲置才是它要兜的场景。"""
+        self._maybe_auto_silent()
+        _now = time.time()
+        if _now - getattr(self, "_tick_hb_at", 0.0) >= 30.0:   # 心跳（2026-11-11 zhp"自动静默没触发"排障）：30s 一条，证明循环活着+守卫看的三个基准
+            self._tick_hb_at = _now
+            logger.info(
+                "flush tick alive: silent=%s since_speech=%.0fs epoch_age=%.0fs dialogue_voice=%.0fs",
+                self._in_silent(), _now - self._last_agent_spoke_at,
+                _now - self._voice_epoch_at,
+                _now - self._last_dialogue_voice_at)
+        if self._timing_emit_at and time.time() >= self._timing_emit_at:
+            # 收表兜底：首块推达 1.5s 内没等到"实际起播"回报也出分解
+            self._push_turn_timing()
+        self._maybe_fire_recovery()
+        self._maybe_local_finalize()
+        self._flush_pending(force=False)
+
+    def _flush_pending(self, *, force: bool) -> None:
+        """转写队列消费（2026-11-06 zhp 终版模型）：
+
+        ASR 转写分稳定（定稿）/不稳定（partial）两部分；投递信号 =
+        **所有不稳定转写变成稳定后，且发音停顿累计 ≥1s** → 立即投递
+        （全部出队、清空队列、一次性投递）。稳定转写滞后于发音，双条件
+        与门自然吸收滞后；此模型下不可能重复投递。
+        force（会话停/说话人切换）= 信号强制成立。
+        """
+        buf = self._buf
+        self._log_stuck_if_any()
+        if not buf.pending_content():
+            return
+        final = force
+        if not force:
+            now = time.time()
+            silence = (
+                now - self._last_vad_speech_at
+                if (self._vad.available and self._last_vad_speech_at > 0)
+                else None
+            )
+            _idle = now - self._last_speech_at
+            _gate_silence = (
+                now - self._last_gate_open_at
+                if self._last_gate_open_at > 0
+                else None
+            )
+            _asr_idle = (
+                now - self._last_asr_activity_at
+                if self._last_asr_activity_at > 0
+                else None
+            )
+            # ── 投递信号（2026-11-06 zhp 终版公式）──
+            # 全部不稳定转写变成稳定后，且发音停顿累计 ≥1.5s → 立即投递。
+            # 稳定转写滞后于发音：两条件与门，投递时刻=max(稳定时刻, 停顿
+            # 满 1.5s)，滞后被自然吸收。发音停顿的证据：VAD 静默 / 声学门
+            # 静默；ASR 停吐 ≥2.5s 等价（声音输入的唯一证据=partial 流动）。
+            # 打断播报的响应速度不在这（barge-in 走 partial 级判据）。
+            # 停顿闸分档（2026-11-06 zhp"转写到事件提交不该慢"）：definite 全定稿
+            # 时豆包已判定句尾停顿，等 1.0s 是重复等待 → 0.5s；无 definite 的
+            # 兜底路径保持 1.0s（豆包 36s 事故的防线不动）。
+            pause_s = (
+                _DELIVERY_PAUSE_CONFIRMED_S if buf.is_fully_confirmed()
+                else _DELIVERY_PAUSE_S
+            )
+            quiet = (
+                (silence is not None and silence >= pause_s)
+                or (_gate_silence is not None and _gate_silence >= pause_s)
+                or (silence is None and _gate_silence is None
+                    and _idle >= pause_s)
+                or (_asr_idle is not None and _asr_idle >= 2.5)
+            )
+            # 内容稳定：全部定稿；ASR 停吐 2.5s 视为流收敛（definite 长期
+            # 缺席的唯一兜底，2026-11-05 豆包 36s 事故形态，正常路径不触达）。
+            stable = buf.is_fully_confirmed() or (
+                _asr_idle is not None and _asr_idle >= 2.5
+            )
+            if not (stable and quiet):
+                return
+            # 杂音抖动的短活动句（<4 字且无定稿句）不值得成段——留在队列等涨
+            if (
+                not buf.has_confirmed()
+                and len(buf.live_delta()) < 4
+                and not self._utterance_open
+            ):
+                return
+            final = True
+        _flush_speaker = self._pending_speaker  # 组装出队文本前捕获（下面清空）
+        _flush_label = self._pending_speaker_label or "未知说话人"
+        # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
+        logger.info("web-voice flush as %r (id=%r)", _flush_label, _flush_speaker)
+        # 信号成立：全部出队、清空队列（zhp：投递所有消息，清空队列）
+        text = buf.consume(force=True)
+        self._pending_speaker = None
+        self._pending_speaker_label = "未知说话人"
+        if not text:
+            return
+        self._last_flush_at = time.time()
+        # 回声闸在加说话人前缀之前跑（2026-11-11 实锤）：前缀稀释覆盖率——
+        # 「地点」0.50 →「未知说话人：地点」0.12，同一碎片二次钻闸注入成假
+        # 事件。闸内增量指纹/熔断基准也因此统一在裸文本域。
+        if self._echo_gate_blocks(text):
+            logger.info("web-voice echo gate FLUSH dropped: %s", text[:40])
+            return
+        # 关键词哨兵并发防线（2026-11-11 22:49 同句双气泡实证）：本句刚被
+        # 静默唤醒汇总投递过 → 常规 flush 跳过（对称于 _silent_flush 的
+        # trigger-already-flushed 检查，两个线程谁先到谁投递）
+        _t_n = _silent_norm(text)
+        _st_n, _st_t = getattr(self, "_last_silent_trigger", ("", 0.0))
+        if _t_n and _t_n == _st_n and time.time() - _st_t < 3.0:
+            logger.info(
+                "web-voice flush skip (already delivered by silent wake): %s", text[:40]
+            )
+            self._last_flush_emit_norm = (_t_n, time.time())
+            return
+        self._last_flush_emit_norm = (_t_n, time.time())
+        # 说话人标注 utterance 级一次（句级干净，队列差分无前缀干扰）
+        text = f"{_flush_label}：{text}"
+        self._vad_speech_started_at = 0.0  # 本轮封口，下一轮人声重新计时
+        self._utterance_open = False
+        self._buf.compact()
+        # 投递延迟三点打点（2026-11-06 zhp"卡一下"量化）：停嘴(VAD)→出队=用户
+        # 体感的提交延迟；definite→出队=闸补等（差值即豆包侧判定时长）。
+        _now = time.time()
+        _since_mouth = (
+            f"{_now - self._last_vad_speech_at:.2f}s"
+            if (self._vad.available and self._last_vad_speech_at > 0) else "N/A"
+        )
+        _since_def = (
+            f"{_now - self._last_definite_at:.2f}s"
+            if getattr(self, "_last_definite_at", 0) > 0 else "N/A"
+        )
+        logger.info(
+            "web-voice utterance final (停嘴→出队 %s ｜ definite→出队 %s): %s",
+            _since_mouth, _since_def, text[:40],
+        )
+        # ── 链路计时锚点②：事件写入（出队→emit→DB）──
+        t_timing = self._turn_timing
+        if t_timing is not None:
+            t_timing["flush"] = time.time()
+        # ── 回声闸补位已前移到加说话人前缀之前（2026-11-11 去稀释）──
+        self._transcript_lines.append(text)
+        self._utterance_seq += 1
+        self._utterance_log.append((self._utterance_seq, text))
+        if len(self._utterance_log) > 50:
+            self._utterance_log = self._utterance_log[-50:]
+        self.debug_log("flush", text=text[:40])
+        # 打断后的注入：新回复天然越过清空水位（入队晚于水位）自动恢复出声
+        self._user_interrupted = False
+        self._low_coverage_streak = 0
+        # 抢话抑制收口（2026-11-09 zhp 需求2）：提交时刻起正常播放；被扣段
+        # 文本随本条提交带出。作废水位不在此刷新——打断唤醒的新回复 armed
+        # 于提交前，按提交刷新会把它误当旧尾巴整条拦掉（用本轮开口时刻，
+        # 见 _void_reply_ts 写点）
+        _intr_text = self.drain_interrupted_tts()
+        if _intr_text:
+            logger.info("web-voice interrupted agent text attached (%d chars): %r",
+                        len(_intr_text), _intr_text[:40])
+        _cut_pos = self.drain_playback_stopped_at()
+        if _cut_pos:
+            logger.info("web-voice playback stopped-at attached seq=%d %r",
+                        _cut_pos[0], _cut_pos[1][:30])
+        # 静默期材料暂存（2026-11-09 zhp"打断的信息没见到"根修）：静默期里
+        # 事件会被 _silent_collect 拦截收进值守摘要——材料若在此消费即白丢
+        # （20:09:07 实锤：attached 后被静默吞，agent 永远没收到）。暂存到
+        # 唤醒触发（_silent_flush）时随汇总事件带出；非静默照常直带。
+        if self._in_silent() and (_intr_text or _cut_pos):
+            prev = getattr(self, "_silent_intr_pending", None) or ("", None, 0.0)
+            self._silent_intr_pending = (
+                (prev[0] or "") + _intr_text,
+                _cut_pos or prev[1],
+                time.time(),
+            )
+            logger.info("web-voice 打断材料暂存（静默期），待唤醒随汇总事件带出")
+            _intr_text, _cut_pos = "", None
+        if not self._in_silent():
+            self._last_dialogue_voice_at = time.time()   # 对话提交=活动（自动静默基准）
+        self._emit_to_instance(text, in_progress=False,
+                               speaker_label=_flush_label,
+                               speaker_is_user=_flush_speaker not in ("", None),
+                               interrupted_agent_text=_intr_text or None,
+                               playback_stopped_at=_cut_pos)
+        # emit 返回 = 事件已落库（锚点②完成）
+        self._last_emit_at = time.time()
+        if self._turn_timing is not None and "flush" in self._turn_timing:
+            self._turn_timing["event"] = time.time()
+
+    def _log_stuck_if_any(self) -> None:
+        """滞留取证（2026-11-01 zhp"说完了还挂灰字，偶发"）：队列有内容但
+        >3s 未出队 → WARNING 打全部判定输入（3s 限频）。偶发问题先抓现场，
+        复现一次日志即自动定位是哪条判据卡住。"""
+        buf = self._buf
+        now = time.time()
+        if (
+            not buf.pending_content()
+            or buf.first_pending_at <= 0
+            or now - buf.first_pending_at < 3.0
+            or (self._last_emit_at > 0 and now - self._last_emit_at < 3.0)
+        ):
+            return
+        if now - self._stuck_warned_at < 3.0:
+            return
+        self._stuck_warned_at = now
+        silence = (
+            now - self._last_vad_speech_at
+            if (self._vad.available and self._last_vad_speech_at > 0)
+            else None
+        )
+        logger.warning(
+            "web-voice STUCK %.1fs: pending=%r tail=%r sent=%d conf=%d age=%.1f "
+            "silence=%s window=%.2f last_speech=%.1fs_ago hold=%.1f "
+            "partial_new=%.1fs_ago vad=%s tts_suspect=%s "
+            "gate_silence=%.1f gate_open=%.1f",
+            now - buf.first_pending_at,
+            buf.pending_content(),
+            buf.pending_preview()[-60:],
+            len(buf._sent_consumed), len(buf._done),
+            now - buf.first_pending_at if buf.first_pending_at else 0,
+            f"{silence:.2f}" if silence is not None else "N/A",
+            _DELIVERY_PAUSE_S,
+            now - self._last_speech_at if self._last_speech_at else -1,
+            self.sentence_hold_s,
+            now - self._last_partial_new_at if self._last_partial_new_at else -1,
+            self._vad.available,
+            self._tts_echo_suspect(),
+            (now - self._last_gate_open_at) if self._last_gate_open_at > 0 else -1,
+            self._gate_open,
+        )
+
+    def _on_stream_error(self, message: str) -> None:
+        # 空音频错误（45000002）：静默值守/无人说话时豆包持续流的正常现象，不打扰用户
+        if "45000002" in message or "No audio was received" in message:
+            logger.debug("web-voice asr empty-audio (suppressed): %s", message[:80])
+            return
+        self._push({"type": "asr_error", "message": message})
+
+    # ── 内部 ────────────────────────────────────────────────────────────────
+
+    def _push(self, msg: dict[str, Any]) -> None:
+        try:
+            self._push_client(msg)
+        except Exception:
+            logger.debug("push_client failed (client gone?)", exc_info=True)
+
+    def _current_mode_note(self) -> str:
+        if self._mode_note_override.strip():
+            return self._mode_note_override
+        return self.MODE_NOTE_AMBIENT if self.ambient else self.MODE_NOTE_DIALOG
+
+    # ── 静默期（2026-11-02 zhp 设计：ASR/队列/截断照常，事件出口熔断，
+    #    关键词哨兵汇总触发；模型主动进入 or 模型没说话自动进入——阈值
+    #    2026-11-10 zhp 拍板 10min→60s）──
+    _SILENT_AUTO_S = 60.0         # 模型多久没说话自动进入静默期
+    _SILENT_SUMMARY_MAX = 1000    # 背景正文上限，超出省略前序（省略只作用于背景）
+    _SILENT_RECENT_GAP_S = 3.0    # 2026-11-07 zhp：相邻间隔 >3s 的归「背景」，
+                                  # ≤3s 连着触发句的归「当前情况」（进唤醒气泡）
+
+    def _in_silent(self) -> bool:
+        if self._silent_until == float("inf"):
+            return True
+        if time.time() < self._silent_until:
+            return True
+        if self._silent_until > 0:
+            # 有限时长静默的自然过期（2026-11-05 排查辅助：过期无痕曾让
+            # "duration 设短已过期"类问题只能靠猜）
+            logger.info("web-voice silent period expired naturally (set until %.0f)",
+                        self._silent_until)
+            self._silent_until = 0.0
+            self._push({"type": "silent_exit", "trigger": "expired"})
+        return False
+
+    def _maybe_auto_silent(self) -> None:
+        """模型超阈值没说话 → 自动进入静默期（挂机收音的零打扰态）。
+
+        计时基准=max(_last_agent_spoke_at, _voice_epoch_at, _last_dialogue_voice_at)
+        ——零活动兜底 + 对话活动锚（2026-11-11 zhp"唤醒即被拉回静默"实锤：
+        关键词唤醒退静默后，模型还在处理，下一 tick 守卫见"不在静默+超 60s"
+        立刻重新进静默，唤醒形同虚设；对话中用户说话同样不刷新旧基准）
+        （2026-11-11 zhp 实锤"之前他没进入"）：原守卫"模型从未说话则不计时"
+        让模型没落过账的会话永不自动静默（典型=零凭据黑洞：LLM 调用失败
+        静默无回复），改为纪元兜底=开麦 60s 内必有人开口，否则即静默；
+        阈值 _SILENT_AUTO_S（2026-11-10 zhp 拍板 60s）。
+        由 _flush_tick 周期驱动 + _silent_collect 兜底双路检查。"""
+        if (
+            self._in_silent()
+            or time.time() - max(self._last_agent_spoke_at, self._voice_epoch_at,
+                                 self._last_dialogue_voice_at)
+            < self._SILENT_AUTO_S
+        ):
+            return
+        self.enter_silent_period(
+            minutes=0,  # 无限期，直到关键词/工具结束
+            keywords=None,
+            reason=f"自动静默：模型 {int(self._SILENT_AUTO_S)}s 未说话",
+        )
+
+    def _load_silent_wake_keywords(self) -> list[str]:
+        """静默唤醒词（2026-11-10 zhp 二次裁决：与实例「唤醒词」合体，同一词表）。
+
+        唤醒词唯一词表 = perception.wake_words（实例配置面板维护），已被
+        _persona_names 第三源吸收进 _agent_names——静默哨兵直接沿用
+        _agent_names，不再读独立字段 perception.silent_wake_keywords
+        （概念已删）。模型不得自定义（set_silent_period 不再收 keywords）。
+        「注册」化石已清（2026-11-11 zhp"这个注册很难理解是啥"）：它原是
+        声纹注册的口令触发，11-06 口令流程废除（改系统设置入口）后这个词
+        只剩"莫名多一个唤醒词"的噪音。"""
+        return list(self._agent_names)
+
+    def enter_silent_period(self, *, minutes: float, keywords: list | None = None,
+                            reason: str = "", persist: bool = False) -> None:
+        # persist=True = 值守模式（zhp 2026-11-05：独立于一次性静默的新模式）——
+        # 关键词命中照常唤醒但不退静默，应完继续值守；退出仅 agent 显式 end 或人类手动。
+        # keywords 形参已废弃（2026-11-10 zhp：唤醒词归系统设置配置，模型不得
+        # 自定义）——保留形参仅为旧调用方兼容，传入值一律忽略。
+        self._silent_persist = bool(persist)
+        self._silent_until = (time.time() + minutes * 60) if minutes > 0 else float("inf")
+        self._silent_buf = []
+        note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
+        self._push({"type": "silent_enter", "note": note,
+                    "keywords": self._silent_keywords, "persist": self._silent_persist})
+        logger.info("web-voice silent period enter: %s", reason or "by tool")
+
+    def end_silent_period(self, *, trigger: str = "") -> None:
+        """结束静默期并（若有收集）汇总成一个事件触发。"""
+        if not self._in_silent():
+            return
+        self._silent_persist = False
+        self._silent_until = 0.0
+        self._push({"type": "silent_exit", "trigger": trigger})
+        logger.info("web-voice silent period end: %s", trigger or "by tool")
+
+    def note_agent_voice_started(self) -> None:
+        """模型 TTS 真出声（客户端上报 playback start）→ 自动切对话模式。
+
+        zhp 2026-11-11：模型开口说话，对方大概率马上接话（回复或喊停），
+        都得在对话模式才接得住——播放开始即退静默，不必等人先开口。
+        end_silent_period 幂等（非静默无害）。值守（persist）不退——
+        值守定义即"应完继续值守"（2026-11-05 zhp），模型说完回值守
+        等下一次唤醒词；如需值守同判，删掉 _silent_persist 守卫即可。
+        对自动静默锚的影响：_last_dialogue_voice_at 刷新为开口时刻，
+        长队列的播放尾段由 _last_agent_spoke_at（未来播完点）兜住，
+        不会播着播着中途入静默。
+        """
+        if not self._in_silent() or self._silent_persist:
+            return
+        self.end_silent_period(trigger="模型开口")
+        self._last_dialogue_voice_at = time.time()
+        self.debug_log("silent_exit_by_agent_voice")
+
+    def _silent_collect(self, text: str, speaker_label: str) -> bool:
+        """静默期收集一条转写（emit 出口拦截）。返回 True=已拦截。
+
+        关键词哨兵在句级（_on_sentence 已查）——此处只收集；turn_done 空信号
+        不收集（无内容）。
+        """
+        self._maybe_auto_silent()
+        if not self._in_silent():
+            return False
+        if not text or text.startswith("（他说完了"):
+            return True  # 空终断也不发
+        # text 已带说话人前缀（_flush_pending 拼好才进 _emit_to_instance）——
+        # 直接存，勿再拼 speaker_label（2026-11-05 zhp 截图实锤双重前缀
+        # "未知说话人：未知说话人："）
+        self._silent_buf.append((time.time(), text))
+        self.debug_log("silent_collect", n=len(self._silent_buf), text=text[:30])
+        self._push_draft_state()
+        return True
+
+    def _silent_flush(self, trigger_sentence: str,
+                      trigger_label: str = "关键词命中") -> None:
+        """关键词命中 → 收集汇总成一个事件触发（静默值守保持）。
+
+        一次性静默（默认）：命中即 end_silent_period 退静默回聆听（原语义，
+        2026-11-05 zhp 纠正"原本的一次性静默还是要的"）。值守模式
+        （_silent_persist，独立新主动作）：命中照常唤醒但**不退静默**——
+        应完继续值守，退出仅 agent 显式 end 或人类手动切换。
+
+        上下文组织（2026-11-07 zhp 四分规格）：①太早省略的背景（只在头部
+        标记条数）②没省略的背景（引用块展示）③近期背景（间隔 ≤3s 连着
+        触发句，跟唤醒句一起出现）④触发句。省略只作用于背景；提示语只
+        描述当前情况，不再指导"开口时交代"（每次交代都怪怪的，zhp 原话）。
+        """
+        entries = list(self._silent_buf)
+        self._silent_buf = []
+        # 触发句自身剔重（2026-11-07 zhp 真机：它先随 in_progress 进了收集
+        # 队列（说话人=未知），flush 又以识别后前缀单独成行→"最后两条一样"）
+        while entries and _silent_is_trigger_dup(entries[-1][1], trigger_sentence):
+            entries.pop()
+        if not self._silent_persist:
+            self.end_silent_period(trigger=trigger_label)
+        else:
+            logger.info("web-voice silent flush (persist kept, still on duty): %s", trigger_sentence[:30])
+        background, recent = split_silent_entries(
+            entries, time.time(), self._SILENT_RECENT_GAP_S)
+        fmt = lambda seq: [time.strftime("[%H:%M]", time.localtime(ts)) + " " + t
+                           for ts, t in seq]
+        bg_lines, recent_lines = fmt(background), fmt(recent)
+        head = ""
+        if sum(len(t) for _, t in background) > self._SILENT_SUMMARY_MAX:
+            kept: list[str] = []
+            kept_len = 0
+            while bg_lines and kept_len < self._SILENT_SUMMARY_MAX:
+                line = bg_lines.pop()
+                kept.insert(0, line)
+                kept_len += len(line) + 2
+            head = (f"……更早内容已省略（本次共 {len(background)} 条，"
+                    f"调 get_silent_log 查看全部）")
+            bg_lines = kept
+        parts = ["（你刚从静默期返回——以下是你静默期间安静收集的背景，"
+                 "以及紧接触发句的当前情况。）"]
+        if bg_lines or head:
+            parts.append("[背景]" + ("\n" + head if head else "")
+                         + "\n" + "\n".join(bg_lines))
+        parts.append("[当前情况]")
+        if recent_lines:
+            parts.append("\n".join(recent_lines))
+        parts.append(f"[{time.strftime('%H:%M')}] {trigger_sentence}（←触发句）")
+        if head:
+            parts.append("（以上是静默期全部收集，可调 get_silent_log 查看更多/全部）")
+        summary = "\n".join(parts)
+        # 并发双投递防线（2026-11-11 22:49 实证）：关键词哨兵（ASR 线程）与
+        # 常规 flush 线程（delivery-pause 闸）同句竞态——事件层 debounce-merge
+        # 收敛成一条事件（agent 只收到一条），但两条 event_sent 推送都到页面
+        # =同句两个气泡。触发句刚被常规管线投递过 → 汇总不再重复发：关键词
+        # 使命=唤醒，触发句已送达即达成（10ms 级竞态窗口内背景必为空）。
+        _trig_n = _silent_norm(trigger_sentence)
+        _last_n, _last_t = getattr(self, "_last_flush_emit_norm", ("", 0.0))
+        if _trig_n and _trig_n == _last_n and time.time() - _last_t < 3.0:
+            logger.info(
+                "web-voice silent flush skip (trigger already flushed by normal path): %s",
+                trigger_sentence[:30],
+            )
+            return   # end_silent_period 已在上方执行
+        self._last_silent_trigger = (_trig_n, time.time())
+        # 汇总走正常事件链路（打断断点等 extra 照常；ack 为条件式引导
+        # ——2026-11-03 zhp 定调："先应一声还是要的，但前提是叫他做事或
+        # 问题完整了；只是提到关键词不应"）。
+        # silent_meta（2026-11-07 zhp：前端引用块+唤醒气泡）——background/
+        # recent 均为带说话人前缀与 [HH:MM] 的行，前端剥前缀与时间戳。
+        # speaker_label 取触发句的真实说话人前缀（此前写死固定人名——前端
+        # 剥前缀对不上会整句带前缀上气泡）
+        _fl = trigger_sentence.split("：", 1)[0] if "：" in trigger_sentence else "未知说话人"
+        # 静默期暂存的打断材料随唤醒汇总事件带出（新鲜度 120s：暂存太久
+        # 的位置/文本已失语境，丢弃防污染——与断点注入时效同参）
+        pend = getattr(self, "_silent_intr_pending", None)
+        self._silent_intr_pending = None
+        pend_text, pend_cut = "", None
+        if pend and time.time() - pend[2] <= 120:
+            pend_text, pend_cut = pend[0], pend[1]
+            logger.info("web-voice 打断材料随唤醒汇总带出 (%d chars, cut=%s)",
+                        len(pend_text), bool(pend_cut))
+        elif pend:
+            logger.info("web-voice 静默暂存打断材料过期丢弃 (%.0fs)",
+                        time.time() - pend[2])
+        self._emit_to_instance(summary, in_progress=False, silent_ack=True,
+                               speaker_label=_fl, speaker_is_user=True,
+                               silent_meta={"background": bg_lines,
+                                            "omitted": bool(head),
+                                            "head": head,
+                                            "recent": recent_lines,
+                                            "trigger": trigger_sentence},
+                               interrupted_agent_text=pend_text or None,
+                               playback_stopped_at=pend_cut,
+                               from_silent_flush=True)
+
+    def _silent_keyword_hit(self, text: str) -> str | None:
+        """句级关键词哨兵：返回命中的关键词（无则 None）。"""
+        if not self._in_silent() or not text:
+            return None
+        for kw in self._silent_keywords:
+            if kw and kw in text:
+                return kw
+        return None
+
+    def _emit_to_instance(self, text: str, *, in_progress: bool = False,
+                          speaker_label: str = "未知说话人",
+                          speaker_is_user: bool = False,
+                          silent_ack: bool = False,
+                          silent_meta: dict | None = None,
+                          from_silent_flush: bool = False,
+                          interrupted_agent_text: str | None = None,
+                          playback_stopped_at: tuple[int, str] | None = None) -> None:
+        """成句 → perception_signal 事件（复用热键语音链路 + 首轮速答标记）。
+
+        打断断点投递（2026-11-01 方案增补 10:26）：若这次 utterance 打断了
+        播报（stop_playback 捕获过未播内容、假打断恢复又被真人句取消），
+        把"上一段播到哪里、没播的是什么"随事件 payload 发给 agent——它
+        先接插话，再自己判断要不要补讲。投递即消费；拉取侧
+        （get_latest_input 的 interrupted_tts）只兜未投递的。
+
+        分段投递（2026-11-01）：in_progress=true = 用户还在说，这段是目前
+        听到的部分——agent 可预思考但别急着回复；说完了的信号 = 后续事件
+        不再带此标记，或 get_latest_input 查到 is_done。turn_done=true =
+        空终断（分段后停说、无新增内容，纯"说完了"信号）。
+        """
+        # 静默期出口熔断（2026-11-02 zhp）：ASR/队列/截断照常，事件不发——
+        # 收集（带时间戳）；关键词哨兵在 _on_sentence 句级已查（更即时）。
+        # 值守 flush 旁路（2026-11-05 bug：persist 不退静默 → 自己构造的
+        # summary 又被本闸拦截回存 → 触发句永不投递，拖到手动解除才批量
+        # 发出——zhp 实测"值守叫小满没反应"根因）：flush 是投递语义，直达。
+        if not from_silent_flush and self._silent_collect(text, speaker_label):
+            return
+        breakpoint_info = None
+        try:
+            from infrastructure.perception.voice_output import consume_breakpoint
+
+            breakpoint_info = consume_breakpoint(self.instance_id)   # 只取本实例桶
+        except Exception:
+            logger.debug("breakpoint consume failed", exc_info=True)
+        if not breakpoint_info:
+            # web 会话兜底（2026-11-07 zhp 实证：打断的剩余段从不进注入——原
+            # 捕获只看本地队列，web 段的账在 _web_segment_log+浏览器回报的
+            # 停播位置，注入路径从不读它们）。一次性消费+时效闸：只在刚发生
+            # 打断（≤120s）的第一条成句上带出，防后续轮次把新回复段当"剩余"。
+            # 双进程补源（2026-11-09 zhp"要告诉 agent 话没说完"）：_web_segment_log
+            # 在壳模式恒空（worker 经 HTTP 推段不落此账）→ 改读 hub 段账本
+            # （agent_seg+played 回写，master 侧完整事实源）。
+            _ia = getattr(self, "_interrupted_at", 0.0) or 0.0
+            # 残局作废闸（2026-11-09 zhp）：同通道文字输入后不再投递（close_breakpoint）
+            if not getattr(self, "_breakpoint_closed", False) and time.time() - _ia <= 120:
+                try:
+                    from infrastructure.perception.voice_output import collect_web_remaining
+
+                    breakpoint_info = collect_web_remaining(
+                        self.instance_id, getattr(self, "_interrupted_at_seq", None))
+                except Exception:
+                    logger.debug("web remaining collect failed", exc_info=True)
+                if not breakpoint_info:
+                    try:
+                        _delivered = int(getattr(self, "_breakpoint_delivered_seq", 0) or 0)
+                        remaining, max_seq = get_web_voice_hub().collect_unplayed_tail(_delivered)
+                        if remaining:
+                            breakpoint_info = {
+                                "remaining_text": remaining,
+                                "segments": None,
+                                "age_s": round(time.time() - _ia, 1),
+                                "source": "hub_ledger",
+                            }
+                            self._breakpoint_delivered_seq = max_seq   # 一次性：下次 flush 不重带
+                    except Exception:
+                        logger.debug("hub ledger remaining collect failed", exc_info=True)
+                if breakpoint_info:
+                    self._interrupted_at_seq = None
+                    self._interrupted_at = 0.0
+                    logger.info(
+                        "web-voice interrupted remaining attached to utterance: "
+                        "src=%s %s segments, %d chars",
+                        breakpoint_info.get("source", "local"),
+                        breakpoint_info.get("segments"),
+                        len(breakpoint_info.get("remaining_text") or ""))
+        try:
+            extra = {
+                "quick_first_reply": True,
+                "ambient": self.ambient,
+                "voice_mode_note": self._current_mode_note(),
+                "voice_in_progress": in_progress,
+                "speaker_label": speaker_label,
+                # 点名即应（2026-11-01 zhp："人在叫你一定要先回一声，不能直接
+                # 干活"）：事件正文含触发词（名字/叫停词）→ wake_prompt 顶部
+                # 注入铁律。与 quick_first_reply 速答档配合（第一声 <2s）。
+                "voice_ack_note": (
+                    # 普通点名：直接应（对话中说名字几乎总在叫他）
+                    ("📣 他在叫我——先自然地应一声（'在呢''好的'都行），让他知道"
+                     "我听到了，然后再去干活；别让他对着沉默等我。"
+                     if (text and self._interrupt_triggered(text))
+                     else "")
+                    if not silent_ack
+                    # 静默期唤醒：条件式（2026-11-03 zhp"要叫他做事或问题完整
+                    # 了才应；只是提到关键词不应"）
+                    else ("📣 关键词把我叫醒了——看看汇总记录：如果他在叫我做事、"
+                          "或问了我完整的问题，先自然应一声再干活；如果只是"
+                          "顺带提到我（跟别人聊天提到），安静判断即可，不必出声。")
+                ),
+                # wake_prompt 模板占位符 {voice_progress_note}（SafeFormatter
+                # 缺字段渲染空串——终断事件不带提示，模板无需分支）
+                "voice_progress_note": (
+                    # 第 3 条动态进度（2026-11-02 zhp 措辞终版）：只在
+                    # "还在转写"的抑制态提醒（默认态=说完了可回，无需提醒
+                    # ——回应判断权在第 1 条，不越权说"直接回复"）。
+                    "4. 还有新的声音在转写，暂时不需要回复。"
+                    if in_progress else ""
+                ),
+            }
+            if breakpoint_info:
+                extra["interrupted_tts"] = breakpoint_info
+                # 渲染进提示词（2026-11-02 zhp"所有未播放的内容上下文要补充
+                # 进来"）：此前只有 extra_payload 带、模板无占位符=模型看不到
+                # ——断点信息白投递。人话化：你被打断时还有这些没播出去。
+                _rem = (breakpoint_info.get("remaining_text") or "").strip()
+                if _rem:
+                    extra["interrupted_tts_note"] = (
+                        f"🔊 补充上下文：我上一轮的话被用户打断了，下面这段"
+                        f"已生成但**还没播出去**（用户可能只听到前面部分）："
+                        f"『{_rem[:600]}』——组织回应时把这段考虑进去"
+                        f"（要继续说就自然接上，要改口就直接改）。"
+                    )
+                logger.info(
+                    "web-voice breakpoint delivered with utterance: %d segments, age %.1fs",
+                    breakpoint_info.get("segments", 0), breakpoint_info.get("age_s", 0.0),
+                )
+            if interrupted_agent_text:
+                # 抢话抑制记账（2026-11-09 zhp 需求2）：用户说话期间我产出的
+                # 段全部不出声、标记为被打断，随这条提交带出——agent 知道
+                # 自己说到哪被打断、前端/审计可查。
+                extra["interrupted_agent_text"] = interrupted_agent_text
+                extra["interrupted_agent_text_note"] = (
+                    f"🔊 补充上下文：用户抢话期间我说了这些（都**没有播出去**，"
+                    f"已标记为被打断，不用当说过）：『{interrupted_agent_text[:600]}』"
+                    f"——组织回应时把这段考虑进去。"
+                )
+            if playback_stopped_at and playback_stopped_at[0] >= 0:
+                # 打断位置（2026-11-09 zhp"打断位置事件注入"）：壳回报的被
+                # 掐断时刻正在播的段号+文本——agent 此前只知道"哪些没播"，
+                # 不知道"声停在哪个字"。
+                _cut_seq, _cut_text = playback_stopped_at
+                extra["playback_stopped_at"] = {"seq": _cut_seq, "text": _cut_text}
+                extra["playback_stopped_at_note"] = (
+                    f"🔊 补充上下文：我上一轮播报被你打断时，正在说的这一句是"
+                    f"『{_cut_text}』（第 {_cut_seq} 段，播到一半被掐断）——"
+                    f"你听到的大概截止到这里，后续回应按这个位置衔接。"
+                )
+            # 通道统一入口（2026-11-05 zhp 通道抽象终态：感知层（VAD/ASR/
+            # 声纹/终断）在入通道之前完成，成句即交通道——落入通道、由通道
+            # 触发事件，本模块不再直接 emit_event。audio_sense 的非通道感知
+            # 注入仍走 emit_segment_to_instance，不在此列。）
+            from domain.lifecycle.conversation_log import submit_voice_channel_message
+
+            _res = submit_voice_channel_message(
+                instance_id=self.instance_id, text=text, media="voice",
+                channel_id=self.channel_id,
+                # 落账用形参（_flush_pending 捕获的声纹判定名）——不能读
+                # self._pending_speaker_label：flush 已把槽清空回"未知说话人"，
+                # 读槽恒占位名 → 联系人自动建档全是"未知说话人"（21:0x 实锤：
+                # 同一条消息文本前缀是具体人名、落账名却是未知说话人）。
+                speaker_label=speaker_label or "未知说话人",
+                extra_payload=extra,
+                # 静默注入 meta 随落账存档（回放时前端才能还原折叠结构；
+                # 此前只随 event_sent 下发，历史回放退化为整段旧式气泡）
+                meta_json=(json.dumps(silent_meta, ensure_ascii=False)
+                           if silent_meta else ""),
+            )
+            event_id = _res["event_id"] if _res["inserted"] else None
+            if event_id is not None:
+                # 日常标注投影（2026-11-09）：aid=可标注段引用（前端 hover
+                # 标注用），quality=质量档（前端警示低质量段）。aid=0=无音频
+                _aid, _quality = self._register_annotatable(text, speaker_label)
+                # text 随下行（2026-10-30 zhp：前端把这段 utterance 落成用户消息气泡）
+                _down = {"type": "event_sent", "event_id": event_id,
+                         "text": text, "in_progress": in_progress,
+                         "speaker": speaker_label,
+                         "is_user": speaker_is_user,
+                         "aid": _aid, "quality": _quality,
+                         "ts": round(time.time(), 3)}
+                if silent_meta:
+                    # 静默唤醒折叠渲染（2026-11-05 zhp）：明细+触发句结构化下行，
+                    # 前端触发句独立成气泡、收集明细收起可展开
+                    _down["silent_meta"] = silent_meta
+                self._push(_down)
+                # turn_done 空信号不落对话历史（2026-11-05 zhp"不能单独出现"）：
+                # 它只承担"分段后收尾唤醒"职责，落历史会以用户消息气泡回放
+                # 出现（"他说完了…"刷屏根源）；有内容的正常投递照常落。
+                if text.strip():
+                    self._record_history("user", text)
+        except Exception:
+            logger.exception("web-voice emit failed: %s", text[:40])
+
+    def utterance_in_progress(self) -> bool:
+        """本轮 utterance 是否还在进行（用户连续说话中，可能已分段送出）。
+
+        agent 侧 prespeak 缴械依据：用户还在说时不提前播报（会撞上说话的
+        用户）。终断 flush 置 False；分段送出不影响。
+        """
+        return self._utterance_open
+
+    def _flush_transcript(self) -> None:
+        """会话转写落盘（对齐 voice_session 的 perception 落盘惯例）。"""
+        if not self._transcript_lines or self._transcript_path is None:
+            return
+        try:
+            self._transcript_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._transcript_path.open("a", encoding="utf-8") as f:
+                f.write("\n".join(self._transcript_lines) + "\n")
+        except Exception:
+            logger.debug("flush transcript failed", exc_info=True)
+
+    @property
+    def summary_brief(self) -> dict[str, Any]:
+        return {
+            "instance_id": self.instance_id,
+            "sentences": self._sentences,
+            "dropped_echo": self._dropped_echo,
+        }
+
+
+# 显式喊停指令（2026-10-28 zhp 场景："我说了停都没打断"——"停"1 个字
+# 进不了任何判定门槛）。快路零门槛：不看字数/标记/覆盖率，命中即停。
+_STOP_PHRASES = {
+    "停", "停一下", "停下", "停下吧", "停了", "快停", "先停", "先停一下",
+    "别说了", "先别说了", "别念了", "闭嘴", "打住", "住口", "停下来",
+    "你先停", "你先停吧", "那你先停", "那你先停吧", "行了行了", "行了行了你先停吧",
+    "打断", "打断吧", "先打断", "暂停", "暂停一下",
+}
+
+# ── 指令式打断触发词（2026-11-01 zhp："只有指令才打断——比如小满、
+# 等一下等等的，而不是所有说话都打断"）──
+# 播报中的人声只有含触发词才有打断资格；旁人闲聊/环境人声不再撞停播报。
+# 触发词三类：喊停指令（_STOP_PHRASES 零门槛快路）+ 实例名（点名）+
+# 叫停类指令词（"等一下"这种——含即触发，不做全句精确匹配）。
+_INTERRUPT_WORDS = (
+    "等一下", "等一等", "等会儿", "等一会", "稍等", "慢着", "打断一下",
+)
+
+_persona_name_cache: dict[str, tuple[str, ...]] = {}
+
+
+def _persona_names(instance_id: str) -> tuple[str, ...]:
+    """实例的名字集合——点名打断判据。
+
+    名字解耦（2026-11-06 zhp）：display_name（app.yaml 结构化字段）是第一
+    事实源；人设文本「名字：/别名：」行仍兼容收集（存量实例）。解析失败/
+    无 persona → 空元组（点名判据退化为只剩指令词，功能不残废）。
+    模块级缓存：文件只在会话启动时读一次。
+    """
+    if instance_id in _persona_name_cache:
+        return _persona_name_cache[instance_id]
+    names: list[str] = []
+    try:
+        import yaml
+
+        from infrastructure.config import get_project_root
+
+        # 第一事实源：app.yaml display_name（结构化，改名即时生效）
+        _p = get_project_root() / "apps" / instance_id / "config" / "app.yaml"
+        if _p.is_file():
+            _dn = str((yaml.safe_load(_p.read_text(encoding="utf-8")) or {}).get("display_name") or "").strip()
+            if _dn:
+                names.append(_dn)
+    except Exception:
+        logger.debug("display_name read failed", exc_info=True)
+    try:
+        import re
+
+        from infrastructure.config import get_project_root
+
+        p = get_project_root() / "apps" / instance_id / "persona" / "LIFE_PERSONA.md"
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines()[:20]:
+                m = re.match(r"\s*[-*]?\s*\**(名字|别名)\**\s*[：:]\s*(\S+)", line)
+                if m:
+                    n = m.group(2).strip()
+                    if n:
+                        names.append(n)
+                    if m.group(1) == "名字":
+                        continue  # 别名行可继续收集
+                    break
+    except Exception:
+        logger.debug("persona name parse failed", exc_info=True)
+    # 唤醒词配置第三源（2026-11-07 zhp"说了小马没唤醒"：perception.wake_words
+    # 是孤儿字段——实例设置写进 app.yaml 但没人读，值守哨兵/点名判据漏掉它）
+    try:
+        import yaml as _yaml
+
+        from infrastructure.config import get_project_root
+
+        _wp = get_project_root() / "apps" / instance_id / "config" / "app.yaml"
+        if _wp.is_file():
+            _per = (_yaml.safe_load(_wp.read_text(encoding="utf-8")) or {}).get("perception") or {}
+            for _n in _per.get("wake_words") or []:
+                _n = str(_n).strip()
+                if _n and _n not in names:
+                    names.append(_n)
+    except Exception:
+        logger.debug("wake_words read failed", exc_info=True)
+    result = tuple(dict.fromkeys(names))
+    _persona_name_cache[instance_id] = result
+    return result
+
+
+def _is_stop_command(partial: str) -> bool:
+    c = (partial or "").strip().rstrip("。，！？!?,.、哈吧呀啊 ")
+    if not c:
+        return False
+    if c in _STOP_PHRASES:
+        return True
+    # ≤6 字且以"停/别说了/闭嘴/打断"收尾的短句（"先停""你先停""帮我停"类；
+    # "打断"须排除"被打断"——播报文本里常见，回声转写会误杀播放，2026-11-11）
+    if len(c) <= 6 and c.endswith("打断") and "被" not in c:
+        return True
+    return len(c) <= 6 and (c.endswith("停") or c.endswith("别说了") or c.endswith("闭嘴"))
+
+
+# ── 前端实时配置（2026-10-29 zhp：办公环境吵，敏感度/音色/模式要能随时调）──
+# 档位化敏感度：low=办公吵（少误触发，容忍多等半句）/ mid=默认 / high=安静房间
+# hold_s = 语末聚合窗口（成事件的停顿判定）：partial/确认句都会刷新计时，
+# 停嘴超过窗口才封口成事件。2026-10-30 zhp："一句话还没说完就形成事件"——
+# 旧值（0.6-1.2s）挡不住人说长句时的换气/想措辞停顿（1-2s 很常见），
+# 全线加长：宁可晚 1 秒成事件，不要把半句话切出去。
+# 非本终断端点窗（2026-11-05 zhp 定稿语义）：声学静默（能量门最后开启
+# 时刻起算）达到此窗且稳定转写已落 → 立即提交。业界 endpoint 的 min 侧
+# 量级（0.8s）；与豆包 definite 回传并行，不再串行等待。
+# 投递信号的发音停顿阈值（2026-11-06 zhp 终版公式）：全部不稳定转写
+# 变成稳定后，且发音停顿累计 1s → 立即投递。固定值——稳定转写滞后于
+# 发音，双条件与门自然吸收滞后，无需随语长伸缩。（zhp 实测零重复后
+# 从 1.5s 下调——响应更快）
+_DELIVERY_PAUSE_S = 1.0            # 投递静默闸（无 definite 兜底档，2026-11-05 定稿）
+_DELIVERY_PAUSE_CONFIRMED_S = 0.5  # 全定稿档（2026-11-06 zhp：definite=豆包已判停顿，重复等待减半）
+
+SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
+    "low":  dict(min_chars=5, imm_len=8, imm_cov=0.25, echo_cov=0.65, streak=2, hold_s=1.5),
+    "mid":  dict(min_chars=2, imm_len=6, imm_cov=0.35, echo_cov=0.60, streak=2, hold_s=1.2),
+    "high": dict(min_chars=2, imm_len=4, imm_cov=0.50, echo_cov=0.55, streak=2, hold_s=1.2),
+}
+
+# 音色候选（前端下拉框）：kokoro 神经声 / macOS 系统声
+TTS_VOICE_CANDIDATES = [
+    # 豆包（火山）2.0（2026-11-01 接入：doubao: 前缀路由，凭据在「语音对话」段）。
+    # 注意资源↔音色同代：seed-tts-2.0 只配 *_uranus_bigtts；实测首包 ~0.4s
+    {"value": "doubao:zh_female_vv_uranus_bigtts", "label": "Vivi·豆包2.0 女声（快·自然）"},
+    {"value": "doubao:zh_female_xiaohe_uranus_bigtts", "label": "小何·豆包2.0 女声"},
+    {"value": "doubao:zh_male_taocheng_uranus_bigtts", "label": "小天·豆包2.0 男声"},
+    {"value": "zm_030", "label": "沉稳男声（Kokoro 本地）"},
+    {"value": "zm_014", "label": "清朗男声（Kokoro 本地）"},
+    {"value": "zf_001", "label": "自然女声（Kokoro 本地）"},
+    {"value": "zf_017", "label": "温柔女声（Kokoro 本地）"},
+    {"value": "vox:cs_lora_refmix", "label": "Yoolee 参考混声（VoxCPM2 内网 48k）"},
+    {"value": "zh-CN-YunxiNeural", "label": "云希（edge 云端 · 当前 403 不可用）"},
+    {"value": "Reed", "label": "系统男声（say）"},
+    {"value": "Tingting", "label": "系统女声（say）"},
+]
+
+TTS_RATE_CANDIDATES = ["+0%", "+15%", "+25%", "-15%", "-30%"]
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "ambient": True,            # 挂机收音（回复是判断题）
+    "tts_voice": "",            # 空=用实例 app.yaml 的配置
+    "tts_rate": "+0%",          # 语速（edge/kokoro 生效）
+    "barge_sensitivity": "mid", # low/mid/high/custom
+    "mode_note": "",            # 空=内置模式提示词
+    # 自定义灵敏度（barge_sensitivity=custom 时生效）
+    "sens_min_chars": 2,        # partial 参与判定的最小字数
+    "sens_imm_len": 6,          # 立即停播的最小字数
+    "sens_imm_cov": 0.35,       # 立即停播的覆盖率上限（低于它=明显不是回声）
+    "sens_echo_cov": 0.60,      # 回声判定阈值（高于它=当回声丢）
+    "sens_hold_s": 2.0,         # 断句聚合窗口（秒）：停嘴超过它才成事件（2026-10-30 0.8→2.0，挡换气/想措辞停顿）
+    "sens_energy_gate_db": -45.0,  # 能量门控（dBFS）：低于它的帧不喂 ASR（挡杂音）；-69=关闭。余晖 SPEAK_HOLD_S=8s 内静音照放行保断句
+    # "说完"判定阈值（2026-11-01 定稿）：沉默 ≥ 它 → is_done。快节奏一问一答 2s、
+    # 松散场景 4-5s；与断句窗正交（断句管成事件快慢，这个管 agent 敢不敢接话）
+    "done_silence_s": 3.0,
+    # 注意力（2026-11-02 zhp"listen 关注谁"）：user=只听注册用户（未识别句
+    # 不进对话，喊实例名放行）；anyone=所有人放行（旧行为）
+    "attention": "user",
+    # 多人区分（2026-11-11 zhp 测试功能，默认关）：未知声纹临时聚类，陌生人
+    # 各自标「未知·甲/乙/丙」——几个人说话一目了然
+    "vp_cluster": False,
+}
+
+
+# 收尾语（用户说完了的显式信号，listen_until_user_done 提前返回）
+_END_PHRASES_SUFFIX = ("好了", "就这样", "说完了", "可以了", "你说吧", "该你了",
+                       "轮到你了", "开始吧", "问吧", "就这些")
+
+
+def _is_end_phrase(utterance: str) -> bool:
+    c = (utterance or "").strip().rstrip("。，！？!?,. ")
+    return len(c) >= 2 and c.endswith(_END_PHRASES_SUFFIX)
+
+
+def _text_coverage(partial: str, recent: str) -> float:
+    """回声得分：partial 与播报文本的"字符重集重叠"（意译容忍）。
+
+    旧判别（最长连续匹配）对 RTASR 意译过的回声太弱："张总您好，今天北京"
+    被转写成"张总您好今天北京"（丢标点）后连续匹配只剩一半 → 覆盖率 0.5
+    撞阈值误杀播报。回声碎片即使语序/标点被改写，字符集合几乎不变——
+    滑动窗口取 multiset 交并以 partial 长度归一，意译回声稳定 >0.8，
+    真人插话（内容不同）<0.5，区分度远好于连续匹配。
+    """
+    from collections import Counter
+
+    partial = (partial or "").strip()
+    recent = (recent or "")[-400:]
+    if not partial or not recent:
+        return 0.0
+    pc = Counter(partial)
+    w = min(len(recent), max(8, len(partial) + 4))
+    best = 0.0
+    i = 0
+    while i + w <= len(recent) or (i < len(recent) and w == len(recent)):
+        inter = sum((pc & Counter(recent[i:i + w])).values())
+        best = max(best, inter / len(partial))
+        if best >= 0.9:
+            break
+        i += 2
+    return best
+
+
+def _transcript_file(instance_id: str) -> Path:
+    from infrastructure.perception.config import media_dir
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    return media_dir(instance_id) / f"web_session_{stamp}.txt"
+
+
+class WebVoiceHub:
+    """网页语音会话注册表（单槽位）。master 进程持有一个实例。"""
+
+    def __init__(self, barge_in_enabled: bool = True) -> None:
+        self._session: WebVoiceSession | None = None
+        # 清空水位（2026-11-09 播报收口）：统一清空动作记录时刻，收货点据此
+        # 丢弃水位前开始合成的旧段（iid → ts）。判定单点在 master 收货，
+        # worker 无需实时知晓——观察迟到无害。
+        self._drop_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+        # 生命周期串行锁（2026-11-07 死锁修复）：start/stop 全程在此锁内串行，
+        # 可长持（含旧会话 flush / ASR 连接）；_lock 收窄为纯指针/历史短临界区。
+        # 铁律：持 _lock 期间绝不可调用任何可能再取 _lock 的方法（会话方法、
+        # record_history 等）——原 start_session 持 _lock 调 old.stop()，逐旧
+        # flush 的 _record_history 同线程重入同一把非重入锁=自死锁，整个事件
+        # 循环冻结（15:16:39 事故：点状态切换/重连即卡死引擎，采样栈实证）。
+        self._lifecycle_lock = threading.Lock()
+        self.barge_in_enabled = barge_in_enabled
+        # 实时配置（前端面板）：启动读 voice_sense.yaml，运行期可改+落盘
+        self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self._load_settings()
+        # 对话历史环形缓冲（2026-10-30 zhp：页面刷新后对话流要能恢复）。
+        # hub 级而非 session 级：session 在页面刷新/重连时会被逐旧重建，
+        # 历史必须跨会话存活。kind: user / agent / interrupt。
+        self._history: list[dict[str, Any]] = []
+
+    # ── 配置 ──
+
+    def _settings_path(self) -> Path:
+        # voice_sense.yaml 落点（数据根），支持 DIGITAL_LIFE_ROOT 重定向；
+        # 函数内 import 以便测试 monkeypatch infrastructure.config 能生效。
+        from infrastructure.config import get_project_root
+
+        return get_project_root() / "config" / "voice_sense.yaml"
+
+    def _load_settings(self) -> None:
+        try:
+            import yaml
+
+            cfg = yaml.safe_load(self._settings_path().read_text(encoding="utf-8")) or {}
+            wv = cfg.get("web_voice") or {}
+            for k in DEFAULT_SETTINGS:
+                if k in wv:
+                    self.settings[k] = wv[k]
+        except Exception:
+            logger.debug("load web_voice settings failed", exc_info=True)
+
+    def _resolve_asr_config(self, instance_id: str) -> "PerceptionConfig":
+        """实例 perception 配置 + 热词兜底（凭据走 perception.doubao，ASR/TTS 同源）。"""
+        from dataclasses import replace as _dc_replace
+
+        from infrastructure.perception.config import load_config
+
+        cfg = load_config(instance_id)
+        updates: dict[str, Any] = {}
+        # 热词兜底（2026-11-09）：实例未配时读 voice_sense.yaml web_voice.stream_asr，
+        # 面板改一次即全局生效，不必逐实例写 app.yaml
+        try:
+            import yaml as _yaml
+
+            _sa = (_yaml.safe_load(self._settings_path().read_text(encoding="utf-8"))
+                   or {}).get("web_voice") or {}
+            _sa = _sa.get("stream_asr") or {}
+            if not cfg.stream_asr_hotword_id and _sa.get("hotword_id"):
+                updates["stream_asr_hotword_id"] = str(_sa["hotword_id"]).strip()
+        except Exception:
+            logger.debug("resolve hotword fallback failed", exc_info=True)
+        return _dc_replace(cfg, **updates) if updates else cfg
+
+    def _persist_instance_tts_voice(self, voice: str) -> None:
+        """音色单一真源落地：控制台改音色 → 直写实例 app.yaml perception.tts_voice。
+        写失败时回退旧覆盖语义（内存生效，重启丢失），保证可用性。"""
+        try:
+            from infrastructure.config import get_app_instance_id, get_project_root
+            import yaml
+
+            iid = get_app_instance_id() or ""
+            if not iid:
+                raise RuntimeError("no instance id")
+            path = get_project_root() / "apps" / iid / "config" / "app.yaml"
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            perc = cfg.get("perception") or {}
+            perc["tts_voice"] = str(voice or "")
+            cfg["perception"] = perc
+            path.write_text(yaml.dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            logger.info("tts_voice persisted to instance app.yaml: %r", voice)
+        except Exception:
+            logger.warning("persist tts_voice to app.yaml failed; fallback to session override", exc_info=True)
+            self.settings["tts_voice"] = str(voice or "")
+
+    def apply_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """应用并持久化配置（未知键忽略；voice_sense.yaml web_voice 段回写）。
+
+        tts_voice 例外（2026-11-01 锁死）：转写实例 app.yaml（单一真源），
+        hub 内存不保留覆盖值。"""
+        with self._lock:
+            patch = dict(patch or {})
+            tv = patch.pop("tts_voice", None)
+            if tv is not None and str(tv).strip():
+                self._persist_instance_tts_voice(str(tv).strip())
+                self.settings["tts_voice"] = ""
+            for k, v in patch.items():
+                if k in DEFAULT_SETTINGS and v is not None:
+                    self.settings[k] = v
+            try:
+                import yaml
+
+                path = self._settings_path()
+                try:
+                    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                except FileNotFoundError:
+                    cfg = {}   # 首次落盘：文件不存在从空配置起
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                wv = cfg.get("web_voice") or {}
+                wv.update({k: self.settings[k] for k in DEFAULT_SETTINGS})
+                cfg["web_voice"] = wv
+                path.write_text(yaml.dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            except Exception:
+                logger.warning("persist web_voice settings failed", exc_info=True)
+            # 会话级参数实时生效
+            session = self._session
+            if session is not None:
+                session.apply_settings(self.settings)
+            return dict(self.settings)
+
+    def sens(self) -> dict[str, float]:
+        """当前灵敏度参数：档位 or 自定义数值。"""
+        name = str(self.settings.get("barge_sensitivity") or "mid")
+        if name == "custom":
+            s = self.settings
+            return {
+                "min_chars": float(s.get("sens_min_chars", 2)),
+                "imm_len": float(s.get("sens_imm_len", 6)),
+                "imm_cov": float(s.get("sens_imm_cov", 0.35)),
+                "echo_cov": float(s.get("sens_echo_cov", 0.60)),
+                "streak": 2,
+                "hold_s": float(s.get("sens_hold_s", 1.2)),
+                "energy_gate_db": float(s.get("sens_energy_gate_db", -45.0)),
+            }
+        return SENSITIVITY_PRESETS.get(name, SENSITIVITY_PRESETS["mid"])
+
+    def tts_voice_for(self, instance_id: str) -> str:
+        """音色单一真源（2026-11-01 zhp"锁死"）：恒空 → speak 一律读实例
+        app.yaml 的 perception.tts_voice。控制台改音色也已改为直写 app.yaml
+        （见 _persist_instance_tts_voice），两处配置不再各改各的。"""
+        return ""
+
+    # ── 对话历史（环形缓冲，跨会话存活）────────────────────────────────────
+
+    def record_history(self, item: dict[str, Any]) -> None:
+        """记一条对话项（user/agent/interrupt），带时间戳，环形裁剪。"""
+        with self._lock:
+            self._history.append({**item, "ts": round(time.time(), 1)})
+            if len(self._history) > HISTORY_MAX_ITEMS:
+                del self._history[: len(self._history) - HISTORY_MAX_ITEMS]
+
+    def history(self) -> list[dict[str, Any]]:
+        """最近对话项（旧→新）。GET /internal/voice/events 的前端消费。"""
+        with self._lock:
+            return list(self._history)
+
+    def mark_tts_played(self, interrupted_seq: int) -> None:
+        """打断回报回写：历史里 tts 段落播放状态（≤打断段号=已播，>未播）。
+
+        zhp 2026-11-08："被打断未播放的内容要在界面显示有差异、历史应能
+        看到"——播放状态唯一权威=浏览器回报的打断段号，回写到段落账。
+        """
+        with self._lock:
+            for item in self._history:
+                if item.get("kind") != "agent_seg":
+                    continue
+                seq = item.get("seq")
+                if not isinstance(seq, int):
+                    continue
+                item["played"] = seq <= interrupted_seq
+
+    def collect_unplayed_tail(self, after_seq: int = 0) -> tuple[str, int]:
+        """未播尾巴（打断断点投递用）：账本里 seq>after_seq 且 played=False 的段。
+
+        双进程架构下 master 管道的 stop_playback 捕获是空的（段在 worker，
+        11-09 实证断点投递全程空转、agent 永远不知道自己话没说完）——本
+        账本（agent_seg 落账+played 回写）是 master 侧完整事实源。返回
+        (拼接文本, 最大已投递 seq)；无尾巴返回 ("", 0)。
+        """
+        texts: list[tuple[int, str]] = []
+        with self._lock:
+            for item in self._history:
+                if item.get("kind") != "agent_seg" or item.get("played") is not False:
+                    continue
+                seq = item.get("seq")
+                if isinstance(seq, int) and seq > after_seq:
+                    texts.append((seq, item.get("text") or ""))
+        if not texts:
+            return "", 0
+        texts.sort()
+        return "".join(t for _, t in texts), texts[-1][0]
+
+    # ── TTS 浏览器播放（2026-10-28）────────────────────────────────────────
+    # 声音从浏览器出（AudioContext + AEC）：扬声器回声从源头消失、打断变成
+    # 浏览器毫秒级停播、部署远端也能听到。voice_output 合成完 WAV 后经这里
+    # 下发；本地 afplay 在会话期间静默。
+
+    def push_tts_audio(self, instance_id: str, wav_bytes: bytes, text: str, seq: int = -1,
+                       t0: float = 0.0, reply_ts: float = 0.0):
+        """收货裁决点（唯一出声判定处，2026-11-09 播报体系收口）。
+
+        返回三态（调用方 _send_web_tts 据此决定丢弃还是走 HTTP 兜底）：
+        - True：判定通过且已推给页面
+        - False：判定拒绝（关着/水位前旧段/抢话扣住/旧回复尾巴）→ 丢弃
+        - None：本进程无该实例会话（worker 场景）→ 调用方走 HTTP 交 master
+
+        判定序（2026-11-10 B 修：尾巴判前置 + 抢话扣住带迟放）：
+        ① 扬声器开关（perception.tts_enabled 运行时读）：关 → 丢弃；
+        ② 清空水位：合成开始早于水位的段（t0 < drop_until）→ 丢弃——那是
+           "清空"前排队的旧段；
+        ③ 旧回复尾巴作废（需求2）：段所属回复开始早于最近一次用户提交
+           （reply_ts ≤ last_submit_ts）→ 丢弃——流式合成尾巴 t0 晚于打断
+           拦不住（17:08 实证"就没插话"打断后 1s 继续播），回复起点才是
+           归属依据；提交后 armed 的新回复 reply_ts > 水位 → 放行。
+        ④ 抢话抑制（需求1 + 2026-11-10 迟放）：用户真在说话（近 1.5s 有人声）
+           → 扣住待放（停嘴 2s 补播），文本进打断记账随提交带出；窗口残烟
+           （误报后无真声）→ 放行。判前置的尾巴段不会经释放路径漏播。
+        进程内直推与 worker HTTP 转发两路都汇到这里，一处覆盖。
+        """
+        session = self._session
+        has_session = session is not None and session.instance_id == instance_id
+        try:
+            from infrastructure.perception.voice_output import is_tts_enabled
+
+            if not is_tts_enabled(instance_id):
+                logger.info("web tts drop (speaker off) seq=%s: %r", seq, text[:24])
+                return False
+        except Exception:
+            logger.debug("push speaker gate check failed", exc_info=True)
+        if t0 and t0 < self._drop_until.get(instance_id, 0.0):
+            logger.info("web tts drop (superseded by clear) seq=%s: %r", seq, text[:24])
+            return False
+        if not has_session:
+            return None
+        # 旧回复尾巴判前置（2026-11-10 B 修配套）：扣住释放走 session 直推，
+        # 不再过本点——作废段必须在扣住前拦掉，否则释放时会漏网播出。
+        if reply_ts and reply_ts < getattr(session, "_void_reply_ts", 0.0):
+            logger.info(
+                "web tts drop (stale reply tail) seq=%s reply_ts=%.2f < void=%.2f: %r",
+                seq, reply_ts, getattr(session, "_void_reply_ts", 0.0), text[:24],
+            )
+            return False
+        if session.user_speaking_window():
+            # 迟放好过吞（2026-11-10 zhp B 修）：真在说话（近 1.5s 有人声）才
+            # 扣住待放；窗口残烟（单帧误报后无真声）直接放行。旧逻辑扣住即
+            # 永久吞且无释放机制——11:23:59 一条误报扣死整条回复（seq=1/2/3）。
+            if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
+                session.note_interrupted_tts(text)
+                session.hold_tts_audio(wav_bytes, text, seq, reply_ts)
+                logger.info("web tts hold (user speaking) seq=%s: %r", seq, text[:24])
+                return False   # 扣住待放（2s 无真声由 feed_pcm 补播）；文本已记账
+            logger.info("web tts 放行（窗口残烟已散）seq=%s: %r", seq, text[:24])
+        return bool(session.push_tts_audio(wav_bytes, text, seq))
+
+    def drop_tts_from(self, instance_id: str, ts: float) -> None:
+        """设清空水位（统一清空动作 stop_playback 的裁决材料写入点）。"""
+        if instance_id:
+            self._drop_until[instance_id] = ts
+
+    def note_user_submit(self, instance_id: str) -> None:
+        """用户话提交（打字路径；语音成句走 session.note_submit）。
+
+        刷新旧回复尾巴作废水位：提交后 armed 的新回复放行，提交前开始
+        的回复（含还在流式吐字的尾巴）全部作废不出声（zhp 需求2）。
+        """
+        session = self._session
+        if session is not None and session.instance_id == instance_id:
+            session.note_submit()
+
+    def close_breakpoint(self, instance_id: str) -> None:
+        """同通道文字输入到达 → 打断残局作废（2026-11-09 zhp 拍板：下一
+        事件非语音时打断带的内容没价值，即时清）。管道捕获账非实例键控，
+        无论会话是否匹配都弃；会话侧闸仅在该实例会话上关。"""
+        try:
+            from infrastructure.perception.voice_output import consume_breakpoint
+
+            consume_breakpoint(instance_id)   # 只清本实例桶（跨实例不动）
+        except Exception:
+            logger.debug("breakpoint discard failed", exc_info=True)
+        session = self._session
+        if session is not None and session.instance_id == instance_id:
+            session.close_breakpoint()
+
+    def annotate_utterance(self, instance_id: str, aid: int,
+                           speaker_id: str = "", label: str = "",
+                           reject: str = "", reject_matched: bool = False) -> dict:
+        """日常标注（2026-11-09 zhp 闭环）：路由到活跃会话的能力入口。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return {"ok": False, "reason": "无活跃语音会话（标注仅对最近说的话语段有效）"}
+        return session.annotate_utterance(aid, speaker_id=speaker_id, label=label,
+                                          reject=reject, reject_matched=reject_matched)
+
+    def stop_web_tts(self, instance_id: str = "") -> bool:
+        """通知浏览器停播（barge-in）。无活跃会话返回 False。"""
+        session = self._session
+        if session is None:
+            return False
+        if instance_id and session.instance_id != instance_id:
+            return False
+        session._push({"type": "stop_tts"})
+        return True
+
+    def note_tts_timing(self, instance_id: str, key: str, seq: int = -1) -> None:
+        """voice_output 的 speak/synth 时刻 → 活跃会话的链路计时锚点。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return
+        try:
+            session.note_turn_anchor(key)
+        except Exception:
+            pass
+
+    def push_json_event(self, instance_id: str, msg: dict[str, Any]) -> None:
+        """向该实例的活跃会话下发自定义 JSON 事件（如 tts_fallback 引擎回退提示）。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return
+        try:
+            session._push(msg)
+        except Exception:
+            pass
+
+    def notify_tool_event(self, instance_id: str, name: str, phase: str,
+                          args: Any = None, result: Any = None) -> None:
+        """agent 执行过程事件（思考/工具调用起止）→ 活跃会话前端实时显示。
+
+        phase: start / end。instance 不匹配 → 跨进程兜底（004 拆分后
+        agent 在 worker、ws 会话在 master，进程内 hub 必空——事件经
+        HTTP 推给 master 转发，否则前端执行明细全哑）。
+        """
+        payload = self._step_event_payload(name, phase, args, result)
+        if not self._notify_session_or_forward(instance_id, payload):
+            logger.debug("notify_tool_event dropped (no session, not worker)")
+
+    def notify_thinking_delta(self, instance_id: str, text: str) -> None:
+        """LLM reasoning 流式增量 → 活跃会话（前端实时思考流）。零思考的模型不会触发。"""
+        if not text:
+            return
+        self._notify_session_or_forward(
+            instance_id, {"type": "thinking_delta", "text": text}
+        )
+
+    def notify_thinking_end(self, instance_id: str, text: str = "") -> None:
+        """一轮 LLM 思考结束 → 活跃会话（思考卡收尾 + 全文）。"""
+        self._notify_session_or_forward(
+            instance_id, {"type": "thinking_end", "text": (text or "")[:4000]}
+        )
+
+    def notify_agent_voice_reply(self, instance_id: str, text: str) -> None:
+        """express_to_human 语音回复 → 活跃会话（文字下发 + 打断比对基准）。
+
+        供 action_tools._send_voice_local 回调；进程内无会话 → 跨进程兜底。
+        """
+        self._notify_session_or_forward(
+            instance_id, {"type": "agent_reply", "text": text}
+        )
+
+    # ── 跨进程事件桥（2026-11-04 E2E 实证：worker 里 notify_* 全静默丢——
+    #    ws 会话在 master，agent_reply/执行明细/思考流到不了前端）──────────
+
+    def _step_event_payload(self, name: str, phase: str,
+                            args: Any, result: Any) -> dict[str, Any]:
+        """与 WebVoiceSession.note_agent_step 同构的 agent_step 事件体。"""
+        import time as _time
+        brief_args = WebVoiceSession._brief(args) if args is not None else ""
+        brief_result = WebVoiceSession._brief(result) if result is not None else ""
+        return {
+            "type": "agent_step",
+            "name": name,
+            "phase": phase,
+            "args": brief_args,
+            "result": brief_result,
+            "ts": round(_time.time(), 3),
+        }
+
+    def _notify_session_or_forward(self, instance_id: str, event: dict[str, Any]) -> bool:
+        """进程内有匹配会话 → 直接下发；否则 worker 场景经 HTTP 推给 master。"""
+        session = self._session
+        if session is not None and session.instance_id == instance_id:
+            try:
+                session._push(event)
+                return True
+            except Exception:
+                logger.debug("notify push failed", exc_info=True)
+                return False
+        return push_event_cross_process(instance_id, event)
+
+    def push_event(self, instance_id: str, event: dict[str, Any]) -> bool:
+        """HTTP 路由入口：把 worker 推来的事件下发给本进程的活跃会话（master 侧）。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return False
+        try:
+            session._push(event)
+            return True
+        except Exception:
+            logger.debug("push_event failed", exc_info=True)
+            return False
+
+    def note_agent_speaking_text(self, instance_id: str, text: str) -> None:
+        """提前播报（prespeak）的句子 → 即时进回声比对基准（2026-11-01）。
+
+        prespeak 在流式阶段就把话说出去了，而 note_agent_reply 要等 express
+        调用完成才登记全文——这个窗口里 mic 收回的回声对着"旧文本"比对，
+        coverage 必然低（实测 0.36-0.50 漏网触发白字即停）。这里只补比对
+        基准，不下发前端、不记历史（那是 note_agent_reply 的事，全文登记
+        时天然包含这些前缀句子，重复无害）。
+        """
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return
+        try:
+            session._agent_recent_text = (
+                (session._agent_recent_text + "\n" + text)[-800:]
+            )
+        except Exception:
+            logger.debug("note_agent_speaking_text failed", exc_info=True)
+
+    def start_session(
+        self,
+        instance_id: str,
+        push_client: Callable[[dict[str, Any]], None],
+        silent_intent: str | None = None,
+    ) -> tuple[bool, str, int]:
+        """开一个会话；返回 ``(ok, message, token)``。
+
+        逐旧接管（2026-10-28）：已有会话时**新连接赢**——停掉旧会话再接入。
+        单人产品里"最新一次点击麦克风"就是用户当前意图；刷新页面/换标签页
+        不该被 "already active" 卡死。旧连接随后断开时凭 token 对账，不会
+        误杀新会话。
+        """
+        with self._lifecycle_lock:   # start/stop 全程串行（可长持；锁序 _lifecycle_lock→_lock 单向）
+            with self._lock:
+                old = self._session
+                self._session = None   # 锁内只做指针摘除（stop_session 同款）
+            if old is not None:
+                # 锁外拆旧：stop→force flush→_record_history 会再取 _lock，
+                # 持 _lock 调它=同线程自死锁（2026-11-07 采样栈实证）
+                logger.info(
+                    "web voice session evicted by new connection: old_token=%s "
+                    "(started %.0fs ago, sentences=%d)",
+                    old.token, time.time() - old.started_at, old._sentences,
+                )
+                try:
+                    # 踢人必通知（2026-11-07 互踢事故）：被踢端收到即收手
+                    # （页面 wantSession=false / 壳原生停循环），否则被踢端 UI
+                    # 仍显示"运行中"，后续操作全部落空报"设置失败"，还可能与
+                    # 新端连环互踢（单槽位双人抢=乒乓）。
+                    old._push({"type": "evicted"})
+                except Exception:
+                    logger.debug("evicted notice push failed", exc_info=True)
+                try:
+                    old.stop()
+                except Exception:
+                    logger.debug("evict old session stop failed", exc_info=True)
+            cfg = self._resolve_asr_config(instance_id)
+            # 凭据闸跟 provider 走（2026-11-07 三档产品，zhp"TTS/ASR 两卡独立"）：
+            # 仅云端 ASR 档要求豆包两件套（perception.doubao；讯飞已下线）；
+            # 本地 sensevoice 档零凭据零外发，没配豆包 key 也必须能开会话——
+            # 无条件拦=选了开源档的用户被不相关凭据卡死语音入口。
+            _provider = (getattr(cfg, "stream_asr_provider", "") or "volc_sauc").strip().lower()
+            if _provider != "sensevoice":
+                from infrastructure.perception.voice_output import _doubao_creds
+
+                if not all(_doubao_creds(instance_id)):
+                    return False, (
+                        "doubao ASR not configured: set perception.doubao "
+                        "(app_id + access_token) in config/local.yaml (system "
+                        "settings voice tab), or web_voice.doubao in "
+                        "config/voice_sense.yaml"
+                    ), 0
+            session = WebVoiceSession(
+                instance_id, config=cfg, push_client=push_client,
+                barge_in_enabled=self.barge_in_enabled,
+            )
+            session.apply_settings(self.settings)
+            if not session.start(silent_intent=silent_intent):
+                return False, "doubao ASR connect failed (see master logs)", 0
+            with self._lock:
+                self._session = session
+            logger.info("web voice session started: instance=%s token=%s",
+                        instance_id[:8], session.token)
+            return True, "ok", session.token
+
+    def feed_pcm(self, pcm: bytes) -> None:
+        session = self._session
+        if session is not None:
+            session.feed_pcm(pcm)
+
+    def stop_session(self, token: int | None = None) -> dict[str, Any]:
+        """停当前会话。带 ``token`` 时只停属于该令牌的会话（被逐旧的连接
+        断开时调这里，对不上即 no-op，避免误杀接管者）。"""
+        with self._lifecycle_lock:   # 与 start_session 串行（防拆旧与接入交错）
+            with self._lock:
+                session = self._session
+                if session is None:
+                    return {"ok": False, "error": "no active session"}
+                if token is not None and session.token != token:
+                    return {"ok": True, "evicted": True, "note": "session already taken over"}
+                self._session = None
+            summary = session.stop()   # 锁外拆会话（同 start_session 逐旧路径）
+        summary["ok"] = True
+        logger.info("web voice session stopped: %s", summary)
+        return summary
+
+    @property
+    def active_instance(self) -> str:
+        session = self._session
+        return session.instance_id if session else ""
+
+
+def web_tts_rate() -> str:
+    """会话语速覆盖（前端设置）。"""
+    try:
+        return str(get_web_voice_hub().settings.get("tts_rate") or "+0%")
+    except Exception:
+        return "+0%"
+
+
+def web_tts_voice(instance_id: str) -> str:
+    """会话音色覆盖（前端设置）；空 = 用实例 app.yaml 配置。发声点统一走这里。"""
+    try:
+        return get_web_voice_hub().tts_voice_for(instance_id)
+    except Exception:
+        return ""
+
+
+_hub: WebVoiceHub | None = None
+_hub_lock = threading.Lock()
+
+
+def push_event_cross_process(instance_id: str, event: dict) -> bool:
+    """worker 进程兜底：ws 会话在 master，JSON 事件（agent_reply/思考流/
+    执行明细）经 HTTP 推给 master hub 转发（004 进程拆分后进程内 hub 必空，
+    2026-11-04 E2E 实证修复；与 push_tts 的跨进程音频兜底同一架构位）。
+
+    仅在 worker 进程（带 L4_INSTANCE_ID/DIGITAL_LIFE_INSTANCE_ID）生效；
+    master 进程里无会话返回 False（无会话本就该丢，不误投）。
+    """
+    import os as _os
+    if not (_os.getenv("L4_INSTANCE_ID") or _os.getenv("DIGITAL_LIFE_INSTANCE_ID")):
+        return False
+    try:
+        import httpx as _httpx
+        port = _os.getenv("API_SERVER_PORT") or "8642"
+        r = _httpx.post(
+            f"http://127.0.0.1:{port}/internal/voice/push_event",
+            json={"instance": instance_id, "event": event},
+            timeout=5.0,
+        )
+        return r.status_code == 200 and bool(r.json().get("ok"))
+    except Exception:
+        logger.debug("cross-process event push failed", exc_info=True)
+        return False
+
+
+def voice_session_control_cross_process(instance_id: str, action: str,
+                                        params: dict | None = None) -> dict | None:
+    """worker 进程兜底：语音工具在 worker 进程执行、WebVoiceSession 挂在
+    master 的 HTTP server 进程内（004 进程拆分后 worker 进程内 hub._session
+    必空）→ 经 HTTP 回环调 master 的 POST /internal/voice/session_control
+    （与 push_event_cross_process / push_tts 跨进程兜底同一架构位）。
+
+    返回 master 的 JSON dict（含 ok=False + error 的"无会话"语义）；非
+    worker 进程或传输失败返回 None，调用方回落进程内"无会话"原语义。
+    """
+    import os as _os
+    if not (_os.getenv("L4_INSTANCE_ID") or _os.getenv("DIGITAL_LIFE_INSTANCE_ID")):
+        return None
+    try:
+        import httpx as _httpx
+        port = _os.getenv("API_SERVER_PORT") or "8642"
+        r = _httpx.post(
+            f"http://127.0.0.1:{port}/internal/voice/session_control",
+            json={"instance": instance_id, "action": action, "params": params or {}},
+            timeout=5.0,
+        )
+        return r.json()
+    except Exception:
+        logger.debug("cross-process voice session control failed", exc_info=True)
+        return None
+
+
+def get_web_voice_hub() -> WebVoiceHub:
+    """master 进程的全局 hub（routes 层用）。配置启动时读 voice_sense.yaml。"""
+    global _hub
+    with _hub_lock:
+        if _hub is None:
+            _hub = WebVoiceHub()
+        return _hub
+
+
+def _voiceprint_disabled_by_cfg() -> bool:
+    """voice_sense.yaml: web_voice.voiceprint_enabled: false → 关声纹（env 之外的第二开关）。"""
+    global _VP_DISABLED_CACHE
+    try:
+        if _VP_DISABLED_CACHE is None:
+            import yaml as _yaml
+
+            from infrastructure.config import get_project_root
+
+            cfg = _yaml.safe_load(
+                (get_project_root() / "config" / "voice_sense.yaml").read_text(encoding="utf-8")
+            ) or {}
+            enabled = (cfg.get("web_voice") or {}).get("voiceprint_enabled")
+            _VP_DISABLED_CACHE = (enabled is False)
+    except Exception:
+        _VP_DISABLED_CACHE = False
+    return _VP_DISABLED_CACHE
+
+
+_VP_DISABLED_CACHE = None
