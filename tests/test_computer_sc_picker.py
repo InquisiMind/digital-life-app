@@ -1,11 +1,13 @@
 """选屏面板授权路契约（macOS 15/26 屏幕录制新模型，2026-11-12）。
 
-驱动截图回退链：TCC 屏幕录制未授（新系统开关不可用）→ SCContentSharingPicker
-选屏流（面板即授权）→ 两者都不可用才抛 TCC 指引。本文件锁纯逻辑面：
-状态机/指引文案/端点字段——面板弹出行与回调签名留给真机点击验收
-（sc_picker 模块头「未实测点」）。
+架构=承载子进程（screen_presenter.py，面板 UI 必须有 NSApplication 上下文
+才渲染）+ 引擎读帧文件。本文件锁编排纯逻辑：新鲜度判定/指引文案/端点接线
+——面板弹出行与回调签名留给真机点击验收。
 """
 from __future__ import annotations
+
+import os
+import time
 
 import pytest
 
@@ -14,39 +16,44 @@ from infrastructure.computer import sc_picker
 
 @pytest.fixture(autouse=True)
 def _clean_state():
-    sc_picker.reset()
+    sc_picker._child = None
     yield
-    sc_picker.reset()
+    if sc_picker._child is not None and sc_picker._child.poll() is None:
+        sc_picker._child.terminate()
+    sc_picker._child = None
 
 
-def test_stream_inactive_initially():
+def _touch_frame(age_s: float) -> None:
+    f = sc_picker._latest()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(b"\x89PNG fake")
+    os.utime(f, (time.time() - age_s, time.time() - age_s))
+
+
+def test_stream_inactive_without_frames():
     assert sc_picker.stream_active() is False
     assert sc_picker.presenting() is False
 
 
-def test_capture_without_stream_no_autopresent_raises_human_guidance():
+def test_freshness_window():
+    _touch_frame(age_s=5.0)
+    assert sc_picker.stream_active() is True    # 60s 窗内=流活跃
+    assert sc_picker.capture_via_stream  # 可取帧路径存在
+    _touch_frame(age_s=90.0)
+    assert sc_picker.stream_active() is False   # 过期即不活跃
+
+
+def test_capture_without_stream_raises_human_guidance():
     with pytest.raises(RuntimeError) as ei:
         sc_picker.capture_via_stream("/tmp/dl-test-shot.png", auto_present=False)
-    assert "选屏面板" in str(ei.value)   # 指引面向模型+人类，不是裸报错
-
-
-def test_reset_clears_stale_stream():
-    sc_picker._st.update(stream=object(), png=b"x", captured_at=0.0)
-    assert sc_picker.stream_active() is False   # captured_at 过期即不活跃
-    sc_picker.reset()
-    assert sc_picker._st["png"] is None
+    assert "整个屏幕" in str(ei.value)   # 指引面向模型+人类，不是裸报错
 
 
 def test_status_and_consent_endpoints_wired():
     """status 带 sc_picker 三字段；screen-consent 路由已注册（守卫防孤儿端点）。"""
-    import asyncio, json
-
     from application.api import app_config_routes as routes
 
-    req = routes  # 占位：直接源码面断言（aiohttp 中间件链重，不值当起全栈）
-    src = routes.__file__
-    text = open(src, encoding="utf-8").read()
+    text = open(routes.__file__, encoding="utf-8").read()
     assert "post_computer_screen_consent" in text
-    assert "app.router.add_post(\"/api/app/computer/screen-consent\"" in text
+    assert 'app.router.add_post("/api/app/computer/screen-consent"' in text
     assert "stream_active" in text and "sc_picker" in text
-    _ = req, json, asyncio
