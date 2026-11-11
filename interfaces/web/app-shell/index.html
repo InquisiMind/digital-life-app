@@ -1430,7 +1430,6 @@ svg.ic{width:14px;height:14px}
 .wcard2{width:660px;max-width:94vw;background:var(--surface);border:1px solid var(--hairline);border-radius:20px;
   padding:24px 34px 20px;box-shadow:0 24px 70px rgba(0,0,0,.35);animation:wzIn .38s cubic-bezier(.22,1,.36,1)}
 @keyframes wzIn{from{opacity:0;transform:translateY(16px) scale(.97)}to{opacity:1;transform:none}}
-.wzsteps{display:flex;align-items:center;justify-content:center;gap:0;margin-bottom:16px}
 .wzd{width:9px;height:9px;border-radius:50%;background:var(--hairline);transition:all .35s cubic-bezier(.22,1,.36,1);position:relative}
 .wzd.active{background:var(--acc);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 18%,transparent);transform:scale(1.15)}
 .wzd.done{background:color-mix(in srgb,var(--acc) 55%,transparent)}
@@ -1511,12 +1510,13 @@ svg.ic{width:14px;height:14px}
   </div>
   <div id="wizard">
     <div class="wzcard">
-      <div class="wzsteps"><span class="wzd active" data-s="1"></span><span class="wzline"></span><span class="wzd" data-s="2"></span></div>
       <div class="wzpane active" data-p="1">
         <div class="wztitle">给 TA 一个身份</div>
-        <div class="wzsub">选一个起点——名字和人设之后都能改</div>
-        <input id="wzName" hidden>
-        <input id="wzWake" hidden>
+        <div class="wzsub">名字、唤醒词、人设——就这三样，其他的在 TA 的配置里随时调</div>
+        <div class="wzrow">
+          <div class="wzfield"><label>名字</label><input id="wzName" placeholder="如：小满" autocomplete="off"></div>
+          <div class="wzfield"><label>唤醒词 <em>语音里叫 TA 用 · 默认同名字</em></label><input id="wzWake" placeholder="默认同名字" autocomplete="off"></div>
+        </div>
         <div class="tplGrid">
           <div class="tpl sel" data-tpl="xiaoman"><div class="tav" style="background:linear-gradient(135deg,#8E7BFF,#6aa5f8)">满</div><div class="tn">小满 · 贴身助理</div><div class="td">温暖轻快，随叫随应</div></div>
           <div class="tpl" data-tpl="yuto"><div class="tav" style="background:linear-gradient(135deg,#4caf7d,#2f8fdd)">宇</div><div class="tn">宇途 · 项目管家</div><div class="td">沉稳可靠，盯进度的人</div></div>
@@ -1524,8 +1524,8 @@ svg.ic{width:14px;height:14px}
           <div class="tpl" data-tpl="blank"><div class="tav" style="background:linear-gradient(135deg,#8a8f98,#5b6068)">空</div><div class="tn">空白 · 自定义</div><div class="td">从零写起，完全属于你</div></div>
         </div>
         <textarea id="wzPersona" rows="9" spellcheck="false" placeholder="# 人设提示词（Markdown）——选模板自动填好，可自由改"></textarea>
-        <div class="wzhint">唤醒词自动同名字（语音里叫 TA 用）· 名字与人设随时可在实例配置里改 · 已有搬家包？<a href="#" id="wzImportLink" style="color:var(--pri);font-weight:600">导入实例</a></div>
-        <div class="wznav"><button class="wzbtn ghost" id="wzCancel">取消</button><button class="wzbtn pri" id="wzNext1">下一步</button></div>
+        <div class="wzhint">模型 Key / 语音 / 微信飞书都在 系统设置 里配，创建不急 · 名字与人设随时可在实例配置里改 · 已有搬家包？<a href="#" id="wzImportLink" style="color:var(--pri);font-weight:600">导入实例</a></div>
+        <div class="wznav"><button class="wzbtn ghost" id="wzCancel">取消</button><button class="wzbtn pri" id="wzNext1">创建</button></div>
       </div>
       <div class="wzpane" data-p="import">
         <div class="wztitle">导入实例</div>
@@ -1535,14 +1535,6 @@ svg.ic{width:14px;height:14px}
         <div class="wzprog" id="wzImpProg"><i></i></div>
         <div id="wzImpMsg" class="pnote" style="margin-top:8px;text-align:center"></div>
         <div class="wznav"><button class="wzbtn ghost" id="wzImpBack">返回</button><button class="wzbtn pri" id="wzImpGo" disabled>导入</button></div>
-      </div>
-      <div class="wzpane" data-p="2">
-        <div class="wztitle">连接大脑</div>
-        <div class="wzsub">填一个 OpenAI 兼容模型的 Key，TA 就能思考了 · Key 只存本机，永不上传</div>
-        <div class="wzfield big"><label>模型 Key</label><input id="wzKey" type="password" placeholder="GLM / DeepSeek / OpenAI 兼容 Key" autocomplete="off"></div>
-        <div class="wzfield"><label>记忆向量 Key <em>可选 · 不配则记忆走关键词检索</em></label><input id="wzEmbKey" type="password" placeholder="Embedding Key" autocomplete="off"></div>
-        <div class="wzhint">语音（豆包转写/发声）和声纹稍后在 系统设置 里配，不急</div>
-        <div class="wznav"><button class="wzbtn ghost" id="wzBack2">上一步</button><button class="wzbtn pri" id="wzOk">创建</button></div>
       </div>
       <div class="wzpane" data-p="done">
         <div class="wzdone">
@@ -2169,11 +2161,15 @@ $("btnNewTop").addEventListener("click",()=>{
 });
 $("wzCancel").addEventListener("click",()=>{$("wizard").classList.remove("on");});
 $("wizard").addEventListener("click",e=>{if(e.target.id==="wizard")$("wizard").classList.remove("on");});
-/* 模板选择（v2：模板卡即选即填名字/唤醒词/人设；头像=模板色块，自定义头像后续版本） */
+/* 模板选择（v2：模板卡即选即填名字/唤醒词/人设；头像=模板色块，自定义头像后续版本）
+   2026-11-12 三字段单页改制：名字/唤醒词输入框转正（此前 hidden——空白模板
+   连名字都没处填，display_name 空=后端 400「实例显示名称不能为空」，创建
+   流程不通的断点之一）。空白模板只填人设提示，名字/唤醒词完全归用户。 */
 function wzApplyTpl(){
-  const sel=document.querySelector("#wizard .tpl.sel");if(!sel||sel.dataset.tpl==="blank")return;
+  const sel=document.querySelector("#wizard .tpl.sel");if(!sel)return;
+  if(sel.dataset.tpl==="blank"){$("wzPersona").value=WZ_TPLS.blank.persona("");return;}
   const t=WZ_TPLS[sel.dataset.tpl];
-  if(_wzNameAuto||!$("wzName").value.trim())$("wzName").value=t.name;   // 名字跟模板（用户改过则尊重）
+  if(_wzNameAuto||!$("wzName").value.trim()){$("wzName").value=t.name;$("wzWake").value=t.wake;}   // 名字/唤醒词跟模板（用户改过名字则尊重）
   $("wzPersona").value=t.persona($("wzName").value.trim()||t.name);
 }
 let _wzNameAuto=true;   // 名字跟随模板，用户改过即停（touched）
@@ -2192,11 +2188,41 @@ function wzGo(step){   // "1"/"2"/"3"/"done"
   document.querySelectorAll("#wizard .wzline").forEach(l=>l.classList.toggle("done",step!=="1"));
   if(step!=="done")$("wzMsg").textContent="";
 }
-$("wzNext1").addEventListener("click",()=>{
+/* 创建（2026-11-12 三字段单页改制，zhp「不需要让他填写 key 了，只需要让
+   他填写名字和人设，唤醒词即可……其他的让他在实例对话框右上角去设置」）：
+   Key 步骤整体退役——模型凭据归 系统设置→模型（实例默认订阅默认模型），
+   语音/声纹/微信飞书同样在系统设置；创建后收尾不再按 display_name 反查
+   新实例（重名/时序=错位根因），后端 201 响应自带 id 直接用。 */
+$("wzNext1").addEventListener("click",async()=>{
+  const btn=$("wzNext1"),msg=$("wzMsg");if(btn.disabled)return;
   wzApplyTpl();   // 名字/唤醒词=模板值；人设=模板渲染名
-  wzGo("2");
+  const name=$("wzName").value.trim();
+  if(!name){$("wzName").focus();msg.textContent="先给 TA 起个名字";return;}
+  btn.disabled=true;btn.textContent="创建中…";msg.textContent="";
+  try{
+    const r=await fetch("/api/employee/instances",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({display_name:name,role:(WZ_TPLS[document.querySelector("#wizard .tpl.sel")?.dataset.tpl]||{}).role||""})});
+    const d=await r.json();
+    if(!d.ok){msg.textContent="创建失败："+(d.reason||"未知");btn.disabled=false;btn.textContent="创建";return;}
+    const nu={id:d.id,display_name:d.display_name||name};
+    const persona=$("wzPersona").value.trim();
+    if(persona){try{await fetch("/api/app/instances/"+nu.id+"/persona",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({content:persona})});}catch(_){}}
+    const wakeV=($("wzWake").value||"").trim()||name;   // 唤醒词缺省=名字（与输入框 placeholder 同语义）
+    try{await fetch("/api/app/instances/"+nu.id+"/wake-words",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({words:[wakeV]})});}catch(_){}
+    addMy(nu.id);
+    // 完成页：出生脉冲（TA 正在醒来；未配 Key 时 birth 被零凭据兜底拦截——
+    // TA 先睡着，配好系统设置→模型 即醒，不报错）
+    wzGo("done");
+    $("wzDoneOrb").textContent=(name||"醒").slice(0,1);
+    $("wzDoneTitle").textContent=`「${name}」正在醒来…`;
+    $("wzDoneSub").textContent="配好模型 Key 即会醒来（系统设置 → 模型与凭据）· 语音/声纹/微信飞书同样在 系统设置";
+    setTimeout(()=>{ $("wizard").classList.remove("on");
+      $("wzName").value="";$("wzWake").value="";$("wzWake").dataset.touched="0";
+      wzGo("1");
+      loadInstances().then(()=>{ if(nu)switchInstance(nu); });
+    }, 2600);
+  }catch(_){msg.textContent="创建失败：网络错误";}
+  btn.disabled=false;btn.textContent="创建";
 });
-$("wzBack2").addEventListener("click",()=>wzGo("1"));
 /* ── 搬家导入（2026-11-07 zhp：基座能力壳入口）── */
 let _wzImpFile=null,_wzImpForce=false,_wzImpIid="";
 $("wzImportLink").addEventListener("click",e=>{e.preventDefault();wzGo("import");});
@@ -2263,48 +2289,6 @@ $("wzName").addEventListener("input",()=>{
 });
 $("wzWake").addEventListener("input",()=>{$("wzWake").dataset.touched="1";});
 
-$("wzOk").addEventListener("click",async()=>{
-  const btn=$("wzOk"),msg=$("wzMsg");if(btn.disabled)return;
-  const name=$("wzName").value.trim();
-  const key=$("wzKey").value.trim();
-  if(!key){$("wzKey").focus();msg.textContent="模型 Key 是 TA 的大脑，必填（只存本机）";return;}
-  btn.disabled=true;btn.textContent="创建中…";msg.textContent="";
-  try{
-    const r=await fetch("/api/employee/instances",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({display_name:name,role:(WZ_TPLS[document.querySelector("#wizard .tpl.sel")?.dataset.tpl]||{}).role||""})});
-    const d=await r.json();
-    if(!d.ok){msg.textContent="创建失败："+(d.reason||"未知");btn.disabled=false;btn.textContent="创建";return;}
-    let nu=null;
-    try{const rr=await fetch("/api/employee/instances");const dd=await rr.json();
-      nu=(dd.instances||[]).find(i=>i.display_name===name);}catch(_){}
-    if(nu){
-      const persona=$("wzPersona").value.trim();
-      if(persona){try{await fetch("/api/app/instances/"+nu.id+"/persona",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({content:persona})});}catch(_){}}
-      const embKey=($("wzEmbKey").value||"").trim();
-      if(key||embKey){try{
-        const body={};if(key)body.llm_api_key=key;if(embKey)body.embedding_api_key=embKey;
-        await fetch("/api/app/instances/"+nu.id+"/secrets",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-      }catch(_){}}
-      const wakeV=($("wzWake").value||"").trim();
-      if(wakeV){try{await fetch("/api/app/instances/"+nu.id+"/wake-words",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({words:[wakeV]})});}catch(_){}}
-      addMy(nu.id);
-    }
-    // 完成页：出生脉冲（TA 正在醒来，birth 事件会叫醒 TA 自我介绍）
-    wzGo("done");
-    $("wzDoneOrb").textContent=(name||"醒").slice(0,1);
-    $("wzDoneTitle").textContent=`「${name}」正在醒来…`;
-    $("wzDoneSub").textContent="TA 马上会主动跟你打招呼 · 语音/声纹/微信飞书在 系统设置 里配";
-    setTimeout(()=>{ $("wizard").classList.remove("on");
-      // 2026-11-11 修复：此处原带 wzAvatarFile 置空 + 向导头像预览 img 隐藏
-      // （头像上传随向导 v2 移除后元素/用途已亡）——无守卫引用在创建成功
-      // 2.6s 的定时器里 TypeError，炸断 wzGo("1") 与 loadInstances()+选中新
-      // 实例（症状=新建实例不出现在侧栏、向导表单残留）。
-      $("wzName").value="";$("wzKey").value="";$("wzEmbKey").value="";$("wzWake").value="";$("wzWake").dataset.touched="0";
-      wzGo("1");
-      loadInstances().then(()=>{ if(nu)switchInstance(nu); });
-    }, 2600);
-  }catch(_){msg.textContent="创建失败：网络错误";}
-  btn.disabled=false;btn.textContent="创建";
-});
 /* 安全档位（2026-11-06 zhp：输入框旁 pill=高频切换面，照 ZCode 权限选择器范式） */
 /* ═══ 设置页（settings.html 独立 iframe，2026-11-06 解耦）═══ */
 async function refreshSysPanel(){   // 侧栏状态卡（面板内统计已移入 settings.html）
@@ -4099,9 +4083,9 @@ switch(m.type){
     setSilentUI(false);
     recState={pending:"",silent:false,silent_n:0,silent_texts:[]};renderRecDetail();break;}
   case "evicted":   // 会话被新连接接管（2026-11-07 互踢事故：踢人必通知，输家收手——否则 UI 假装运行中、后续操作全报"设置失败"）
-    vlog("evicted",(m.text||"").slice(0,120));wantSession=false;endSession(false);toast("语音会话已在另一个窗口开启，这边已断开");break;
+    vlog("evicted",(m.text||"").slice(0,120));wantSession=false;endSession(false,true);toast("语音会话已在另一个窗口开启，这边已断开");break;
   case "stopped":   // 壳侧会话收尾广播（引擎退出/连接死亡等非页面发起的结束）：复位 UI 防"值守中"僵尸（2026-11-08 实测：master 换届杀会话，页面徽标卡值守）——endSession 幂等，用户已停的场景重复复位无害
-    if(running||wantSession){vlog("stopped","page-running-reset");endSession(false);}break;
+    if(running||wantSession){vlog("stopped","page-running-reset");endSession(false,true);}break;
   case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;
   case "turn_timing":{  // 链路七段耗时（后端每轮下发）：一眼看清慢在哪段
     const NAMES={asr:"转写",endpoint:"断句",event:"入队",consume:"调度",gen:"生成",synth:"合成",play:"起播"};
@@ -4293,10 +4277,16 @@ async function startSession(){
   $("micBtn").disabled=false;
   wantSession=true;reconnN=0;connectWS();
 }
-function endSession(sendStop){
+function endSession(sendStop,keepSilent){
+  /* keepSilent（2026-11-12 zhp「小满又醒了」判案）：stopped/evicted=引擎侧停
+     （重启/换届/被踢），不是用户停——保住 _silentOn/_silentPersist，重开
+     收音或自动重连时 mode= 带回静默（对齐壳 1.5.23「用户主动停才清零」）。
+     此前 endSession 无条件 setSilentUI(false) → 我重启一次引擎，浏览器
+     测试里的值守就被页面自己清掉=「重启后没保持静默」根因。 */
   wantSession=false;running=false;
   if(reconnT){clearTimeout(reconnT);reconnT=null;}
-  setSilentUI(false);setActLine(null,false);_pendingSilent=false;_pendingPersist=false;veStop();   // 挂断复位状态、活动行与声浪
+  if(!keepSilent){setSilentUI(false);_pendingSilent=false;_pendingPersist=false;}
+  setActLine(null,false);veStop();
   setMicMuted(false);
   if(TAURI_MODE){
     shellCall({cmd:"voice_stop"});voiceBoundInst="";voiceBoundName="";   /* 停了就是没绑（此前不复位→声纹录制误判"已开"跳过拉起，zhp 2026-11-07 实测踩中） */
