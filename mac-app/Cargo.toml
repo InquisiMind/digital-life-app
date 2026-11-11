@@ -1,7 +1,7 @@
 [package]
 name = "digital-life"
 default-run = "digital-life"
-version = "1.5.20"
+version = "1.5.24"
 description = "开源 AI 语音助手 — Digital Life"
 authors = ["zhp"]
 # 许可见仓库根 LICENSE.md（PolyForm Noncommercial：个人免费/商用授权）
