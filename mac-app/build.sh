@@ -38,3 +38,23 @@ ls -lh target/release/bundle/dmg/*.dmg 2>/dev/null || echo "  (check target/rele
 APP="target/release/bundle/macos/Digital Life.app"
 /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Digital Life 需要使用麦克风进行语音对话'" "$APP/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Digital Life 可能需要使用摄像头进行视觉理解'" "$APP/Contents/Info.plist" 2>/dev/null || true
+
+# ── 重签（TCC 授权稳定性的根，2026-11-11 判案）────────────────────────────
+# 病根：tauri 签名发生在前，上面 PlistBuddy 改 Info.plist 在后 → 封套被打破
+# （codesign 报 Info.plist=not bound / Sealed Resources=none）。TCC 按代码身份
+# 键控授权（辅助功能/屏幕录制），裸签名+每次重打包 cdhash 变 → 系统设置里
+# 勾过的权限在下次升级后静默失效，"os 授权总有问题"即此。
+# 修两层：
+#   1) 必做：PlistBuddy 后整包重签，签名封套自洽；
+#   2) 升级免疫：钥匙串里建一次自签代码签名证书（名称 DigitalLifeLocal，
+#      钥匙串访问→证书助理→创建证书→类型=代码签名），本脚本自动选用——
+#      身份稳定后 TCC 授权跨重装/升级存活。无证书自动退回 adhoc。
+SIGN_ID="-"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "DigitalLifeLocal"; then
+    SIGN_ID="DigitalLifeLocal"
+    echo "── 重签：使用固定身份证书 DigitalLifeLocal（TCC 授权跨升级存活）──"
+else
+    echo "── 重签：adhoc（提示：钥匙串建一次 DigitalLifeLocal 代码签名证书，授权不再随升级丢失）──"
+fi
+codesign --force --deep --sign "$SIGN_ID" "$APP" 2>/dev/null
+codesign --verify --deep --strict "$APP" && echo "  ✅ 签名校验通过"
