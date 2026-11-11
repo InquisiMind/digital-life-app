@@ -250,13 +250,24 @@ class MacOSComputerDriver:
 
         返回 {path,width,height,scale,window_id}——width/height 为**逻辑尺寸**
         （与点击坐标系一致），物理像素已按 scale 归一。
+
+        授权回退链（2026-11-12 zhp「屏幕录制你得想个新办法」）：macOS 15/26
+        系统设置的屏幕录制开关对新 app 不可用 → TCC 未授时走
+        SCContentSharingPicker 选屏流（面板即授权，见 sc_picker.py）；
+        两者都不可用才抛 TCC 指引。
         """
-        self._require_screen_recording("截屏")
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if window_id:
             return self._screenshot_window(out_path, int(window_id))
+
+        if not screen_recording_trusted():
+            from infrastructure.computer import sc_picker
+
+            if sc_picker.available():
+                return sc_picker.capture_via_stream(out_path)
+            self._require_screen_recording("截屏")
 
         import mss
 

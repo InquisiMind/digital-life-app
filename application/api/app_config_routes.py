@@ -858,6 +858,7 @@ async def get_computer_status(request: web.Request) -> web.Response:
 
     from domain.lifecycle.wake import computer_enabled
     from infrastructure.computer.driver import accessibility_trusted, screen_recording_trusted
+    from infrastructure.computer import sc_picker
     from infrastructure.config import get_system_config_path
 
     enabled = computer_enabled()
@@ -874,6 +875,12 @@ async def get_computer_status(request: web.Request) -> web.Response:
             "screen_recording": bool(screen_recording_trusted()),
             "accessibility": bool(accessibility_trusted()),
         },
+        # macOS 15/26 新授权模型：系统设置开关不可用 → 选屏面板（面板即授权）
+        "sc_picker": {
+            "available": bool(sc_picker.available()),
+            "stream_active": bool(sc_picker.stream_active()),
+            "presenting": bool(sc_picker.presenting()),
+        },
         "tools": {
             "computer_screenshot": "readonly", "computer_list_windows": "readonly",
             "computer_click": "execute", "computer_type": "execute",
@@ -881,6 +888,20 @@ async def get_computer_status(request: web.Request) -> web.Response:
             "computer_activate_window": "execute",
         },
     })
+
+
+async def post_computer_screen_consent(request: web.Request) -> web.Response:
+    """POST /api/app/computer/screen-consent —— 弹系统选屏面板（2026-11-12）。
+
+    macOS 15/26 屏幕录制新模型：面板本身就是授权，用户选「整个屏幕」后
+    选屏流建立，computer_screenshot 即可用。幂等：已有流不重复弹。"""
+    from infrastructure.computer import sc_picker
+
+    try:
+        r = sc_picker.present_screen_picker()
+        return web.json_response({"ok": True, **r})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
 
 
 async def get_attachment_raw(request: web.Request) -> web.Response:
@@ -1277,6 +1298,7 @@ def add_app_config_routes(app) -> None:
     app.router.add_get("/api/app/system/aux-models", get_aux_models)
     app.router.add_put("/api/app/system/aux-models", put_aux_models)
     app.router.add_get("/api/app/computer/status", get_computer_status)
+    app.router.add_post("/api/app/computer/screen-consent", post_computer_screen_consent)
     app.router.add_get("/api/app/attachments/{attachment_id}/raw", get_attachment_raw)
     app.router.add_get("/api/app/instances/{instance_id}/event-subscriptions", get_event_subscriptions)
     app.router.add_put("/api/app/instances/{instance_id}/event-subscriptions", put_event_subscriptions)
