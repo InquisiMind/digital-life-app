@@ -1022,7 +1022,7 @@ svg.ic{width:14px;height:14px}
           <div class="cardtitle">系统权限（macOS）</div>
           <div class="fvrow"><label>屏幕录制</label><span id="cpTccScreen" class="mutedNote">…</span></div>
           <div class="fvrow"><label>辅助功能</label><span id="cpTccAx" class="mutedNote">…</span></div>
-          <div class="pnote">授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。</div>
+          <div class="pnote">授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。<b>屏幕录制（macOS 15+）：</b>系统设置里已没有可用开关——点「弹出选屏面板」，在屏幕上出现的系统面板里选「整个屏幕」即完成授权（面板本身就是授权，系统把画面流直接给 TA）。</div>
         </div>
         <div class="card">
           <div class="cardtitle">工具清单</div>
@@ -2008,10 +2008,31 @@ async function loadComputerPane(){
     /* 授权引导（2026-11-11 zhp：类似 ZCode——缺哪个权限就给哪条的打开入口，
        不让用户自己去系统设置里找面板） */
     const openBtn=t=>`<button class="saveBtn" data-cp-tcc="${t}" style="margin-left:8px;padding:3px 10px;font-size:11px">打开系统设置</button>`;
+    /* 屏幕录制（macOS 15/26 新模型）：系统设置开关不可用 → 选屏面板即授权
+       （2026-11-12 zhp「类似 zcode 弹一个可拓展的东西让你选」） */
+    const scMark=()=>{
+      const sc=s.sc_picker||{};
+      if(sc.stream_active)return '<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text));font-weight:600">已连接选屏流</span>';
+      if(sc.available)return `<span style="color:var(--warn);font-weight:600">未授权</span><button class="saveBtn" data-cp-sc="1" style="margin-left:8px;padding:3px 10px;font-size:11px">弹出选屏面板</button>`;
+      return mark(false,"screen");   // 老系统（<14.2）走系统设置兜底
+    };
     const mark=(ok,t)=>ok?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text));font-weight:600">已授权</span>'
                      :`<span style="color:var(--warn);font-weight:600">未授权</span>${openBtn(t)}`;
-    $("cpTccScreen").innerHTML=mark(s.tcc&&s.tcc.screen_recording,"screen");
+    $("cpTccScreen").innerHTML=scMark();
     $("cpTccAx").innerHTML=mark(s.tcc&&s.tcc.accessibility,"ax");
+    document.querySelectorAll("[data-cp-sc]").forEach(b=>{
+      if(b.dataset.bound)return; b.dataset.bound="1";
+      b.addEventListener("click",async()=>{
+        b.disabled=true;
+        try{
+          const r=await fetch("/api/app/computer/screen-consent",{method:"POST"}).then(r=>r.json());
+          if(r&&r.ok)toast(r.stream_active?"选屏流已连接":"面板已弹出——请在屏幕上选择「整个屏幕」");
+          else toast("面板弹出失败（"+(r.error||"未知")+"）");
+        }catch(e){toast("请求失败："+e);}
+        b.disabled=false;
+        setTimeout(loadComputerPane,4000);   // 选完自动复检
+      });
+    });
     document.querySelectorAll("[data-cp-tcc]").forEach(b=>{
       if(b.dataset.bound)return; b.dataset.bound="1";
       b.addEventListener("click",async()=>{
