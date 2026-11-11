@@ -266,7 +266,7 @@ class MacOSComputerDriver:
             from infrastructure.computer import sc_picker
 
             if sc_picker.available():
-                return sc_picker.capture_via_stream(out_path)
+                return sc_picker.capture_via_stream(out_path, scale=self.display_scale())
             self._require_screen_recording("截屏")
 
         import mss
