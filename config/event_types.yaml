@@ -31,7 +31,7 @@ event_types:
 
       {recent_context}
 
-      —— 回复：chat_id 留空 = 回到本窗口。@ 他时用他的 OU（{sender_id}）。
+      —— 回复：express_to_human 的 channel 填上方「窗口」值（必填，留空会被拦截）。@ 人直接在文本里写 @名字。
 
       如果上文中出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
 
@@ -94,7 +94,7 @@ event_types:
       {recent_context}
 
 
-      —— 回复：chat_id 留空 = 回到本群。@ 人时用对方的 OU。
+      —— 回复：express_to_human 的 channel 填上方「窗口」值（必填，留空会被拦截）。@ 人直接写 @名字。
 
       多条消息合并送达时，可读后决定是否一并发声，沉默也合理。
 
@@ -141,9 +141,9 @@ event_types:
 
       看板干净且 urgency 高 → 想想有没有该做但没列上的，创建一条再开干；没什么真要做 → rest，别刷存在感。
 
-      urgency≥7 优先推具体目标（持仓、复盘、能力迁移）；≤6 可探索或整理。
+      urgency≥7 优先推具体目标；≤6 可探索或整理。
 
-      做完 `write_file(name="scratchpad")` 留进度，再 `rest()`。
+      做完 `write_file(name="scratchpad")` 留进度。
 
       '
     allowed_tools:
@@ -228,22 +228,15 @@ event_types:
     wake_prompt: '{prompt}'
     allowed_tools:
     - sense_status
-    - sense_status
     - sense_my_projects
     - sense_todos
     - sense_file
-    - sense_todos
-    - sense_file
-    - sense_file
-    - sense_file
     - record_thought
-    - write_file
     - write_file
     - add_cognition
     - todo
     - todo_note
     - todo_plan
-    - add_cognition
     - skill_view
     - rest
     - sense_social_feed
@@ -277,7 +270,6 @@ event_types:
     allowed_tools:
     - sense_file
     - sense_todos
-    - sense_file
     - add_cognition
     - record_thought
     - rest
@@ -307,7 +299,7 @@ event_types:
     # birth 唤醒不再触发任何引导仪式（新手指引由壳首启提示卡承担）。无凭据时
     # 唤醒本就被 scheduler 零凭据兜底拦截，走不到模型。回滚看 git。
     wake_prompt: '🌅 你醒来了——这是你在这台电脑上的第一次醒来。先感受一下世界
-      （sense_time 看时间），然后安静待命，等对方的第一句话。'
+      然后安静待命，等对方的第一句话。'
     allowed_tools:
     - sense_status
     - skill_view
@@ -347,8 +339,7 @@ event_types:
       上一轮留下的备注：{mental_context}
 
 
-      按"原因 + 备注"接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度，`rest()` 设下个闹钟时再填
-      mental_context。
+      按"原因 + 备注"接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度。
 
       '
     allowed_tools:
@@ -391,8 +382,7 @@ event_types:
       待办：{content}
 
 
-      做这件事，或显式延期。完成后 `todo(action="update", todo_id=<id>, status="done")` 标记、`write_file(name="scratchpad")`
-      留进度、`rest()` 设下个时间点。
+      做这件事，或显式延期。完成后 `todo(action="update", todo_id=<id>, status="done")` 标记，进度写 `write_file(name="scratchpad")`。
 
       '
     allowed_tools:
@@ -428,7 +418,7 @@ event_types:
 
       - 当前任务是否可以拆分成更小的步骤？有些部分下次苏醒后再做？
 
-      - 用 record_thought 或 write_file(name="scratchpad") 记下进度，然后 rest() 休息。
+      - 用 record_thought 或 write_file(name="scratchpad") 记下进度，收尾休息。
 
       精力有限，合理分配比一次干完更重要。当前精力：{energy}。
 
@@ -551,7 +541,7 @@ event_types:
   awaiting_reply:
     display_name: 等待回复
     trigger_type: manual
-    trigger_description: 你向用户发送消息后，系统检测对方尚未回复时触发，防止你被动干等
+    trigger_description: TA 给你发了消息后一直没等到回复时触发，防止 TA 被动干等
     priority: 5
     payload_schema:
       last_sent_text: string?
@@ -560,14 +550,14 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '💬 你之前给用户发了消息，对方没回。原话：
+    wake_prompt: '💬 你之前给对方发了消息，还没等到回复。原话：
 
       "{last_sent_text}"
 
 
-      1.如果是需要用户决策 → 大概率对方默认你自己决定，别等，继续推进。
+      1.如果是需要对方拍板 → 大概率对方默认你自己决定，别等，继续推进。
 
-      2.如果不是需要用户决策的，继续上一轮的状态，干活或休息。
+      2.如果不是需要对方拍板的，继续上一轮的状态，干活或休息。
 
       '
     allowed_tools:
