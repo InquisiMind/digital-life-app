@@ -98,9 +98,23 @@ def main() -> None:
     # 改走系统标准授权提示：CGRequestScreenCaptureAccess——系统级弹窗，
     # 有 App 上下文即渲染；允许后 TCC 屏幕录制亮起，mss 直拍路打通，
     # 本进程使命即止（帧文件路保留给未来流式需求）。
+    # 开机即探针一帧（引擎亲生子上下文跑 screencapture CLI——TCC 归属
+    # 与引擎同源，这帧成不成就是引擎直拍路成不成的一手答案）
+    import subprocess
     from Quartz import CGRequestScreenCaptureAccess
 
     CGRequestScreenCaptureAccess()
+    try:
+        tmp = latest.with_suffix(".tmp")
+        r = subprocess.run(["/usr/sbin/screencapture", "-x", str(tmp)],
+                           capture_output=True, timeout=15)
+        if r.returncode == 0 and tmp.exists():
+            tmp.replace(latest)
+            print("probe frame ok", flush=True)
+        else:
+            print(f"probe frame failed rc={r.returncode}", flush=True)
+    except Exception as exc:
+        print(f"probe frame exc: {exc}", flush=True)
     AppHelper.runConsoleEventLoop(installInterrupt=False)   # NSRunLoop 常驻（保活弹窗）
 
 
