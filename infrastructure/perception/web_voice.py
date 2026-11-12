@@ -563,11 +563,12 @@ class WebVoiceSession:
         # 注册期句子只入档不进队列——agent 零打扰（口令触发已废除）。
         # _enroll_left 为注册中哨兵（>0=在录）；完成判据=累计时长 _enroll_have
         self._enroll_left: int = 0
+        self._enroll_session_embs: list = []   # 本次录制会话内已吸收嵌入（同源校验只对它——老锚失配不挡新录）
         self._enroll_reject_streak: int = 0   # 质量闸连续疑句计数（3 连疑=真混入外人→中止）
         self._enroll_offp_streak: int = 0    # 语段外连续计数（5 连=疑似 ASR 环境性失灵→降级放行）
         self._enroll_target: str | None = None
         self._enroll_label: str = ""
-        self._enroll_pending_fresh: bool = True
+        self._enroll_pending_fresh: bool = False   # 重录缺省=添席不清锚（2026-11-12 zhp「没成功就不要丢」）
         self._enroll_have: float = 0.0
         self._enroll_started_at: float = 0.0
         # TTS 回声基准（2026-11-01）：最近一次推送的 TTS 音频声纹嵌入——
@@ -2602,12 +2603,19 @@ class WebVoiceSession:
             # （相似 ≥0.60），混入他源 → 中断注册提示重录。本次注册首句豁免
             # （_enroll_have==0）：fresh 清锚点发生在入档时，重录首句面对的
             # 还是旧锚点（2026-11-07 回归：误删豁免致重录首句对旧样本被拒）。
-            _up = registry._profiles.get(self._enroll_target) if self._enroll_target else None
-            if (
-                _up is not None and _up.anchors
-                and self._enroll_have > 0
-                and _up.similarity(emb) < 0.60
-            ):
+            # 同源校验只对本次录制会话内吸收的句（2026-11-12 zhp「不要丢之前的
+            # 手动录音」）：重录=往分布添席不换血，库里老锚（哪怕是失配旧链）
+            # 不参与这场比对——否则失配老锚会把新录每句都判不同源，重录永生
+            # 死结。外人混入防护不弱：会话内参照随录随长，混入句必低分。
+            _session_best = 0.0
+            if self._enroll_session_embs:
+                import numpy as _np
+                _e = _np.asarray(emb, dtype=_np.float32).flatten()
+                _n = max(1e-6, float(_np.linalg.norm(_e)))
+                for _ref in self._enroll_session_embs:
+                    _r = _np.asarray(_ref, dtype=_np.float32).flatten()
+                    _session_best = max(_session_best, float(_np.dot(_e, _r) / (_n * max(1e-6, float(_np.linalg.norm(_r))))))
+            if self._enroll_session_embs and _session_best < 0.60:
                 self._enroll_reject_streak += 1
                 if self._enroll_reject_streak >= 3:
                     # 3 连疑=声源真变了（外人混入/环境突变）→ 中止（2026-11-02
@@ -2620,15 +2628,15 @@ class WebVoiceSession:
                                 "error": _msg, "text": text[:30]})
                     logger.info(
                         "web-voice enroll QUALITY gate: mixed source ABORT sim=%.3f have=%.1fs streak=3",
-                        _up.similarity(emb), self._enroll_have,
+                        _session_best, self._enroll_have,
                     )
                     from infrastructure.perception.voice_output import speak
                     speak(_msg, instance_id=self.instance_id)
                     return
-                self.debug_log("enroll_skip_suspect", sim=round(_up.similarity(emb), 2), text=text[:30])
+                self.debug_log("enroll_skip_suspect", sim=round(_session_best, 2), text=text[:30])
                 logger.info(
                     "web-voice enroll QUALITY gate: sentence skipped (sim=%.3f have=%.1fs streak=%d)",
-                    _up.similarity(emb), self._enroll_have, self._enroll_reject_streak,
+                    _session_best, self._enroll_have, self._enroll_reject_streak,
                 )
                 self._push({"type": "enroll_progress", "left": 1,
                             "have": round(self._enroll_have, 1),
@@ -2642,6 +2650,7 @@ class WebVoiceSession:
                 fresh=self._enroll_pending_fresh)
             self._enroll_pending_fresh = False   # fresh 只作用首句
             self._enroll_target = p2.speaker_id  # 新建档回填 id（后续句并入同档）
+            self._enroll_session_embs.append(emb)
             self._enroll_have += max(0.0, (ed_ms - bg_ms) / 1000.0)
             self._current_speaker_id = p2.speaker_id
             self.debug_log("enroll", have=round(self._enroll_have, 1), text=text[:30])
@@ -2713,7 +2722,7 @@ class WebVoiceSession:
         self._push_draft_state()
 
     def begin_enrollment(
-        self, target_id: str | None = None, label: str = "", fresh: bool = True,
+        self, target_id: str | None = None, label: str = "", fresh: bool = False,
     ) -> None:
         """声纹注册模式入口（系统设置按钮）：清队列残句、进入注册态。
 
@@ -2729,6 +2738,7 @@ class WebVoiceSession:
         self._enroll_left = 1                  # 哨兵：注册中
         self._enroll_reject_streak = 0
         self._enroll_offp_streak = 0
+        self._enroll_session_embs = []
         self._vad_speech_started_at = 0.0   # 注册前开口计时作废（10:13 实证：残留开口令录制后 flush 断句账 61.42s+STUCK）
         self._enroll_have = 0.0
         self._enroll_started_at = time.time()

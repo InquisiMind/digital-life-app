@@ -1398,7 +1398,7 @@ async function initSettingsPanel(){
         const name=($("vpNewName").value||"").trim();
         if(!name){toast("先填这个声音是谁");return;}
         vpRecOpen(name);
-        parent.postMessage({type:"dl-vp-enroll-start",label:name,fresh:true},"*");   // 父壳自动开语音并触发引擎
+        parent.postMessage({type:"dl-vp-enroll-start",label:name,fresh:false},"*");   // 父壳自动开语音并触发引擎
         $("vpNewName").value="";
       });
       $("vpRecCancel").addEventListener("click",()=>{
@@ -1578,7 +1578,7 @@ function renderVpList(speakers){
   list.querySelectorAll("[data-vp-reenroll]").forEach(b=>b.addEventListener("click",()=>{
     const name=b.dataset.name||"";
     vpRecOpen(name,true);
-    parent.postMessage({type:"dl-vp-enroll-start",target:b.dataset.vpReenroll,label:name,fresh:true},"*");
+    parent.postMessage({type:"dl-vp-enroll-start",target:b.dataset.vpReenroll,label:name,fresh:false},"*");
   }));
   list.querySelectorAll("[data-vp-del]").forEach(b=>b.addEventListener("click",async()=>{
     if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";

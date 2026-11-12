@@ -253,7 +253,7 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
                         session.begin_enrollment(
                             target_id=str(control.get("target") or "") or None,
                             label=str(control.get("label") or ""),
-                            fresh=bool(control.get("fresh", True)),
+                            fresh=bool(control.get("fresh", False)),   # 缺省不清锚（2026-11-12 zhp「没成功就不要丢」）
                         )
                 elif ctype == "enroll_cancel":
                     session = hub._session
@@ -357,7 +357,7 @@ async def _handle_voice_enroll_ctl(request: web.Request) -> web.Response:
         session.begin_enrollment(
             target_id=str(data.get("target") or "") or None,
             label=str(data.get("label") or ""),
-            fresh=bool(data.get("fresh", True)),
+            fresh=bool(data.get("fresh", False)),   # 缺省不清锚（2026-11-12 zhp「没成功就不要丢」：显式 fresh=true 才换血）
         )
     elif action == "cancel":
         session.cancel_enrollment()
