@@ -72,6 +72,7 @@ capabilities = [
 ]
 dev = [
     "pytest>=8.0",
+    "soundfile>=0.12",   # tests/test_e2e_kws_pipeline 读 WAV（收集中断=全量不跑）
 ]
 
 [project.scripts]
