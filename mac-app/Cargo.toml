@@ -3,7 +3,7 @@ name = "digital-life"
 default-run = "digital-life"
 version = "1.5.25"
 description = "开源 AI 语音助手 — Digital Life"
-authors = ["zhp"]
+authors = ["InquisiMind"]
 # 许可见仓库根 LICENSE.md（PolyForm Noncommercial：个人免费/商用授权）
 edition = "2021"
 
@@ -11,12 +11,28 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-sys-voice = "0.2"
+# macos-private-api 在非 macOS 平台是 no-op（gate 的全是 objc 代码路径），
+# 全平台统一声明（tauri-build 的 feature 校验只认主 deps 表）
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-shell = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.23", features = ["native-tls"] }
+futures-util = "0.3"
+http = "1"
+tauri-plugin-autostart = "2"
+# 语音链路日志时间戳（shell-voice.log 与引擎日志同风格对表判案）
+chrono = "0.4"
+
+# 平台专属依赖收口（Windows 构建不编译任何 CoreAudio/AEC C++）：
+# - macos：原生语音全家（sys-voice/cpal/hound/webrtc-audio-processing）+
+#   libc（信号/进程组/dup2 探活）
+# - windows：windows-sys（探活 OpenProcess/GetExitCodeProcess；收树走
+#   taskkill 子进程，无需额外 crate）
+[target.'cfg(target_os = "macos")'.dependencies]
+sys-voice = "0.2"
 # 原生音频 I/O + 云端 WS 客户端（I/O 下沉到原生，webview 只渲染）
 cpal = "0.15"
 hound = "3"
@@ -26,15 +42,14 @@ hound = "3"
 # （构建需 meson+ninja 在 PATH，clang 走 Xcode CLT；无 pkg-config 时用内置
 # abseil 子项目回退）。次要版本可能破坏 API（上游声明），锁 ~2.1
 webrtc-audio-processing = { version = "~2.1", features = ["bundled"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tokio-tungstenite = { version = "0.23", features = ["native-tls"] }
-futures-util = "0.3"
-http = "1"
-tauri-plugin-autostart = "2"
 # 壳退出联动：SIGTERM 优雅停引擎（kill(pid, 0) 存活探测同用）
 libc = "0.2"
-# 语音链路日志时间戳（shell-voice.log 与引擎日志同风格对表判案）
-chrono = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Threading",
+    "Win32_Foundation",
+] }
 
 [features]
 default = ["custom-protocol"]

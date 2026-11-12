@@ -26,15 +26,25 @@ import time
 from pathlib import Path
 
 # edge-tts 二进制解析：PATH 优先，绝对路径兜底（agent 子进程 PATH 常是极简版，
-# 找不到 edge-tts 会 FileNotFoundError 降级 say —— 9/16 云熙切换踩坑）
-_EDGE_TTS_FALLBACK = str(Path(__file__).resolve().parents[2] / ".venv" / "bin" / "edge-tts")
+# 找不到 edge-tts 会 FileNotFoundError 降级 say —— 9/16 云熙切换踩坑）。
+# 兜底清单四形态：开发 venv（unix/Windows 布局）+ 打包 deps --target（bin/Scripts）。
+# Windows v0.1 默认引擎即 edge（无 say），解析失败=语音播报全哑。
+_EDGE_TTS_FALLBACKS = (
+    str(Path(__file__).resolve().parents[2] / ".venv" / "bin" / "edge-tts"),
+    str(Path(__file__).resolve().parents[2] / ".venv" / "Scripts" / "edge-tts.exe"),
+    str(Path(__file__).resolve().parents[2] / "deps" / "Scripts" / "edge-tts.exe"),
+    str(Path(__file__).resolve().parents[2] / "deps" / "bin" / "edge-tts"),
+)
 
 def _edge_tts_exe() -> str | None:
     import shutil
     exe = shutil.which("edge-tts")
-    if not exe and os.access(_EDGE_TTS_FALLBACK, os.X_OK):
-        exe = _EDGE_TTS_FALLBACK
-    return exe
+    if exe:
+        return exe
+    for cand in _EDGE_TTS_FALLBACKS:
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 logger = logging.getLogger(__name__)
