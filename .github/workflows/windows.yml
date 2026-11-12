@@ -86,9 +86,15 @@ jobs:
           bash package-windows.sh > build-win.log 2>&1 || true
           tail -25 build-win.log
           # 产物存在性判定（脚本 -e 退出时 tail 也得走完再判失败）
-          test -f VERSION && test -f resources/runtime/python/python.exe \
+          # ⚠️ R5-R9 连续判红的真根因：VERSION 写在 resources/VERSION，这里曾查
+          # mac-app/VERSION——路径错一层，备料绿而步骤恒红、cargo/NSIS 恒 skip。
+          test -f resources/VERSION && test -f resources/runtime/python/python.exe \
             && test -d resources/engine/gateway || {
-            echo "── packaging FAILED ──"; tail -40 build-win.log; exit 1;
+            echo "── packaging FAILED（诊断落盘供报告抓取）──" >> build-win.log
+            { echo "FAIL diag: pwd=$(pwd)"; \
+              ls -la resources/ 2>&1 | head -10; \
+              ls -la resources/VERSION resources/runtime/python/python.exe resources/engine/gateway 2>&1; } >> build-win.log
+            exit 1
           }
           echo "PACKAGE_RESULT=OK (cwd=$(pwd))" >> build-win.log
       # R7 实锤：rust 编译 tauri 全家 ~10min 被外部强杀且无 error 输出（日志干净
@@ -101,11 +107,12 @@ jobs:
           cd mac-app
           touch cargo-build.log
           export CARGO_BUILD_JOBS=2
+          { echo "── 磁盘起态 ──"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
           set -o pipefail
-          if cargo build --release 2>&1 | tee cargo-build.log; then
-            echo "CARGO_OK" >> cargo-build.log
+          if cargo build --release 2>&1 | tee -a cargo-build.log; then
+            { echo "CARGO_OK"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
           else
-            echo "CARGO_FAIL(见上方 cargo 真实输出)" >> cargo-build.log
+            { echo "CARGO_FAIL(见上方 cargo 真实输出)"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
             exit 1
           fi
       - name: Build NSIS installer
