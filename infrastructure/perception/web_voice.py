@@ -2706,19 +2706,10 @@ class WebVoiceSession:
             # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
             # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）
             self._buf.consume(force=True)
-        elif (self._in_silent() and not self._silent_persist
-              and self._vad_is_user is not False):
-            # 聆听模式本人开口即转对话（2026-11-11 zhp 二次纠正定稿）：只
-            # 退静默切模式，**不走关键词汇总投递**——这句话照常留在队列里
-            # 由常规 flush（0.5s 闸）按正常对话管线送出，模型自己听、自己
-            # 决定要不要答（答=对话继续；不答=可能只是环境话，后续 60s 无
-            # 输出自动静默回聆听）。关键词唤醒才是"叫醒"语义（汇总投递）。
-            # 值守模式不切（应完继续值守）；静音壳侧不送音天然不触达。
-            # 声纹口径同 user_speaking_window：本人/判不了都算（判不准不卡死）。
-            # 已收集的环境背景不清不动，留给下次关键词唤醒随汇总带出。
-            logger.info("web-voice silent exit: 本人开口（聆听→对话，正常管线提交）")
-            self._last_dialogue_voice_at = time.time()
-            self.end_silent_period(trigger="本人开口")
+        # 静默期本人开口不退静默（2026-11-12 zhp 澄清：从未设计过「本人开口
+        # 转对话」——此前注释属错误归属，分支已拔除）：静默期收集不分人，
+        # 随下次唤醒词命中汇总带出。退出触发全集=①唤醒词命中（上方汇总投
+        # 递）②模型开口（TTS 播放，note_agent_voice_started）③人类手动切换。
         self._push_draft_state()
 
     def begin_enrollment(

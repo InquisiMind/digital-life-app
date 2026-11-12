@@ -1114,8 +1114,8 @@ def test_silent_period_lifecycle(cfg, marker):
         session._silent_keywords = ["小满"]   # 新契约：唤醒词显式预设（来源=config，与本测试无关）
         session.enter_silent_period(minutes=30, reason="测试")
         assert session._in_silent()
-        # ② 期间他人说话（2026-11-11 新语义：本人开口即退静默汇总，旁人
-        # （_vad_is_user=False）才继续熔断收集）——队列/断句照常，事件被收
+        # ② 期间说话（2026-11-12 统一语义：静默期收集不分人，退出仅唤醒词）
+        # ——队列/断句照常，事件被收
         session._vad_is_user = False
         session._on_sentence("今天聊了些工作的事。")
         session._last_vad_speech_at = time.time() - 2.0
@@ -1145,10 +1145,11 @@ def test_silent_period_lifecycle(cfg, marker):
         assert mock_emit.call_count >= 1
 
 
-def test_silent_owner_voice_exits_and_flushes(cfg, marker):
-    """聆听模式本人开口即转对话（2026-11-11 zhp 二次拍板）：只退静默切
-    模式，这句话留队列走常规 flush 管线正常提交（模型听+自决是否答）；
-    不走关键词汇总投递、不吞触发句；已收集的环境背景留库待关键词唤醒。"""
+def test_silent_owner_voice_collects_without_exit(cfg, marker):
+    """聆听模式本人开口不退静默（2026-11-12 zhp 澄清：从未设计过「本人开口
+    转对话」，错误分支已拔除）：退出用户侧唯一逻辑=唤醒词。本人/旁人一律
+    熔断收集，随下次唤醒汇总带出。退出触发全集=唤醒词 / 模型开口（TTS 播
+    放，test_playback_start_exits_silent）/ 人类手动切换。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._vad = _FakeVAD()
@@ -1165,25 +1166,27 @@ def test_silent_owner_voice_exits_and_flushes(cfg, marker):
         session._flush_pending(force=True)   # 出队→emit 时被静默熔断收进 _silent_buf
         assert session._in_silent() and len(session._silent_buf) == 1
         assert mock_emit.call_count == 0
-        # 本人开口（声纹判不了 None 同样算本人——同 user_speaking_window 口径）
+        # 本人开口（声纹判不了 None 同样收集——静默期收集不分人）
         session._vad_is_user = None
         session._on_sentence("我在的，帮我查个天气。")
-        assert not session._in_silent()              # 已切回对话模式
-        assert mock_emit.call_count == 0             # 没走关键词汇总投递
-        assert len(session._silent_buf) == 1         # 环境背景留库不清
-        assert "帮我查个天气" in session._buf.pending_preview()  # 触发句留队列
-        exits = [m for m in pushed if isinstance(m, dict) and m.get("type") == "silent_exit"]
-        assert exits and exits[-1]["trigger"] == "本人开口"
-        # 常规 flush 出队 → 正常管线提交（无汇总标记）
+        assert session._in_silent()                  # 不退静默（等唤醒词）
+        assert mock_emit.call_count == 0             # 不投递
         session._flush_pending(force=True)
+        assert len(session._silent_buf) == 2         # 本人话与其他话一样收集在案
+        exits = [m for m in pushed if isinstance(m, dict) and m.get("type") == "silent_exit"]
+        assert not exits                             # 零退出
+        # 唤醒词命中 → 汇总带出（本人话+旁人话一起）并退出
+        session._on_sentence("小满，你在吗？")
+        assert not session._in_silent()
         assert mock_emit.call_count == 1
-        text = mock_emit.call_args.args[1]
-        assert "帮我查个天气" in text and "（←触发句）" not in text
+        summary = mock_emit.call_args.args[1]
+        assert "帮我查个天气" in summary             # 本人话随汇总带出
+        assert "旁人聊了些别的事" in summary
 
 
 def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
-    """值守模式本人开口不退静默（应完继续值守）：不触发汇总，转写照常
-    熔断收集。"""
+    """值守模式本人开口不退静默：与聆听同口径熔断收集（2026-11-12 语义
+    统一：静默期收集不分人，退出仅唤醒词/模型开口/手动切换）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._vad = _FakeVAD()
@@ -1193,7 +1196,7 @@ def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
     ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
         session._silent_keywords = ["小满"]
         session.enter_silent_period(minutes=0, reason="值守", persist=True)
-        session._on_sentence("值守期间我说话了。")     # 本人开口：elif 被 persist 拦住
+        session._on_sentence("值守期间我说话了。")     # 本人开口：静默期一律收集不退出
         assert mock_emit.call_count == 0             # 不汇总、不退静默
         assert session._in_silent() and session._silent_persist
         # 断句窗走完 → flush → 事件出口熔断收集（转写链路照常）
