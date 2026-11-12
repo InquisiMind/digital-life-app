@@ -1,7 +1,7 @@
 """wake 失败释放后的重驱/退避决策（2026-11-12 61s 卡顿案收尾）。
 
 病理：失败释放后 due 事件只能等 60s 网格 tick（当晚实锤——knock 早 tick
-撞在锁释放前 2 秒上，zhp 的语音事件干等 61s 才被捞起），且每 60s 无退避
+撞在锁释放前 2 秒上，语音事件干等 61s 才被捞起），且每 60s 无退避
 地重试（delay_pending_events 自 11-06 建成起生产零接线）。
 
 覆盖 _redrive_or_backoff_after_failure 三分支：
