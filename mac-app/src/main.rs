@@ -257,18 +257,21 @@ fn pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     {
         // Windows 无信号探活——OpenProcess+GetExitCodeProcess（STILL_ACTIVE 判活）
+        // （windows-sys 0.59：HANDLE=*mut c_void 用 is_null 判；STILL_ACTIVE 在
+        //   Foundation 且为 i32——探针仓实证，CI cargo 失败的真因之一）
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE,
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h == 0 {
+            if h.is_null() {
                 return false;
             }
             let mut code: u32 = 0;
             let ok = GetExitCodeProcess(h, &mut code);
-            windows_sys::Win32::Foundation::CloseHandle(h);
-            ok != 0 && code != STILL_ACTIVE
+            CloseHandle(h);
+            ok != 0 && code != STILL_ACTIVE as u32
         }
     }
 }
