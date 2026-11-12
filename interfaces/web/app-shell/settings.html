@@ -1640,6 +1640,7 @@ function vpProgress(m){
     const segs=p.querySelectorAll(".vp-seg");
     segs.forEach((x,i)=>x.classList.toggle("on",i<Math.round(ratio*segs.length)));
     $("vpRecHint").textContent=`已收 ${have.toFixed(0)} / ${need} 秒 · 照着上面那段话自然读完即可`;
+    if(m.hint)$("vpRecHint").textContent=m.hint;   // 单句跳过/语段外提示（2026-11-12）
   }else{
     vpRecDone("",true);
     refreshVp();

@@ -29,6 +29,7 @@ import difflib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -340,6 +341,22 @@ _ENROLL_TEXT = (
 _ENROLL_NEED_S = 12.0   # 完成所需有效语音时长（秒）：全段读完约 25s，阈值留冗余
 _ENROLL_MAX_WAIT_S = 180.0   # 单次注册最长挂起（秒）：超时自动收口防占坑
 
+def _reads_passage(text: str) -> bool:
+    """这句像不像在读注册语段（2026-11-12 语段外话语不入档）。
+
+    注册的定义=读 _ENROLL_TEXT——开场白/抱怨混进锚点会成为毒锚：10:13
+    实证「哎，又要重新录一下声纹」入为首锚后，用户正常朗读句 sim=0.405
+    被 0.60 质量闸整场误杀。判定=与语段的字符 bigram 重叠，宽松阈值——
+    ASR 听错数字/个别字不卡进度（与完成判据「转写不参与判据」同精神：
+    只筛语段外话语，不校对读得对不对）。"""
+    t = re.sub(r"[，。！？、,.!?\s：:\"\"''（）()]", "", text or "")
+    if len(t) < 4:
+        return False
+    p = re.sub(r"[，。！？、,.!?\s：:\"\"''（）()]", "", _ENROLL_TEXT)
+    pb = {p[i:i + 2] for i in range(len(p) - 1)}
+    tb = {t[i:i + 2] for i in range(len(t) - 1)}
+    return len(pb & tb) >= max(2, min(len(tb), 6) // 2)
+
 
 
 def split_silent_entries(entries: list[tuple[float, str]], now_ts: float,
@@ -546,6 +563,8 @@ class WebVoiceSession:
         # 注册期句子只入档不进队列——agent 零打扰（口令触发已废除）。
         # _enroll_left 为注册中哨兵（>0=在录）；完成判据=累计时长 _enroll_have
         self._enroll_left: int = 0
+        self._enroll_reject_streak: int = 0   # 质量闸连续疑句计数（3 连疑=真混入外人→中止）
+        self._enroll_offp_streak: int = 0    # 语段外连续计数（5 连=疑似 ASR 环境性失灵→降级放行）
         self._enroll_target: str | None = None
         self._enroll_label: str = ""
         self._enroll_pending_fresh: bool = True
@@ -2537,6 +2556,23 @@ class WebVoiceSession:
         参与判据——ASR 听错、拆句并句都不卡进度；用户也可随时手动点
         「完成」收口（finish_enrollment）。达标/超时/质量闸拒绝时播报一次。
         """
+        # 语段外话语不入档（2026-11-12）：注册=读语段。开场白/抱怨（「哎，
+        # 又要重新录一下声纹」）入锚即毒锚——正常朗读句随后被质量闸误杀。
+        if not _reads_passage(text):
+            self._enroll_offp_streak += 1
+            if self._enroll_offp_streak >= 5:
+                # ASR 持续判语段外=疑似环境性听不清：降级放行，同源性交给质量闸
+                self._enroll_offp_streak = 0
+                logger.info("web-voice enroll: 语段外判定×5，降级放行交质量闸")
+            else:
+                self.debug_log("enroll_offpassage", text=text[:30])
+                self._push({"type": "enroll_progress", "left": 1,
+                            "have": round(self._enroll_have, 1),
+                            "need": _ENROLL_NEED_S,
+                            "hint": "这句没在语段里，没算进去——请接着读屏幕上的那段话。",
+                            "text": text[:30]})
+                return
+        self._enroll_offp_streak = 0
         try:
             from infrastructure.perception.speaker_registry import get_speaker_registry
             from infrastructure.perception.voiceprint import embed
@@ -2572,18 +2608,35 @@ class WebVoiceSession:
                 and self._enroll_have > 0
                 and _up.similarity(emb) < 0.60
             ):
-                self._enroll_left = 0
-                _msg = ("这句和刚才录的不像同一个人，环境太吵了。"
-                        "请在系统设置里重新点「录制我的声纹」。")
-                self._push({"type": "enroll_progress", "left": 0,
-                            "error": _msg, "text": text[:30]})
+                self._enroll_reject_streak += 1
+                if self._enroll_reject_streak >= 3:
+                    # 3 连疑=声源真变了（外人混入/环境突变）→ 中止（2026-11-02
+                    # 污染事故语义保留）；单句疑只跳过（2026-11-12：AEC3 链上
+                    # 同人句间 sim 波动 0.34~0.41，单句低分杀整场=误杀真用户）
+                    self._end_enrollment_state()
+                    _msg = ("连续几句都对不上，环境可能太吵，先停了。"
+                            "请换个安静点的时候，在系统设置里重新点「录制我的声纹」。")
+                    self._push({"type": "enroll_progress", "left": 0,
+                                "error": _msg, "text": text[:30]})
+                    logger.info(
+                        "web-voice enroll QUALITY gate: mixed source ABORT sim=%.3f have=%.1fs streak=3",
+                        _up.similarity(emb), self._enroll_have,
+                    )
+                    from infrastructure.perception.voice_output import speak
+                    speak(_msg, instance_id=self.instance_id)
+                    return
+                self.debug_log("enroll_skip_suspect", sim=round(_up.similarity(emb), 2), text=text[:30])
                 logger.info(
-                    "web-voice enroll QUALITY gate: mixed source rejected sim=%.3f have=%.1fs",
-                    _up.similarity(emb), self._enroll_have,
+                    "web-voice enroll QUALITY gate: sentence skipped (sim=%.3f have=%.1fs streak=%d)",
+                    _up.similarity(emb), self._enroll_have, self._enroll_reject_streak,
                 )
-                from infrastructure.perception.voice_output import speak
-                speak(_msg, instance_id=self.instance_id)
+                self._push({"type": "enroll_progress", "left": 1,
+                            "have": round(self._enroll_have, 1),
+                            "need": _ENROLL_NEED_S,
+                            "hint": "这句和刚才录的不太像，没算进去——请把这句再读一遍。",
+                            "text": text[:30]})
                 return
+            self._enroll_reject_streak = 0
             p2 = registry.enroll_speaker(
                 emb, speaker_id=self._enroll_target, label=self._enroll_label,
                 fresh=self._enroll_pending_fresh)
@@ -2596,7 +2649,7 @@ class WebVoiceSession:
                 self._finish_enrollment_common()
             elif time.time() - self._enroll_started_at > _ENROLL_MAX_WAIT_S:
                 # 超时兜底：一直没读够（环境吵/人离开）自动收口并如实播报
-                self._enroll_left = 0
+                self._end_enrollment_state()
                 self._push({"type": "enroll_progress", "left": 0})
                 from infrastructure.perception.voice_output import speak
                 speak("录的时间有点长，先这样。识别效果可能一般，建议在安静环境重新录一次。",
@@ -2611,7 +2664,7 @@ class WebVoiceSession:
 
     def _finish_enrollment_common(self) -> None:
         """注册收口公共路径（自动达标 / 手动点「完成」共用）：置完成态+播报。"""
-        self._enroll_left = 0
+        self._end_enrollment_state()
         self._push({"type": "enroll_progress", "left": 0})
         from infrastructure.perception.voice_output import speak
         speak("好，声纹录完了，现在正常说话我就能认出你。",
@@ -2674,6 +2727,9 @@ class WebVoiceSession:
         self._enroll_label = label or ""
         self._enroll_pending_fresh = bool(fresh)
         self._enroll_left = 1                  # 哨兵：注册中
+        self._enroll_reject_streak = 0
+        self._enroll_offp_streak = 0
+        self._vad_speech_started_at = 0.0   # 注册前开口计时作废（10:13 实证：残留开口令录制后 flush 断句账 61.42s+STUCK）
         self._enroll_have = 0.0
         self._enroll_started_at = time.time()
         self._buf.consume(force=True)          # 入口清残句：注册期零投递
@@ -2695,10 +2751,20 @@ class WebVoiceSession:
             return
         self._finish_enrollment_common()
 
+    def _end_enrollment_state(self) -> None:
+        """注册终态清理（完成/取消/中止/超时共用）：哨兵归零，注册期残留句
+        不泄漏给对话链（10:13 实证：录制一终止，注册前滞留的 utterance 连同
+        agent 插话一并冲进对话）。"""
+        self._enroll_left = 0
+        try:
+            self._buf.consume(force=True)
+        except Exception:
+            pass
+
     def cancel_enrollment(self) -> None:
         if self._enroll_left <= 0:
             return
-        self._enroll_left = 0
+        self._end_enrollment_state()
         self._push({"type": "enroll_progress", "left": 0, "cancelled": True})
         logger.info("web-voice enrollment cancelled")
 
