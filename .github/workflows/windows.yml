@@ -89,7 +89,9 @@ jobs:
             && test -d resources/engine/gateway || {
             echo "── packaging FAILED ──"; tail -40 build-win.log; exit 1;
           }
+          echo "PACKAGE_RESULT=OK (cwd=$(pwd))" >> build-win.log
       - name: Build NSIS installer
+        if: always()   # R6 实锤 NSIS 被 skip——强制启动，若上游判定误杀则当场暴露
         shell: bash
         run: |
           cd mac-app
