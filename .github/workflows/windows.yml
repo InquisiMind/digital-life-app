@@ -120,8 +120,12 @@ jobs:
         run: |
           cd mac-app
           touch build-nsis.log
+          export CARGO_BUILD_JOBS=2
+          # R11 教训：tauri v2 CLI 没有 --no-build（unexpected argument）——
+          # 裸 build 即可：cargo 步骤已编译完，这里增量 no-op 直进 NSIS 打包；
+          # targets 由 tauri.windows.conf.json 收口为 nsis。
           set -o pipefail
-          if npx --yes @tauri-apps/cli@latest build --no-build 2>&1 | tee build-nsis.log; then
+          if npx --yes @tauri-apps/cli@latest build 2>&1 | tee -a build-nsis.log; then
             echo NSIS_OK > build-stage.txt
           else
             echo "NSIS_FAIL(打包阶段; 见 build-nsis.log 尾部)" > build-stage.txt
