@@ -34,13 +34,15 @@ jobs:
         run: |
           # step shell 默认 bash -e：失败命令后置语句不会执行——用 || true 落盘
           # 完整日志再统一判定，continue-on-error 兜住探底（报告回写 ci-report 分支）
-          python -m pytest tests -q --tb=short > pytest-win.log 2>&1 || true
+          # --continue-on-collection-errors：单个模块 import 失败不再中断全量（探底清单更全）
+          python -m pytest tests -q --tb=short --continue-on-collection-errors > pytest-win.log 2>&1 || true
           tail -30 pytest-win.log
         continue-on-error: true   # 首轮探底：失败清单驱动平台守卫轮次
       - name: Engine smoke (/health)
         shell: bash
         run: |
-          python gateway/main.py start > smoke-start.log 2>&1 || true
+          # gateway/main.py 无 start 子命令（那是 CLI 的）——无参即 run_master 前台
+          python gateway/main.py > smoke-start.log 2>&1 &
           ok=0
           for i in $(seq 1 60); do
             code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8642/health || true)

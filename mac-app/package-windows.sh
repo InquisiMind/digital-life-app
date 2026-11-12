@@ -10,13 +10,14 @@
 #   - engine 拷贝用 python shutil（rsync 非_windows 原生），排除 macOS 死重 scripts/
 #   - 无 otool/codesign/TCC 步（Windows 签名后续版本接入）
 set -euo pipefail
+export PYTHONUTF8=1   # Windows 默认 cp1252：读 UTF-8 配置（含中文）即炸
 cd "$(dirname "$0")"
 REPO_ROOT="$(cd .. && pwd)"
 # 输出目录可用 DL_WIN_RES_OUT 隔离（本地 mac 干跑验证脚本逻辑时避免覆盖
 # macOS 备料产物）；CI/默认=resources/
 RES="${DL_WIN_RES_OUT:-$PWD/resources}"
 PY="$(command -v python3 || command -v python)"   # mac=python3 / windows-runner=python
-APP_VER=$("$PY" -c "import json;print(json.load(open('tauri.conf.json'))['version'])")
+APP_VER=$("$PY" -c "import json;print(json.load(open('tauri.conf.json', encoding='utf-8'))['version'])")
 WIN_PY="$RES/runtime/python/python.exe"
 
 echo "══════════════════════════════════════════"
