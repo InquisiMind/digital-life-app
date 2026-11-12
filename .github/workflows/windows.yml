@@ -94,7 +94,12 @@ jobs:
         run: |
           cd mac-app
           set -o pipefail
-          npx --yes @tauri-apps/cli@latest build 2>&1 | tee build-nsis.log
+          if npx --yes @tauri-apps/cli@latest build 2>&1 | tee build-nsis.log; then
+            echo OK > build-stage.txt
+          else
+            echo "NSIS_FAIL(可能=rust 编译或 NSIS 打包; 见 build-nsis.log 尾部)" > build-stage.txt
+            exit 1
+          fi
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -110,4 +115,6 @@ jobs:
           LOG=mac-app/build-nsis.log
           [ -f "$LOG" ] || LOG=mac-app/build-win.log
           [ -f "$LOG" ] || { echo "BUILD OK (no log captured)" > result.log; LOG=result.log; }
+          { echo "── 阶段结果 ──"; cat mac-app/build-stage.txt 2>/dev/null || echo "(NSIS 步骤未启动)"; \
+            echo "── exe 产物 ──"; ls -la mac-app/target/release/bundle/nsis/ 2>/dev/null || echo "(无)"; } >> "$LOG"
           bash .github/workflows/publish-report.sh windows-build "$LOG"

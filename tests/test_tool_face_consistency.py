@@ -64,7 +64,7 @@ def test_web_search_gated_by_key():
         assert registry.is_toolset_available("research") is False
         assert all(
             (t.get("function") or {}).get("name") != "web_search"
-            for t in registry.get_definitions()
+            for t in registry.get_definitions({"web_search"})
         )
 
 
