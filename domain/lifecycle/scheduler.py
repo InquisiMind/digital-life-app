@@ -44,6 +44,10 @@ logger = logging.getLogger("digital_life.lifecycle.scheduler")
 # Per-instance concurrency guards — each instance can wake independently.
 _wake_locks: dict[str, threading.Lock] = {}
 _wake_in_progress: dict[str, float] = {}  # instance_id -> wake 开始时间(unix epoch)
+# 失败连续计数（instance_id → 连续失败次数），成功释放清零。控制失败释放后
+# 「立即重驱」的次数上限（防 429 风暴型快速失败无限重演 6/14 疯狂重试）。
+_wake_fail_streak: dict[str, int] = {}
+_WAKE_FAIL_REDRIIVE_MAX = 3
 # 僵尸 wake 自动释放阈值。历史 BUG: alpha wake_seq=223 卡 8 小时 几十个 LLM 调用都
 # 超时 + 退避,lock 一直没释放,后续 8 小时所有 wake 全部 skipped_concurrent。
 # 超过此阈值的 wake 视为僵尸,允许新 wake 抢占 lock。
@@ -941,6 +945,44 @@ def _parse_digest_header(digest: str) -> str:
     return first_line[:60]
 
 
+def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
+    """wake 失败释放后的决策：有限次立即重驱，超过上限转事件指数退避。
+
+    2026-11-12 61s 卡顿案收尾：原状=失败释放后 due 事件只能等 60s 网格
+    tick（当晚实锤——knock 早 tick 撞在锁释放前 2 秒上，1617 干等 61s），
+    且每 60s 无退避地重试。规则两级：
+      - 连续失败 ≤3：立即重驱（zhp 开口撞上失败释放的 race 时此刻重驱=秒回；
+        快速失败型被 3 次上限封死）
+      - 超过 3：接线 delay_pending_events（设计文档 5.5/22.1 的失败退避，
+        函数 11-06 建成起生产零接线——「每分钟重试」的既定修法在此落地）
+        → 指数退避 2/4/8…60min，fire_at SQL 守卫令退避窗口对 cron 隐身，
+        网格 tick 到期自然捞起；本人再开口=新事件→knock→立即唤醒。
+    成功释放即清零计数（见调用方）。
+    """
+    try:
+        from domain.lifecycle.events import pop_due_events, delay_pending_events
+        due = pop_due_events(limit=20)
+        if not due:
+            return
+        streak = _wake_fail_streak.get(instance_id, 0)
+        if streak < _WAKE_FAIL_REDRIIVE_MAX:
+            logger.info(
+                "wake failed: redrive %d/%d due=%d for %s",
+                streak + 1, _WAKE_FAIL_REDRIIVE_MAX, len(due), instance_id,
+            )
+            # instance_id 通过 ContextVar(已 set) 传递,无需显式 kwarg
+            wake_digital_life(affair_id, reason=due[0].get("kind", "timer"),
+                              pending_events=due)
+        else:
+            n = delay_pending_events(due)
+            logger.info(
+                "wake failed x%d: %d due events -> exponential backoff for %s",
+                streak, n, instance_id,
+            )
+    except Exception as exc:
+        logger.debug("wake failure redrive/backoff scan failed: %s", exc)
+
+
 def wake_digital_life(
     affair_id: str,
     reason: str,
@@ -1010,12 +1052,17 @@ def wake_digital_life(
         # 软消息已被 debounce 累积成 30s batch event,这里只会 pick up 立刻到期的。
         # 防止 recursive wake 无限循环:hover guard 一次扫完就清,不再触发新 fast-path。
         #
-        # ⚠️ 如果本轮 wake 失败（agent crash / 429），不走 fast-path。
-        # 失败意味着 _rollback_to_blocked 已设了退避 timer，fast-path 只会
-        # 立即重新唤醒 → 再次失败 → 无限循环（历史 6/14 zero 疯狂重试事件）。
+        # 失败分支（2026-11-12 61s 卡顿案改制）：失败不再是"什么都不做等网格"，
+        # 由 _redrive_or_backoff_after_failure 接管——≤3 连败立即重驱（用户开口
+        # 撞上失败释放 race 时秒回），超限接线 delay_pending_events 指数退避。
+        # （旧注释"退避 timer 已设"的前提不成立——_rollback_to_blocked 的
+        # WaitIntent 退避已废弃，delay_pending_events 此前生产零接线。）
         if _wake_result_ok is not True:
+            _wake_fail_streak[instance_id] = _wake_fail_streak.get(instance_id, 0) + 1
             logger.debug("wake fast-path skipped (wake failed) for %s", instance_id)
+            _redrive_or_backoff_after_failure(instance_id, affair_id)
         else:
+            _wake_fail_streak.pop(instance_id, None)
             try:
                 from domain.lifecycle.events import pop_due_events
                 due_after = pop_due_events(limit=3)
