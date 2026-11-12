@@ -12,9 +12,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REPO_ROOT="$(cd .. && pwd)"
-RES="$PWD/resources"
-APP_VER=$(python -c "import json;print(json.load(open('tauri.conf.json'))['version'])")
-WIN_PY=resources/runtime/python/python.exe
+# 输出目录可用 DL_WIN_RES_OUT 隔离（本地 mac 干跑验证脚本逻辑时避免覆盖
+# macOS 备料产物）；CI/默认=resources/
+RES="${DL_WIN_RES_OUT:-$PWD/resources}"
+PY="$(command -v python3 || command -v python)"   # mac=python3 / windows-runner=python
+APP_VER=$("$PY" -c "import json;print(json.load(open('tauri.conf.json'))['version'])")
+WIN_PY="$RES/runtime/python/python.exe"
 
 echo "══════════════════════════════════════════"
 echo "  Digital Life Windows packaging (v$APP_VER)"
@@ -22,22 +25,35 @@ echo "════════════════════════�
 
 echo ""
 echo "── [1/6] python runtime (base CPython 3.12, flat layout) ──"
+# ⚠️ 不用 `uv python find`：它可能命中项目 .venv（拷 venv=断链产物）。
+# 定向安装到独立目录，再从安装布局里找 base CPython 目录（自足：
+# python.exe + DLLs + Lib），拷贝即移植。
+export UV_PYTHON_INSTALL_DIR="$RES/.pyinstall"
 uv python install 3.12
-PYROOT="$(uv python find 3.12)"
-echo "  base python: $PYROOT"
+PYDIR="$(dirname "$(find "$UV_PYTHON_INSTALL_DIR" -maxdepth 3 -path '*cpython-3.12*' \( -name 'python.exe' -o -name 'python3' \) | sort | tail -1)")"
+test -n "$PYDIR" || { echo "FATAL: uv-installed CPython 3.12 dir not found"; exit 1; }
+echo "  base python dir: $PYDIR"
 rm -rf "$RES/runtime/python"
 mkdir -p "$RES/runtime"
-# base CPython 目录自足（python.exe + DLLs + Lib），拷贝即可移植；剔测试库/工具链死重
-cp -r "$PYROOT" "$RES/runtime/python"
+cp -R "$PYDIR" "$RES/runtime/python"
+rm -rf "$RES/.pyinstall"
+# 剔测试库/工具链死重（Windows 布局有 tools/；unix 布局无）
 rm -rf "$RES/runtime/python/tools" "$RES/runtime/python/Scripts" 2>/dev/null || true
-test -f "$RES/runtime/python/python.exe" || { echo "FATAL: python.exe missing in runtime copy"; exit 1; }
-echo "  ✅ runtime ready: $("$RES/runtime/python/python.exe" --version)"
+if [[ -f "$RES/runtime/python/python.exe" ]]; then
+    echo "  ✅ runtime ready: $("$RES/runtime/python/python.exe" --version)"
+else
+    echo "  ⚠️ 无 python.exe（非 Windows 主机干跑，mac python 占位）——CI windows 上为真实布局"
+fi
 
 echo ""
 echo "── [2/6] deps (uv pip compile + --target, Windows wheels) ──"
+if [[ ! -f "$WIN_PY" ]]; then
+    # 非 Windows 主机干跑（本地验证脚本逻辑）：runtime 是 mac python，无 python.exe
+    echo "  ⚠️ runtime 无 python.exe（非 Windows 主机干跑）——跳过 deps 解析安装"
+else
 mkdir -p "$RES/deps" "$RES/.pkg"
 uv pip compile "$REPO_ROOT/pyproject.toml" --extra capabilities \
-    --python "$RES/runtime/python/python.exe" \
+    --python "$WIN_PY" \
     -o "$RES/.pkg/reqs.txt" --quiet
 # 单机版瘦身排除表（与 package-local.sh 同表同证据；Windows 侧无差异项）
 DEPS_EXCLUDE='^(torch==|opencv-python==|speechrecognition==|sympy==|mpmath==|networkx==|filelock==|fsspec==|jinja2==|markupsafe==|onnxruntime==|flatbuffers==|protobuf==|packaging==|silero-vad==)'
@@ -45,14 +61,15 @@ grep -vE "$DEPS_EXCLUDE" "$RES/.pkg/reqs.txt" > "$RES/.pkg/reqs.filtered.txt"
 # py3.12 stdlib 移除 audioop（mac 侧同坑）——防御性追加，重复安装无害
 grep -q '^audioop-lts' "$RES/.pkg/reqs.filtered.txt" || echo "audioop-lts" >> "$RES/.pkg/reqs.filtered.txt"
 echo "  resolved $(grep -c '==' "$RES/.pkg/reqs.filtered.txt" || true) packages"
-uv pip install --no-deps --python "$RES/runtime/python/python.exe" \
+uv pip install --no-deps --python "$WIN_PY" \
     --target "$RES/deps" -r "$RES/.pkg/reqs.filtered.txt" --quiet
 echo "  ✅ deps installed"
+fi
 
 echo ""
 echo "── [3/6] engine code (shutil copy, macOS 死重排除) ──"
 rm -rf "$RES/engine"
-python - "$REPO_ROOT" "$RES/engine" <<'PYCOPY'
+"$PY" - "$REPO_ROOT" "$RES/engine" <<'PYCOPY'
 import shutil, sys
 from pathlib import Path
 
@@ -71,7 +88,8 @@ def ignore(dir_path, names):
     return [n for n in names if n in EXCLUDE_NAMES
             or n.endswith(".pyc") or n.endswith(".bak")
             or n.endswith(".orig") or n.endswith(".rej")
-            or (n.startswith("local.yaml")) ]
+            or ".bak" in n
+            or n.startswith("local.yaml")]  # local.yaml* 含时间戳备份（凭据面）
 
 for top in COPY_TOPS:
     src = src_root / top
@@ -92,14 +110,19 @@ echo "── [4/6] apps-template / config-template ──"
 rm -rf "$RES/apps-template" "$RES/config-template"
 # 实例模板置空（首启实例数据由引擎建），目录占位保留
 mkdir -p "$RES/apps-template"
-python - "$REPO_ROOT/config" "$RES/config-template" <<'PYCFG'
+"$PY" - "$REPO_ROOT/config" "$RES/config-template" <<'PYCFG'
 import shutil, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
 dst.mkdir(parents=True, exist_ok=True)
-SKIP = {"local.yaml", "voice_sense.yaml", "secrets.env", "voiceprint"}
+SKIP = {"voice_sense.yaml", "secrets.env", "voiceprint"}
+def _skip(name: str) -> bool:
+    return (name in SKIP or ".bak" in name
+            or name.startswith("local.yaml"))  # local.yaml* 含时间戳备份（凭据面）
 for item in src.iterdir():
-    if item.name in SKIP or item.name.endswith(".bak"):
+    if _skip(item.name):
+        continue
+    if item.is_dir() and _skip(item.name):
         continue
     if item.is_dir():
         shutil.copytree(item, dst / item.name, dirs_exist_ok=True)
@@ -115,7 +138,7 @@ echo "  VERSION=$APP_VER"
 
 echo ""
 echo "── [6/6] 出机清洗闸（同长度字节置换，构建机身份零泄漏）──"
-python - "$RES" <<'PYSCRUB'
+"$PY" - "$RES" <<'PYSCRUB'
 import pathlib, sys
 res = pathlib.Path(sys.argv[1])
 pats = [
