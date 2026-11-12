@@ -13,7 +13,11 @@ import time
 
 import pytest
 
+WIN_ONLY_REASON = "POSIX 真路径断言——Windows 语义见对应 mock 分支用例"
+skip_posix = pytest.mark.skipif(sys.platform == 'win32', reason=WIN_ONLY_REASON)
 
+
+@skip_posix
 def test_pid_alive_posix_real_paths():
     """POSIX 真路径：活进程 True / 不存在 False。"""
     from infrastructure.platform_compat import pid_alive
@@ -22,6 +26,7 @@ def test_pid_alive_posix_real_paths():
     assert pid_alive(999999) is False  # 理论上无此 pid；冒牌 pid 探活必 False
 
 
+@skip_posix
 def test_spawn_kwargs_posix_unchanged():
     """POSIX 分支行为零变化：start_new_session=True。"""
     from infrastructure.platform_compat import spawn_kwargs
@@ -44,6 +49,7 @@ def test_spawn_kwargs_windows(monkeypatch):
     assert kw2["stdin"] is subprocess.PIPE
 
 
+@skip_posix
 def test_term_pid_posix_liveness(monkeypatch):
     """term_pid POSIX 路径：对真子进程发 TERM 能终结（等价原 os.kill 语义）。"""
     from infrastructure.platform_compat import term_pid
@@ -57,6 +63,7 @@ def test_term_pid_posix_liveness(monkeypatch):
         proc.kill()
 
 
+@skip_posix
 def test_term_pid_dead_process(monkeypatch):
     """term_pid 对死 pid 返回 False（ProcessLookupError 收口）。"""
     from infrastructure.platform_compat import term_pid
@@ -75,6 +82,7 @@ def test_pid_alive_windows_branch_monkeypatched(monkeypatch):
     assert pc.pid_alive(1) is False
 
 
+@skip_posix
 def test_send_knock_posix_uses_signal(monkeypatch):
     """POSIX send_knock：SIGUSR2 直发路径（探活失败返回 False）。"""
     import infrastructure.platform_compat as pc
@@ -123,6 +131,7 @@ def test_ignore_usr2_boot_window_windows_noop(monkeypatch):
     pc.ignore_usr2_boot_window()  # 不抛即过
 
 
+@skip_posix
 def test_register_knock_handler_posix_uses_loop(monkeypatch):
     """POSIX：原路径原样——loop.add_signal_handler(SIGUSR2)。"""
     import infrastructure.platform_compat as pc

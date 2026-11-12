@@ -3,12 +3,17 @@
 #   engine-windows-test —— windows runner 跑引擎 pytest（平台兼容层/进程模型的真实
 #                          Windows 语义验证；本机是 macOS 无法覆盖的面）
 #   windows-build      —— 备料（package-windows.sh）→ tauri build → NSIS 安装包 artifact
+# 结果回路：两 job 终态都把报告 force-push 到 ci-report 分支（内置 GITHUB_TOKEN）——
+# 本地 `git fetch origin ci-report` 即读，无需 API 鉴权。
 name: windows
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write   # ci-report 分支回写
 
 jobs:
   engine-windows-test:
@@ -19,30 +24,46 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install engine + capabilities
+      - name: Install engine + capabilities + dev
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[capabilities]" --quiet
+          pip install -e ".[capabilities,dev]" --quiet
       - name: Run engine test suite
         shell: bash
-        run: python -m pytest tests -q --tb=short
-        continue-on-error: true   # 首轮为探底：跑完看失败清单，逐个加平台守卫
+        run: |
+          # step shell 默认 bash -e：失败命令后置语句不会执行——用 || true 落盘
+          # 完整日志再统一判定，continue-on-error 兜住探底（报告回写 ci-report 分支）
+          python -m pytest tests -q --tb=short > pytest-win.log 2>&1 || true
+          tail -30 pytest-win.log
+        continue-on-error: true   # 首轮探底：失败清单驱动平台守卫轮次
       - name: Engine smoke (/health)
         shell: bash
         run: |
-          python gateway/main.py start --detached 2>/dev/null || python gateway/main.py start &
-          for i in $(seq 1 40); do
+          python gateway/main.py start > smoke-start.log 2>&1 || true
+          ok=0
+          for i in $(seq 1 60); do
             code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8642/health || true)
-            [ "$code" = "200" ] && echo "engine healthy" && exit 0
+            if [ "$code" = "200" ]; then echo "engine healthy"; ok=1; break; fi
             sleep 2
           done
-          echo "engine /health timeout"
-          exit 1
+          if [ "$ok" != "1" ]; then
+            echo "── smoke FAILED: /health 120s 超时 ──"
+            tail -40 smoke-start.log || true
+            tail -40 var/logs/*.log 2>/dev/null || true
+            { echo "── smoke: /health 超时 ──"; tail -40 smoke-start.log; } >> pytest-win.log
+            exit 1
+          fi
+      - name: Publish report to ci-report branch
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/workflows/publish-report.sh engine-test pytest-win.log
 
   windows-build:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -59,16 +80,32 @@ jobs:
         shell: bash
         run: |
           cd mac-app
-          bash package-windows.sh
+          bash package-windows.sh > build-win.log 2>&1 || true
+          tail -25 build-win.log
+          # 产物存在性判定（脚本 -e 退出时 tail 也得走完再判失败）
+          test -f VERSION && test -f resources/runtime/python/python.exe \
+            && test -d resources/engine/gateway || {
+            echo "── packaging FAILED ──"; tail -40 build-win.log; exit 1;
+          }
       - name: Build NSIS installer
         shell: bash
         run: |
           cd mac-app
-          npx --yes @tauri-apps/cli@latest build
+          set -o pipefail
+          npx --yes @tauri-apps/cli@latest build 2>&1 | tee build-nsis.log
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: digital-life-windows-x64
-          path: |
-            mac-app/target/release/bundle/nsis/*.exe
+          path: mac-app/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+      - name: Publish report to ci-report branch
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LOG=mac-app/build-nsis.log
+          [ -f "$LOG" ] || LOG=mac-app/build-win.log
+          [ -f "$LOG" ] || { echo "BUILD OK (no log captured)" > result.log; LOG=result.log; }
+          bash .github/workflows/publish-report.sh windows-build "$LOG"
