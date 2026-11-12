@@ -9,11 +9,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="bus 走 AF_UNIX（open_unix_connection）——Windows 等价（命名管道）v0.2 接线",
+)
 
 
 BUS_DIR = Path("/tmp") / "digital-life-bus"

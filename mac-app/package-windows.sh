@@ -59,8 +59,6 @@ uv pip compile "$REPO_ROOT/pyproject.toml" --extra capabilities \
 # 单机版瘦身排除表（与 package-local.sh 同表同证据；Windows 侧无差异项）
 DEPS_EXCLUDE='^(torch==|opencv-python==|speechrecognition==|sympy==|mpmath==|networkx==|filelock==|fsspec==|jinja2==|markupsafe==|onnxruntime==|flatbuffers==|protobuf==|packaging==|silero-vad==)'
 grep -vE "$DEPS_EXCLUDE" "$RES/.pkg/reqs.txt" > "$RES/.pkg/reqs.filtered.txt"
-# py3.12 stdlib 移除 audioop（mac 侧同坑）——防御性追加，重复安装无害
-grep -q '^audioop-lts' "$RES/.pkg/reqs.filtered.txt" || echo "audioop-lts" >> "$RES/.pkg/reqs.filtered.txt"
 echo "  resolved $(grep -c '==' "$RES/.pkg/reqs.filtered.txt" || true) packages"
 uv pip install --no-deps --python "$WIN_PY" \
     --target "$RES/deps" -r "$RES/.pkg/reqs.filtered.txt" --quiet

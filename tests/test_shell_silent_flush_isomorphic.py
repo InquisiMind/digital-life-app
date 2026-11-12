@@ -162,7 +162,7 @@ console.log(JSON.stringify({el:el?{text:el.text,ts:el.ts,kind:el.kind,who:el.who
         r = subprocess.run(
             ["node", str(p), json.dumps(sm, ensure_ascii=False), speaker,
              "null" if ts is None else str(ts)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert r.returncode == 0, "renderSilentFlush 运行失败：" + r.stderr[:200]
     return json.loads(r.stdout)
 
