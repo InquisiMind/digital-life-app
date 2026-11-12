@@ -250,6 +250,8 @@ class ServiceWorkerLoop:
         env["DIGITAL_LIFE_INSTANCE_ID"] = service_id
         env["L4_SERVICE_LEASE_HOLDER"] = self._holder
         env["PYTHONPATH"] = os.pathsep.join([str(root), env.get("PYTHONPATH", "")])
+        # 父死守护（Windows 路径）：PPID 判据在 Windows 失效，父 pid 走 env
+        env["DIGITAL_LIFE_PARENT_PID"] = str(os.getpid())
 
         log_path = root / "var" / "logs" / "service-workers.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -258,13 +260,14 @@ class ServiceWorkerLoop:
             f"\n--- service {service_id} spawn at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
         )
         handle.flush()
+        from infrastructure.platform_compat import spawn_kwargs
         return subprocess.Popen(
             cmd,
             cwd=str(root),
             env=env,
             stdout=handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **spawn_kwargs(),  # POSIX start_new_session / Windows creationflags
         )
 
 

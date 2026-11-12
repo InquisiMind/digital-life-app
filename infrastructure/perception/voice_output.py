@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import queue
 import re
 import subprocess
@@ -38,8 +39,11 @@ def _edge_tts_exe() -> str | None:
 
 logger = logging.getLogger(__name__)
 
-# 默认引擎：macOS Siri 神经语音（本地、稳定、快）；可选 "edge"（云端高音质）
-DEFAULT_ENGINE = os.getenv("DIGITAL_LIFE_TTS_ENGINE", "say")
+# 默认引擎：macOS=Siri 神经语音（本地、稳定、快）；Windows 无 say →
+# edge（云端神经 TTS，纯 HTTP 出站）；可选 "edge"（云端高音质）。
+# 平台分支放在取默认处（sys.platform 判定，env 显式配置恒优先）。
+_DEFAULT_ENGINE_BY_PLATFORM = "say" if sys.platform == "darwin" else "edge"
+DEFAULT_ENGINE = os.getenv("DIGITAL_LIFE_TTS_ENGINE") or _DEFAULT_ENGINE_BY_PLATFORM
 # say 默认声：Reed = Siri 神经中文男声；edge 默认声：云希
 DEFAULT_SAY_VOICE = "Reed"
 DEFAULT_EDGE_VOICE = "zh-CN-YunxiNeural"
@@ -1341,7 +1345,7 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
 
 def _say_synth(text: str, say_voice: str) -> bytes:
     """macOS say 合成为 WAV 字节（LEI16@24k，浏览器 decodeAudioData / afplay 通吃）。"""
-    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir="/tmp")
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=tempfile.gettempdir())
     tmp.close()
     try:
         subprocess.run(
@@ -1364,7 +1368,7 @@ def _edge_synth(text: str, voice: str, rate: str) -> bytes | None:
     exe = _edge_tts_exe()
     if not exe:
         return None
-    tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False, dir="/tmp")
+    tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False, dir=tempfile.gettempdir())
     tmp.close()
     try:
         for backoff in (0, 1):

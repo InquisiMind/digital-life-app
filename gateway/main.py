@@ -25,7 +25,10 @@ from pathlib import Path
 # infrastructure/http/server.py add_signal_handler 接管（会覆盖 IGN）。
 # boot 期间被 IGN 吞掉的 knock 不丢事：cron loop 是先 tick 再等拍，首轮
 # 巡队天然捞起 boot 期间入账的事件。
-signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+# Windows 无 SIGUSR2 属性（引用即 AttributeError）→ hasattr 跳过（此处早于
+# sys.path 注入，platform_compat 尚不可 import；boot 窗口兜底两平台一致）。
+if hasattr(signal, "SIGUSR2"):
+    signal.signal(signal.SIGUSR2, signal.SIG_IGN)
 
 # 修复 SSL 证书：Claude Code 的 traffic-proxy 根 CA 会破坏真实 HTTPS 连接
 # 必须在所有使用 SSL 的 import（lark_oapi、httpx 等）之前执行
@@ -139,8 +142,9 @@ def _check_pid_alive(pid_file: Path) -> bool:
     try:
         existing = int(pid_file.read_text().strip())
         if existing and existing != os.getpid():
-            os.kill(existing, 0)
-            return True
+            # Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层
+            from infrastructure.platform_compat import pid_alive
+            return pid_alive(existing)
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         pass
     return False

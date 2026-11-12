@@ -50,7 +50,7 @@ capabilities = [
     # ⚠️ 钉死：pyobjc-framework-AVFoundation 12.x 在本机为坏包（import 报"不可用"，
     # force-reinstall 无效）；10.3.2 实测可用。混装 core 12.2.2 兼容。任何 pip 动作
     # 都可能把它拉回 12.x 静默回坏态——不要解开这个钉子。(9/15 zero 排雷 + alpha 落档)
-    "pyobjc-framework-AVFoundation==10.3.2",  # TCC 麦克风权限请求（12.x 坏包勿升）
+    "pyobjc-framework-AVFoundation==10.3.2; sys_platform == 'darwin'",  # TCC 麦克风权限请求（12.x 坏包勿升；macOS 专属——无 marker 会令 Windows 安装整体失败）
     "edge-tts>=6.1",         # 神经 TTS（云端，云希男声）
     # 实时语音会话 VAD：silero 模型走仓库 models/vad/silero_vad.onnx；推理
     # 用 sherpa-onnx（vad.py import 的运行时，wheel 仅 ~2MB）。2026-11-05

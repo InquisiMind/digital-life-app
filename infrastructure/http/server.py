@@ -376,8 +376,12 @@ async def run_instance_gateway(instance_id: str) -> None:
     def _knock_handler():
         knock_event.set()
 
+    # POSIX：SIGUSR2 handler（原路径原样）。Windows：SIGUSR2/add_signal_handler
+    # 均不存在 → platform_compat 换 stdin-KNOCK 通道（spawn 侧往管道写行）。
     try:
-        loop.add_signal_handler(signal.SIGUSR2, _knock_handler)
+        from infrastructure.platform_compat import register_knock_handler
+        _channel = register_knock_handler(loop, _knock_handler)
+        logger.debug("knock channel: %s", _channel)
     except (NotImplementedError, ValueError) as exc:
         logger.debug("SIGUSR2 knock handler not registered: %s", exc)
 
@@ -1288,13 +1292,14 @@ async def run_master_gateway() -> None:
                             f"at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
                         )
                         log_handle.flush()
+                        from infrastructure.platform_compat import spawn_kwargs
                         subprocess.Popen(
                             [sys.executable, str(cli_path), "restart",
                              "--timeout", "20", "--health-wait", "3"],
                             cwd=str(root),
                             stdout=log_handle,
                             stderr=subprocess.STDOUT,
-                            start_new_session=True,
+                            **spawn_kwargs(),  # POSIX start_new_session / Windows creationflags
                             close_fds=True,
                         )
                     except Exception as spawn_exc:

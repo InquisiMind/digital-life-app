@@ -272,7 +272,7 @@ class AudioSenseService:
             from infrastructure.perception.config import load_config
 
             # 写临时 wav（ASR 需要文件路径）
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir="/tmp")
+            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=tempfile.gettempdir())
             tmp.close()
             with wave.open(tmp.name, "wb") as wf:
                 wf.setnchannels(1)

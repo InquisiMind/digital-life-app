@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import signal
 import subprocess
 import threading
@@ -370,7 +371,7 @@ class VoiceSession:
         segmenter: VADSegmenter | None = None,
         on_transcript: Callable[[str, str], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
-        python_bin: str = "/usr/bin/python3",
+        python_bin: str = "/usr/bin/python3" if sys.platform == "darwin" else sys.executable,
     ) -> None:
         self.instance_id = instance_id
         self.config = config or load_config(instance_id)

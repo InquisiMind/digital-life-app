@@ -78,13 +78,16 @@ def _proc_cmdline(pid: int) -> str:
 
 
 def _is_alive(pid: int, expected_cmdline: str = "") -> bool:
-    """内核级核对：pid 存在且命令行匹配（防 pid 复用，R-5）。"""
-    try:
-        os.kill(pid, 0)  # signal 0 = 探活
-    except ProcessLookupError:
+    """内核级核对：pid 存在且命令行匹配（防 pid 复用，R-5）。
+
+    Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层
+    （探活语义一致；cmdline 核对在 Windows 无 ps，跳过视为通过）。
+    """
+    from infrastructure.platform_compat import IS_WINDOWS, pid_alive
+    if not pid_alive(pid):
         return False
-    except PermissionError:
-        pass  # 进程存在但非我们用户的（pid 复用到了别的进程）
+    if IS_WINDOWS:
+        return True
     if expected_cmdline:
         actual = _proc_cmdline(pid)
         if actual and expected_cmdline not in actual:

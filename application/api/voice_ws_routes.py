@@ -1025,7 +1025,7 @@ async def _handle_local_model_sample(request: web.Request) -> web.Response:
     try:
         if kind == "tts_say":
             import subprocess, tempfile
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir="/tmp")
+            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=tempfile.gettempdir())
             tmp.close()
             subprocess.run(["say", "-v", "Tingting", "-o", tmp.name,
                             "--data-format=LEI16@24000", text], check=True, timeout=30)
