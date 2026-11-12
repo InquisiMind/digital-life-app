@@ -7,11 +7,40 @@ import json
 import logging
 import os
 import re
+import socket
+import threading
 from pathlib import Path
 from typing import Any, Mapping
 
 import httpx
 import hashlib
+
+
+def _force_close_client(client: "httpx.Client") -> None:
+    """看门狗回调：墙钟预算耗尽时从旁路线程强制断开在飞请求。
+
+    httpcore 的 pool.close() 只回收空闲连接、跳过 active 连接——挂死中的
+    请求恰恰是 active，光 close 打不断它。所以先沿私有链摸到每条连接的
+    裸 socket 做 shutdown（blocked recv 立即抛错，实测 httpcore 1.0.9 链路
+    ``client._transport._pool._connections[*]._connection._network_stream._sock``；
+    任一环节缺失/版本漂移都逐跳静默降级），再 client.close() 做常规回收。
+    回调必须幂等吞异常——与请求完成存在竞窗（后到打在已退出 client 上是
+    no-op），绝不能让回调异常逃进 Timer 线程。
+    """
+    try:
+        pool = client._transport._pool  # type: ignore[attr-defined]
+        for conn in getattr(pool, "_connections", []) or []:
+            try:
+                sock = conn._connection._network_stream._sock
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        client.close()
+    except Exception:
+        pass
 
 # ── 联想注入(统一召回)门槛参数 V1 (2026-10-20, zhp 授权"联想门槛你们可以帮忙研究") ──
 # 设计: 推荐≠检索, 噪音是唯一成本 → 相关性门槛 + 同文去重 + 醒段级冷却 + 归因标识
@@ -1197,13 +1226,33 @@ class AIAgent:
         while True:
             try:
                 with httpx.Client(timeout=http_timeout) as client:
-                    if use_stream:
-                        data = self._post_chat_stream(client, url, headers, payload)
-                    else:
-                        response = client.post(url, headers=headers, json=payload)
-                        response.raise_for_status()
-                        # 协议归一化（anthropic wire → OpenAI 形状；openai 原样）
-                        data = self._protocol.parse_response(response.json())
+                    # 墙钟预算强制执行看门狗（2026-11-12 61s 卡顿案根修）：
+                    # 下方 elapsed 预算只在重试间隙「检查」——请求不返回就永远
+                    # 轮不到检查。stdout.log 实证 6 次黑洞挂死（14914s/15251s/
+                    # 25610s…最长 ≈7h，11-09 凌晨三实例同时挂 4~7h）：ark 等网关
+                    # 周期性下发心跳字节，httpx read timeout 的计时器被逐字节
+                    # 重置，360s 读超时从未打响 → 挂死轮次握实例锁几十分钟，
+                    # 后续 wake 全部 skipped，用户体感「卡死」。
+                    # 修法：预算到点由 Timer 线程强制 client.close()，在飞读立即
+                    # 抛错 → 走既有网络异常分支 → elapsed 预算检查 raise → 轮次
+                    # 失败、锁释放。结构上兑现本函数注释承诺的「单次调用链 480s
+                    # 内自我终结」。
+                    _wd = threading.Timer(
+                        max(LLM_CALL_MAX_DURATION_S - (_time.time() - _call_start), 5.0),
+                        _force_close_client, (client,),
+                    )
+                    _wd.daemon = True
+                    _wd.start()
+                    try:
+                        if use_stream:
+                            data = self._post_chat_stream(client, url, headers, payload)
+                        else:
+                            response = client.post(url, headers=headers, json=payload)
+                            response.raise_for_status()
+                            # 协议归一化（anthropic wire → OpenAI 形状；openai 原样）
+                            data = self._protocol.parse_response(response.json())
+                    finally:
+                        _wd.cancel()
                     choice = (data.get("choices") or [{}])[0]
                     _msg = choice.get("message") or {}
                     # Layer 1（存）：provider 提取 reasoning 文本，挂回 message dict。
