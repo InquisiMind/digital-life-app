@@ -16,8 +16,11 @@ REPO_ROOT="$(cd .. && pwd)"
 # 输出目录可用 DL_WIN_RES_OUT 隔离（本地 mac 干跑验证脚本逻辑时避免覆盖
 # macOS 备料产物）；CI/默认=resources/
 RES="${DL_WIN_RES_OUT:-$PWD/resources}"
-PY="$(command -v python3 || command -v python)"   # mac=python3 / windows-runner=python
-APP_VER=$("$PY" -c "import json;print(json.load(open('tauri.conf.json', encoding='utf-8'))['version'])")
+# ⚠️ 不依赖系统 python（R8 实锤：windows runner 可能命中 Microsoft Store stub
+# ——command -v 找得到但静默不干活，脚本两行即死）。版本 bash 原生提取；
+# heredoc 一律用 [1/6] 备好的自带 runtime 解释器（PY_RUNTIME）。
+APP_VER=$(grep -o '"version": *"[^"]*"' tauri.conf.json | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+test -n "$APP_VER" || { echo "FATAL: cannot parse version from tauri.conf.json"; exit 1; }
 WIN_PY="$RES/runtime/python/python.exe"
 
 echo "══════════════════════════════════════════"
@@ -41,10 +44,16 @@ rm -rf "$RES/.pyinstall"
 # 剔测试库/工具链死重（Windows 布局有 tools/；unix 布局无）
 rm -rf "$RES/runtime/python/tools" "$RES/runtime/python/Scripts" 2>/dev/null || true
 if [[ -f "$RES/runtime/python/python.exe" ]]; then
-    echo "  ✅ runtime ready: $("$RES/runtime/python/python.exe" --version)"
+    PY_RUNTIME="$RES/runtime/python/python.exe"
+    echo "  ✅ runtime ready: $("$PY_RUNTIME" --version)"
+elif [[ -x "$RES/runtime/python/bin/python3" ]]; then
+    PY_RUNTIME="$RES/runtime/python/bin/python3"
+    echo "  ⚠️ 非 Windows 主机干跑（unix 布局占位）——CI windows 上为 python.exe"
 else
-    echo "  ⚠️ 无 python.exe（非 Windows 主机干跑，mac python 占位）——CI windows 上为真实布局"
+    PY_RUNTIME="$(command -v python3 || command -v python || true)"
+    echo "  ⚠️ 无自带 runtime（干跑兜底系统解释器）"
 fi
+test -n "${PY_RUNTIME:-}" || { echo "FATAL: no interpreter for heredoc steps"; exit 1; }
 
 echo ""
 echo "── [2/6] deps (uv pip compile + --target, Windows wheels) ──"
@@ -68,7 +77,7 @@ fi
 echo ""
 echo "── [3/6] engine code (shutil copy, macOS 死重排除) ──"
 rm -rf "$RES/engine"
-"$PY" - "$REPO_ROOT" "$RES/engine" <<'PYCOPY'
+"$PY_RUNTIME" - "$REPO_ROOT" "$RES/engine" <<'PYCOPY'
 import shutil, sys
 from pathlib import Path
 
@@ -109,7 +118,7 @@ echo "── [4/6] apps-template / config-template ──"
 rm -rf "$RES/apps-template" "$RES/config-template"
 # 实例模板置空（首启实例数据由引擎建），目录占位保留
 mkdir -p "$RES/apps-template"
-"$PY" - "$REPO_ROOT/config" "$RES/config-template" <<'PYCFG'
+"$PY_RUNTIME" - "$REPO_ROOT/config" "$RES/config-template" <<'PYCFG'
 import shutil, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
@@ -137,7 +146,7 @@ echo "  VERSION=$APP_VER"
 
 echo ""
 echo "── [6/6] 出机清洗闸（同长度字节置换，构建机身份零泄漏）──"
-"$PY" - "$RES" <<'PYSCRUB'
+"$PY_RUNTIME" - "$RES" <<'PYSCRUB'
 import pathlib, sys
 res = pathlib.Path(sys.argv[1])
 pats = [

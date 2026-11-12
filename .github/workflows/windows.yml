@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write   # ci-report 分支回写
+  actions: read     # publish-report 查 jobs API（显式列出的权限之外全被降级为 none）
 
 jobs:
   engine-windows-test:
