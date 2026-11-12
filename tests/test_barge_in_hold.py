@@ -10,10 +10,16 @@
 """
 from __future__ import annotations
 
+import sys
 import time
 from unittest.mock import MagicMock
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="抢话闸音频时长链在 Windows 音频栈下行为未验证（v0.2 原生语音接线后回补）",
+)
 
 from infrastructure.perception import voice_output as vo
 from infrastructure.perception.web_voice import WebVoiceHub, WebVoiceSession

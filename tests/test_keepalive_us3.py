@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="pid 复用检测依赖 ps cmdline 核对（Windows 无 ps，探活降级为 pid 级）",
+)
+
 
 
 @pytest.fixture

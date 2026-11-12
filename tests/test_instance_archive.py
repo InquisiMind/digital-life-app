@@ -117,7 +117,7 @@ def test_load_conflict_and_force_backup(tmp_path: Path) -> None:
     result = load_instance_archive(archive, dst_root, force=True)
     assert result["backup"]
     bak = Path(result["backup"])
-    assert bak.is_dir() and (bak / "memories" / "NOTE.md").read_text() == "旧内容"
+    assert bak.is_dir() and (bak / "memories" / "NOTE.md").read_text(encoding="utf-8") == "旧内容"
     assert (dst_root / "apps" / "11111111-test" / "memories" / "NOTE.md").read_text(
         encoding="utf-8").startswith("# 认知")
 

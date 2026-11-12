@@ -156,7 +156,7 @@ def test_active_todo_workdir_takes_priority(monkeypatch):
     ):
         task_id, workdir = _get_task_workspace_for_tool()
     assert task_id == "task-xyz"
-    assert workdir == fake_task_ws
+    assert Path(workdir) == Path(fake_task_ws)   # 引擎对配置路径做归一——按 Path 值比较（Windows 分隔符差异）
 
 
 def test_fallback_to_repo_root_when_contextvar_missing(monkeypatch):

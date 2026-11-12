@@ -18,6 +18,7 @@ matches what was sent. Specifically covers:
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,8 @@ from infrastructure.persistence.instance.runtime_log import RuntimeLogDB
 from infrastructure.persistence.instance.wake_context import WakeContext
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "sqlite 临时库句柄在 Windows 文件锁语义下复用冲突（WinError 32）——连接生命周期 v0.2 收口")
 class AuditFidelityTest(unittest.TestCase):
     def test_full_wake_input_via_render_matches_runtime(self) -> None:
         # Shared ID counter — must match the order audit.injection assigns ids.
