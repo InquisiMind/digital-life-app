@@ -42,17 +42,46 @@ def watch_parent_and_die(poll_s: float = 1.0, stop: "threading.Event | None" = N
 def _loop(poll_s: float, stop: "threading.Event | None" = None) -> None:
     while not (stop is not None and stop.is_set()):
         try:
-            orphaned = os.getppid() == 1
+            orphaned = _parent_dead()
         except Exception:
             orphaned = False
         if orphaned:
-            logger.warning("parent-death watchdog: master 已死（PPID=1）→ 自发 SIGTERM 收拢退出")
+            logger.warning("parent-death watchdog: master 已死 → 收拢退出")
             _term_self_then_hard_exit()
             return
         time.sleep(poll_s)
 
 
+def _parent_dead() -> bool:
+    """父进程死亡判据，按平台分路径。
+
+    POSIX：孤儿被 launchd/ init 收养 → PPID==1（原判据，一行不动）。
+    Windows：父死 PPID **不会**变成 1（CPython 文档明确：仍返回原父 PID，
+    且 PID 可复用）→ spawn 侧把父 pid 注入 ``DIGITAL_LIFE_PARENT_PID`` env，
+    此处轮询其存活（platform_compat.pid_alive，ctypes 探活——严禁
+    ``os.kill(pid, 0)``，Windows 上那是杀进程）。
+    无 env（直跑/测试）→ 视为父活着（不武装，与测试豁免语义一致）。
+    """
+    if os.name == "nt":
+        raw = os.environ.get("DIGITAL_LIFE_PARENT_PID", "")
+        if not raw:
+            return False
+        try:
+            from infrastructure.platform_compat import pid_alive
+            return not pid_alive(int(raw))
+        except (ValueError, TypeError):
+            return False
+    return os.getppid() == 1
+
+
 def _term_self_then_hard_exit() -> None:
+    if os.name == "nt":
+        # Windows 上 os.kill(self, SIGTERM) 映射 TerminateProcess——绕过一切
+        # signal handler，等于直接硬杀。本项目落库全为短连接即写即落（sqlite
+        # busy_timeout 事务内提交），硬杀无损；POSIX 的优雅窗在 Windows MVP
+        # 不具备等价机制（SetConsoleCtrlHandler 只对控制台事件有效）。
+        logger.warning("parent-death watchdog (Windows): 父死 → TerminateProcess 收拢")
+        os._exit(0)
     try:
         os.kill(os.getpid(), signal.SIGTERM)
     except Exception:

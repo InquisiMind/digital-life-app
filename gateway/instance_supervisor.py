@@ -28,6 +28,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from infrastructure.platform_compat import (
+    hard_kill_tree,
+    pid_alive,
+    send_knock,
+    spawn_kwargs,
+    term_pid,
+)
+
 logger = logging.getLogger("gateway.supervisor")
 
 
@@ -205,13 +213,12 @@ class InstanceSupervisor:
         """启动一个实例子进程。返回是否成功 spawn。"""
         # 已收养且仍活着 → 不重复收养也不 spawn
         if instance_id in self._adopted_pids:
-            try:
-                os.kill(self._adopted_pids[instance_id], 0)
+            # Windows 上 os.kill(pid, 0) 是杀进程不是探活——走兼容层
+            if pid_alive(self._adopted_pids[instance_id]):
                 logger.info("Instance %s adopted worker still running", instance_id[:8])
                 return True
-            except OSError:
-                # 收养对象死了：清登记，走正常 spawn（pid 文件由 worker finally 清）
-                del self._adopted_pids[instance_id]
+            # 收养对象死了：清登记，走正常 spawn（pid 文件由 worker finally 清）
+            del self._adopted_pids[instance_id]
         # 孤儿收养优先（保活不连坐的另一半），收养不了才 spawn
         if self._try_adopt(instance_id):
             return True
@@ -237,6 +244,9 @@ class InstanceSupervisor:
             "DIGITAL_LIFE_GATEWAY_PORT",
             os.getenv("API_SERVER_PORT") or "8642",
         )
+        # 父死守护（Windows 路径）：Windows 孤儿 PPID 不变 1，父 pid 走 env
+        # 传给 worker 的 parent_watch 轮询判活（POSIX 仍用 PPID==1 判据）。
+        env["DIGITAL_LIFE_PARENT_PID"] = str(os.getpid())
 
         try:
             # 子进程 stdout/stderr 重定向到 raw stdout 日志（仅捕获 print / traceback /
@@ -253,7 +263,13 @@ class InstanceSupervisor:
                 env=env,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,  # 独立进程组，便于 stop 时 kill 整组；壳退出场景由 worker 的 parent-death watchdog 收拢（gateway/parent_watch.py，2026-11-08 zhp 拍板"壳和进程一体"，"保活不连坐"废止）
+                # 独立进程组，便于 stop 时 kill 整组；壳退出场景由 worker 的
+                # parent-death watchdog 收拢（gateway/parent_watch.py，2026-11-08
+                # zhp 拍板"壳和进程一体"，"保活不连坐"废止）。
+                # Windows：start_new_session 是 POSIX 专属（TypeError）→ 兼容层
+                # 换 creationflags；stdin=PIPE 是 Windows 的 knock 通道
+                # （platform_compat.send_knock 往里写行，等价 SIGUSR2）。
+                **spawn_kwargs(stdin_pipe=True),
             )
             proc_info.process = process
             logger.info("Spawned instance %s pid=%d", instance_id[:8], process.pid)
@@ -317,32 +333,31 @@ class InstanceSupervisor:
                 # 重启限额逻辑 respawn——_spawn 会先尝试再收养/重新 spawn）
                 if iid in self._adopted_pids:
                     pid = self._adopted_pids[iid]
-                    try:
-                        os.kill(pid, 0)
+                    # Windows 上 os.kill(pid, 0) 是杀进程——走兼容层探活
+                    if pid_alive(pid):
                         continue
-                    except OSError:
-                        logger.warning("Adopted worker %s pid=%d died", iid[:8], pid)
-                        del self._adopted_pids[iid]
-                        proc_info.process = None
-                        proc_info.recent_restarts = [
-                            t for t in proc_info.recent_restarts if now - t < self.RESTART_WINDOW_S
-                        ]
-                        if len(proc_info.recent_restarts) >= self.RESTART_MAX:
-                            logger.error(
-                                "Instance %s restart limit exceeded (%d in %ds), giving up",
-                                iid[:8], self.RESTART_MAX, self.RESTART_WINDOW_S,
-                            )
-                            continue
-                        target = set(read_last_active())
-                        if iid not in target:
-                            logger.info("Instance %s removed from last_active, not restarting", iid[:8])
-                            continue
-                        proc_info.recent_restarts.append(now)
-                        proc_info.restart_count += 1
-                        logger.info("Restarting instance %s (attempt %d)...", iid[:8], proc_info.restart_count)
-                        await asyncio.sleep(2)
-                        await self._spawn(iid)
+                    logger.warning("Adopted worker %s pid=%d died", iid[:8], pid)
+                    del self._adopted_pids[iid]
+                    proc_info.process = None
+                    proc_info.recent_restarts = [
+                        t for t in proc_info.recent_restarts if now - t < self.RESTART_WINDOW_S
+                    ]
+                    if len(proc_info.recent_restarts) >= self.RESTART_MAX:
+                        logger.error(
+                            "Instance %s restart limit exceeded (%d in %ds), giving up",
+                            iid[:8], self.RESTART_MAX, self.RESTART_WINDOW_S,
+                        )
                         continue
+                    target = set(read_last_active())
+                    if iid not in target:
+                        logger.info("Instance %s removed from last_active, not restarting", iid[:8])
+                        continue
+                    proc_info.recent_restarts.append(now)
+                    proc_info.restart_count += 1
+                    logger.info("Restarting instance %s (attempt %d)...", iid[:8], proc_info.restart_count)
+                    await asyncio.sleep(2)
+                    await self._spawn(iid)
+                    continue
                 proc = proc_info.process
                 if proc is None:
                     continue
@@ -397,6 +412,9 @@ class InstanceSupervisor:
         """向实例 worker 进程发信号（同步、即时）。
 
         T015：支持 adopted 进程（无 Popen 句柄，用 pid 直发）。
+        Windows：SIGUSR2 不存在——knock 走 stdin 管道写行（platform_compat
+        .send_knock），spawn 时已预留 PIPE；adopted worker 无管道 → False，
+        事件由 worker 巡队列 tick 兜底（推+拉双保险的「拉」半边）。
         """
         proc_info = self._procs.get(instance_id)
         if not proc_info:
@@ -404,6 +422,9 @@ class InstanceSupervisor:
         # adopted 进程：pid 直发
         if proc_info.process is None and instance_id in self._adopted_pids:
             pid = self._adopted_pids[instance_id]
+            from infrastructure.platform_compat import IS_WINDOWS
+            if IS_WINDOWS:
+                return send_knock(None, pid)
             try:
                 os.kill(pid, signum)
                 return True
@@ -414,6 +435,9 @@ class InstanceSupervisor:
         proc = proc_info.process
         if proc is None or proc.poll() is not None:
             return False
+        from infrastructure.platform_compat import IS_WINDOWS
+        if IS_WINDOWS and signum == getattr(signal, "SIGUSR2", None):
+            return send_knock(proc, proc.pid)
         try:
             proc.send_signal(signum)
             return True
@@ -426,8 +450,21 @@ class InstanceSupervisor:
         """Stop one specific instance (graceful SIGTERM → SIGKILL after 10s)."""
         # adopted worker：pid 直发 TERM→KILL（worker 是独立进程组，kill 单进程
         # 即可——worker 自身无孩子；组内孤儿场景见 _try_adopt）
+        # Windows：SIGTERM=TerminateProcess 硬杀、os.kill(pid,0) 是杀进程——
+        # 探活走兼容层，SIGKILL 阶段直接 taskkill /T 收树
         if instance_id in self._adopted_pids:
             pid = self._adopted_pids[instance_id]
+            from infrastructure.platform_compat import IS_WINDOWS
+            if IS_WINDOWS:
+                term_pid(pid)
+                for _ in range(40):
+                    if not pid_alive(pid):
+                        self._adopted_pids.pop(instance_id, None)
+                        return True
+                    await asyncio.sleep(0.25)
+                hard_kill_tree(pid)
+                self._adopted_pids.pop(instance_id, None)
+                return True
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -452,6 +489,17 @@ class InstanceSupervisor:
         proc = proc_info.process
         if proc.poll() is not None:
             return False
+        from infrastructure.platform_compat import IS_WINDOWS
+        if IS_WINDOWS:
+            # 无进程组语义 → 单杀（worker spawn 用 CREATE_NEW_PROCESS_GROUP，
+            # 子树由 parent_watch 收拢；兜底 taskkill /T）
+            term_pid(proc.pid)
+            for _ in range(40):
+                if proc.poll() is not None:
+                    return True
+                await asyncio.sleep(0.25)
+            hard_kill_tree(proc.pid)
+            return True
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:

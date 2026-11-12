@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import re
 import subprocess
 import uuid
@@ -16,7 +17,12 @@ logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 50_000
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-SHELL_ARGV = ["/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh", "-lc"]
+# POSIX=zsh -l（登录态 PATH）；Windows=powershell -Command（无 zsh 概念）
+SHELL_ARGV = (
+    ["powershell.exe", "-NoProfile", "-Command"]
+    if sys.platform == "win32"
+    else ["/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh", "-lc"]
+)
 
 
 def _strip_ansi(text: str) -> str:
