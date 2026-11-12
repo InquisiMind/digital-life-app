@@ -140,6 +140,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           LOG=mac-app/build-nsis.log
+          [ -f "$LOG" ] || LOG=mac-app/cargo-build.log
           [ -f "$LOG" ] || LOG=mac-app/build-win.log
           [ -f "$LOG" ] || { echo "BUILD OK (no log captured)" > result.log; LOG=result.log; }
           { echo "── 阶段结果 ──"; cat mac-app/build-stage.txt 2>/dev/null || echo "(NSIS 步骤未启动)"; \
