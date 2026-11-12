@@ -23,11 +23,32 @@ else
 fi
 
 mkdir -p "$WORK/reports"
+STEPS_SUMMARY="(jobs API 查询失败)"
+if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_API_URL:-}" ]; then
+    STEPS_SUMMARY="$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+        "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=10" \
+        | python -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for j in d.get('jobs', []):
+        print('job:', j['name'], '->', j.get('conclusion') or j.get('status'))
+        for st in j.get('steps', []):
+            print('  step:', st['name'], '->', st.get('conclusion') or st.get('status'))
+except Exception as e:
+    print('(parse fail:', e, ')')
+" 2>/dev/null || echo "$STEPS_SUMMARY")"
+fi
+
 {
     echo "# $NAME @ ${GITHUB_SHA::7} ($GITHUB_JOB)"
     echo "- run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-    echo "- 结论见日志尾部（pytest 末行 passed/failed 汇总）"
     echo ""
+    echo "## job/step 结论"
+    echo '```'
+    echo "$STEPS_SUMMARY"
+    echo '```'
+    echo "## 日志尾部（$LOG）"
     echo '```'
     tail -150 "$LOG" 2>/dev/null || echo "(log missing)"
     echo '```'

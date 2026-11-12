@@ -65,7 +65,7 @@ jobs:
 
   windows-build:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -93,6 +93,7 @@ jobs:
         shell: bash
         run: |
           cd mac-app
+          touch build-nsis.log   # 启动证明（存在但空=失败在 npx 起步前）
           set -o pipefail
           if npx --yes @tauri-apps/cli@latest build 2>&1 | tee build-nsis.log; then
             echo OK > build-stage.txt
