@@ -220,6 +220,35 @@ PYEOF
 #      bundle_ver 恒空 → upgrade 恒 False，重装 dmg 后旧 ROOT 代码永不被覆盖）──
 APP_VER=$(/usr/bin/python3 -c "import json;print(json.load(open('tauri.conf.json'))['version'])")
 printf '%s' "$APP_VER" > "$RES/VERSION"
+
+# ── [6/6] 出机清洗：构建机身份同长度置换（2026-11-12 终扫实锤）─────────────
+# 本机源码编译的 python 全树嵌入 /Users/zhanghaopu（runtime 540 文件：stdlib
+# pyc/libpython LC 字符串/_sysconfigdata）+ deps/bin shebang 绝对路径 19——
+# 开源红线：包内零真名零路径。同长度替换（zhanghaopu=10 → dlbuild000=10）对
+# marshal/pyc/Mach-O 字符串表/文本脚本一律安全；出机前统一过闸。
+echo "── [6/6] scrub builder identity ──"
+/usr/bin/python3 - "$RES" <<'PYSCRUB'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+pats = [(b"zhanghaopu", b"dlbuild000"), (b"Zhanghaopu", b"Dlbuild000"),
+        (b"115.190.165.99", b"000.000.000.00")]
+n = 0
+for f in root.rglob("*"):
+    if not f.is_file():
+        continue
+    try:
+        data = f.read_bytes()
+    except OSError:
+        continue
+    out = data
+    for a, b in pats:
+        if a in out:
+            out = out.replace(a, b)
+    if out != data:
+        f.write_bytes(out)
+        n += 1
+print(f"  scrubbed {n} files")
+PYSCRUB
 echo "  VERSION → $APP_VER"
 
 # ── 汇总 ──────────────────────────────────────────────────────────────────
