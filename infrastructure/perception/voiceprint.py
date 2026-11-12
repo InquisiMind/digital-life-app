@@ -62,6 +62,25 @@ def _get_extractor():
             return None
 
 
+_EMBED_TARGET_RMS = 0.05  # -26dBFS：正常说话电平（采集链无 AGC 时的固定基准）
+_EMBED_MAX_GAIN = 10.0  # 最多抬 +20dB：纯静音放大只抬噪声底，不越此线
+
+
+def _normalize_gain(samples: np.ndarray) -> np.ndarray:
+    """增益链不变式（2026-11-12 根修）：声纹身份不得依赖麦克风增益。
+
+    壳 AEC3 换掉 VPIO 后自带 AGC 消失，实时电平漂移 → 实时嵌入与注册锚
+    系统性脱锚（本人 sim 0.69~0.94 → 0.27~0.46，attention 门对未知名长句
+    成句即吞）。embed() 是全部嵌入的唯一入口（注册/实时门/日常吸锚/评估），
+    归一在此一处收口——上游采集链再怎么改，声纹层免疫；旧锚换血走既有
+    重录链（begin_enrollment fresh 清锚从零吸收），不动 0.60 吸锚护栏语义。
+    """
+    rms = float(np.sqrt(np.mean(np.square(samples))))
+    if rms <= 1e-4:  # 近乎纯静音：放大只抬噪声底，保持原样
+        return samples
+    return np.clip(samples * min(_EMBED_TARGET_RMS / rms, _EMBED_MAX_GAIN), -1.0, 1.0)
+
+
 def embed(pcm_16k_s16le: bytes) -> np.ndarray | None:
     """提取一段 PCM 的声纹嵌入向量。失败返回 None。"""
     ext = _get_extractor()
@@ -70,6 +89,7 @@ def embed(pcm_16k_s16le: bytes) -> np.ndarray | None:
     samples = np.frombuffer(pcm_16k_s16le, dtype=np.int16).astype(np.float32) / 32768.0
     if len(samples) < 16000 * 0.5:  # <0.5 秒不足以提取可靠嵌入
         return None
+    samples = _normalize_gain(samples)
     try:
         # sherpa-onnx 2.x 是流式接口（v1 的 ext.extract(samples) 已不存在，
         # 2026-10-30 注册"成功却无声纹"的无感知失败就是它 AttributeError 被吞）

@@ -196,6 +196,12 @@ import sys, yaml
 p = sys.argv[1]
 d = yaml.safe_load(open(p, encoding="utf-8"))
 wv = d.get("web_voice") or {}
+# 开源清洁三连（2026-11-12）：①default_instance=活配置快照带出的实例 UUID
+# （小满 iid 泄进出厂模板+新机器指向不存在实例，双坏）②剩余凭据字段 ③
+# voiceprint/ambient 等行为字段保留出厂默认
+for k in ("default_instance",):
+    if k in wv:
+        wv[k] = ""
 sa = wv.get("stream_asr")
 if isinstance(sa, dict):
     for k in ("app_id", "api_key", "api_secret"):
