@@ -90,17 +90,33 @@ jobs:
             echo "── packaging FAILED ──"; tail -40 build-win.log; exit 1;
           }
           echo "PACKAGE_RESULT=OK (cwd=$(pwd))" >> build-win.log
-      - name: Build NSIS installer
-        if: always()   # R6 实锤 NSIS 被 skip——强制启动，若上游判定误杀则当场暴露
+      # R7 实锤：rust 编译 tauri 全家 ~10min 被外部强杀且无 error 输出（日志干净
+      # 停在 Compiling 行）——最大嫌疑 runner 内存 OOM（7GB 编 tauri+windows crate
+      # 并行 rustc）。拆步骤：cargo 单独跑（CARGO_BUILD_JOBS=2 限并行防 OOM，
+      # 失败输出全可见）→ tauri --no-build 只打 NSIS 包。
+      - name: Cargo build (release, limited jobs)
         shell: bash
         run: |
           cd mac-app
-          touch build-nsis.log   # 启动证明（存在但空=失败在 npx 起步前）
+          touch cargo-build.log
+          export CARGO_BUILD_JOBS=2
           set -o pipefail
-          if npx --yes @tauri-apps/cli@latest build 2>&1 | tee build-nsis.log; then
-            echo OK > build-stage.txt
+          if cargo build --release 2>&1 | tee cargo-build.log; then
+            echo "CARGO_OK" >> cargo-build.log
           else
-            echo "NSIS_FAIL(可能=rust 编译或 NSIS 打包; 见 build-nsis.log 尾部)" > build-stage.txt
+            echo "CARGO_FAIL(见上方 cargo 真实输出)" >> cargo-build.log
+            exit 1
+          fi
+      - name: Build NSIS installer
+        shell: bash
+        run: |
+          cd mac-app
+          touch build-nsis.log
+          set -o pipefail
+          if npx --yes @tauri-apps/cli@latest build --no-build 2>&1 | tee build-nsis.log; then
+            echo NSIS_OK > build-stage.txt
+          else
+            echo "NSIS_FAIL(打包阶段; 见 build-nsis.log 尾部)" > build-stage.txt
             exit 1
           fi
       - name: Upload installer
