@@ -27,17 +27,16 @@ STEPS_SUMMARY="(jobs API 查询失败)"
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_API_URL:-}" ]; then
     STEPS_SUMMARY="$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
         "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=10" \
-        | python -c "
-import json, sys
-try:
-    d = json.load(sys.stdin)
-    for j in d.get('jobs', []):
-        print('job:', j['name'], '->', j.get('conclusion') or j.get('status'))
-        for st in j.get('steps', []):
-            print('  step:', st['name'], '->', st.get('conclusion') or st.get('status'))
-except Exception as e:
-    print('(parse fail:', e, ')')
-" 2>/dev/null || echo "$STEPS_SUMMARY")"
+        | node -e "
+let buf='';process.stdin.on('data',c=>buf+=c).on('end',()=>{
+  try{
+    const d=JSON.parse(buf);
+    for(const j of d.jobs||[]){
+      console.log('job:', j.name, '->', j.conclusion||j.status);
+      for(const st of j.steps||[]) console.log('  step:', st.name, '->', st.conclusion||st.status);
+    }
+  }catch(e){console.log('(parse fail:', e.message, ')')}
+})" 2>/dev/null || echo "$STEPS_SUMMARY")"
 fi
 
 {
