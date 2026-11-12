@@ -909,6 +909,31 @@ _DOUBAO_WS_IDLE_S = 10.0    # 段间空隙超过即弃（回复已结束/段太�
 _DOUBAO_WS_CACHE_MAX = 8    # 缓存上限（key 含随机 uuid，防泄漏式积累）
 _doubao_ws_cache: "dict[str, dict]" = {}
 _doubao_ws_cache_guard = threading.Lock()
+_doubao_section_locks: "dict[str, tuple]" = {}   # key → (RLock, 创建时刻)
+_doubao_section_locks_guard = threading.Lock()
+_DOUBAO_SECTION_LOCKS_MAX = 64
+
+
+def _doubao_section_lock(key: str) -> threading.Lock:
+    """同一 section（=同一轮回复）整轮合成串行化（2026-11-12 跨句音色漂移根修）。
+
+    902 行注释的设计意图是「同 key 持锁串行」，但池锁实现是「锁忙即新建」
+    ——3 合成线程并行时同回复各段各建连接；且首段合成期间连接尚未入缓存，
+    后续段照样扑空新建。N 连接=N 个独立服务端会话=韵律逐请求抽卡（10:xx
+    zhp 复听实证）。段级 RLock 让整轮回复顺序复用同一条连接：与 seq 保序
+    播放天然匹配（后句本就排在后句播），不增首响；fresh-retry 同线程重入
+    由 RLock 吸收。"""
+    with _doubao_section_locks_guard:
+        ent = _doubao_section_locks.get(key)
+        if ent is None:
+            ent = (threading.RLock(), time.time())
+            _doubao_section_locks[key] = ent
+            while len(_doubao_section_locks) > _DOUBAO_SECTION_LOCKS_MAX:
+                k = min(_doubao_section_locks, key=lambda x: _doubao_section_locks[x][1])
+                if _doubao_section_locks[k][0] is ent:
+                    break
+                _doubao_section_locks.pop(k)
+        return ent[0]
 
 
 def _doubao_ws_take(key: str, timeout: float):
@@ -1007,6 +1032,9 @@ def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
     _reuse = os.getenv("DL_DOUBAO_WS_REUSE", "1") != "0" and bool(section_id)
     key = (f"{instance_id}:{speaker or _DOUBAO_DEFAULT_SPEAKER}:{section_id}"
            if _reuse else "")
+    _sec_lk = _doubao_section_lock(key) if key else None
+    if _sec_lk is not None:
+        _sec_lk.acquire()   # 同回复整轮串行（fresh-retry 同线程重入由 RLock 吸收）
     entry = _doubao_ws_take(key, timeout) if key else None
     reused = entry is not None
     if not reused:
@@ -1018,6 +1046,8 @@ def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
         ])
     else:
         ws = entry["ws"]
+    logger.info("TTS doubao conn %s section=%s...", "reuse" if reused else "fresh",
+                (section_id or "")[:8])
     try:
         # sendText：无 event 号（段头注释踩坑 1）
         ws.send_binary(b"\x11\x10\x10\x00" + len(payload).to_bytes(4, "big") + payload)
@@ -1071,6 +1101,8 @@ def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
                                  _retry=False)
         raise
     finally:
+        if _sec_lk is not None:
+            _sec_lk.release()
         if ws is not None:
             if not reused:
                 # FinishConnection 必须在 152 之后发（段头注释踩坑 2）；此后即关
