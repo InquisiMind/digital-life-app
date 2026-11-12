@@ -46,6 +46,7 @@ f = pathlib.Path(sys.argv[1])
 data = f.read_bytes()
 out = (data.replace(b"zhanghaopu", b"dlbuild000")
            .replace(b"Zhanghaopu", b"Dlbuild000")
+           .replace("张浩普".encode(), "张小明".encode())   # 中文名兜底（2026-11-12）
            .replace(b"115.190.165.99", b"000.000.000.00"))
 if out != data:
     f.write_bytes(out)

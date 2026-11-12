@@ -231,6 +231,7 @@ echo "── [6/6] scrub builder identity ──"
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 pats = [(b"zhanghaopu", b"dlbuild000"), (b"Zhanghaopu", b"Dlbuild000"),
+        (b"\u5f20\u6d69\u666e".encode(), b"\u5f20\u5c0f\u660e".encode()),  # 张浩普→张小明（兜底）
         (b"115.190.165.99", b"000.000.000.00")]
 n = 0
 for f in root.rglob("*"):
