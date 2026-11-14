@@ -498,6 +498,59 @@ event_types:
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false
+  screen_frame:
+    display_name: 屏幕画面
+    trigger_type: external
+    trigger_description: TA 调用截图工具看电脑屏幕时，画面以本事件直接送到 TA 面前（具备视觉的模型直接看图，无需再调 sense_image）
+    priority: 11
+    payload_schema:
+      source: string
+      summary: string
+      note: string?
+      attachment_id: string?
+      media_path: string?
+      attachments: object[]?
+    description: 电脑屏幕画面（截图工具直接送达的画面帧，看图说话/给坐标操作）
+    debounce_window_s: 1
+    merge_policy: accumulate
+    consumption_policy: on_trigger
+    wake_prompt: '📸 屏幕画面已送达
+
+      你调用了截图工具（来源：{source}），画面帧以图片附在本条消息之后——直接看图说话/给像素坐标操作，不要再调 sense_image。
+
+      {summary}
+
+      {_merged_texts_block}
+
+      {recent_context}
+
+      '
+    allowed_tools:
+    - express_to_human
+    - computer_screenshot
+    - computer_click
+    - computer_type
+    - computer_key
+    - computer_scroll
+    - computer_activate_window
+    - computer_list_windows
+    - sense_image
+    - record_thought
+    - write_file
+    - todo
+    - rest
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: true
+      include_daily: false
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: false
   instance_restarted:
     display_name: 系统重启续跑
     trigger_type: system

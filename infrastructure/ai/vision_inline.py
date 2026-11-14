@@ -38,6 +38,11 @@ _VISION_NAME_MARKERS = (
     "claude-3", "claude-4",
     "gemini",
     "doubao-vision", "doubao-seed-1",
+    # DeepSeek vision（2026-11-14 调研：官方 vision guide——input_image 仅限
+    # user/system/developer role，tool role 收不了图；"-vl" 已覆盖 deepseek-vl
+    # 系列，deepseek-flash 是官方视觉线型号显式补上。V4.1-Flash 不含连续
+    # 子串 "deepseek-flash"，不会被误匹配）
+    "deepseek-vl", "deepseek-flash",
 )
 
 _ALLOWED_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -71,6 +76,29 @@ def should_inline(model: str, instance_id: str) -> bool:
     if mode == "off":
         return False
     return supports_inline_vision(model)
+
+
+def build_event_images_user_message(
+    payload: dict[str, Any] | None, model: str, instance_id: str,
+    label: str = "（本条消息附带的屏幕画面）",
+) -> dict[str, Any] | None:
+    """事件带本地图时构造临时 user 消息（wire 层注入，不落库）——视觉直达。
+
+    图不走 tool 消息：DS/OpenAI 的 tool content 仅收 string，GLM 兼容层
+    tool 带图有报错实案；user content parts 四家全支持（2026-11-14 调研）。
+    模型不具备视觉 / 无本地图 / 图全部超限不可读 → None（调用方零注入，
+    模型靠事件文本里的 hint 走 sense_image 老路）。"""
+    atts = (payload or {}).get("attachments") or []
+    images = [a for a in atts
+              if isinstance(a, dict) and a.get("kind") == "image" and a.get("path")]
+    if not images or not should_inline(model, instance_id):
+        return None
+    parts, hints = load_image_parts(images)
+    if not parts:
+        return None
+    hint_text = ("\n" + "\n".join(hints)) if hints else ""
+    return {"role": "user", "content": [
+        {"type": "text", "text": label + hint_text}, *parts]}
 
 
 def load_image_parts(att_images: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[str]]:

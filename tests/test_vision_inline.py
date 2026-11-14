@@ -196,3 +196,50 @@ def test_apply_inline_images_continuation_wake_signal(monkeypatch, tmp_path):
     assert injected["content"][1]["type"] == "image_url"
     # wake_signal 本体保持纯文本（正文不重复）
     assert payload["messages"][2]["content"] == prompt
+
+
+# ── 视觉直达（2026-11-14）：screen_frame 事件图注入 ─────────────────────────
+
+
+def test_build_event_images_user_message_with_vision(tmp_path):
+    """视觉模型 + 带本地图 payload → 临时 user 消息（text+image_url parts）。"""
+    import base64 as b64
+
+    from infrastructure.ai.vision_inline import build_event_images_user_message
+
+    p = tmp_path / "screen_1.png"
+    p.write_bytes(b64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
+    payload = {"source": "computer_screenshot:1", "attachments": [
+        {"path": str(p), "name": "screen_1.png", "kind": "image", "attachment_id": "att_x"}]}
+    msg = build_event_images_user_message(payload, "glm-5.3-flash", "iid-1")
+    assert msg is not None
+    assert msg["role"] == "user"
+    assert isinstance(msg["content"], list)
+    assert msg["content"][0]["type"] == "text"
+    assert msg["content"][1]["type"] == "image_url"
+    assert msg["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_build_event_images_user_message_non_vision_returns_none(tmp_path):
+    """非视觉模型 → None（零注入，模型靠 hint 走 sense_image 老路）。"""
+    import base64 as b64
+
+    from infrastructure.ai.vision_inline import build_event_images_user_message
+
+    p = tmp_path / "screen_1.png"
+    p.write_bytes(b64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
+    payload = {"attachments": [{"path": str(p), "name": "s.png", "kind": "image"}]}
+    assert build_event_images_user_message(payload, "DeepSeek-V4.1-Flash", "iid-1") is None
+
+
+def test_build_event_images_user_message_no_images_returns_none():
+    """无附件/远端 key → None。"""
+    from infrastructure.ai.vision_inline import build_event_images_user_message
+
+    assert build_event_images_user_message(
+        {"source": "computer_screenshot:1"}, "glm-5.3-flash", "iid-1") is None
+    assert build_event_images_user_message(
+        {"attachments": [{"path": "feishu:img_x", "name": "x.png", "kind": "image"}]},
+        "glm-5.3-flash", "iid-1") is None

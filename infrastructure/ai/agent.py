@@ -2934,6 +2934,23 @@ class AIAgent:
                 except Exception:
                     logger.debug("Failed to dual-write wake_signal", exc_info=True)
 
+            # 视觉直达（2026-11-14 zhp）：带本地图的事件（screen_frame）图以临时
+            # user 消息贴在事件对之后——与 _apply_inline_images 续接路径同构。
+            # wire 层注入不落库（审计已落文本 wake_signal）；留在 messages 里
+            # 随本 wake 后续每轮请求重发（与 wake 图同策略）。
+            try:
+                from infrastructure.ai.vision_inline import build_event_images_user_message
+
+                img_msg = build_event_images_user_message(
+                    payload, self.model, self.instance_id)
+                if img_msg is not None:
+                    messages.append(img_msg)
+                    logger.info(
+                        "inline images: %d part 直传（screen_frame 注入，model=%s）",
+                        len(img_msg["content"]) - 1, self.model)
+            except Exception:
+                logger.debug("screen_frame image inline failed", exc_info=True)
+
         return failed
 
 
@@ -3361,6 +3378,7 @@ _AUTO_CONSUME_SIGNAL_KINDS: frozenset[str] = frozenset({
     "message",
     "group_message",
     "perception_signal",  # feature 003：感知信号已是结构化理解，直接展示
+    "screen_frame",  # 视觉直达（2026-11-14）：截图帧事件，图在紧随的临时 user 消息
 })
 
 

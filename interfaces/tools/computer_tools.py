@@ -90,6 +90,60 @@ def _register_screenshot_attachment(iid: str, path: Path, data: bytes) -> str | 
 # ── 观察类（L0）───────────────────────────────────────────────────────────────
 
 
+def _model_supports_inline_vision(iid: str) -> bool:
+    """当前实例脑子是否具备视觉（实例 config model.name → vision_inline 判定）。
+
+    判定读法与 vision_inline._inline_mode 同款（get_instance_config_path+yaml）。
+    失败视为不支持（fail-safe：老路 sense_image 永远可用，直传路破一次请求都不行）。
+    """
+    try:
+        import yaml
+
+        from infrastructure.ai.vision_inline import should_inline
+        from infrastructure.config import get_instance_config_path
+
+        model = ""
+        p = get_instance_config_path(iid)
+        if p and Path(p).exists():
+            cfg = yaml.safe_load(Path(p).read_text(encoding="utf-8")) or {}
+            model = str((cfg.get("model") or {}).get("name") or "")
+        return bool(should_inline(model, iid))
+    except Exception:
+        logger.debug("inline vision probe failed", exc_info=True)
+        return False
+
+
+def _emit_screen_frame(iid: str, info: Dict[str, Any], att_id: str | None,
+                       args: Dict[str, Any]) -> bool:
+    """截图帧以 screen_frame 事件直达模型上下文（2026-11-14 zhp 视觉直达）。
+
+    emit → _wake_or_inject：会话进行中走 signal pool（下一 _chat 顶部注入，
+    图以临时 user 消息贴在事件对之后）；无会话则正常唤醒。失败降级返回
+    False（调用方回退老路 hint，宁绕路不吞帧）。"""
+    try:
+        from domain.lifecycle.events import emit_event
+        from domain.lifecycle.runtime_context import set_instance_context
+
+        set_instance_context(iid)
+        payload: Dict[str, Any] = {
+            "source": f"computer_screenshot:{int(args.get('monitor') or 1)}",
+            "summary": "",
+            "media_path": info.get("path"),
+            "attachments": [],
+        }
+        if att_id:
+            payload["attachment_id"] = att_id
+            payload["attachments"] = [{
+                "path": info.get("path"), "name": Path(info["path"]).name,
+                "kind": "image", "attachment_id": att_id,
+            }]
+        emit_event("screen_frame", payload, channel=f"instance:{iid}")
+        return True
+    except Exception:
+        logger.debug("screen_frame emit failed", exc_info=True)
+        return False
+
+
 def _handle_computer_screenshot(args: Dict[str, Any], **kwargs) -> str:
     """computer_screenshot —— 截主屏（或指定窗口）落 PNG。"""
     driver = get_driver()
@@ -106,6 +160,7 @@ def _handle_computer_screenshot(args: Dict[str, Any], **kwargs) -> str:
     )
     result: Dict[str, Any] = {"ok": True, **info}
     iid = get_app_instance_id() or ""
+    att_id: str | None = None
     if iid:
         try:
             att_id = _register_screenshot_attachment(
@@ -114,9 +169,19 @@ def _handle_computer_screenshot(args: Dict[str, Any], **kwargs) -> str:
                 result["attachment_id"] = att_id
         except Exception as exc:
             logger.debug("attachment read failed: %s", exc)
-    result["hint"] = (
-        f"截图已归一到逻辑分辨率（{info['width']}x{info['height']}，像素坐标==屏幕坐标）。"
-        "用 sense_image(attachment_id) 看内容后，即可按坐标调用 computer_click 等动作。")
+    norm = f"截图已归一到逻辑分辨率（{info['width']}x{info['height']}，像素坐标==屏幕坐标）"
+    # 双分支（2026-11-14 zhp 视觉直达）：脑子具备视觉 → 帧以 screen_frame 事件
+    # 直达上下文（图在下一 _chat 的临时 user 消息里，一轮看图，不经 sense_image
+    # 转述）；不具备 → 老路（attachment_id + sense_image hint）。
+    if iid and att_id and _model_supports_inline_vision(iid) and _emit_screen_frame(
+            iid, info, att_id, args):
+        result["hint"] = (
+            f"{norm}。画面已作为屏幕画面事件送达你面前——直接看刚出现的图片内容，"
+            "按像素坐标调用 computer_click 等动作。")
+    else:
+        result["hint"] = (
+            f"{norm}。用 sense_image(attachment_id) 看内容后，"
+            "即可按坐标调用 computer_click 等动作。")
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -225,8 +290,9 @@ registry.register(
             "  - 我要操作电脑前先看一眼当前画面（observe→act→re-observe 循环的第一步）\n"
             "  - 执行动作（点击/输入）后确认结果是否生效\n"
             "\n"
-            "返回 path/width/height 与 attachment_id——用 sense_image(attachment_id) "
-            "查看内容，然后按像素坐标调 computer_click 等动作。"
+            "返回 path/width/height 与 attachment_id。具备视觉时画面会以「屏幕画面」"
+            "事件直接送达（下一条消息带图，直接看图定坐标）；否则用 "
+            "sense_image(attachment_id) 查看内容。看图后按像素坐标调 computer_click 等动作。"
         ),
         "parameters": {
             "type": "object",
