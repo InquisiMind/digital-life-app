@@ -87,6 +87,28 @@ async def put_meta(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "hint": "立即生效（列表读取即新值）"})
 
 
+async def get_vision_follow(request: web.Request) -> web.Response:
+    """GET /api/app/instances/{id}/vision-follow —— 视觉跟随现状。"""
+    from infrastructure.ai.vision_inline import follow_mode
+
+    iid = request.match_info["instance_id"]
+    enabled, source = follow_mode(iid)
+    return web.json_response({"ok": True, "enabled": enabled, "source": source})
+
+
+async def put_vision_follow(request: web.Request) -> web.Response:
+    """PUT /api/app/instances/{id}/vision-follow —— 前端开关（与 agent 工具同一写口）。"""
+    from infrastructure.ai.vision_inline import set_follow_mode
+
+    data = await request.json()
+    iid = request.match_info["instance_id"]
+    enabled = bool(data.get("enabled"))
+    source = str(data.get("source") or "").strip() or None
+    ok, msg = set_follow_mode(iid, enabled, source)
+    return web.json_response({"ok": ok, "enabled": enabled, "hint": msg},
+                             status=200 if ok else 400)
+
+
 def _event_subs_path(instance_id: str) -> Path:
     return _inst_dir(instance_id) / "config" / "event_subscriptions.yaml"
 
@@ -1320,6 +1342,8 @@ def add_app_config_routes(app) -> None:
     app.router.add_get("/api/app/instances/{instance_id}/persona", get_persona)
     app.router.add_put("/api/app/instances/{instance_id}/persona", put_persona)
     app.router.add_put("/api/app/instances/{instance_id}/meta", put_meta)
+    app.router.add_get("/api/app/instances/{instance_id}/vision-follow", get_vision_follow)
+    app.router.add_put("/api/app/instances/{instance_id}/vision-follow", put_vision_follow)
     app.router.add_post("/api/app/instances/{instance_id}/avatar", post_avatar)
     app.router.add_get("/api/app/instances/{instance_id}/avatar", get_avatar)
     app.router.add_get("/api/app/instances/{instance_id}/secrets", get_secrets_status)

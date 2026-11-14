@@ -268,3 +268,122 @@ def test_build_event_images_user_message_no_images_returns_none():
     assert build_event_images_user_message(
         {"attachments": [{"path": "feishu:img_x", "name": "x.png", "kind": "image"}]},
         "glm-5.3-flash", "iid-1") is None
+
+
+# ── 视觉跟随模式（2026-11-14 zhp：源与模式解耦）──────────────────────────
+import interfaces.tools.computer_tools  # noqa: F401,E402
+# desktop 源随导入注册——生产由 TOOL_MODULES 启动导入，测试镜像该现实
+
+def _patch_cfg(monkeypatch, tmp_path):
+    """打源头模块的 get_instance_config_path（vision_inline 函数内懒 import）。"""
+    import yaml as _yaml
+
+    import infrastructure.config as ic
+
+    cfg = tmp_path / "app.yaml"
+    monkeypatch.setattr(ic, "get_instance_config_path",
+                        lambda iid: str(cfg), raising=False)
+    return cfg, _yaml
+
+
+def test_follow_mode_roundtrip(monkeypatch, tmp_path):
+    """缺省关/desktop；唯一写口写开→读回真、写关→读回假、源显式落盘。"""
+    from infrastructure.ai.vision_inline import follow_mode, set_follow_mode
+
+    cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    assert follow_mode("i1") == (False, "desktop")            # 无配置文件
+    cfg.write_text(_yaml.safe_dump({"model": {"name": "x"}}), encoding="utf-8")
+    assert follow_mode("i1") == (False, "desktop")            # 有配置无 vision 段
+    ok, msg = set_follow_mode("i1", True)
+    assert ok and "desktop" in msg
+    assert follow_mode("i1") == (True, "desktop")
+    ok, _ = set_follow_mode("i1", True, source="desktop")
+    assert ok
+    assert follow_mode("i1") == (True, "desktop")
+    set_follow_mode("i1", False)
+    assert follow_mode("i1") == (False, "desktop")
+
+
+def test_set_follow_mode_rejects_unknown_source(monkeypatch, tmp_path):
+    from infrastructure.ai.vision_inline import follow_mode, set_follow_mode
+
+    cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    cfg.write_text(_yaml.safe_dump({}), encoding="utf-8")
+    ok, msg = set_follow_mode("i1", True, source="camera")
+    assert not ok and "camera" in msg
+    assert follow_mode("i1") == (False, "desktop")            # 拒绝=零落盘
+
+
+def test_follow_source_registry():
+    """注册表语义：注册可取/未注册 None/取帧异常 None/无帧 None。"""
+    from infrastructure.ai import vision_inline as vi
+
+    vi.register_follow_source("unit_src", lambda iid: {"path": "/tmp/u.png",
+                                                       "name": "u.png", "kind": "image"})
+    assert "unit_src" in vi.follow_source_names()
+    assert vi.get_follow_frame("unit_src", "i1")["name"] == "u.png"
+    assert vi.get_follow_frame("no_such_src", "i1") is None
+
+    def _boom(iid):
+        raise RuntimeError("x")
+
+    vi.register_follow_source("boom_src", _boom)
+    assert vi.get_follow_frame("boom_src", "i1") is None
+    vi.register_follow_source("empty_src", lambda iid: None)
+    assert vi.get_follow_frame("empty_src", "i1") is None
+
+
+def test_desktop_source_registered_by_import():
+    """computer_tools 导入即注册 desktop 源（interfaces→infrastructure 单向供给）。"""
+    import interfaces.tools.computer_tools  # noqa: F401
+    from infrastructure.ai.vision_inline import follow_source_names
+
+    assert "desktop" in follow_source_names()
+
+
+def test_build_follow_frame_message_states(monkeypatch, tmp_path):
+    """三态：关 / 非视觉脑 / 取不到帧 → None；开+视觉+帧 → 临时 user 消息。"""
+    from infrastructure.ai import vision_inline as vi
+
+    cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    frame = tmp_path / "f.png"
+    frame.write_bytes(_png_bytes())
+    vi.register_follow_source("unit_src", lambda iid: {"path": str(frame),
+                                                       "name": "f.png", "kind": "image"})
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": False}}), encoding="utf-8")
+    assert vi.build_follow_frame_message("i1", "glm-5.3-flash") is None
+    # 钉 unit_src：不钉会走缺省 desktop 真截屏（首跑实锤，勿让单测碰屏幕）
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": True,
+                                               "follow_source": "unit_src"}}),
+                   encoding="utf-8")
+    assert vi.build_follow_frame_message("i1", "deepseek-chat") is None
+    msg = vi.build_follow_frame_message("i1", "glm-5.3-flash")
+    assert msg and msg["role"] == "user"
+    assert msg["content"][0]["type"] == "text"
+    assert "unit_src" in msg["content"][0]["text"]
+    assert msg["content"][1]["type"] == "image_url"
+    vi.register_follow_source("unit_src", lambda iid: None)
+    assert vi.build_follow_frame_message("i1", "glm-5.3-flash") is None
+
+
+def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
+    """agent 咽喉：开→帧消息 append 到 payload 尾部（历史零改动）；关→零注入。"""
+    from infrastructure.ai import vision_inline as vi
+    from infrastructure.ai.agent import AIAgent
+
+    cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    frame = tmp_path / "f.png"
+    frame.write_bytes(_png_bytes())
+    vi.register_follow_source("unit_src", lambda iid: {"path": str(frame),
+                                                       "name": "f.png", "kind": "image"})
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": True}}), encoding="utf-8")
+    stub = SimpleNamespace(instance_id="i1", model="glm-5.3-flash")
+    payload = {"messages": [{"role": "user", "content": "早前轮次"}]}
+    AIAgent._apply_follow_frame(stub, payload)
+    tail = payload["messages"][-1]
+    assert tail["role"] == "user" and tail["content"][1]["type"] == "image_url"
+    assert payload["messages"][0]["content"] == "早前轮次"
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": False}}), encoding="utf-8")
+    payload2 = {"messages": [{"role": "user", "content": "早前轮次"}]}
+    AIAgent._apply_follow_frame(stub, payload2)
+    assert len(payload2["messages"]) == 1

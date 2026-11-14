@@ -58,22 +58,36 @@ def _stub_agent(monkeypatch, tmp_path, port: str, budget_s: float):
     ag._inject_due_db_events = lambda m: False
     ag._inject_entity_recall = lambda m: None
     ag._prune_orphan_recalls = lambda m: None
-    yield ag
-    from infrastructure.config import reset_current_instance_id
+    # yield 后置语句在 close()/GC 时会被 GeneratorExit 跳过——ContextVar
+    # 复位必须放进生成器内 try/finally（2026-11-14 实案：后置写法从未执行，
+    # _instance_id_var 残留 test-watchdog，全量序污染信号池键解析，
+    # midsession 两用例连坐假败）。
+    try:
+        yield ag
+    finally:
+        from infrastructure.config import reset_current_instance_id
 
-    reset_current_instance_id(tok)
+        reset_current_instance_id(tok)
 
 
 def test_watchdog_enforces_wall_clock_budget(black_hole_port, monkeypatch, tmp_path):
     """黑洞挂死时看门狗必须在预算内强制终结调用链（此前实挂 7 小时）。"""
     ag_gen = _stub_agent(monkeypatch, tmp_path, str(black_hole_port), budget_s=2.0)
-    ag = next(ag_gen)
-    t0 = time.monotonic()
-    # shutdown 打断产生 RemoteProtocolError（⊂ 生产捕获元组第三项）
-    with pytest.raises((httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
-        ag._chat([{"role": "user", "content": "hi"}])
-    took = time.monotonic() - t0
-    assert took < 10, f"看门狗未在预算内终结挂死调用（耗时 {took:.1f}s）"
+    try:
+        ag = next(ag_gen)
+        t0 = time.monotonic()
+        # shutdown 打断产生 RemoteProtocolError（⊂ 生产捕获元组第三项）
+        with pytest.raises((httpx.TimeoutException, httpx.NetworkError,
+                            httpx.RemoteProtocolError)):
+            ag._chat([{"role": "user", "content": "hi"}])
+        took = time.monotonic() - t0
+        assert took < 10, f"看门狗未在预算内终结挂死调用（耗时 {took:.1f}s）"
+    finally:
+        # 显式耗尽生成器 → _stub_agent yield 之后的 ContextVar reset 必跑。
+        # （2026-11-14 实案：依赖帧退出 GC 兜底，实测 reset 未跑，
+        #  _instance_id_var 残留 test-watchdog，污染后续全量序里的
+        #  信号池键解析——midsession 两用例连坐假败。）
+        ag_gen.close()
 
 
 def test_watchdog_spares_healthy_calls(black_hole_port, monkeypatch, tmp_path):
@@ -96,11 +110,14 @@ def test_watchdog_spares_healthy_calls(black_hole_port, monkeypatch, tmp_path):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         ag_gen = _stub_agent(monkeypatch, tmp_path, str(srv.server_address[1]), budget_s=30.0)
-        ag = next(ag_gen)
-        t0 = time.monotonic()
-        out = ag._chat([{"role": "user", "content": "hi"}])
-        assert out["message"]["content"] == "ok"
-        assert time.monotonic() - t0 < 10
+        try:
+            ag = next(ag_gen)
+            t0 = time.monotonic()
+            out = ag._chat([{"role": "user", "content": "hi"}])
+            assert out["message"]["content"] == "ok"
+            assert time.monotonic() - t0 < 10
+        finally:
+            ag_gen.close()   # ContextVar reset 必跑（帧退出 GC 兜底不可靠）
     finally:
         srv.shutdown()
 

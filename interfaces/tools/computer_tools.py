@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+from infrastructure.ai.vision_inline import register_follow_source
 from infrastructure.computer.driver import ComputerActionError, get_driver
 from infrastructure.config import get_app_instance_id
 from interfaces.tools import registry
@@ -51,6 +52,37 @@ def _computer_available() -> bool:
         return True
     except Exception:
         return False
+
+
+# ── 视觉跟随源（2026-11-14 zhp：源与模式解耦）────────────────────────────
+# desktop 是第一实现；摄像头等新源照此 register_follow_source 一行接入，
+# 模式/判定/注入链（vision_inline）零改动。infrastructure 不 import 本层——
+# 依赖方向=这里向消费侧注册表供给取帧函数。
+
+
+def _desktop_follow_frame(instance_id: str) -> Dict[str, Any] | None:
+    """desktop 源：抓主屏一帧落盘（只服务跟随注入，不登记附件不进账）。"""
+    driver = get_driver()
+    out = _screenshot_dir() / f"follow_{int(time.time() * 1000)}.png"
+    info = driver.screenshot(out, window_id=None, monitor=1)
+    return {"path": info["path"], "name": Path(info["path"]).name, "kind": "image"}
+
+
+register_follow_source("desktop", _desktop_follow_frame)
+
+
+def _handle_set_vision_follow(args: Dict[str, Any], **kwargs) -> str:
+    """set_vision_follow —— 开关视觉跟随模式（agent 自决入口；前端开关同写一口）。"""
+    iid = get_app_instance_id() or ""
+    if not iid:
+        return json.dumps({"ok": False, "error": "缺实例上下文"}, ensure_ascii=False)
+    enabled = bool(args.get("enabled"))
+    source = str(args.get("source") or "").strip() or None
+    from infrastructure.ai.vision_inline import set_follow_mode
+
+    ok, msg = set_follow_mode(iid, enabled, source)
+    return json.dumps({"ok": ok, "enabled": enabled, "hint": msg},
+                      ensure_ascii=False)
 
 
 def _screenshot_dir() -> Path:
@@ -515,3 +547,40 @@ registry.register(
     emoji="🖲️",
 )
 
+
+registry.register(
+    name="set_vision_follow",
+    toolset="computer",
+    schema={
+        "name": "set_vision_follow",
+        "description": (
+            "开关「视觉跟随」模式：开启后，你每一轮思考请求都会自动附上一份实时"
+            "屏幕画面（desktop 源），无需逐次截图——适合连续操作电脑、盯屏监控等"
+            "场景；关闭即恢复正常（截图靠 computer_screenshot 按需来）。\n"
+            "\n"
+            "什么时候调：对方要你持续盯着屏幕干活/连续操作时开；任务结束记得关"
+            "（每轮多一张图，成本与延迟略增）。\n"
+            "\n"
+            "仅当当前脑子具备视觉时才会真正注入（不具备时开了也只截帧不生效）。"
+            "source 缺省 desktop；后续摄像头等新源经同一入口接入。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "true=开启跟随，false=关闭跟随。",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "可选：跟随源，缺省 desktop（电脑桌面）。",
+                    "default": "desktop",
+                },
+            },
+            "required": ["enabled"],
+        },
+    },
+    handler=_safe(_handle_set_vision_follow),
+    check_fn=_computer_available,
+    emoji="👁️",
+)

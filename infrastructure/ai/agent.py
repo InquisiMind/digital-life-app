@@ -1071,6 +1071,11 @@ class AIAgent:
         # 无图片或型号不支持时零改动（payload 字节不变，prefix cache 不破）；
         # 不支持的图走原 sense_image 提示兜底，两路互斥不重复。
         self._apply_inline_images(payload)
+        # ── 视觉跟随（2026-11-14 zhp：源与模式解耦）──────────────────────
+        # 模式开 + 脑子具备视觉 → 源（desktop/摄像头…）的当前帧贴到消息末尾。
+        # wire 层临时 user 消息不落库：每轮都是注入时刻抓的当下帧（即时性），
+        # 历史零积累（成本恒定每轮一图）。源经注册表取（vision_inline）。
+        self._apply_follow_frame(payload)
         # provider 是模型知识的唯一家园 —— reasoning_effort / tools 格式
         # / extra_body 这些"按家族差异"的字段全部由 provider.customize_payload 决定，
         # agent.py 不识别"现在是 GLM 还是 o1 还是 Claude"。
@@ -1693,6 +1698,21 @@ class AIAgent:
             if remaining == 0 and getattr(self, "_audit_assistant_had_calls", False):
                 ctx.next_call()
                 self._audit_assistant_had_calls = False
+
+    def _apply_follow_frame(self, payload: dict[str, Any]) -> None:
+        """视觉跟随注入（2026-11-14 zhp）：模式开+具备视觉 → 源当前帧入本轮。
+
+        每轮 LLM 请求（含工具循环中间轮）注入一次注入时刻的最新帧——操作
+        电脑时每步都"看见"，省逐次截图轮。任何失败静默零注入（跟随是增强，
+        不能破请求）。"""
+        try:
+            from infrastructure.ai.vision_inline import build_follow_frame_message
+            msg = build_follow_frame_message(
+                self.instance_id, self.model or "")
+            if msg is not None:
+                payload["messages"].append(msg)
+        except Exception:
+            logger.debug("follow frame inject failed", exc_info=True)
 
     def _apply_inline_images(self, payload: dict[str, Any]) -> None:
         """⑤图片直传（2026-11-06）：wake prompt 的图升级为多模态 content。

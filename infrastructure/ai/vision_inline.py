@@ -166,3 +166,111 @@ def load_image_parts(att_images: list[dict[str, Any]]) -> tuple[list[dict[str, s
         parts.append({"type": "image_url",
                       "image_url": {"url": f"data:{mime};base64,{b64}"}})
     return parts, hints
+
+
+# ══ 视觉跟随模式（2026-11-14 zhp：源与模式解耦）══════════════════════════
+# 开=每次 LLM 请求把「某个源」的实时帧塞到消息末尾（wire 层临时 user 消息，
+# 不落库）——每轮都是注入时刻抓的当下帧（即时性），历史零积累（成本恒定
+# 每轮一图）。源经注册表取（desktop=录屏截帧是第一实现，摄像头等新源只需
+# register_follow_source 注册一个取帧函数，模式/判定/注入链零改动）。
+# 依赖方向：注册表在 infrastructure 消费侧；interfaces/tools 提供 desktop
+# 源并在导入时注册（infrastructure 不 import interfaces）。
+
+_FOLLOW_SOURCES: dict[str, Any] = {}
+
+
+def register_follow_source(name: str, fn: Any) -> None:
+    """注册一个跟随源取帧函数 fn(instance_id) -> {path,name,kind}|None。"""
+    _FOLLOW_SOURCES[str(name or "").strip().lower()] = fn
+
+
+def follow_source_names() -> list[str]:
+    return sorted(_FOLLOW_SOURCES)
+
+
+def get_follow_frame(source: str, instance_id: str) -> dict[str, Any] | None:
+    fn = _FOLLOW_SOURCES.get((source or "").strip().lower())
+    if fn is None:
+        return None
+    try:
+        frame = fn(instance_id)
+    except Exception:
+        logger.debug("follow source %s frame failed", source, exc_info=True)
+        return None
+    if isinstance(frame, dict) and frame.get("path"):
+        return frame
+    return None
+
+
+def follow_mode(instance_id: str) -> tuple[bool, str]:
+    """读实例视觉跟随状态 → (enabled, source)。缺省关/desktop。"""
+    try:
+        import yaml
+
+        from infrastructure.config import get_instance_config_path
+        p = get_instance_config_path(instance_id)
+        if not p or not Path(p).exists():
+            return False, "desktop"
+        cfg = yaml.safe_load(Path(p).read_text(encoding="utf-8")) or {}
+        v = cfg.get("vision") or {}
+        source = str(v.get("follow_source") or "desktop").strip() or "desktop"
+        return bool(v.get("follow")), source
+    except Exception:
+        return False, "desktop"
+
+
+def set_follow_mode(instance_id: str, enabled: bool,
+                    source: str | None = None) -> tuple[bool, str]:
+    """写实例 vision.follow / follow_source（前端开关与 agent 工具共用唯一写口）。
+
+    Returns:
+        (ok, 提示文案)。"""
+    try:
+        import yaml
+
+        from infrastructure.config import get_instance_config_path
+        p = get_instance_config_path(instance_id)
+        if not p:
+            return False, "找不到实例配置"
+        p = Path(p)
+        if source is not None:
+            src = source.strip().lower()
+            if src not in _FOLLOW_SOURCES:
+                names = "/".join(follow_source_names()) or "（无已注册源）"
+                return False, f"没有 {source} 这个视觉源（可用：{names}）"
+        cfg = {}
+        if p.exists():
+            cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        v = cfg.setdefault("vision", {})
+        v["follow"] = bool(enabled)
+        if source is not None:
+            v["follow_source"] = source.strip().lower()
+        elif not v.get("follow_source"):
+            v["follow_source"] = "desktop"
+        p.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False),
+                     encoding="utf-8")
+        src = str(v.get("follow_source"))
+        msg = (f"视觉跟随已开启（源：{src}）——此后每轮思考都自动带上{src}的实时画面。"
+               if enabled else "视觉跟随已关闭。")
+        return True, msg
+    except Exception as exc:
+        return False, f"写入失败：{exc}"
+
+
+def build_follow_frame_message(instance_id: str, model: str,
+                               label: str = "") -> dict[str, Any] | None:
+    """跟随模式开 + 脑子具备视觉 + 源取帧成功 → 临时 user 消息；否则 None。"""
+    on, source = follow_mode(instance_id)
+    if not on or not should_inline(model, instance_id):
+        return None
+    frame = get_follow_frame(source, instance_id)
+    if not frame:
+        return None
+    parts, hints = load_image_parts([frame])
+    if not parts:
+        return None
+    text = label or f"（视觉跟随 · {source} 实时画面）"
+    if hints:
+        text += "\n" + "\n".join(hints)
+    return {"role": "user",
+            "content": [{"type": "text", "text": text}, *parts]}

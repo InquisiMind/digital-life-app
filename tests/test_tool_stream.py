@@ -679,6 +679,9 @@ def test_pcm_ring_slice():
     c = PerceptionConfig()
     with patch.object(WebVoiceSession, "start", return_value=True):
         sess = WebVoiceSession("iid-x", config=c, push_client=lambda m: None)
+    # 锚连接零点（2026-11-14 零点锚改制：bg/ed 对账连接起点非采集起点；
+    # 哨兵 conn=新连接首批重锚——裸会话 _stream=None 撞初值 None 锚不上）
+    sess._note_stream_zero(sess._pcm_dropped + len(sess._pcm_ring), conn=object())
     # 喂 5 秒静音
     sess.feed_pcm(b"\x00" * 16000 * 2 * 5)
     # 切 [1s, 3s]

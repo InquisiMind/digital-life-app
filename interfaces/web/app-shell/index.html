@@ -1171,6 +1171,10 @@ svg.ic{width:14px;height:14px}
                 <button class="saveBtn" id="mpSelSave">启用</button>
               </div>
               <div class="pnote" id="mpDefaultNote" style="margin-top:8px">…</div>
+              <div class="trow" style="margin-top:12px;border-top:1px solid var(--hairline);padding-top:12px">
+                <span class="ti">视觉跟随<small style="display:block;color:var(--muted);font-weight:400">开 = 每轮思考自动带桌面实时画面（仅视觉脑子注入）· TA 也能自己开关</small></span>
+                <label class="dl-sw"><input type="checkbox" id="mpFollowSw"><i></i></label>
+              </div>
             </div>
             <div class="pnote">实例只做切换（2026-11-10 合体）：供应商档案与模型清单统一在 设置→模型与凭据 维护，这里只能从档案型号清单里选；「跟随系统默认」用系统级默认供应商×型号，那边一改这边即时跟随。Key 只存本机永不上传。</div>
           </div>
@@ -5065,6 +5069,10 @@ async function loadCfgModel(){
       +_mpProfiles.map(p=>`<option value="${esc(p.id)}">${esc(p.label||p.id)}${p.has_key?"":"（缺 Key）"}</option>`).join("");
     ps.value=(m.provider&&_mpProfiles.some(p=>p.id===m.provider))?m.provider:"__default__";
     _mpSyncModels(m.name||"");
+    // 视觉跟随开关状态（独立小接口，失败不打断模型区渲染）
+    fetch("/api/app/instances/"+selId+"/vision-follow").then(r=>r.json()).then(d=>{
+      if(d&&d.ok)$("mpFollowSw").checked=!!d.enabled;
+    }).catch(()=>{});
   }catch(e){act.innerHTML='<span class="pnote">加载失败</span>';}
 }
 function _mpSyncModels(chosen){
@@ -5096,6 +5104,16 @@ function _mpSyncModels(chosen){
   }
 }
 $("mpProviderSel").addEventListener("change",()=>_mpSyncModels(""));
+$("mpFollowSw").addEventListener("change",async e=>{
+  const on=e.target.checked;
+  try{
+    const r=await fetch(`/api/app/instances/${selId}/vision-follow`,
+      {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:on})});
+    const d=await r.json();
+    if(!d.ok){e.target.checked=!on;toast(d.hint||"设置失败");}
+    else toast(on?"视觉跟随已开 · 每轮自动看屏幕":"视觉跟随已关");
+  }catch(err){e.target.checked=!on;toast("网络错误");}
+});
 $("mpSelSave").addEventListener("click",async()=>{
   const msg=$("mpSelMsg");
   const pid=$("mpProviderSel").value;
