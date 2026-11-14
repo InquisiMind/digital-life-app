@@ -61,6 +61,26 @@ def test_should_inline_three_modes(monkeypatch, tmp_path):
     assert not should_inline("glm-5.3", "i1")          # auto 按型号名单
 
 
+def test_should_inline_declared_vision_capable(monkeypatch, tmp_path):
+    """实例显式声明 vision_capable（配置清单勾「视觉」随选型落）→ 名单外
+    型号也直传（2026-11-14 zhp：判定第一层是前端配置，名单只是 auto 兜底）；
+    off 档仍最大。"""
+    import yaml as _yaml
+
+    import infrastructure.config as ic
+
+    cfg = tmp_path / "app.yaml"
+    monkeypatch.setattr(ic, "get_instance_config_path",
+                        lambda iid: str(cfg), raising=False)
+    cfg.write_text(_yaml.safe_dump({"model": {"vision_capable": True}}), encoding="utf-8")
+    assert should_inline("totally-unknown-model", "i1")   # 名单外但声明了
+    cfg.write_text(_yaml.safe_dump({"model": {"vision_capable": True,
+                                              "vision_inline": "off"}}), encoding="utf-8")
+    assert not should_inline("glm-5.3-flash", "i1")       # off 永不直传（最大）
+    cfg.write_text(_yaml.safe_dump({"model": {}}), encoding="utf-8")
+    assert not should_inline("totally-unknown-model", "i1")  # 未声明走名单
+
+
 # ── 图片装载 ─────────────────────────────────────────────────────────────
 
 def _png_bytes() -> bytes:

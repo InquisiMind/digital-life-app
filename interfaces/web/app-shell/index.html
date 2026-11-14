@@ -5110,8 +5110,12 @@ $("mpSelSave").addEventListener("click",async()=>{
     }else{
       const model=($("mpModelSel").value||"").trim();
       if(!model){msg.textContent="这家档案还没有模型清单，先去 设置→模型与凭据 补";return;}
+      // 清单视觉标记随选型上报（2026-11-14：声明随配置走，不靠引擎名单）
+      const p=_mpProfiles.find(x=>x.id===pid);
+      const ent=((p&&(p.models||[]))||[]).map(m=>typeof m==="string"?{id:m,vision:false}:m)
+        .find(m=>m&&m.id===model);
       const r=await fetch(`/api/app/instances/${selId}/model/profiles/${encodeURIComponent(pid)}/activate`,
-        {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})});
+        {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model,vision:!!(ent&&ent.vision)})});
       const d=await r.json();
       if(!d.ok){msg.textContent=d.reason||"启用失败";return;}
       toast("已启用 · 即时生效");

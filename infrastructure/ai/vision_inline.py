@@ -75,7 +75,24 @@ def should_inline(model: str, instance_id: str) -> bool:
         return True
     if mode == "off":
         return False
-    return supports_inline_vision(model)
+    return supports_inline_vision(model) or _declared_vision_capable(instance_id)
+
+
+def _declared_vision_capable(instance_id: str) -> bool:
+    """实例配置 model.vision_capable 显式声明（2026-11-14 zhp：判定第一层
+    是前端配置，后端名单只是 auto 兜底）——配置清单勾「视觉」的型号随实例
+    选型落此键；键存在且真值即 True，未配置走名单。"""
+    try:
+        import yaml
+
+        from infrastructure.config import get_instance_config_path
+        p = get_instance_config_path(instance_id)
+        if not p or not Path(p).exists():
+            return False
+        cfg = yaml.safe_load(Path(p).read_text(encoding="utf-8")) or {}
+        return bool((cfg.get("model") or {}).get("vision_capable"))
+    except Exception:
+        return False
 
 
 def build_event_images_user_message(

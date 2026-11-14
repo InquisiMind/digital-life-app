@@ -726,12 +726,23 @@ async def activate_model_profile(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "reason": f"型号 {chosen} 不在该档案清单里"}, status=400)
     if not chosen:
         chosen = str(entry.get("model") or "")
+    # 配置清单的视觉标记随选型落实例（2026-11-14 zhp：判定不该写死后端——
+    # 清单勾「视觉」= 显式声明，auto 名单只是兜底）
+    vision_capable = False
+    for m in (entry.get("models") or []):
+        if isinstance(m, dict) and str(m.get("id") or "") == chosen:
+            vision_capable = bool(m.get("vision"))
+            break
     cfg = _read_model_cfg(iid)
     model = cfg.setdefault("model", {})
     model.pop("profiles", None)          # 旧实例内嵌档案段退役
     model.pop("follow_default", None)    # 显式选用即退出跟随系统默认
     model["provider"] = f"custom:{pid}"
     model["name"] = chosen
+    if vision_capable:
+        model["vision_capable"] = True
+    else:
+        model.pop("vision_capable", None)
     model["api_mode"] = str(entry.get("api_mode") or "chat_completions")
     model.pop("base_url", None)          # 端点也归档案（实例显式 base_url 才覆盖）
     model["active_profile"] = pid        # 展示字段（前端现行标记）
@@ -765,6 +776,16 @@ async def put_model_follow_default(request: web.Request) -> web.Response:
     model.pop("profiles", None)
     for k in ("provider", "name", "api_mode", "base_url", "active_profile"):
         model.pop(k, None)               # 显式段全清——语义上不再有"实例自有模型"
+    # 视觉声明跟随默认档案的默认型号重解析（"那边一改这边即时跟随"同理）
+    dv = False
+    for m in (entry.get("models") or []):
+        if isinstance(m, dict) and str(m.get("id") or "") == str(defaults.get("model") or ""):
+            dv = bool(m.get("vision"))
+            break
+    if dv:
+        model["vision_capable"] = True
+    else:
+        model.pop("vision_capable", None)
     model["follow_default"] = True
     _write_model_cfg(iid, cfg)
     return web.json_response({"ok": True, "hint": "已跟随系统默认——TA 下一次思考就用系统默认那家"})
