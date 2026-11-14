@@ -1222,8 +1222,8 @@ def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog):
     assert not session._in_silent()
     # 时钟推进过阈值（回拨基准 = fake 时钟推进）→ 单个节拍即自动进入
     session._last_agent_spoke_at -= session._SILENT_AUTO_S + 1.0
-    session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元)）
-    session._last_dialogue_voice_at = session._last_agent_spoke_at  # 对话活动锚一并回拨（2026-11-11 基准第三项=max(落账,纪元,对话活动)）
+    session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元,本轮对话起点)）
+    session._dialogue_entered_at = session._last_agent_spoke_at  # 本轮对话起点一并回拨（2026-11-14 基准第三项；对话活动锚已退役）
     with caplog.at_level(logging.INFO):
         session._flush_tick()
     assert session._in_silent()
@@ -1245,8 +1245,8 @@ def test_auto_silent_no_reentry_while_silent(cfg, marker):
     session = _make_session(cfg, [])
     session.note_agent_reply("回复。")
     session._last_agent_spoke_at -= session._SILENT_AUTO_S + 1.0
-    session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元)）
-    session._last_dialogue_voice_at = session._last_agent_spoke_at  # 对话活动锚一并回拨（2026-11-11 基准第三项）
+    session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元,本轮对话起点)）
+    session._dialogue_entered_at = session._last_agent_spoke_at  # 本轮对话起点一并回拨（2026-11-14 基准第三项；对话活动锚已退役）
     session._flush_tick()
     assert session._in_silent()
     session._silent_buf.append((time.time(), "李明：已收集的一条"))
