@@ -513,10 +513,14 @@ class WebVoiceSession:
         self._perf_provider = "volc_sauc"  # 会话 start_session 时回填实际 provider
         self._last_asr_activity_at = 0.0  # ASR 流最近活动（partial 新字/确认句都刷——静默强制出队判据）
         self._voice_epoch_at = time.time()  # 语音会话纪元（自动静默零活动兜底：模型从未落账也从开麦起算）
-        # 对话活动锚（2026-11-11 zhp"唤醒即被拉回静默"根修）：关键词唤醒/本人
-        # 开口/对话提交都刷新它——自动静默基准看三方 max，否则模型在干活
-        # （>60s 没说话）时会被中途拉进静默、唤醒后 0.1s 内被关门
+        # 对话活动锚：对话提交/关键词命中时刷新。2026-11-14 起退出自动静默
+        # 基准（zhp 澄清触发条件=「模型 60s 未说话」，本人说话不续窗；实案：
+        # 游戏解说声过声纹门被当人说话，锚被连续刷新令静默永不触发）。
+        # 保留变量仅供观测日志与既有写点。
         self._last_dialogue_voice_at = self._voice_epoch_at
+        # 唤醒宽限锚（11-11"唤醒即被拉回静默"的真正解法）：关键词退静默时
+        # 刷新——给模型一个新的 60s 开口窗，替对话活动锚接防抖职责
+        self._silent_wake_grace_at = 0.0
         self.asr_idle_s = 1.5             # 转写流静默超此值 → 立即出队送模型（最高优先级判据）
         # 分段投递（2026-11-01）：长叙述不等终断，积压够长遇自然停顿先送一段
         self._pending_speaker: str | None = None  # 当前队列归属的说话人（声纹 id；None=空）
@@ -2702,6 +2706,10 @@ class WebVoiceSession:
         _kw = self._silent_keyword_hit(text)
         if _kw is not None:
             self._last_dialogue_voice_at = time.time()
+            # 唤醒宽限（2026-11-14 替对话锚接 11-11 防抖职责）：退静默给
+            # 模型新的 60s 开口窗，否则守卫见"模型上次开口早已超 60s"
+            # 立刻重新关门，唤醒形同虚设
+            self._silent_wake_grace_at = time.time()
             self._silent_flush(f"{self._current_speaker_label or '未知说话人'}：{text}")
             # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
             # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）
@@ -3137,10 +3145,14 @@ class WebVoiceSession:
     def _maybe_auto_silent(self) -> None:
         """模型超阈值没说话 → 自动进入静默期（挂机收音的零打扰态）。
 
-        计时基准=max(_last_agent_spoke_at, _voice_epoch_at, _last_dialogue_voice_at)
-        ——零活动兜底 + 对话活动锚（2026-11-11 zhp"唤醒即被拉回静默"实锤：
-        关键词唤醒退静默后，模型还在处理，下一 tick 守卫见"不在静默+超 60s"
-        立刻重新进静默，唤醒形同虚设；对话中用户说话同样不刷新旧基准）
+        计时基准=max(_last_agent_spoke_at, _voice_epoch_at, _silent_wake_grace_at)
+        ——模型开口锚 + 零活动纪元兜底 + 唤醒宽限。
+
+        （2026-11-11 zhp"唤醒即被拉回静默"实锤：关键词唤醒退静默后模型还在
+        处理，下一 tick 守卫见"不在静默+超 60s"立刻重新进静默，唤醒形同虚
+        设——当时误用"对话活动锚"解，2026-11-14 zhp 澄清触发条件就是"模型
+        60s 未说话"，本人说话不续窗，改由唤醒宽限锚接防抖职责。实案：媒体
+        解说声过声纹门被当人说话，对话锚被连续刷新令静默永不触发。）
         （2026-11-11 zhp 实锤"之前他没进入"）：原守卫"模型从未说话则不计时"
         让模型没落过账的会话永不自动静默（典型=零凭据黑洞：LLM 调用失败
         静默无回复），改为纪元兜底=开麦 60s 内必有人开口，否则即静默；
@@ -3149,7 +3161,7 @@ class WebVoiceSession:
         if (
             self._in_silent()
             or time.time() - max(self._last_agent_spoke_at, self._voice_epoch_at,
-                                 self._last_dialogue_voice_at)
+                                 getattr(self, "_silent_wake_grace_at", 0.0))
             < self._SILENT_AUTO_S
         ):
             return
