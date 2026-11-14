@@ -3304,8 +3304,16 @@ async function loadSessDetail(sid){
   for(const m of msgs){
     if(m.role==="user"){
       curTurn=null;
-      blocks.push({k:"event",first:!seenUser,txt:m.content||"",ts:m.ts});
-      seenUser=true;continue;
+      /* 2026-11-14 注入形态收敛：系统事件注入也落 user 行（带 tool_name=
+         wake_signal 通道标签）——标「注入」且不抢占真人首条的「唤醒」章 */
+      const isInj=m.tool_name==="wake_signal";
+      if(isInj){
+        blocks.push({k:"event",first:false,txt:m.content||"",ts:m.ts});
+      }else{
+        blocks.push({k:"event",first:!seenUser,txt:m.content||"",ts:m.ts});
+        seenUser=true;
+      }
+      continue;
     }
     if(m.role==="assistant"){
       curTurn=null;

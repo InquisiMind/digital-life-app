@@ -208,12 +208,19 @@ const shortSessionId = computed(() => {
   return sid.slice(0, 24) + '…'
 })
 
+// 系统注入行判别（2026-11-14 注入形态收敛）：wake_signal 等注入从 tool 行改为
+// user 行落库（tool_name 列保留作通道标签）——tool/user 两种行都可能是系统注入。
+function isSysSignalRow(m) {
+  const t = m?.tool_name || ''
+  return !!t && (m?.role === 'tool' || m?.role === 'user')
+}
+
 function msgClass(m) {
   const role = m?.role || ''
   const base = { user:'role-user', assistant:'role-assistant', tool:'role-tool', system:'role-system' }[role] || ''
   // mid-session 信号类 sys_tool 显著标识 - 用 cyan 边框(与 user/EVENT 同色),
   // 体现"事件类型"语义, 与普通 sys_tool 注入(蓝色)视觉区分
-  if (role === 'tool' && ['wake_signal','mid_session_event'].includes(m?.tool_name)) {
+  if (isSysSignalRow(m) && ['wake_signal','mid_session_event'].includes(m?.tool_name)) {
     return `${base} role-signal`
   }
   return base
@@ -291,7 +298,7 @@ const timeline = computed(() => {
   // 否则同一事件渲染两遍（紫色注入块 + 蓝色消息行）。
   const sysToolContents = new Set(
     merged
-      .filter(m => m.role === 'tool' && SYS_TOOLS.has(m.tool_name || ''))
+      .filter(m => isSysSignalRow(m) && SYS_TOOLS.has(m.tool_name || ''))
       .map(m => String(m.content || ''))
   )
   const injItems = injectionsData.value
@@ -331,14 +338,14 @@ function payloadDumpHint(item) {
 function msgLabel(m) {
   // mid-session 注入类 sys_tool 用专属标签
   // entity_recall 是记忆联想（非事件）——单独 RECALL 标签，不与 wake_signal 混标 EVENT
-  if (m?.role === 'tool' && m?.tool_name === 'entity_recall') return 'RECALL'
-  if (m?.role === 'tool' && ['wake_signal','mid_session_event','sys_nudge'].includes(m?.tool_name)) return 'EVENT'
+  if (isSysSignalRow(m) && m?.tool_name === 'entity_recall') return 'RECALL'
+  if (isSysSignalRow(m) && ['wake_signal','mid_session_event','sys_nudge'].includes(m?.tool_name)) return 'EVENT'
   return { user:'EVENT', assistant:'AI', tool:'TOOL', system:'SYS' }[m.role||'']||m.role||''
 }
 function msgDotClass(m) {
   if (m.content && m.content.includes('"error"')) return 'down'
   // mid-session signal 用粉色高亮(显著事件)
-  if (m?.role === 'tool' && ['wake_signal','mid_session_event','sys_nudge'].includes(m?.tool_name)) return 'live'
+  if (isSysSignalRow(m) && ['wake_signal','mid_session_event','sys_nudge'].includes(m?.tool_name)) return 'live'
   return m.role === 'assistant' ? 'live' : 'idle'
 }
 function msgPreview(m) { const c=String(m.content||m.reasoning||'').replace(/\s+/g,' ').trim(); return safeSlice(c,0,100)+(c.length>100?'…':'') }

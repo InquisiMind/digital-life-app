@@ -230,14 +230,15 @@ class AIAgent:
             # _injected_memory_ids，同一条记忆在活跃会话里被反复注入 6 次）。
             self._harvest_injected_memory_ids(messages)
         if is_continuation:
-            # 接续 session: 把本 wake 的 prompt 以 wake_signal (sys_tool_call) 形式注入,
-            # 与 mid-session 新事件到达保持同构——避免在对话里再插入一条 role:user
-            # 让模型误判"又来个新事件"而重复回复。
-            # 不持久化为 user_message; _sys_tool_call pair 走 _convert_user_to_tool
-            # 同样会被持久化(参考 wake_signal mid-session 注入逻辑)。
-            assistant_msg, tool_msg = self._sys_tool_call("wake_signal", prompt)
-            messages.append(assistant_msg)
-            messages.append(tool_msg)
+            # 接续 session: 本 wake 的 prompt 以 user 消息注入（2026-11-14 zhp
+            # 拍板注入形态收敛）。历史上是 wake_signal sys_tool 对——但 wire 层
+            # 早就"其实是 user"：落库 tool 行 tool_call_id=NULL，发请求前被
+            # _sanitize_payload_messages 0b 降级为 user（DS 400 修复）。源头归位，
+            # 删掉这个特殊 case。
+            # tool_name 仍写 "wake_signal"：事件投递去重（count_event_deliveries）、
+            # 巨石段切分锚点（_split_monolith_segment_by_gap）、前端「注入」章节
+            # 标注都按它判别——新旧两种行共用一把钥匙。
+            messages.append({"role": "user", "content": prompt, "tool_name": "wake_signal"})
             # 持久化接续唤醒的事件 prompt（2026-09-21 zero #736 前端黑箱）：
             # 此前只进内存 + audit 双写——前端会话流看不到，且下次重载历史时
             # 模型自己也丢掉这条触发事件（与 mid-session 2026-06-23 修复的
@@ -250,7 +251,7 @@ class AIAgent:
                 except Exception:
                     _cid = ""
                 self._append_message(
-                    session_id, "tool", prompt,
+                    session_id, "user", prompt,
                     tool_name="wake_signal", chat_id=_cid,
                 )
             if self.audit_ctx is not None:
@@ -258,13 +259,7 @@ class AIAgent:
                     self.audit_ctx.recall("wake_signal", prompt)
                 except Exception:
                     logger.debug("Failed to dual-write continuation wake_signal", exc_info=True)
-            # GLM 需要 ≥1 user message；conversation_history 里已有 user 消息（来自 continue
-            # 拉回的旧 turn），满足约束，无需再追加。
-            # 但若 history 全是 tool/assistant（极端 case），安全兜底加一条占位 user。
-            has_user = any(m.get("role") == "user" for m in messages)
-            if not has_user:
-                messages.append({"role": "user", "content": "(接续会话)"})
-                self._append_message(session_id, "user", "(接续会话)")
+            # （GLM ≥1 user message 的占位逻辑随 user 化消亡：本条即 user。）
         else:
             # 新 session: 走标准 wake 路径, action_prompt 直接作为 role:user
             messages.append({"role": "user", "content": prompt})
@@ -1706,11 +1701,8 @@ class AIAgent:
           1. 本 wake 事件带图片附件（runtime_context._event_images）
           2. 型号判定支持识图（vision_inline.should_inline：auto 名单 / on / off）
           3. 能定位到本 wake prompt（_wake_prompt_text）
-        两条路径：
-          - 新会话：prompt 就是 user 消息 → 原地升级为 content-parts（text+image_url）
-          - 续接会话（对话框同 chat 续接=主场景）：prompt 在 wake_signal tool
-            消息里 → 紧随其后插一条轻量 user 消息只携带图（assistant→tool→user
-            合法序列；正文不重复注入，模型不会当成第二个事件）
+        注入形态收敛后（2026-11-14）prompt 恒为 user 消息（新会话与续接同构）
+        → 原地升级为 content-parts（text+image_url）。
         直传后提示行不撤——不支持的图（过大/无本地文件）附短提示进文本段，
         agent 仍可 sense_image 兜底；多轮工具循环里每轮请求都带同一组图。
         """
@@ -1735,23 +1727,14 @@ class AIAgent:
         msgs = payload["messages"]
         hint_text = ("\n" + "\n".join(hints)) if hints else ""
         # 从后往前找 wake prompt 所在消息（字面相等；压缩只折叠更早的段，
-        # 本 wake 当前段不折叠）
+        # 本 wake 当前段不折叠）。注入形态收敛后 prompt 恒为 user 消息——
+        # 原地升级一条路（历史的 wake_signal tool 对分支已随收敛消亡）。
         for i in range(len(msgs) - 1, -1, -1):
             m = msgs[i]
             if m.get("role") == "user" and m.get("content") == prompt_text:
-                # 新会话路径：user 消息原地升级
                 text_part: dict[str, Any] = {"type": "text", "text": prompt_text + hint_text}
                 msgs[i]["content"] = [text_part, *parts]
-                logger.info("inline images: %d 张直传（新会话路径，model=%s）",
-                            len(parts), self.model)
-                return
-            if (m.get("role") == "tool" and m.get("content") == prompt_text
-                    and "wake_signal" in (m.get("name") or m.get("tool_name") or "")):
-                # 续接会话路径：wake_signal 后插轻量图消息（不持久化）
-                carry: dict[str, Any] = {"type": "text",
-                                         "text": "（本条消息附带的图片）" + hint_text}
-                msgs.insert(i + 1, {"role": "user", "content": [carry, *parts]})
-                logger.info("inline images: %d 张直传（续接注入路径，model=%s）",
+                logger.info("inline images: %d 张直传（user prompt 升级，model=%s）",
                             len(parts), self.model)
                 return
         logger.debug("inline images: 未定位到 wake prompt 消息，跳过")
@@ -2886,9 +2869,12 @@ class AIAgent:
                 and hasattr(self.session_db, "append_message_with_consume")
             ):
                 # 同文件单事务：消息行 + 事件消费原子提交
+                # 2026-11-14 注入形态收敛：落 role="user"（历史是 "tool"——wire
+                # 层其实早被 sanitize 0b 降级成 user，源头归位）。tool_name 列
+                # 仍写 wake_signal：去重/段锚/前端判别共用钥匙，新旧行兼容。
                 try:
                     self.session_db.append_message_with_consume(
-                        self.session_id, "tool", content,
+                        self.session_id, "user", content,
                         event_ids=[int(eid)] if eid is not None else [],
                         tool_name="wake_signal",
                         chat_id=chat_id,
@@ -2924,32 +2910,33 @@ class AIAgent:
                 failed.append(ev)
                 continue
 
-            # 事务已提交 → 消息必然持久化且事件必然消费，append live 上下文
-            assistant_msg, tool_msg = self._sys_tool_call("wake_signal", content)
-            messages.append(assistant_msg)
-            messages.append(tool_msg)
-            if self.audit_ctx is not None:
-                try:
-                    self.audit_ctx.recall("wake_signal", content)
-                except Exception:
-                    logger.debug("Failed to dual-write wake_signal", exc_info=True)
-
-            # 视觉直达（2026-11-14 zhp）：带本地图的事件（screen_frame）图以临时
-            # user 消息贴在事件对之后——与 _apply_inline_images 续接路径同构。
-            # wire 层注入不落库（审计已落文本 wake_signal）；留在 messages 里
-            # 随本 wake 后续每轮请求重发（与 wake 图同策略）。
+            # 事务已提交 → 消息必然持久化且事件必然消费，append live 上下文。
+            # 2026-11-14 注入形态收敛：单条 user 消息（历史上是 sys_tool 对）。
+            # 带本地图的事件（screen_frame）图 parts 直接并进这条消息——图不能
+            # 走 tool 消息（DS/OpenAI tool content 仅 string，GLM 兼容层报错
+            # 实案；user parts 四家全支持）。wire 层注入不落库（审计/落库是
+            # 上面的纯文本行）；留在 messages 里随本 wake 后续每轮请求重发。
+            user_msg: dict[str, Any] = {
+                "role": "user", "content": content, "tool_name": "wake_signal"}
             try:
                 from infrastructure.ai.vision_inline import build_event_images_user_message
 
                 img_msg = build_event_images_user_message(
                     payload, self.model, self.instance_id)
                 if img_msg is not None:
-                    messages.append(img_msg)
+                    user_msg["content"] = [
+                        {"type": "text", "text": content}, *img_msg["content"]]
                     logger.info(
                         "inline images: %d part 直传（screen_frame 注入，model=%s）",
-                        len(img_msg["content"]) - 1, self.model)
+                        len(img_msg["content"]), self.model)
             except Exception:
                 logger.debug("screen_frame image inline failed", exc_info=True)
+            messages.append(user_msg)
+            if self.audit_ctx is not None:
+                try:
+                    self.audit_ctx.recall("wake_signal", content)
+                except Exception:
+                    logger.debug("Failed to dual-write wake_signal", exc_info=True)
 
         return failed
 
@@ -2964,9 +2951,11 @@ class AIAgent:
             lines.append(f"- [#{eid}] {display}")
         lines.append("> 用 `sense_event_detail(event_id)` 查看详情。")
 
-        assistant_msg, tool_msg = self._sys_tool_call("wake_signal", "\n".join(lines))
-        messages.append(assistant_msg)
-        messages.append(tool_msg)
+        # 2026-11-14 注入形态收敛：与 auto-consume 路径同构（单条 user，纯内存
+        # 不落库——manual 事件保持未消费，模型按需 sense_event_detail）。
+        messages.append({"role": "user",
+                         "content": "\n".join(lines),
+                         "tool_name": "wake_signal"})
         if self.audit_ctx is not None:
             try:
                 self.audit_ctx.recall("wake_signal", "\n".join(lines))
@@ -3484,6 +3473,10 @@ def _sanitize_payload_messages(messages: list[dict[str, Any]]) -> None:
         if m.get("role") == "tool" and not m.get("tool_call_id"):
             # 无 id 的 tool（历史回放丢配对）→ 降级 user，内容原样保留
             messages[i] = {"role": "user", "content": m.get("content") or ""}
+        if m.get("role") == "user" and "tool_name" in m:
+            # 注入 user 行的内存侧通道标签（wake_signal）：落库/前端/审计判别用，
+            # 非 OpenAI 协议字段——发 wire 前剥掉（2026-11-14 注入形态收敛）
+            m.pop("tool_name", None)
     # 1. 头不变式
     for i, m in enumerate(messages):
         if m.get("role") == "system":

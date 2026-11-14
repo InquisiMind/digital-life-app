@@ -462,7 +462,7 @@ def test_consume_human_events_failure_keeps_event_undelivered() -> None:
             agent.session_db.create_session("sess-test", "test", model="test")
             failed2 = agent._consume_human_events([ev], messages)
             assert failed2 == []
-            assert len(messages) == 2, "成功后恰好渲染一次（assistant+tool pair）"
+            assert len(messages) == 1 and messages[0]["role"] == "user", "成功后恰好渲染一次（单条 user 注入）"
         finally:
             reset_instance_context(token)
     finally:
@@ -489,7 +489,7 @@ def test_delivered_event_not_re_picked_on_continuation() -> None:
                   "payload": {"text": "接续测试", "chat_id": "oc_c"}}
             messages: list = []
             failed = agent._consume_human_events([ev], messages)
-            assert failed == [] and len(messages) == 2
+            assert failed == [] and len(messages) == 1 and messages[0]["role"] == "user"
 
             # 新 wake 的 agent（内存集合清零），DB 扫描不应再捞出该事件
             agent2 = _make_bare_agent(tmp, "test-no-repick")
@@ -559,7 +559,7 @@ def test_requeued_event_not_re_rendered() -> None:
                   "payload": {"text": "回滚重排队", "chat_id": "oc_r"}}
             messages: list = []
             failed = agent._consume_human_events([ev], messages)
-            assert failed == [] and len(messages) == 2, "首次投递应渲染一次"
+            assert failed == [] and len(messages) == 1, "首次投递应渲染一次"
 
             # 模拟调度器回滚：反消费 + 重排队
             conn = sqlite3.connect(str(db_path))
@@ -659,7 +659,7 @@ def test_atomic_deliver_clears_signal_pool() -> None:
 
             messages: list = []
             failed = agent._consume_human_events([ev], messages)
-            assert failed == [] and len(messages) == 2, "原子投递应成功渲染一次"
+            assert failed == [] and len(messages) == 1, "原子投递应成功渲染一次"
 
             pool = peek_signalled_events(instance_id="test-atomic-clear-pool")
             assert not any(e.get("event_id") == eid for e in pool), (

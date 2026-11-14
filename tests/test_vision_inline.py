@@ -170,7 +170,8 @@ def test_apply_inline_images_vision_off_via_config(monkeypatch, tmp_path):
 
 
 def test_apply_inline_images_continuation_wake_signal(monkeypatch, tmp_path):
-    """续接会话（主场景）：prompt 在 wake_signal tool 消息里 → 后插轻量图 user 消息。"""
+    """续接会话（主场景）：注入形态收敛后 prompt 恒为 user 消息 → 原地升级
+    为 content-parts（text+image_url）；tool_name 通道标签保留。"""
     import base64 as b64
 
     import domain.lifecycle.runtime_context as rc
@@ -184,18 +185,17 @@ def test_apply_inline_images_continuation_wake_signal(monkeypatch, tmp_path):
     prompt = "💬 新消息\n发言：zhp：看图"
     payload = {"messages": [
         {"role": "user", "content": "旧 turn"},
-        {"role": "assistant", "content": None,
-         "tool_calls": [{"id": "sys_001", "type": "function",
-                         "function": {"name": "wake_signal", "arguments": "{}"}}]},
-        {"role": "tool", "tool_call_id": "sys_001", "name": "wake_signal", "content": prompt},
+        {"role": "user", "content": prompt, "tool_name": "wake_signal"},
     ]}
     _apply(_stub(prompt=prompt), payload)
-    injected = payload["messages"][3]
-    assert injected["role"] == "user"
-    assert isinstance(injected["content"], list)
-    assert injected["content"][1]["type"] == "image_url"
-    # wake_signal 本体保持纯文本（正文不重复）
-    assert payload["messages"][2]["content"] == prompt
+    upgraded = payload["messages"][1]
+    assert upgraded["role"] == "user"
+    assert isinstance(upgraded["content"], list)
+    assert upgraded["content"][0]["type"] == "text"
+    assert prompt in upgraded["content"][0]["text"]
+    assert upgraded["content"][1]["type"] == "image_url"
+    # 通道标签保留（前端/审计判别用，wire 前由 sanitize 剥）
+    assert upgraded.get("tool_name") == "wake_signal"
 
 
 # ── 视觉直达（2026-11-14）：screen_frame 事件图注入 ─────────────────────────
