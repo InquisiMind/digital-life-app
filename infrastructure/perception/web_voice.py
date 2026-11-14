@@ -612,6 +612,11 @@ class WebVoiceSession:
         self._pcm_ring = bytearray()       # 最近 ~120 秒
         self._pcm_dropped = 0              # 环首之前已丢弃的总字节数
         self._pcm_ring_start_ms = 0.0      # 环首对应的会话内毫秒偏移
+        # 流连接音频零点（环绝对字节）：definite bg/ed 的零点=本连接首个喂入
+        # 字节，不是采集起点——懒流重开带环账回放，零点随连接漂移，切片必须
+        # 按锚对账（2026-11-14 声纹两头抖根修）
+        self._stream_zero_ring_byte: int | None = None
+        self._stream_zero_conn: object | None = None   # 零点归属的连接（换连接重锚）
         # 预滚缓冲（2026-11-01 zhp ⑤：首句"喂小满"→"这张"= VAD 门开延迟导致
         # 音频前截断）。门控关闭期间攒最近 ~400ms PCM，门开瞬间先补喂——
         # ASR 从句首听到句尾，专名不再丢头字。
@@ -1164,7 +1169,16 @@ class WebVoiceSession:
             # 上，被 8s 余晖的静音放行帧拖着刷：说完话还得等满余晖+端点窗
             # ≈8.8s 才终断（20:20 实测成句后 8~17s 才出事件的根因）。
             if self._stream is not None:
-                self._stream.feed(pcm)
+                # 双写串行化（2026-11-14）：重开线程的环账回放/排水也持锁——
+                # 活帧与回放的喂入顺序即 volc 时间轴，乱序=bg/ed 整体错位
+                # （声纹两头抖根因之一：回放 100-200KB 网络发送期间活帧插队）
+                with self._stream_lock:
+                    if self._stream is not None:   # 锁内复查：恰逢关流则转预滚
+                        # 活喂锚（首个未锚连接的首批）：与回放/预滚喂入共用零点
+                        self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(pcm))
+                        self._stream.feed(pcm)
+                    else:
+                        self._preroll_extend(pcm)
             else:
                 self._preroll_extend(pcm)
                 # 流缺位补开（2026-11-09 zhp"偶发一整句零转写"根修）：重开请求
@@ -1193,17 +1207,25 @@ class WebVoiceSession:
         """门开瞬间：补喂预滚；云端流缺位则按需重开（异步，不堵事件循环）。"""
         if not self._cloud_lazy:
             if self._preroll:
-                self._stream.feed(bytes(self._preroll))
-                self.debug_log("preroll_fed", bytes=len(self._preroll))
-                self._preroll.clear()
+                with self._stream_lock:
+                    if self._stream is not None:
+                        self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
+                        self._stream.feed(bytes(self._preroll))
+                        self.debug_log("preroll_fed", bytes=len(self._preroll))
+                        self._preroll.clear()
             return
         if self._stream is None:
             self._kick_reopen()   # preroll 留存——重开线程就绪后一次性补喂
             return
         if self._preroll:
-            self._stream.feed(bytes(self._preroll))
-            self.debug_log("preroll_fed", bytes=len(self._preroll))
-            self._preroll.clear()
+            with self._stream_lock:
+                if self._stream is None:
+                    self._kick_reopen()   # 恰逢关流：转补开（preroll 留存）
+                else:
+                    self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
+                    self._stream.feed(bytes(self._preroll))
+                    self.debug_log("preroll_fed", bytes=len(self._preroll))
+                    self._preroll.clear()
 
     def _maybe_idle_close_stream(self) -> None:
         """静默超阈值主动断云端流（省计费核心刀；本地档零计费不管）。
@@ -1246,26 +1268,47 @@ class WebVoiceSession:
                     orphan = stream        # stop 已收尾：新建的流就地 finish 防泄漏
                 else:
                     orphan = None
-                    self._stream = stream
                     # 环账回放（2026-11-10 zhp 设计"人声锚+环账回放"）：断流缝
                     # 零丢失的主通道。从"断流期首次人声-1.2s 余量"起喂环账——
                     # 余量盖 VAD 触发延迟；往前是 ≥10s 确认静音，几何上碰不到
                     # 已转写内容（零重复）。preroll 内容 ⊂ 环账回放区间，清掉
                     # 防双喂；仅当无锚点（VAD 缺席降级）才退回 preroll 旧路。
+                    # （2026-11-14 时序修正：预喂在发布 self._stream 之前完成——
+                    # 回放期间到达的活帧走 preroll 不抢流，否则活帧插到回放
+                    # 前面，bg/ed 时间轴从第一帧起就错位）
                     onset = self._closed_onset_ring_pos
                     self._closed_onset_ring_pos = None
+                    zero_abs: int | None = None
                     if onset is not None:
                         start_b = max(0, onset - self._REPLAY_MARGIN_B) - self._pcm_dropped
                         if start_b < 0:
                             start_b = 0   # 环已淘汰锚点前内容：整环尽力回放
+                        # 防双喂清空必须在回放喂入之前：回放网络发送期间到达的
+                        # 活帧落 preroll，喂后再清会把它们误吞（时间轴缺口）
+                        self._preroll.clear()
                         if start_b < len(self._pcm_ring):
                             data = bytes(self._pcm_ring[start_b:])
                             stream.feed(data)
+                            zero_abs = self._pcm_dropped + start_b
                             self.debug_log("ring_replay_fed", bytes=len(data), start_b=start_b)
-                        self._preroll.clear()
+                        # 回放发送期间到达的帧紧接补喂消缝（时间轴不断；
+                        # 发布 self._stream 后到达的由活喂自然接管）
+                        if self._preroll:
+                            stream.feed(bytes(self._preroll))
+                            self._preroll.clear()
                     elif self._preroll:
+                        zero_abs = self._pcm_dropped + len(self._pcm_ring) - len(self._preroll)
                         stream.feed(bytes(self._preroll))
                         self.debug_log("preroll_fed_reopen", bytes=len(self._preroll))
+                        self._preroll.clear()
+                    if zero_abs is not None:
+                        self._note_stream_zero(zero_abs, conn=stream)
+                    self._stream = stream
+                    # 发布后立即排水（仍在锁内）：回放窗口期间到达、落在
+                    # preroll 里的活帧按序补喂——门开着也没人冲预滚，缺排水
+                    # 这段话就从流里消失（ASR 断文）
+                    if self._preroll:
+                        self._stream.feed(bytes(self._preroll))
                         self._preroll.clear()
             if orphan is not None:
                 orphan.finish()
@@ -1313,10 +1356,31 @@ class WebVoiceSession:
         # 说话态余晖：刚说过话的静音帧放行（ASR VAD 断句需要句尾静音）
         return now - self._last_loud_at < self.SPEAK_HOLD_S
 
+    def _note_stream_zero(self, first_abs: int, conn: object | None = None) -> None:
+        """记录当前流连接的音频零点（首个喂入批的首字节，环绝对坐标）。
+
+        definite bg/ed 的零点=连接的音频起点，不是采集起点：懒流重开带环账
+        回放，零点随连接漂移。2026-11-14 声纹两头抖根修——此前切片按采集
+        坐标系算，首次重开后全部错位：错回过去抓到本人早先真声=媒体声误纳
+        （sim 0.5x），抓到静音=本人误拒（0.34）。连接不变零点不变，换连接
+        首批重锚。回放路径在发布 self._stream 之前喂入，须显式传 conn。"""
+        if conn is None:
+            conn = self._stream
+        if self._stream_zero_conn is not conn:
+            self._stream_zero_conn = conn
+            self._stream_zero_ring_byte = first_abs
+            self.debug_log("stream_zero_anchored", byte=first_abs)
+
     def _slice_sentence_pcm(self, bg_ms: int, ed_ms: int) -> bytes | None:
-        """按 RTASR bg/ed 时间戳从环缓切出本句的 PCM。不在范围内返回 None。"""
-        start_b = int(bg_ms * 32) - self._pcm_dropped
-        end_b = int(ed_ms * 32) - self._pcm_dropped
+        """按 definite bg/ed 从环缓切出本句的 PCM。不在范围内返回 None。
+
+        bg/ed 零点=流连接的音频起点（见 _note_stream_zero）——按连接锚
+        对账，不按采集坐标系。"""
+        zero = self._stream_zero_ring_byte
+        if zero is None:
+            return None  # 无已锚定连接，bg/ed 无从对账（调用方尾 2s 兜底）
+        start_b = zero + int(bg_ms * 32) - self._pcm_dropped
+        end_b = zero + int(ed_ms * 32) - self._pcm_dropped
         if start_b < 0 or end_b > len(self._pcm_ring) or end_b - start_b < 16000:
             return None  # 已被环缓淘汰或太短
         if end_b - start_b > 128000:  # >4s 裁尾（火山大段 definite 稀释声纹，实测 sim 0.32 全不中）
