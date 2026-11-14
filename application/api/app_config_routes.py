@@ -890,6 +890,32 @@ async def get_computer_status(request: web.Request) -> web.Response:
     })
 
 
+async def post_computer_request_permissions(request: web.Request) -> web.Response:
+    """POST /api/app/computer/request-permissions —— 弹官方 TCC 授权窗（2026-11-14）。
+
+    屏幕录制（CGRequestScreenCaptureAccess）+ 辅助功能（AXIsProcessTrustedWithOptions
+    prompt=True）未授权的各弹一次系统对话框，条目自动注册到位——免去让人类去
+    系统设置列表里找（换签名后旧残骸条目极易勾错，2026-11-14 实案）。
+    幂等：已授权的系统不弹、直接回 already=true。
+    """
+    from infrastructure.computer.driver import (
+        accessibility_request, accessibility_trusted,
+        screen_recording_request, screen_recording_trusted,
+    )
+    screen_already = screen_recording_trusted()
+    ax_already = accessibility_trusted()
+    if not screen_already:
+        screen_recording_request()
+    if not ax_already:
+        accessibility_request()
+    return web.json_response({
+        "ok": True,
+        "screen_recording": {"already": screen_already, "requested": not screen_already},
+        "accessibility": {"already": ax_already, "requested": not ax_already},
+        "hint": "弹窗点「打开系统设置」勾选 Digital Life；屏幕录制勾完需重启壳生效，辅助功能即时",
+    })
+
+
 async def post_computer_screen_consent(request: web.Request) -> web.Response:
     """POST /api/app/computer/screen-consent —— 弹系统选屏面板（2026-11-12）。
 
@@ -1298,6 +1324,7 @@ def add_app_config_routes(app) -> None:
     app.router.add_get("/api/app/system/aux-models", get_aux_models)
     app.router.add_put("/api/app/system/aux-models", put_aux_models)
     app.router.add_get("/api/app/computer/status", get_computer_status)
+    app.router.add_post("/api/app/computer/request-permissions", post_computer_request_permissions)
     app.router.add_post("/api/app/computer/screen-consent", post_computer_screen_consent)
     app.router.add_get("/api/app/attachments/{attachment_id}/raw", get_attachment_raw)
     app.router.add_get("/api/app/instances/{instance_id}/event-subscriptions", get_event_subscriptions)
