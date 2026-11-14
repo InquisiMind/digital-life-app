@@ -289,14 +289,15 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     base = _next_seq
     _next_seq += len(parts)
     reply_ts = _cur_reply_ts   # 段归属的回复起点（抢话抑制/旧尾巴作废的裁决材料）
-    # 豆包 TTS2.0 section_id（2026-11-11 zhp"音色差别挺大"）：同一轮回复全段
-    # 共用一个会话 ID——服务端跨请求保存对话历史，续合成带上下文，抑制分段
-    # 独立生成的韵律/情感"抽卡"漂移（官方建议同一通会话一个 UUID）
+    # 豆包 TTS2.0 section_id：同一通会话共用一个 ID——服务端跨请求保存对话
+    # 历史，续合成带上下文，抑制独立生成的韵律/情感"抽卡"漂移（官方建议
+    # 同一会话一个 UUID）。11-11 版按 speak() 调用生成，粒度选小了：语音
+    # 流式回复一轮含多次 speak（提前播报/尾巴/逐轮 express，15:24 实况一轮
+    # 七八次爆发各带各的 ID）→ 段间照样重新抽卡。2026-11-14 改会话级：
+    # 静默 10 分钟或 reset_doubao_section 才换新（见 _doubao_section）。
     section = ""
     if (voice or "").startswith("doubao:"):
-        import uuid as _uuid
-
-        section = _uuid.uuid4().hex
+        section = _doubao_section(iid, voice)
     _outbox_assign(list(range(base, base + len(parts))))   # 分配即登记在飞（发送端保序）
     for i, part in enumerate(parts):
         _tts_queue.put((base + i, part, voice, rate, iid, reply_ts, section))
@@ -313,6 +314,37 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
 # 观察时机漂移天然无害。
 _tts_queue: "queue.Queue[tuple[int, str, str, str, str, float]]" = queue.Queue()
 _cur_reply_ts = 0.0   # 当前回复的起点时刻（early-speak armed 时标记；抢话抑制/旧尾巴作废裁决材料）
+
+# ── 豆包 section 会话级账本（2026-11-14 声音一致性）────────────────────────
+# iid:voice → 会话 UUID；静默超阈值视为新会话才换新（reset_doubao_section
+# 供语音会话生命周期显式重置）。同一会话内所有段共一个 UUID=声音底色整场一致。
+_doubao_sections: dict[str, str] = {}
+_doubao_section_used_at: dict[str, float] = {}
+_DOUBAO_SECTION_IDLE_S = 600.0
+_doubao_section_mx = threading.Lock()
+
+
+def _doubao_section(iid: str, voice: str) -> str:
+    key = f"{iid}:{voice or ''}"
+    now = time.time()
+    with _doubao_section_mx:
+        sec = _doubao_sections.get(key)
+        if sec and now - _doubao_section_used_at.get(key, 0.0) > _DOUBAO_SECTION_IDLE_S:
+            sec = ""   # 久静=新会话，重新定底色
+        if not sec:
+            import uuid as _uuid
+
+            sec = _doubao_sections[key] = _uuid.uuid4().hex
+        _doubao_section_used_at[key] = now
+        return sec
+
+
+def reset_doubao_section(iid: str) -> None:
+    """语音会话开始/结束 → 清该实例的会话 section（新会话重新定底色）。"""
+    with _doubao_section_mx:
+        for k in [k for k in _doubao_sections if k.startswith(f"{iid}:")]:
+            _doubao_sections.pop(k, None)
+            _doubao_section_used_at.pop(k, None)
 
 
 def mark_agent_reply_start() -> None:

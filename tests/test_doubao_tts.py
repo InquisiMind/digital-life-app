@@ -385,6 +385,36 @@ def test_doubao_voice_speak_chunks_long_sentence(tmp_path, monkeypatch):
 
 # ────────────────────────── 管理台字段与端到端 ──────────────────────────
 
+def test_doubao_section_session_scoped():
+    """section 会话级（2026-11-14 声音一致性改制）：同一实例+音色反复取同
+    一个 UUID；久静（>IDLE）换新；reset 清账本。11-11 版按 speak() 调用
+    生成——流式回复一轮多次 speak，段间照样重新抽卡（15:24 实况）。"""
+    vo._doubao_sections.clear()
+    vo._doubao_section_used_at.clear()
+    key = "iid:doubao:zh_female_vv_uranus_bigtts"
+    a = vo._doubao_section("iid", "doubao:zh_female_vv_uranus_bigtts")
+    b = vo._doubao_section("iid", "doubao:zh_female_vv_uranus_bigtts")
+    assert a and a == b                      # 同会话同 ID
+    vo._doubao_section_used_at[key] -= vo._DOUBAO_SECTION_IDLE_S + 1.0
+    c = vo._doubao_section("iid", "doubao:zh_female_vv_uranus_bigtts")
+    assert c and c != a                      # 久静换新
+    vo.reset_doubao_section("iid")
+    assert key not in vo._doubao_sections    # reset 清账本
+    d = vo._doubao_section("iid", "doubao:zh_female_vv_uranus_bigtts")
+    assert d and d != c                      # 清后重新生成
+
+
+def test_doubao_section_reset_scoped_to_instance():
+    """reset 只清本实例：别的实例 section 不受影响。"""
+    vo._doubao_sections.clear()
+    vo._doubao_section_used_at.clear()
+    x = vo._doubao_section("iid-a", "doubao:v")
+    y = vo._doubao_section("iid-b", "doubao:v")
+    vo.reset_doubao_section("iid-a")
+    assert "iid-a:doubao:v" not in vo._doubao_sections
+    assert vo._doubao_sections.get("iid-b:doubao:v") == y
+
+
 def test_voice_section_has_doubao_fields():
     fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
     assert "voice.doubao_app_id" in fields
