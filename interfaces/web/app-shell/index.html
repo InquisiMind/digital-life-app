@@ -1044,7 +1044,7 @@ svg.ic{width:14px;height:14px}
           <div id="recPop"></div>
         </div>
         <button id="attBtn" title="上传文件/图片（也可直接拖进来）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
-        <input id="attInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.pdf,.md,.txt,.docx,.xlsx,.csv,.json,.py,.js,.ts,.html,.css,.yaml,.yml,.toml">
+        <input id="attInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4,.mov,.webm,.m4v,.avi,.mkv,.pdf,.md,.txt,.docx,.xlsx,.csv,.json,.py,.js,.ts,.html,.css,.yaml,.yml,.toml">
         <div id="secWrap">
           <button id="secPill" title="安全档位：助手能自动做什么，由你定">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -4567,13 +4567,16 @@ histChTimer=setTimeout(tickHist,2500);
 /* ═══ 附件上传（2026-11-06 zhp：拖拽/选择 → 预览 → 发消息随带 attachments）═══ */
 const _attFiles=[];   // [{file, url(本地预览), name, kind}]
 const _ATT_IMG_EXT=/\.(png|jpe?g|gif|webp|bmp)$/i;
+const _ATT_VIDEO_EXT=/\.(mp4|mov|webm|m4v|avi|mkv)$/i;   // 视频（2026-11-14 zhp：粘贴图片视频）
 function attKind(f){return _ATT_IMG_EXT.test(f.name)?"image":"file";}
 function addAttFiles(files){
   for(const f of files||[]){
     if(_attFiles.length>=8){addSysLine("一次最多 8 个附件");break;}
-    if(_ATT_IMG_EXT.test(f.name)||f.size<=20*1024*1024){
+    const isVid=_ATT_VIDEO_EXT.test(f.name);
+    const lim=isVid?200*1024*1024:20*1024*1024;   // 视频放宽 200MB（与上传端点同值）
+    if(_ATT_IMG_EXT.test(f.name)||f.size<=lim){
       _attFiles.push({file:f,url:attKind(f)==="image"?URL.createObjectURL(f):"",name:f.name,kind:attKind(f)});
-    }else addSysLine(`${f.name} 超过 20MB`);
+    }else addSysLine(`${f.name} 超过 ${isVid?"200":"20"}MB`);
   }
   renderAttBar();
 }
@@ -4618,7 +4621,8 @@ async function uploadAtt(a,instanceId){   // 单附件上传 → {path,name,kind
 function _attExtColor(ext){   // 文件类型色块（参考飞书：类型即颜色）
   const map={pdf:"#e5534b",doc:"#3b82f6",docx:"#3b82f6",xls:"#22a06b",xlsx:"#22a06b",csv:"#22a06b",
     md:"#8b7cf8",txt:"#8a8f98",json:"#d97706",py:"#d97706",js:"#d97706",ts:"#d97706",
-    html:"#e0559c",css:"#3b82f6",yaml:"#8a8f98",yml:"#8a8f98",toml:"#8a8f98"};
+    html:"#e0559c",css:"#3b82f6",yaml:"#8a8f98",yml:"#8a8f98",toml:"#8a8f98",
+    mp4:"#a855f7",mov:"#a855f7",m4v:"#a855f7",webm:"#a855f7",avi:"#a855f7",mkv:"#a855f7"};
   return map[ext]||"var(--acc)";
 }
 function _fmtSize(n){return n>=1048576?(n/1048576).toFixed(1)+" MB":n>=1024?(n/1024).toFixed(0)+" KB":n+" B";}
@@ -4738,6 +4742,23 @@ $("textIn").addEventListener("keydown",(e)=>{
 });
 $("textIn").addEventListener("input",function(){
   this.style.height="auto";this.style.height=Math.min(this.scrollHeight,140)+"px";
+});
+/* 粘贴（2026-11-14 zhp：文本/图片/视频直接贴进输入框）——文件类（截图、
+   复制的图/视频）走附件管线（attBar 预览，发送随带）；纯文本放行 textarea
+   原生粘贴。macOS 截图常见形态=剪贴板只有 image item 无文件名，items
+   兜底 getAsFile 补成 png（上传端落名）。前提=壳有 Edit 菜单（Cmd+V 才
+   会派发 paste 事件，main.rs Menu::default 2026-11-14 起）。 */
+$("textIn").addEventListener("paste",(e)=>{
+  const dt=e.clipboardData;if(!dt)return;
+  let files=[...(dt.files||[])];
+  if(!files.length){
+    for(const it of (dt.items||[])){
+      if(it.kind==="file"&&(it.type.startsWith("image/")||it.type.startsWith("video/"))){
+        const f=it.getAsFile();if(f)files.push(f);
+      }
+    }
+  }
+  if(files.length){e.preventDefault();addAttFiles(files);}
 });
 /* 人设 Markdown 渲染（单一来源）：名片与实例抽屉预览共用。
    软换行续行并回上一结构行（人设源文件有手动折行，pre-wrap 直渲染会出碎块

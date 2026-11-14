@@ -33,6 +33,10 @@ def test_supports_inline_vision_model_table():
     assert not supports_inline_vision("glm-5.3")
     assert not supports_inline_vision("glm-4.5-air")
     assert not supports_inline_vision("deepseek-chat")
+    # DS V4.1-Flash=多模态（2026-11-14 调研+实配：zhp 配了它却收不到直传图，
+    # 根因=名单漏此型号——"V4.1-Flash" 不含旧子串 deepseek-vl/flash）
+    assert supports_inline_vision("DeepSeek-V4.1-Flash")
+    assert supports_inline_vision("deepseek-v4.1-flash")
 
 
 def test_should_inline_three_modes(monkeypatch, tmp_path):
@@ -231,7 +235,8 @@ def test_build_event_images_user_message_non_vision_returns_none(tmp_path):
     p.write_bytes(b64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
     payload = {"attachments": [{"path": str(p), "name": "s.png", "kind": "image"}]}
-    assert build_event_images_user_message(payload, "DeepSeek-V4.1-Flash", "iid-1") is None
+    # 纯文本模型（V4.1-Flash 已进视觉名单——2026-11-14，此前的非视觉样例换掉）
+    assert build_event_images_user_message(payload, "deepseek-chat", "iid-1") is None
 
 
 def test_build_event_images_user_message_no_images_returns_none():

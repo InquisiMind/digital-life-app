@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicktauri/tauri/dev/crates/tauri-config-schema/schema.json",
   "productName": "Digital Life",
-  "version": "1.5.26",
+  "version": "1.5.27",
   "identifier": "com.inquisimind.digital-life",
   "build": {
     "frontendDist": "../interfaces/web/app-shell"

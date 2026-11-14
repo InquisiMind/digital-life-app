@@ -574,10 +574,13 @@ async def _handle_voice_message(request: web.Request) -> web.Response:
 
 _UPLOAD_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",           # 图片
+    ".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv",            # 视频（2026-11-14 zhp：粘贴/上传视频）
     ".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv", ".json",
     ".py", ".js", ".ts", ".html", ".css", ".yaml", ".yml", ".toml",
 }
-_UPLOAD_MAX_BYTES = 20 * 1024 * 1024   # 20MB
+_UPLOAD_MAX_BYTES = 20 * 1024 * 1024        # 20MB（图片/文档）
+_UPLOAD_VIDEO_MAX_BYTES = 200 * 1024 * 1024  # 200MB（视频放宽，与壳端 addAttFiles 同值）
+_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"}
 
 
 def _uploads_root(instance_id: str):
@@ -635,13 +638,19 @@ async def _handle_voice_upload(request: web.Request) -> web.Response:
         if part.name != "file":
             continue
         fname = part.filename or "file"
+        # 分级上限（视频放宽）：ext 在流起始即已知，边收边按各自档位拦
+        from pathlib import Path as _PathEarly
+
+        _ext = _PathEarly(fname).suffix.lower()
+        limit = (_UPLOAD_VIDEO_MAX_BYTES if _ext in _VIDEO_EXTS else _UPLOAD_MAX_BYTES)
+        limit_desc = ("视频超过 200MB" if _ext in _VIDEO_EXTS else "文件超过 20MB")
         while True:
             chunk = await part.read_chunk(64 * 1024)
             if not chunk:
                 break
             data += chunk
-            if len(data) > _UPLOAD_MAX_BYTES:
-                return web.json_response({"ok": False, "error": "文件超过 20MB"}, status=400)
+            if len(data) > limit:
+                return web.json_response({"ok": False, "error": limit_desc}, status=400)
     if not data:
         return web.json_response({"ok": False, "error": "缺少文件"}, status=400)
     from pathlib import Path

@@ -678,6 +678,12 @@ fn main() {
             };
             let port = api_port();
 
+            // 标准菜单栏（2026-11-14 粘贴根修：Tauri 2 不再自动建默认菜单——
+            // 无 Edit 菜单则 Cmd+C/V/X/A/Z 加速器到不了 WKWebView，输入框
+            // 粘贴文本全废；Menu::default 即 macOS 全套标准项）
+            let menu = tauri::menu::Menu::default(app.handle())?;
+            app.set_menu(menu)?;
+
             // 关窗=隐藏（菜单栏应用：进程常驻托盘，点托盘图标重新呼出）
             // （panel 此刻尚不存在，等健康探针通过后开窗；关闭钩子在 open_panel 里挂）
 

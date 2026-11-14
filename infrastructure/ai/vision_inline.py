@@ -40,9 +40,9 @@ _VISION_NAME_MARKERS = (
     "doubao-vision", "doubao-seed-1",
     # DeepSeek vision（2026-11-14 调研：官方 vision guide——input_image 仅限
     # user/system/developer role，tool role 收不了图；"-vl" 已覆盖 deepseek-vl
-    # 系列，deepseek-flash 是官方视觉线型号显式补上。V4.1-Flash 不含连续
-    # 子串 "deepseek-flash"，不会被误匹配）
-    "deepseek-vl", "deepseek-flash",
+    # 系列。V4.1-Flash=多模态 MoE，原生视觉理解、官方支持 text+image 输入
+    # （zhp 实配后被漏：型号名不含下方任何旧子串，补 "v4.1-flash"）
+    "deepseek-vl", "deepseek-flash", "v4.1-flash",
 )
 
 _ALLOWED_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
