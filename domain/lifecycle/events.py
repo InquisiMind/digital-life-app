@@ -95,7 +95,10 @@ def reset_wake_suppressed(token: contextvars.Token) -> None:
 # 缺文件 → 默认全收(向后兼容未配置实例,避免静默失聪)。
 # 消息类 message/group_message/birth 永远放行——订阅闸只管非消息事件,
 # 语义上"订阅"是给自己加唤醒负担的事件,消息是人发的必须能叫醒。
-_ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth"}
+# screen_frame 同理放行（2026-11-14 实案：截图工具契约承诺"画面已送达"，
+# 若被订阅闸拦下，工具返回变成谎言且无任何日志线索；工具自面孔事件
+# 是工具行为的一部分，不是外部馈源，不该过订阅审查）。
+_ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth", "screen_frame"}
 
 
 # 出厂禁用清单缓存(mtime 变化即重读,写完即生效——与订阅闸同款约定)
