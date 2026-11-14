@@ -109,7 +109,7 @@ def _model_supports_inline_vision(iid: str) -> bool:
             model = str((cfg.get("model") or {}).get("name") or "")
         return bool(should_inline(model, iid))
     except Exception:
-        logger.debug("inline vision probe failed", exc_info=True)
+        logger.warning("inline vision probe failed", exc_info=True)
         return False
 
 
@@ -121,8 +121,7 @@ def _emit_screen_frame(iid: str, info: Dict[str, Any], att_id: str | None,
     图以临时 user 消息贴在事件对之后）；无会话则正常唤醒。失败降级返回
     False（调用方回退老路 hint，宁绕路不吞帧）。"""
     try:
-        from domain.lifecycle.events import emit_event
-        from domain.lifecycle.runtime_context import set_instance_context
+        from domain.lifecycle.events import emit_event, set_instance_context
 
         set_instance_context(iid)
         payload: Dict[str, Any] = {
@@ -140,7 +139,9 @@ def _emit_screen_frame(iid: str, info: Dict[str, Any], att_id: str | None,
         emit_event("screen_frame", payload, channel=f"instance:{iid}")
         return True
     except Exception:
-        logger.debug("screen_frame emit failed", exc_info=True)
+        # warning 非 debug：降级老路是可观测事件（2026-11-14 实案：import 路径
+        # 错误被 debug 吞掉，视觉直达静默失效一整个下午才被 agent 自己说破）
+        logger.warning("screen_frame emit failed", exc_info=True)
         return False
 
 
