@@ -56,6 +56,17 @@ class Slice:
     activation: float = 0.0
     verification: float = 0.0
 
+    # 存续层(2026-11-15 zhp 统一规划：认知记忆分短期/长期两层):
+    #   'long' = 长期记忆(知识/规则/教训/身份)——时间冲不淡, 只能被信号
+    #            (verified/reinforced 保持、challenged/supersede 消亡)改变。
+    #   'short'= 短期记忆(现场事实/临时状态/约定/经历)——靠新鲜度活着,
+    #            快衰、到期安静退场(自动归档)。
+    #   ''     = 未定 → 按 source 派生(见 horizon_for_source, 单一派生点)。
+    # 正交属性: 与 phase(经历/认知)、source_kind(内容类)互不折叠——
+    # 规则可以是长期, 现场事实是短期, 而晋升道(短期被反复验证→长期)
+    # 只翻这一个字段。
+    horizon: str = ""
+
     # 认知专属(P4 完整启用,P3 预埋)
     evidence_count: int = 0
     challenge_count: int = 0
@@ -102,6 +113,7 @@ class Slice:
             "freshness": self.freshness,
             "activation": self.activation,
             "verification": self.verification,
+            "horizon": self.horizon,
             "evidence_count": self.evidence_count,
             "challenge_count": self.challenge_count,
             "cognition_state": self.cognition_state,
@@ -162,6 +174,7 @@ class Slice:
             freshness=float(_g("freshness", 1.0) or 1.0),
             activation=float(_g("activation", 0.0) or 0.0),
             verification=float(_g("verification", 0.0) or 0.0),
+            horizon=_g("horizon", "") or "",
             evidence_count=int(_g("evidence_count", 0) or 0),
             challenge_count=int(_g("challenge_count", 0) or 0),
             cognition_state=_g("cognition_state", None),
@@ -231,14 +244,28 @@ _ARCHIVE_FRESHNESS_RATIO = 0.1  # 归档阈值 = max(floor, ratio × permanence)
 _ACTIVATION_DECAY_PER_HOUR = 0.5  # activation 每小时减半(短期热信号)
 _PERHOUR_LAMBDA = 0.005  # freshness 衰减系数:permanence=0 时 720h(30d)衰减到 exp(-3.6)=0.027
 
-# 分层衰减策略 (review 2026-07-23 #3):
-#   - rule/lesson/insight: 长期规则知识, **永不时间衰减**, 只能被 supersede_memory / 证伪消亡
-#   - fact: 短时事实/状态 (如"今天金价x元"), TTL 24h 后过期归档
-#   - experience (其它 phase): 继续按 permanence 时间衰减
-#   - knowledge (项目/通用知识): 视同长期, 不时间衰减
+# 分层衰减策略 (2026-11-15 统一为 horizon 短/长两层; 原 review 2026-07-23 #3
+# 的 per-source 名单收编进 horizon_for_source 单一派生点):
+#   - horizon='long'  (规则/教训/知识/项目知识): **永不时间衰减、永不时间归档**,
+#     只能被 supersede_memory / 证伪消亡
+#   - horizon='short' (现场事实/经历/对话/临时状态): 按 permanence 时间衰减,
+#     freshness 跌破阈值自动归档; fact 特例保留 24h TTL 直通归档
+#   - 短期→长期晋升: 短期认知被反复验证(evidence≥2)自动升格(见 apply_signal)
 _NEVER_DECAY_SOURCES = {"rule", "rules", "lesson", "lessons", "insight"}
 _LONG_LIVED_NEVER_DECAY_SOURCES = _NEVER_DECAY_SOURCES | {"knowledge", "project"}
 _FACT_TTL_HOURS = 24.0  # fact 类认知 24h 后归档
+
+HORIZONS = ("short", "long")
+
+
+def horizon_for_source(source: str) -> str:
+    """按 source 派生存续层——**单一派生点**。
+
+    长期名单 = _LONG_LIVED_NEVER_DECAY_SOURCES(规则/教训/知识/项目);
+    其余(现场事实/经历/对话/临时状态)一律短期。未知 source 也短:
+    现场来的东西缺省按现场对待, 想长期化由写入方显式 horizon='long'。
+    """
+    return "long" if (source or "").lower().strip() in _LONG_LIVED_NEVER_DECAY_SOURCES else "short"
 
 
 def _normalize_source(source: str) -> str:
@@ -250,6 +277,17 @@ def _normalize_source(source: str) -> str:
     if source in {"lessons", "rules"}:
         return source[:-1]  # lessons→lesson, rules→rule
     return source
+
+
+def effective_horizon(slice: "Slice") -> str:
+    """切片的有效存续层: 显式 horizon 优先, 空则按 source 派生。
+
+    读侧兜底——老行 horizon='' 时召回/衰减照样有确定的层归属;
+    物化回写由 update_slice_dynamics(衰减驱动器)带出。
+    """
+    if slice.horizon in HORIZONS:
+        return slice.horizon
+    return horizon_for_source(slice.source)
 
 
 def _decay_freshness(slice: Slice, *, delta_hours: float) -> None:
@@ -286,14 +324,15 @@ def update_slice_dynamics(slice: Slice, *, now: float | None = None) -> dict[str
     P3 实现: Δt 衰减(freshness + activation)、归档阈值判定。
     P4 扩展: access/reference/verified/falsified 等信号(模型驱动半边)。
 
-    分层衰减策略 (review 2026-07-23 #3, 避免"阿尔茨海默"):
-      · rule/lesson/insight/knowledge/project (长期规则知识)
-          → freshness **不动**, 只能 supersede_memory / 证伪脱手
+    分层衰减策略 (2026-11-15 zhp 统一规划：horizon 短/长两层, 判定只看这一个字段):
+      · horizon='long' (长期记忆: 规则/教训/知识/项目, horizon_for_source 派生或显式)
+          → freshness **不动**, 只能 supersede_memory / 证伪消亡
           → activation 仍可热信号衰减(短期, 不影响长期存留)
-      · fact (短时事实/状态)
-          → 24h TTL, 过期自动 archived
-      · 其它 phase=experience (经历/对话/digest)
-          → 继续按 permanence 时间衰减 (行为不变)
+      · horizon='short' (短期记忆: 现场事实/经历/对话/临时状态)
+          → 按 permanence 时间衰减; freshness 跌破阈值自动归档
+      · fact 特例 (horizon 必为 short): 24h TTL 到点直接归档(确定性寿命)
+
+    短期→长期晋升在信号层: apply_signal(verified) 且 evidence≥2 自动翻 'long'。
 
     返回 {archived: bool, changes: {...}} 供 caller 决定是否 commit。
     """
@@ -309,19 +348,20 @@ def update_slice_dynamics(slice: Slice, *, now: float | None = None) -> dict[str
     }
 
     source = (slice.source or "").lower().strip()
-    is_long_lived = source in _LONG_LIVED_NEVER_DECAY_SOURCES
+    # 存续层(短/长两层): 显式 horizon 优先, 空则按 source 派生(单一派生点),
+    # 并把派生值物化回切片——随 to_row 落盘, 老行首过衰减即补齐归属。
+    hz = effective_horizon(slice)
+    slice.horizon = hz
     is_fact = source == "fact"
 
-    if is_long_lived:
-        # rule/lesson/insight/knowledge/project: 长期知识, freshness 永不时间衰减
-        # activation 仍正常半衰 (短期热信号, 不影响存留)
-        _decay_activation(slice, delta_hours=delta_hours)
-    elif is_fact:
-        # fact: 24h TTL, 过期自动 archived
-        _decay_freshness(slice, delta_hours=delta_hours)
+    if hz == "long":
+        # 长期记忆(知识/规则/教训): freshness 永不时间衰减、永不时间归档,
+        # 只能被 supersede_memory / 证伪消亡。activation 仍正常半衰
+        # (短期热信号, 不影响存留)。
         _decay_activation(slice, delta_hours=delta_hours)
     else:
-        # 默认 (经历/对话/digest): 既有 freshness + activation 时间衰减
+        # 短期记忆(现场事实/经历/对话/临时状态): freshness + activation
+        # 时间衰减; fact 特例保留 24h TTL 直通归档(见下方归档判定)。
         _decay_freshness(slice, delta_hours=delta_hours)
         _decay_activation(slice, delta_hours=delta_hours)
 
@@ -337,16 +377,16 @@ def update_slice_dynamics(slice: Slice, *, now: float | None = None) -> dict[str
         slice.cognition_state not in ("archived", "replaced")
     ):
         if is_fact and delta_hours >= _FACT_TTL_HOURS:
-            # fact: TTL 到点直接归档, 不等 freshness 跌穿
+            # fact: TTL 到点直接归档, 不等 freshness 跌穿(短期记忆的确定性寿命)
             slice.cognition_state = "archived"
             changes["cognition_state"] = "archived"
             archived = True
-        elif not is_long_lived and slice.freshness < archive_floor_for(slice.permanence):
-            # 经历类: freshness 跌破归档阈值
+        elif hz != "long" and slice.freshness < archive_floor_for(slice.permanence):
+            # 短期记忆: freshness 跌破归档阈值 → 安静退场
             slice.cognition_state = "archived"
             changes["cognition_state"] = "archived"
             archived = True
-        # long-lived: 永不时间归档 (跳过)
+        # 长期记忆: 永不时间归档 (跳过——存亡只由信号决定)
 
     return {"archived": archived, "changes": changes}
 
@@ -359,6 +399,8 @@ def archive_floor_for(permanence: float) -> float:
 __all__ = [
     "Slice",
     "baselines_for_source",
+    "horizon_for_source",
+    "effective_horizon",
     "register_normalizer",
     "update_slice_dynamics",
 ]

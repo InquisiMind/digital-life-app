@@ -89,6 +89,23 @@ def backfill_slice_fields_if_needed(*, force: bool = False) -> int:
             """,
         )
         updated += cur.rowcount if cur.rowcount > 0 else 0
+
+        # horizon 存续层物化 (2026-11-15 zhp 统一规划: 认知记忆分短期/长期两层):
+        # 长期名单按 horizon_for_source 单一派生点标 'long', 其余显式标 'short'。
+        # 新写入的行由写入口自带 horizon; 这里只兜底 horizon='' 的老行, 幂等。
+        from domain.memory.memory.recall.unified.slice import (
+            _LONG_LIVED_NEVER_DECAY_SOURCES as _HZ_LONG_SOURCES,
+            horizon_for_source,
+        )
+
+        ph = ",".join("?" * len(_HZ_LONG_SOURCES))
+        cur = db.execute(
+            f"UPDATE chunks SET horizon='long' WHERE horizon='' AND source IN ({ph})",
+            tuple(sorted(_HZ_LONG_SOURCES)),
+        )
+        updated += cur.rowcount if cur.rowcount > 0 else 0
+        cur = db.execute("UPDATE chunks SET horizon='short' WHERE horizon=''")
+        updated += cur.rowcount if cur.rowcount > 0 else 0
         db.commit()
         _backfill_done = True
         logger.info("Slice backfill: %d chunk rows updated with baseline values", updated)

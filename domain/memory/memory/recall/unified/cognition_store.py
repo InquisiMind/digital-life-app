@@ -32,7 +32,12 @@ from domain.memory.memory.recall.unified.cognition import (
     supersede,
     revise,
 )
-from domain.memory.memory.recall.unified.slice import Slice, baselines_for_source
+from domain.memory.memory.recall.unified.slice import (
+    Slice,
+    baselines_for_source,
+    effective_horizon,
+    horizon_for_source,
+)
 from domain.memory.memory.recall.vector import _get_db
 
 logger = logging.getLogger("domain.memory.recall.unified.cognition_store")
@@ -247,6 +252,13 @@ def apply_signal(
         on_falsified(slice, reason=reason)
     else:
         return {"ok": False, "error": f"unknown signal {signal}"}
+    # ── 短期→长期晋升道 (2026-11-15 zhp 统一规划): 短期认知被反复验证
+    # (evidence≥2) 自动升格长期——现场事实沉淀为知识, 只翻 horizon 一个字段。
+    horizon_promoted = False
+    if (signal == "verified" and slice.evidence_count >= 2
+            and effective_horizon(slice) == "short"):
+        slice.horizon = "long"
+        horizon_promoted = True
     # 持久化
     try:
         db = _get_db()
@@ -266,6 +278,7 @@ def apply_signal(
         evidence=f"{before_evidence}→{slice.evidence_count}" if before_evidence != slice.evidence_count else None,
         challenge=f"{before_challenge}→{slice.challenge_count}" if before_challenge != slice.challenge_count else None,
         authority=f"{slice.authority:.2f}" if signal in ("verified","falsified") else None,
+        horizon="short→long" if horizon_promoted else None,
         reason=reason[:50] if reason else None,
     )
     return {
@@ -577,6 +590,7 @@ def supersede_one(
         body=new_body,
         phase="cognition",
         source_kind=old.source_kind or "rule",
+        horizon=effective_horizon(old),  # 取代=同层换代(2026-11-15 horizon 两层)
         authority=new_authority,
         permanence=max(old.permanence, 0.85),
         freshness=1.0,
@@ -734,6 +748,7 @@ def add_cognition_direct(
     entity_links: list[str] | None = None,
     source: str = "knowledge",
     payload: dict | None = None,
+    horizon: str | None = None,
 ) -> dict[str, Any]:
     """直接写入一条新认知(不需要从经历 chunk promote)。
 
@@ -744,6 +759,10 @@ def add_cognition_direct(
       2. 用 text 的 embedding 写一条新 chunk(phase=cognition, source=source)
       3. 搜索已存在 cognition → 自动关联 + 重复检测 (V1 路径, 加除 payload 仍执行)
       4. entity_links 持久化到 chunk; payload + cog_key 也持久化
+
+    horizon 存续层 (2026-11-15 zhp 统一规划): 'short'/'long'/None。
+      None=按 source 派生(规则/教训/知识→long, 现场事实等→short);
+      显式 'short'/'long' 覆盖派生(写现场临时约定可显式 short, 即使 source 是知识类)。
 
     V2 payload 形态 (可选, 不传走 V1):
       {"key": "subject:predicate", "value": ..., "value_type": "number|text|...",
@@ -877,6 +896,9 @@ def add_cognition_direct(
         chunk_hash=chunk_hash,
         phase="cognition",
         source_kind="cognition",
+        # horizon 存续层 (2026-11-15 zhp 统一规划): 显式 short/long 优先,
+        # 否则按 source 派生(规则/教训/知识→long, 现场事实等→short)
+        horizon=(horizon if horizon in ("short", "long") else horizon_for_source(source)),
         created_at=now,
         session_id="",
         segment_index=0,

@@ -376,7 +376,11 @@ def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
     frame.write_bytes(_png_bytes())
     vi.register_follow_source("unit_src", lambda iid: {"path": str(frame),
                                                        "name": "f.png", "kind": "image"})
-    cfg.write_text(_yaml.safe_dump({"vision": {"follow": True}}), encoding="utf-8")
+    # 钉 unit_src（同 states 测试）：不钉会走缺省 desktop 真截屏——环境一变
+    # （TCC/无会话）就静默 None，单测不能依赖屏幕（首跑+复跑两度实锤）
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": True,
+                                               "follow_source": "unit_src"}}),
+                   encoding="utf-8")
     stub = SimpleNamespace(instance_id="i1", model="glm-5.3-flash")
     payload = {"messages": [{"role": "user", "content": "早前轮次"}]}
     AIAgent._apply_follow_frame(stub, payload)

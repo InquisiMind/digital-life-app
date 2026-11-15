@@ -339,6 +339,18 @@ def _get_db() -> sqlite.Connection:
     except Exception:
         pass
 
+    # horizon (2026-11-15 zhp 统一规划): 认知记忆存续层 short/long。
+    #   long=长期(知识/规则/教训, 永不时衰) / short=短期(现场事实/经历, 快衰归档)
+    #   ''=老行未定 → 读侧 effective_horizon 按 source 派生, 衰减驱动器/迁移回填物化。
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN horizon TEXT NOT NULL DEFAULT ''")
+    except Exception:
+        pass  # column already exists — idempotent
+    try:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_horizon ON chunks(horizon)")
+    except Exception:
+        pass
+
     # P3 T035: FTS5 虚拟表 + 触发器(若环境支持)。失败时静默降级(unified.fts 模块
     # 会日志提示,检索不会因此失败 — FR-001 检索非阻断点)。
     try:

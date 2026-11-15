@@ -191,6 +191,7 @@ def promote(
         body=summary or experience.body,
         phase="cognition",
         source_kind="profile",
+        horizon="long",   # 晋升=长期化(2026-11-15 zhp 统一规划): 经历提纯成认知即长期知识
         authority=_COGNITION_BASELINE["authority"],
         permanence=_COGNITION_BASELINE["permanence"],
         freshness=1.0,

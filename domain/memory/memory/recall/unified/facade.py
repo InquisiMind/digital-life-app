@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Literal
 
 from domain.memory.memory.recall.unified import fts
+from domain.memory.memory.recall.unified.slice import horizon_for_source
 
 logger = logging.getLogger("domain.memory.recall.unified")
 
@@ -80,7 +81,7 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
             try:
                 placeholders = ",".join("?" * len(chunk_ids))
                 rows = db.execute(
-                    f"""SELECT id, freshness, phase, created_at
+                    f"""SELECT id, freshness, phase, horizon, created_at
                         FROM chunks WHERE id IN ({placeholders})""",
                     tuple(chunk_ids),
                 ).fetchall()
@@ -88,6 +89,7 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
                     meta_map[r["id"]] = {
                         "freshness": float(r["freshness"] or 0.0),
                         "phase": r["phase"] or "experience",
+                        "horizon": r["horizon"] or "",
                         "created_at": float(r["created_at"] or 0),
                     }
             finally:
@@ -127,6 +129,10 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
             "source_kind": "",
             "text": h.get("text", ""),
             "meta_phase": phase,
+            # horizon 存续层 (2026-11-15 短/长两层): 老行空值按 source 兜底派生
+            "horizon": (meta.get("horizon")
+                        if meta.get("horizon") in ("short", "long")
+                        else horizon_for_source(h.get("source", ""))),
             "meta_payload": h.get("payload"),  # V3 #3: 透传 payload 给 render_breadcrumbs
             "meta_created_at": meta.get("created_at", h.get("created_at", 0)),  # V6 #6
             "_route": "vector",
@@ -156,7 +162,7 @@ def _route_lexical(query: str, *, limit: int) -> list[dict]:
                 # 持久字段不应作为"动态注意力"源(用户文档 §5.1); activation 真值
                 # 由 attention_cache (运行时)提供, 这里读其它静态字段。
                 # V6 #7: 加 created_at 透传给 render_breadcrumbs
-                f"""SELECT id, source, text, phase, freshness,
+                f"""SELECT id, source, text, phase, freshness, horizon,
                           cognition_state, derived_from, entity_links, created_at
                    FROM chunks WHERE id IN ({placeholders})""",
                 ids,
@@ -167,6 +173,7 @@ def _route_lexical(query: str, *, limit: int) -> list[dict]:
                     "text": r["text"],
                     "phase": r["phase"] or "experience",
                     "freshness": float(r["freshness"] or 0.0),
+                    "horizon": r["horizon"] or "",
                     "cognition_state": r["cognition_state"] or None,
                     "derived_from": r["derived_from"] or "[]",
                     "entity_links": r["entity_links"] or "[]",
@@ -212,6 +219,9 @@ def _route_lexical(query: str, *, limit: int) -> list[dict]:
             "source_kind": "",
             "text": meta.get("text", ""),
             "meta_phase": meta.get("phase", "experience"),
+            "horizon": (meta.get("horizon")
+                        if meta.get("horizon") in ("short", "long")
+                        else horizon_for_source(meta.get("source", ""))),
             "meta_created_at": meta.get("created_at", 0),  # V6 #7
             "_route": "lexical",
         })
@@ -442,8 +452,14 @@ def render_breadcrumbs(
         match_tag = ""
         if r.get("matched_attention_token"):
             match_tag = f" [命中:{r['matched_attention_token']}]"
+        # horizon 存续层标注 (2026-11-15 短/长两层): 让模型知道每条命中的时效
+        # 属性——长期=可依赖的知识, 短期=现场事实(可能已过期)。
+        hz = (r.get("horizon")
+              if r.get("horizon") in ("short", "long")
+              else horizon_for_source(r.get("source", "")))
+        layer_tag = "长期" if hz == "long" else "短期"
         # V6: 不暴露 score 给模型 — 模型读文本内容自己判断质量, 数字反而干扰
-        entry = f"- {icon}[{label}] #{cid} ({age_tag}){match_tag} {body}"
+        entry = f"- {icon}[{label}·{layer_tag}] #{cid} ({age_tag}){match_tag} {body}"
         lines.append(entry)
         total += len(entry)
         # V3 #3: 若该 result 带 payload.premise 或 .rationale → 追加背景条目
@@ -492,6 +508,7 @@ def unified_recall(
     scene_hint: str | None = None,
     cognition_only: bool = False,
     center_time: float | None = None,
+    horizon: str | None = None,
 ) -> list[dict]:
     """统一记忆检索入口。详见模块 docstring。
 
@@ -503,6 +520,9 @@ def unified_recall(
     center_time (P4 时序感知): 给定一个时间戳,只召回该时刻有效的认知切片。
       过滤逻辑: valid_at <= center_time 且 (invalid_at IS NULL 或 invalid_at > center_time)。
       None = 不过滤(向后兼容)。
+
+    horizon 存续层 (2026-11-15 zhp 统一规划): 'short'=只召回短期记忆(现场事实/
+      临时状态/经历), 'long'=只召回长期记忆(知识/规则/教训), None=两层都召回。
 
     返回 list[dict]:
       chunk_id, text, source, source_kind, rrf_score, routes[],
@@ -801,6 +821,15 @@ def unified_recall(
 
     # 5. 排除 + 预算 + 最低相似度阈值过滤
     filtered = [r for r in sorted_pool if r.get("chunk_id", -1) not in exclude]
+    # horizon 存续层过滤 (2026-11-15 zhp 统一规划): horizon='short'/'long' 只留
+    # 对应层(None=不过滤)。老行无值按 source 兜底派生, 与衰减/晋升同一判定。
+    if horizon in ("short", "long"):
+        filtered = [
+            r for r in filtered
+            if (r.get("horizon")
+                if r.get("horizon") in ("short", "long")
+                else horizon_for_source(r.get("source", ""))) == horizon
+        ]
     # V6 #4: 最低 final_score 阈值 — 不是排完 top-K 就完事,
     # 而是先过滤掉分值太低的(确保至少有一定相似性), 再做字符预算裁剪.
     # 阈值 0.10 是 RRF 后的最低门槛: 比纯 RRF 贡献(1/(5+rank)) ~0.05 高,

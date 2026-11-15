@@ -341,9 +341,14 @@ def _handle_add_cognition(args: Dict[str, Any], **_) -> str:
         entity_links = []
     entity_links = [str(s).strip() for s in entity_links if str(s).strip()]
     source_category = str(args.get("source_category") or "").strip().lower()
-    if source_category not in ("", "lesson", "rule", "insight", "fact", "knowledge"):
+    if source_category not in ("", "lesson", "rule", "insight", "fact"):
         source_category = ""
     source = source_category or "knowledge"
+    # horizon 存续层 (2026-11-15 短/长两层): 显式 short/long 优先, 空值/非法值
+    # 交由 add_cognition_direct 按 source 派生(lesson/rule/insight→long, fact→short)
+    horizon = str(args.get("horizon") or "").strip().lower()
+    if horizon not in ("short", "long"):
+        horizon = None
 
     # V2: 可选 payload
     payload = args.get("payload")
@@ -386,6 +391,7 @@ def _handle_add_cognition(args: Dict[str, Any], **_) -> str:
             entity_links=merged_links,
             source=source,
             payload=payload,
+            horizon=horizon,
         )
         # 热词库收录（2026-11-05 zhp 定稿：实体标注就从产出的字段来——
         # entity_links 即实体；模型自维护，前端只读，ASR 装配时消费。
@@ -444,6 +450,19 @@ registry.register(
                     "type": "string",
                     "enum": ["", "lesson", "rule", "insight", "fact"],
                     "description": "语义分类(不影响逻辑,纯标注), 默认 knowledge",
+                },
+                "horizon": {
+                    "type": "string",
+                    "enum": ["short", "long"],
+                    "description": (
+                        "存续层 (2026-11-15 两层记忆, 可省略):\n"
+                        "· long=长期记忆(知识/规则/教训)——时间冲不淡, 只会被反复验证加固"
+                        "或被取代/证伪消亡。规则/教训/见解缺省即长期。\n"
+                        "· short=短期记忆(现场事实/临时状态/约定)——'今天金价X元'"
+                        "'这周先专注A项目' 这类有时效的, 靠新鲜度活着, 过期自动退场。\n"
+                        "缺省按分类派生: lesson/rule/insight→长期, fact→短期。\n"
+                        "短期记忆被反复验证(evidence≥2)会自动升格长期——不用手动晋升。"
+                    ),
                 },
                 "payload": {
                     "type": "object",

@@ -1390,6 +1390,8 @@ def _handle_recall_memory(args: Dict[str, Any], **_) -> str:
     query = args.get("query", "")
     depth = args.get("depth", "digest")  # legacy arg, facade 三路都跑;仍接受但不再单独切分流
     limit = int(args.get("limit", 5))
+    # horizon 存续层过滤 (2026-11-15 短/长两层): 'short'/'long'/缺省=两层都查
+    horizon = str(args.get("horizon") or "").strip().lower()
 
     if not query:
         return "请提供搜索关键词。"
@@ -1403,6 +1405,7 @@ def _handle_recall_memory(args: Dict[str, Any], **_) -> str:
             query,
             budget_kind="on_demand",
             max_total_chars=max(800, limit * 200),
+            horizon=horizon if horizon in ("short", "long") else None,
         )
         breadcrumb = render_breadcrumbs(results, new_entities=None, max_total_chars=max(800, limit * 200))
         return breadcrumb or "(没有找到相关记忆)"
@@ -1421,13 +1424,18 @@ registry.register(
     toolset="senses",
     schema={
         "name": "recall_memory",
-        "description": "检索历史记忆。按语义搜索过去的经历、学习笔记、对话内容。depth='digest' 查摘要经历，depth='original' 查原始消息。",
+        "description": "检索历史记忆。按语义搜索过去的经历、学习笔记、对话内容。depth='digest' 查摘要经历，depth='original' 查原始消息。horizon 可按存续层过滤：'long'=长期记忆(知识/规则/教训)，'short'=短期记忆(现场事实/临时状态)。",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "搜索关键词，如'北方华创'、'开盘准备'、'英语学习'"},
                 "depth": {"type": "string", "description": "'digest'(默认): 查摘要经历 | 'original': 查原始消息片段"},
                 "limit": {"type": "integer", "description": "返回条数，默认5"},
+                "horizon": {
+                    "type": "string",
+                    "enum": ["short", "long"],
+                    "description": "可选存续层过滤。'long'=只查长期记忆(知识/规则/教训)，'short'=只查短期记忆(现场事实/临时状态)。缺省两层都查。",
+                },
             },
             "required": ["query"],
         },
