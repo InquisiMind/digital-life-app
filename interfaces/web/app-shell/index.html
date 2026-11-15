@@ -804,6 +804,14 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 #ttsSw svg.icoff{display:none!important}
 #ttsSw.off #ttsSwOn{display:none!important}
 #ttsSw.off #ttsSwOff{display:block!important}
+/* visionSw 视觉跟随头部开关（2026-11-15 zhp「和声音一样」：与 ttsSw 同构——
+   一键图标按钮+斜杠态；缺省关=灰斜杠，开=主题色眼睛） */
+#visionSw{color:var(--muted)}
+#visionSw.on{color:var(--pri)}
+#visionSw svg{width:16px;height:16px}
+#visionSw svg.icoff{display:none!important}
+#visionSw.on #visionSwOn{display:block!important}
+#visionSw.on #visionSwOff{display:none!important}
 @keyframes actspin{to{transform:rotate(360deg)}}
 /* muteBtn 已删（2026-11-05 zhp：输入输出解耦后"关麦留会话"语义死亡——不收音走 micBtn 三态；
    "不让 TA 说话"是输出侧的事，走顶部喇叭开关） */
@@ -967,7 +975,7 @@ svg.ic{width:14px;height:14px}
         </div>
 
 <!-- 实例配置/执行过程一级按钮化（2026-11-06 zhp：不再藏进 ··· 菜单） -->
-<button class="hbtn" id="ttsSw" title="语音回复开关：关掉后 TA 只回文字不说话"><svg id="ttsSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5.5 5.5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg id="ttsSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg></button><button class="hbtn" id="btnDrawer" title="执行过程"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></button>
+<button class="hbtn" id="ttsSw" title="语音回复开关：关掉后 TA 只回文字不说话"><svg id="ttsSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5.5 5.5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg id="ttsSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg></button><button class="hbtn" id="visionSw" title="视觉跟随已关：需要 TA 持续盯屏干活时开启"><svg id="visionSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg id="visionSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line x1="22" y1="2" x2="2" y2="22"/></svg></button><button class="hbtn" id="btnDrawer" title="执行过程"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></button>
 <button class="hbtn" id="btnCfg" title="实例配置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
       </div>
       <div class="tabs" id="instTabs">
@@ -1964,7 +1972,7 @@ async function openGroupRoom(g){
   const it2=$("instTabs");if(it2)it2.hidden=true;   // 群房只管消息，实例 tab 行隐藏
   /* 右上角按钮语境化（2026-11-09 zhp：群房里语音开关/执行过程抽屉无意义，
      齿轮=群设置）——离开群房在 switchInstance 恢复 */
-  {const t1=$("ttsSw");if(t1)t1.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
+  {const t1=$("ttsSw");if(t1)t1.hidden=true;const v1=$("visionSw");if(v1)v1.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
   {const c1=$("btnCfg");if(c1)c1.title="群设置";}
   if(running)setStatus("群房间是视图——语音仍绑定当前实例",false);
   await tickGrp();   // 立即拉一次，不等 3s 轮询
@@ -2028,7 +2036,7 @@ async function loadInstances(){
     }
       renderInstances();
   syncWelcomeName();   // 引导卡真名：实例就绪后「我是 TA」→ 实际名字（2026-11-11 zhp）
-  loadTtsSw();loadSecPolicy();loadConversations();
+  loadTtsSw();loadVisionSw();loadSecPolicy();loadConversations();
   }catch(_){ $("cSt").textContent="实例列表加载失败"; }
 }
 function syncWelcomeName(){
@@ -2112,7 +2120,7 @@ async function traceToExperience(senderName, tsMs, msgText){
 async function switchInstance(it){
   const wasGroup=!!selGroup;   // 先记离开前是否群房（2026-11-09 zhp"小满对话出现群里内容"根因：同实例早退不清群房残影）
   if(wasGroup){   // 离开群房：恢复右上角实例语义按钮（群房时隐藏的三个）
-    {const t1=$("ttsSw");if(t1)t1.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
+    {const t1=$("ttsSw");if(t1)t1.hidden=false;const v1=$("visionSw");if(v1)v1.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
     {const c1=$("btnCfg");if(c1)c1.title="实例配置";}
   }
   setSelGroup(null);   // 离开群房间视图（高亮即时投影，不依赖后续 fetch）
@@ -2130,7 +2138,7 @@ async function switchInstance(it){
     return;
   }
   setSelInstance(it.id);selName=it.display_name||selId;
-  renderInstances();loadTtsSw();loadSecPolicy();setVoiceStatePill();
+  renderInstances();loadTtsSw();loadVisionSw();loadSecPolicy();setVoiceStatePill();
   msgsEl.innerHTML='<div id="empty"><div class="orb"></div><p>点左下麦克风，随时开口</p></div>';
   loadHistory();
   // Z 拍板：切换会话只切视图，不动语音；点麦克风时才绑定到当前会话
@@ -4501,6 +4509,35 @@ $("ttsSw").addEventListener("click",async()=>{
     toast(msg);
   }catch(_){toast("设置失败：网络错误");}
 });
+/* 视觉跟随快捷开关（2026-11-15 zhp「和声音一样」：与 ttsSw 同构的一键头部按钮，
+   同一口 /api/app/instances/{id}/vision-follow——实例设置模型 tab 的开关也写这里） */
+let _visionOn=false;
+async function loadVisionSw(){
+  if(!selId)return;
+  try{
+    const d=await(await fetch("/api/app/instances/"+selId+"/vision-follow")).json();
+    _visionOn=!!(d&&d.ok&&d.enabled);
+  }catch(_){_visionOn=false;}
+  renderVisionSw();
+}
+function renderVisionSw(){
+  const b=$("visionSw");if(!b)return;
+  b.classList.toggle("on",_visionOn);
+  b.title=_visionOn
+    ?"视觉跟随开启中：TA 每轮思考都自动看着屏幕干活（点此关闭）"
+    :"视觉跟随已关：需要 TA 持续盯屏干活时开启（点此开启）";
+}
+$("visionSw").addEventListener("click",async()=>{
+  if(!selId){toast("实例还没就绪，稍候一下再点");return;}
+  try{
+    const r=await fetch(`/api/app/instances/${selId}/vision-follow`,
+      {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:!_visionOn})});
+    const d=await r.json();
+    if(!d.ok){toast("设置失败："+(d.hint||"未知"));return;}
+    _visionOn=!_visionOn;renderVisionSw();
+    toast(_visionOn?"视觉跟随已开 · TA 每轮自动看屏幕（仅视觉脑子注入）":"视觉跟随已关");
+  }catch(_){toast("设置失败：网络错误");}
+});
 /* 浮窗交互终稿（zhp 2026-11-05：悬浮出现、移开消失）——
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
@@ -5111,7 +5148,7 @@ $("mpFollowSw").addEventListener("change",async e=>{
       {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:on})});
     const d=await r.json();
     if(!d.ok){e.target.checked=!on;toast(d.hint||"设置失败");}
-    else toast(on?"视觉跟随已开 · 每轮自动看屏幕":"视觉跟随已关");
+    else{toast(on?"视觉跟随已开 · 每轮自动看屏幕":"视觉跟随已关");loadVisionSw();}
   }catch(err){e.target.checked=!on;toast("网络错误");}
 });
 $("mpSelSave").addEventListener("click",async()=>{
