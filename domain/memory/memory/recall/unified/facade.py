@@ -532,6 +532,12 @@ def unified_recall(
     if not query or not query.strip():
         return []
 
+    # 时效事实不进被动联想 (2026-11-15 zhp 两层纪律): cognition_only=每轮
+    # 被动注入路径, 缺省只出长期记忆——短期(时效事实)靠显式查询取(recall_memory
+    # 可 horizon='short'), 过期自动退场。调用方显式给 horizon 时不覆盖。
+    if cognition_only and horizon is None:
+        horizon = "long"
+
     # P3 T034: 懒 backfill 历史 chunks(单进程一次)。失败不阻塞检索。
     try:
         from domain.memory.memory.recall.unified.migration import (

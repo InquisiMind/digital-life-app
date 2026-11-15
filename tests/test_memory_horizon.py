@@ -224,3 +224,72 @@ def test_breadcrumbs_layer_tag():
         {"chunk_id": 3, "text": "复盘结论", "source": "rules", "rrf_score": 0.5},
     ], new_entities=[])
     assert "·长期" in out2
+
+
+def test_valid_from_lands_on_valid_at(tmp_path, monkeypatch):
+    """纪律#4: 时效事实标注生效时点(payload.valid_from) → 落 valid_at 列,
+    可早于写入时刻——「当时是什么状态」回溯的数据基础。"""
+    mem_dir = _redirect_instance_dir(tmp_path, monkeypatch)
+    import domain.memory.memory.recall.vector as vec_mod
+
+    monkeypatch.setattr(vec_mod, "_embed_single", lambda t: [0.1] * 8)
+    monkeypatch.setattr(vec_mod, "_embedding_to_blob", lambda e: bytes(range(8)))
+
+    from domain.memory.memory.recall.unified import cognition_store
+    from domain.memory.memory.recall.unified.cognition_store import add_cognition_direct
+
+    r = add_cognition_direct(
+        "A项目本周暂停买入", source="fact",
+        payload={"key": "A项目:pause_buy", "value": True,
+                 "ttl_h": 48, "valid_from": "2026-11-10 09:30"})
+    assert r["ok"]
+    row = cognition_store.load_slice_by_id(r["chunk_id"])
+    import datetime as _dt
+    expect = _dt.datetime(2026, 11, 10, 9, 30).timestamp()
+    assert row.valid_at == pytest.approx(expect), "valid_from 应落 valid_at(可早于写入时刻)"
+    assert row.invalid_at is not None, "ttl_h 同步给出失效时点"
+
+
+def test_cognition_only_defaults_to_long(tmp_path, monkeypatch):
+    """纪律#1: 被动联想(cognition_only)缺省只出长期——时效事实不飘进每轮
+    上下文; 显式查询(recall_memory 路)两层照常, 也可显式 horizon 覆盖。"""
+    mem_dir = _redirect_instance_dir(tmp_path, monkeypatch)
+    import domain.memory.memory.recall.vector as vec_mod
+
+    vec = [0.2] * 8
+    monkeypatch.setattr(vec_mod, "_embed_single", lambda t: list(vec))
+    monkeypatch.setattr(vec_mod, "_embedding_to_blob", lambda e: bytes(range(8)))
+    # blob 反解也对齐 stub 维度(真实现按 float32 解, 8 字节=2 维对不上查询 8 维)
+    monkeypatch.setattr(vec_mod, "_blob_to_embedding", lambda b: list(vec))
+
+    from domain.memory.memory.recall.unified import cognition_store
+
+    db = cognition_store._get_db()
+    try:
+        long_id = cognition_store._persist_slice(db, Slice(
+            body="止损纪律优先于收益", source="rule", horizon="long",
+            phase="cognition", chunk_hash="hz-long-1"))
+        short_id = cognition_store._persist_slice(db, Slice(
+            body="今天金价x元", source="fact", horizon="short",
+            phase="cognition", chunk_hash="hz-short-1"))
+        blob = vec_mod._embedding_to_blob(vec)
+        db.execute("UPDATE chunks SET embedding=? WHERE id IN (?,?)",
+                   (blob, long_id, short_id))
+        db.commit()
+    finally:
+        db.close()
+
+    from domain.memory.memory.recall.unified.facade import unified_recall
+
+    passive = unified_recall("止损", cognition_only=True)
+    passive_ids = {r["chunk_id"] for r in passive}
+    assert long_id in passive_ids
+    assert short_id not in passive_ids, "时效事实不得飘进被动联想(缺省只出长期)"
+
+    both = unified_recall("止损", cognition_only=False)
+    both_ids = {r["chunk_id"] for r in both}
+    assert long_id in both_ids and short_id in both_ids, "显式查询两层照常"
+
+    forced = unified_recall("止损", cognition_only=True, horizon="short")
+    forced_ids = {r["chunk_id"] for r in forced}
+    assert short_id in forced_ids and long_id not in forced_ids, "显式 horizon 覆盖缺省"

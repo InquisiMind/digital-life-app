@@ -749,6 +749,7 @@ def add_cognition_direct(
     source: str = "knowledge",
     payload: dict | None = None,
     horizon: str | None = None,
+    valid_at: float | None = None,
 ) -> dict[str, Any]:
     """直接写入一条新认知(不需要从经历 chunk promote)。
 
@@ -885,6 +886,28 @@ def add_cognition_direct(
             "cog_key": cog_key,
         }
 
+    # valid_from (2026-11-15 zhp 纪律 #4): 时效事实标注"从什么时候起成立"——
+    # 可早于写入时刻(上午的价下午才写)。落 valid_at 列, 配合召回 center_time
+    # 可回溯"当时是什么状态"。payload.valid_from 优先级低于显式 valid_at 参数。
+    if valid_at is None and payload and isinstance(payload, dict):
+        _vf = payload.get("valid_from")
+        if _vf:
+            try:
+                if isinstance(_vf, (int, float)):
+                    valid_at = float(_vf)
+                else:
+                    from datetime import datetime as _dt
+                    _txt = str(_vf).strip()
+                    for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                                 "%Y-%m-%d", "%Y/%m/%d"):
+                        try:
+                            valid_at = _dt.strptime(_txt, _fmt).timestamp()
+                            break
+                        except ValueError:
+                            continue
+            except Exception:
+                valid_at = None
+
     # 构造 Slice + 持久化
     db = _get_db()
     import sqlite3 as _sqlite3
@@ -916,8 +939,8 @@ def add_cognition_direct(
         entity_links=entity_links,  # Slice.to_row() 会做 json.dumps; 这里给 list, 不要预 dump
         attention_tokens=[],
         provenance=f"direct:{now:.0f}",
-        # P4: 时序感知 — valid_at/invalid_at
-        valid_at=now,
+        # P4: 时序感知 — valid_at/invalid_at (valid_from 纪律 #4: 显式生效时点)
+        valid_at=valid_at if valid_at else now,
         invalid_at=(now + payload.get("ttl_h", 0) * 3600) if (payload and payload.get("ttl_h")) else None,
         payload=payload,        # V2: dict | None
         cog_key=cog_key,        # V2: str | None
