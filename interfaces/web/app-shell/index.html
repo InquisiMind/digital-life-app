@@ -667,6 +667,18 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
   background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
 #attBtn:hover{color:var(--text);border-color:color-mix(in srgb,var(--acc) 40%,transparent)}
 #attBtn svg{width:15px;height:15px}
+/* visionBtn 视觉跟随输入框侧开关（2026-11-15 zhp「开关应该是和输入框这边的」）：
+   与 attBtn 同款 26px 圆形钮；缺省关=灰斜杠，开=主题色眼睛。右上角 visionSw
+   保留作状态显示，两钮同状态同写口（renderVisionSw 双刷）。 */
+#visionBtn{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
+  background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
+#visionBtn:hover{color:var(--text)}
+#visionBtn.on{color:var(--pri)}
+#visionBtn.on:hover{color:var(--pri)}
+#visionBtn svg{width:15px;height:15px}
+#visionBtn svg#visionBtnOn{display:none!important}
+#visionBtn.on svg#visionBtnOn{display:block!important}
+#visionBtn.on svg.icoff{display:none!important}
 #attBar{display:flex;gap:8px;flex-wrap:wrap;padding:0 2px 6px}
 #attBar:empty{display:none}
 .attChip{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--hairline);
@@ -1053,6 +1065,7 @@ svg.ic{width:14px;height:14px}
         </div>
         <button id="attBtn" title="上传文件/图片（也可直接拖进来）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
         <input id="attInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4,.mov,.webm,.m4v,.avi,.mkv,.pdf,.md,.txt,.docx,.xlsx,.csv,.json,.py,.js,.ts,.html,.css,.yaml,.yml,.toml">
+        <button id="visionBtn" title="视觉跟随已关：需要 TA 持续盯屏干活时开启（点此开启）"><svg id="visionBtnOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg id="visionBtnOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line x1="22" y1="2" x2="2" y2="22"/></svg></button>
         <div id="secWrap">
           <button id="secPill" title="安全档位：助手能自动做什么，由你定">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -1972,7 +1985,7 @@ async function openGroupRoom(g){
   const it2=$("instTabs");if(it2)it2.hidden=true;   // 群房只管消息，实例 tab 行隐藏
   /* 右上角按钮语境化（2026-11-09 zhp：群房里语音开关/执行过程抽屉无意义，
      齿轮=群设置）——离开群房在 switchInstance 恢复 */
-  {const t1=$("ttsSw");if(t1)t1.hidden=true;const v1=$("visionSw");if(v1)v1.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
+  {const t1=$("ttsSw");if(t1)t1.hidden=true;const v1=$("visionSw");if(v1)v1.hidden=true;const v2=$("visionBtn");if(v2)v2.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
   {const c1=$("btnCfg");if(c1)c1.title="群设置";}
   if(running)setStatus("群房间是视图——语音仍绑定当前实例",false);
   await tickGrp();   // 立即拉一次，不等 3s 轮询
@@ -2120,7 +2133,7 @@ async function traceToExperience(senderName, tsMs, msgText){
 async function switchInstance(it){
   const wasGroup=!!selGroup;   // 先记离开前是否群房（2026-11-09 zhp"小满对话出现群里内容"根因：同实例早退不清群房残影）
   if(wasGroup){   // 离开群房：恢复右上角实例语义按钮（群房时隐藏的三个）
-    {const t1=$("ttsSw");if(t1)t1.hidden=false;const v1=$("visionSw");if(v1)v1.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
+    {const t1=$("ttsSw");if(t1)t1.hidden=false;const v1=$("visionSw");if(v1)v1.hidden=false;const v2=$("visionBtn");if(v2)v2.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
     {const c1=$("btnCfg");if(c1)c1.title="实例配置";}
   }
   setSelGroup(null);   // 离开群房间视图（高亮即时投影，不依赖后续 fetch）
@@ -4521,13 +4534,15 @@ async function loadVisionSw(){
   renderVisionSw();
 }
 function renderVisionSw(){
-  const b=$("visionSw");if(!b)return;
-  b.classList.toggle("on",_visionOn);
-  b.title=_visionOn
-    ?"视觉跟随开启中：TA 每轮思考都自动看着屏幕干活（点此关闭）"
-    :"视觉跟随已关：需要 TA 持续盯屏干活时开启（点此开启）";
+  for(const id of ["visionSw","visionBtn"]){
+    const b=$(id);if(!b)continue;
+    b.classList.toggle("on",_visionOn);
+    b.title=_visionOn
+      ?"视觉跟随开启中：TA 每轮思考都自动看着屏幕干活（点此关闭）"
+      :"视觉跟随已关：需要 TA 持续盯屏干活时开启（点此开启）";
+  }
 }
-$("visionSw").addEventListener("click",async()=>{
+async function toggleVision(){
   if(!selId){toast("实例还没就绪，稍候一下再点");return;}
   try{
     const r=await fetch(`/api/app/instances/${selId}/vision-follow`,
@@ -4537,7 +4552,9 @@ $("visionSw").addEventListener("click",async()=>{
     _visionOn=!_visionOn;renderVisionSw();
     toast(_visionOn?"视觉跟随已开 · TA 每轮自动看屏幕（仅视觉脑子注入）":"视觉跟随已关");
   }catch(_){toast("设置失败：网络错误");}
-});
+}
+$("visionSw").addEventListener("click",toggleVision);
+$("visionBtn").addEventListener("click",toggleVision);
 /* 浮窗交互终稿（zhp 2026-11-05：悬浮出现、移开消失）——
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
