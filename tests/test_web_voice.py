@@ -164,7 +164,7 @@ def test_hub_new_connection_evicts_old(cfg):
 
     class FakeSession:
         token_seq = 0
-        def __init__(self, instance_id, config=None, push_client=None, barge_in_enabled=True, ambient=False):
+        def __init__(self, instance_id, config=None, push_client=None, barge_in_enabled=True, ambient=False, customer="", channel_id=None):
             FakeSession.token_seq += 1
             self.token = FakeSession.token_seq
             self.instance_id = instance_id

@@ -291,7 +291,7 @@ def test_hub_volc_validation_passes_with_doubao_creds(tmp_path, monkeypatch):
     class _FakeSession:
         token = 777
 
-        def __init__(self, iid, config, push_client, barge_in_enabled=True):
+        def __init__(self, iid, config, push_client, barge_in_enabled=True, customer="", customer_name=""):
             pass
 
         def apply_settings(self, s):

@@ -49,10 +49,10 @@ def _edge_tts_exe() -> str | None:
 
 logger = logging.getLogger(__name__)
 
-# 默认引擎：macOS=Siri 神经语音（本地、稳定、快）；Windows 无 say →
-# edge（云端神经 TTS，纯 HTTP 出站）；可选 "edge"（云端高音质）。
+# 默认引擎：macOS=Siri 神经语音（本地、稳定、快）；Linux/Windows 无 say →
+# 豆包（API 档，凭据系统级 voice_sense.yaml/local.yaml；edge 已 403 不作缺省）。
 # 平台分支放在取默认处（sys.platform 判定，env 显式配置恒优先）。
-_DEFAULT_ENGINE_BY_PLATFORM = "say" if sys.platform == "darwin" else "edge"
+_DEFAULT_ENGINE_BY_PLATFORM = "say" if sys.platform == "darwin" else "doubao"
 DEFAULT_ENGINE = os.getenv("DIGITAL_LIFE_TTS_ENGINE") or _DEFAULT_ENGINE_BY_PLATFORM
 # say 默认声：Reed = Siri 神经中文男声；edge 默认声：云希
 DEFAULT_SAY_VOICE = "Reed"
@@ -1313,10 +1313,10 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
                     return _kokoro_synth(text, DEFAULT_KOKORO_VOICE, rate), "wav"
                 except Exception:
                     pass
-            return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+            return _terminal_fallback(text)
     if (voice or "").startswith("say:"):
         # 最简档（2026-11-07 三档产品）：系统合成，0 下载零依赖。say:<macOS 声名>
-        return _say_synth(text, voice[4:] or DEFAULT_SAY_VOICE), "wav"
+        return _terminal_fallback(text, say_voice=voice[4:] or DEFAULT_SAY_VOICE)
     if (voice or "").startswith("vits:"):
         # 本地 vits 中文（2026-11-07 三档接入，115MB CPU 即时）：vits:<sid>（缺省 2）。
         # 失败走既有降级链（kokoro→say），与 qwen3: 同构。
@@ -1336,7 +1336,7 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
                 return _kokoro_synth(text, DEFAULT_KOKORO_VOICE, rate), "wav"
             except Exception:
                 pass
-        return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+        return _terminal_fallback(text)
     if (voice or "").startswith("qwen3:"):
         # 本地 Qwen3-TTS（2026-11-07 接入，MLX 0.6B-8bit）：qwen3:<speaker>（缺省 vivian）。
         # 依赖/模型缺失或合成失败 → 走既有降级链（kokoro→say），与 vox: 同构。
@@ -1356,10 +1356,10 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
                 return _kokoro_synth(text, DEFAULT_KOKORO_VOICE, rate), "wav"
             except Exception:
                 pass
-        return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+        return _terminal_fallback(text)
     if (voice or "").startswith("vox:"):
         if not _voxcpm_available():
-            return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+            return _terminal_fallback(text)
         try:
             data = _voxcpm_synth(text, voice[4:])
             _note_voxcpm_result(True)
@@ -1367,22 +1367,22 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
         except Exception as exc:
             _note_voxcpm_result(False)
             logger.warning("voxcpm synth failed（内网不通/key 失效？）: %s — fallback say", str(exc)[:100])
-            return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+            return _terminal_fallback(text)
     if _looks_like_kokoro_voice(voice):
         if _ensure_kokoro_server():
             try:
                 return _kokoro_synth(text, voice, rate), "wav"
             except Exception as exc:
                 logger.warning("kokoro synth failed: %s (%s)", exc, text[:30])
-        return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+        return _terminal_fallback(text)
     if _looks_like_edge_voice(voice or ""):
         data = _edge_synth(text, voice or DEFAULT_EDGE_VOICE, rate)
         if data:
             return data, "mp3"
         if _is_mostly_cjk(text):
-            return _say_synth(text, DEFAULT_SAY_VOICE), "wav"
+            return _terminal_fallback(text)
         raise RuntimeError("edge-tts synth failed (non-CJK, no fallback)")
-    return _say_synth(text, voice or DEFAULT_SAY_VOICE), "wav"
+    return _terminal_fallback(text, say_voice=voice or DEFAULT_SAY_VOICE)
 
 
 def _say_synth(text: str, say_voice: str) -> bytes:
@@ -1701,16 +1701,18 @@ def is_tts_enabled(instance_id: str | None = None) -> bool:
     """检查 TTS 是否启用。
 
     优先读实例 app.yaml 的 perception.tts_enabled，fallback 到环境变量。
+    路径走 get_instance_config_path（2026-11-16 咨询平台语音：服务实例
+    service_id 二跳到 def 层共享配置，硬拼 apps/{sid} 服务读不到）。
     """
     if instance_id:
         try:
             import yaml
 
-            from infrastructure.config import get_project_root
+            from infrastructure.config import get_instance_config_path
 
-            cfg_path = get_project_root() / "apps" / instance_id / "config" / "app.yaml"
-            if cfg_path.exists():
-                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            cfg_path = get_instance_config_path(instance_id)
+            if cfg_path and Path(cfg_path).exists():
+                cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8")) or {}
                 perc = cfg.get("perception") or {}
                 return bool(perc.get("tts_enabled", False))
         except Exception:
@@ -1760,11 +1762,12 @@ def _get_perc_field(instance_id: str | None, key: str) -> str:
         try:
             import yaml
 
-            from infrastructure.config import get_project_root
+            from infrastructure.config import get_instance_config_path
 
-            cfg_path = get_project_root() / "apps" / instance_id / "config" / "app.yaml"
-            if cfg_path.exists():
-                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            # 二跳解析（2026-11-16）：服务实例 service_id → def 层 app.yaml
+            cfg_path = get_instance_config_path(instance_id)
+            if cfg_path and Path(cfg_path).exists():
+                cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8")) or {}
                 perc = cfg.get("perception") or {}
                 val = str(perc.get(key) or "").strip()
                 if val:
@@ -1777,4 +1780,37 @@ def _get_perc_field(instance_id: str | None, key: str) -> str:
 def _default_voice() -> str:
     if DEFAULT_ENGINE == "edge":
         return DEFAULT_EDGE_VOICE
+    if DEFAULT_ENGINE == "doubao":
+        # Linux/Windows 缺省豆包（2026-11-16 咨询平台语音迁移）：完整 voice 值
+        # 带前缀（_synth_one 按 voice 名分流），speaker 用实测可用 2.0 音色
+        return f"doubao:{_DOUBAO_DEFAULT_SPEAKER}"
     return DEFAULT_SAY_VOICE
+
+
+def _terminal_fallback_synth(text: str) -> bytes | None:
+    """降级链终点（2026-11-16 Linux 化）：mac=/usr/bin/say；Linux 无 say，
+    终点=kokoro 本地合成（服务端常驻档）。都不可用返回 None——调用方抛错
+    让该段失败可观测（宁可有日志也不能静默无声）。"""
+    if sys.platform == "darwin":
+        try:
+            return _say_synth(text, DEFAULT_SAY_VOICE)
+        except Exception as exc:
+            logger.warning("terminal say fallback failed: %s", str(exc)[:120])
+            return None
+    if _ensure_kokoro_server():
+        try:
+            return _kokoro_synth(text, DEFAULT_KOKORO_VOICE, "+0%")
+        except Exception as exc:
+            logger.warning("terminal kokoro fallback failed: %s", str(exc)[:120])
+    return None
+
+
+def _terminal_fallback(text: str, say_voice: str = "") -> tuple[bytes, str]:
+    """所有降级链的统一终点：mac 用 say（保留指定声名），Linux 落 kokoro。
+    替换此前 8 处直落 `_say_synth` 的写法（Linux 上 say 不存在=无声段）。"""
+    if sys.platform == "darwin":
+        return _say_synth(text, say_voice or DEFAULT_SAY_VOICE), "wav"
+    _fb = _terminal_fallback_synth(text)
+    if not _fb:
+        raise RuntimeError("tts 终点兜底不可用（say 缺失且 kokoro 未起）")
+    return _fb, "wav"

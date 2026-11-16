@@ -289,10 +289,17 @@ def load_runtime_config(path: Path | None = None) -> dict[str, Any]:
                     entry = (result.get("testers") or {}).get(prof)  # 管理员预置兜底
                 if isinstance(entry, dict):
                     m = result.setdefault("model", {})
-                    for k in ("api_key", "base_url", "name"):
+                    for k in ("api_key", "base_url"):
                         v = str(entry.get(k) or "").strip()
                         if v:
                             m[k] = v
+                    # 模型名键双形态（2026-11-16 实案）：业务自助席位存 "name"，
+                    # 管理员 testers 预置存 "model"（_tester_profile 同键）——
+                    # 只认一种时另一形态的席位模型名永远落空，worker 报
+                    # 「未配置可用的 OpenAI-compatible 模型接口」。
+                    mname = str(entry.get("name") or entry.get("model") or "").strip()
+                    if mname:
+                        m["name"] = mname
     except Exception:
         pass
 

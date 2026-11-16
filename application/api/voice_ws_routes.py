@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -183,8 +184,13 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
     # 点对话绝不进值守；缺省（旧页面/控制台）→ 引擎侧 11-06 默认值守。
     _mode = (request.query.get("mode") or "").strip().lower()
     _silent_intent = _mode if _mode in ("dialog", "silent", "persist") else None
+    # customer=<cid>（2026-11-16 咨询平台语音）：客户页语音会话——语音挂到
+    # 该客户的既有窗口通道（customer:{cid}），声纹/注意力门强制关。
+    _customer = (request.query.get("customer") or "").strip()
+    _customer_name = (request.query.get("name") or "").strip()[:40]
     ok, message, token = await asyncio.to_thread(
-        hub.start_session, instance_id, _push, _silent_intent)
+        hub.start_session, instance_id, _push, _silent_intent, _customer,
+        _customer_name)
     if not ok:
         await ws.send_json({"type": "error", "message": message})
         await ws.close()
@@ -196,7 +202,8 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
     try:
         hub._session and hub._session.set_binary_push(_push_binary)
         logger.info("voice ws connected: instance=%s token=%s", instance_id[:8], token)
-        await ws.send_json({"type": "hello", "instance_id": instance_id})
+        await ws.send_json({"type": "hello", "instance_id": instance_id,
+                            "channel_id": getattr(hub._session, "channel_id", "")})
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
                 hub.feed_pcm(msg.data)
@@ -1033,13 +1040,19 @@ async def _handle_local_model_sample(request: web.Request) -> web.Response:
     text = "你好，我是小满。这是我的声音，本地合成也能很自然。"
     try:
         if kind == "tts_say":
-            import subprocess, tempfile
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=tempfile.gettempdir())
-            tmp.close()
-            subprocess.run(["say", "-v", "Tingting", "-o", tmp.name,
-                            "--data-format=LEI16@24000", text], check=True, timeout=30)
-            with open(tmp.name, "rb") as f:
-                data = f.read()
+            if sys.platform == "darwin":
+                import subprocess, tempfile
+                tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=tempfile.gettempdir())
+                tmp.close()
+                subprocess.run(["say", "-v", "Tingting", "-o", tmp.name,
+                                "--data-format=LEI16@24000", text], check=True, timeout=30)
+                with open(tmp.name, "rb") as f:
+                    data = f.read()
+            else:
+                # Linux 无 say（2026-11-16 服务端化）：试听落本地 vits 同音效果，
+                # 不让按钮在服务端部署上永远 412
+                from infrastructure.perception.local_speech import get_local_vits
+                data = get_local_vits().synthesize(text, 2)
         elif kind == "tts_vits":
             from infrastructure.perception.local_speech import get_local_vits
             data = get_local_vits().synthesize(text, 2)

@@ -37,6 +37,20 @@ def _fake_business(root: Path) -> Path:
     return biz
 
 
+@pytest.fixture(autouse=True)
+def _purge_business_modules():
+    """清掉测试期间 import 的 business 包缓存（2026-11-16 实案：gate 测试
+    importlib.import_module('business.foo.activate') 时 tmp_path 在 sys.path
+    最前，business 包以 tmp 为 __path__ 固化进 sys.modules 且 undo 不清——
+    之后任何运行期 import business.* 的测试撞 ModuleNotFoundError）。"""
+    yield
+    import sys as _sys
+
+    for name in [n for n in list(_sys.modules)
+                 if n == "business" or n.startswith("business.")]:
+        _sys.modules.pop(name, None)
+
+
 def test_gate_off_by_default(tmp_path, monkeypatch):
     """无 business 配置段 → 默认不激活（产品仓缺省形态）。"""
     _write_local_yaml(tmp_path, enabled=False) if False else (tmp_path / "config").mkdir()

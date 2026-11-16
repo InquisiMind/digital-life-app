@@ -33,7 +33,7 @@ class _FakeHub:
         self.stopped_tokens: list[int] = []
         self._session = None  # 路由做 `hub._session and ...`，None=跳过 set_binary_push
 
-    def start_session(self, instance_id: str, push: Any, silent_intent: str | None = None) -> tuple[bool, str, int]:
+    def start_session(self, instance_id: str, push: Any, silent_intent: str | None = None, customer: str = "", customer_name: str = "") -> tuple[bool, str, int]:
         if self.start_delay:
             time.sleep(self.start_delay)
         self.started.append(instance_id)

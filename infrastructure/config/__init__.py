@@ -313,16 +313,15 @@ def get_tool_whitelist(instance_id: str | None = None) -> list[str] | None:
     AIAgent.enabled_toolsets 的混合语义对齐。AND 叠加在 reason 层过滤之上：
     白名单只会收紧，不会越过 reason 层放行。
     未配置 / 空列表 / 解析失败 → None（全量行为，对老 app.yaml 零破坏）。
+    路径走 get_instance_config_path（2026-11-16：服务实例二跳 def 层——
+    与 is_tts_enabled 同族硬路径病根治，硬拼 apps/{sid} 服务读不到 def 的
+    tools.whitelist）。
     """
     try:
-        cfg_path = (
-            get_project_root()
-            / "apps"
-            / get_app_instance_id(instance_id)
-            / "config"
-            / "app.yaml"
-        )
-        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        cfg_path = get_instance_config_path(instance_id)
+        if not cfg_path or not Path(cfg_path).exists():
+            return None
+        cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8")) or {}
     except Exception:
         return None
     tools = cfg.get("tools") or {}

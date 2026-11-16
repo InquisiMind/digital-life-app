@@ -1192,6 +1192,15 @@ def _wake_digital_life_inner_safe(
 
     init_db()
 
+    # 收尾段引用的审计句柄必须在任何早退路径前就绑定（2026-11-16 实案：
+    # 零凭据分支在 wake_ctx/_wake_id_token/_session_id_token 赋值前
+    # return summary → finally 段 `if wake_ctx is not None` 等直接
+    # UnboundLocalError，worker exit=1 崩溃循环——服务 worker 每 10s
+    # 拉起重炸一遍）。
+    wake_ctx = None
+    _wake_id_token = None
+    _session_id_token = None
+
     # P0-2 fix: scheduler 启动初期(每 tick first-run 用 once-flag)强制跑 backfill。
     # 之前 backfill 只在 unified_recall 内部首次调用时跑; 如果某次 tick 没有
     # 触发 recall(比如纯定时器唤醒), 旧切片的 authority/phase/permanence 就不会

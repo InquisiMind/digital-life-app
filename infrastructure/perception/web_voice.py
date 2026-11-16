@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -467,6 +468,7 @@ class WebVoiceSession:
         push_client: Callable[[dict[str, Any]], None],
         barge_in_enabled: bool = True,
         ambient: bool = False,
+        customer: str = "",
     ) -> None:
         # 会话所有权令牌：hub 逐旧接管后，旧连接的 stop 不能误杀新会话
         WebVoiceSession._next_token += 1
@@ -474,8 +476,20 @@ class WebVoiceSession:
         self.instance_id = instance_id
         # 通道挂载（2026-11-05 zhp：方向是"当前语音挂载/关联到哪个通道"——
         # 通道是联系人体系里的先在实体，会话建立时解析挂载；VAD/ASR/声纹/
-        # 终断整条感知链路带着它，链路各环节取 self.channel_id）
-        self.channel_id = resolve_bound_voice_channel(instance_id)
+        # 终断整条感知链路带着它）
+        # 客户语音（2026-11-16 咨询平台语音）：握手带 customer=<cid> 时语音
+        # 直接挂到客户既有窗口通道 customer:{cid}（不带 _voice 后缀——客户
+        # 页轮询只读这个窗口，语音/文字消息同窗合流；服务嘴 send_chat_message
+        # 回同一 chat_id，出站落同一账本）。
+        self.customer_id = (customer or "").strip()
+        self.customer_name = ""
+        self.channel_id = (
+            f"customer:{self.customer_id}" if self.customer_id
+            else resolve_bound_voice_channel(instance_id)
+        )
+        # 客户语音会话声纹门强制关（匿名客户无注册流程，开着只会误吞句——
+        # 声纹门逐日吞句的历史教训；服务实例配置面可后开）
+        self._vp_force_off = bool(self.customer_id)
         self.config = config
         self._push_client = push_client
         self.barge_in_enabled = barge_in_enabled
@@ -2318,8 +2332,9 @@ class WebVoiceSession:
         self._current_speaker_label = "未知说话人"
         # TTS 回声在声纹段之后的公共路径有覆盖率门（echo gate dropped，
         # :echo_cov 0.6 + ≥6 字）——单机版无声纹时同样可达，不在此重复设门。
-        if os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg():
-            pass  # 声纹禁用 → 跳过
+        if (os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg()
+                or getattr(self, "_vp_force_off", False)):
+            pass  # 声纹禁用（系统配置关 / 客户匿名会话强制关）→ 跳过
         else:
           try:
             from infrastructure.perception.speaker_registry import get_speaker_registry
@@ -2461,7 +2476,8 @@ class WebVoiceSession:
                         # （放行+标未知说话人），声纹恢复命中后带自动退出。
                         if self._vp_degraded():
                             self.debug_log("attention_degraded_pass", sim=round(sim, 2))
-                        elif self.attention != "anyone" and not called:
+                        elif (not getattr(self, "_vp_force_off", False)
+                              and self.attention != "anyone" and not called):
                             self._push({"type": "other_speaker", "text": text,
                                         "speaker": "注意力外", "sim": round(sim, 2)})
                             self.debug_log("attention_gate",
@@ -3578,7 +3594,9 @@ class WebVoiceSession:
                 # self._pending_speaker_label：flush 已把槽清空回"未知说话人"，
                 # 读槽恒占位名 → 联系人自动建档全是"未知说话人"（21:0x 实锤：
                 # 同一条消息文本前缀是具体人名、落账名却是未知说话人）。
-                speaker_label=speaker_label or "未知说话人",
+                # 客户语音会话：声纹门强制关=判定名恒空 → 兜底握手带的客户名
+                # （消息流显示真名，不是"未知说话人"）
+                speaker_label=speaker_label or (self.customer_name or "未知说话人"),
                 extra_payload=extra,
                 # 静默注入 meta 随落账存档（回放时前端才能还原折叠结构；
                 # 此前只随 event_sent 下发，历史回放退化为整段旧式气泡）
@@ -3757,8 +3775,9 @@ SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
     "high": dict(min_chars=2, imm_len=4, imm_cov=0.50, echo_cov=0.55, streak=2, hold_s=1.2),
 }
 
-# 音色候选（前端下拉框）：kokoro 神经声 / macOS 系统声
-TTS_VOICE_CANDIDATES = [
+# 音色候选（前端下拉框）：kokoro 神经声 / macOS 系统声。
+# say 系声名仅 darwin 存在（2026-11-16 服务端化：Linux 部署上不露不可用项）
+_TTS_VOICE_CANDIDATES_FULL = [
     # 豆包（火山）2.0（2026-11-01 接入：doubao: 前缀路由，凭据在「语音对话」段）。
     # 注意资源↔音色同代：seed-tts-2.0 只配 *_uranus_bigtts；实测首包 ~0.4s
     {"value": "doubao:zh_female_vv_uranus_bigtts", "label": "Vivi·豆包2.0 女声（快·自然）"},
@@ -3773,6 +3792,18 @@ TTS_VOICE_CANDIDATES = [
     {"value": "Reed", "label": "系统男声（say）"},
     {"value": "Tingting", "label": "系统女声（say）"},
 ]
+_SAY_ONLY_VOICES = {"Reed", "Tingting"}
+
+
+def _voice_candidates_for(platform: str) -> list[dict[str, str]]:
+    """按平台过滤音色候选：say 系声名只在 darwin 存在，别处不露不可用项。"""
+    return [
+        v for v in _TTS_VOICE_CANDIDATES_FULL
+        if platform == "darwin" or v["value"] not in _SAY_ONLY_VOICES
+    ]
+
+
+TTS_VOICE_CANDIDATES = _voice_candidates_for(sys.platform)
 
 TTS_RATE_CANDIDATES = ["+0%", "+15%", "+25%", "-15%", "-30%"]
 
@@ -4276,6 +4307,8 @@ class WebVoiceHub:
         instance_id: str,
         push_client: Callable[[dict[str, Any]], None],
         silent_intent: str | None = None,
+        customer: str = "",
+        customer_name: str = "",
     ) -> tuple[bool, str, int]:
         """开一个会话；返回 ``(ok, message, token)``。
 
@@ -4283,6 +4316,9 @@ class WebVoiceHub:
         单人产品里"最新一次点击麦克风"就是用户当前意图；刷新页面/换标签页
         不该被 "already active" 卡死。旧连接随后断开时凭 token 对账，不会
         误杀新会话。
+
+        customer（2026-11-16 咨询平台语音）：非空=客户页语音会话——通道挂
+        customer:{cid} 既有窗口、声纹/注意力门强制关（匿名客户）。
         """
         with self._lifecycle_lock:   # start/stop 全程串行（可长持；锁序 _lifecycle_lock→_lock 单向）
             with self._lock:
@@ -4327,7 +4363,9 @@ class WebVoiceHub:
             session = WebVoiceSession(
                 instance_id, config=cfg, push_client=push_client,
                 barge_in_enabled=self.barge_in_enabled,
+                customer=customer,
             )
+            session.customer_name = (customer_name or "").strip()
             session.apply_settings(self.settings)
             if not session.start(silent_intent=silent_intent):
                 return False, "doubao ASR connect failed (see master logs)", 0

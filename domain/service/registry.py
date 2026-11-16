@@ -27,7 +27,11 @@ logger = logging.getLogger("digital_life.domain.service")
 
 # 服务级订阅永远放行的事件种类（对齐实例级订阅闸的 _ALWAYS_PASSTHROUGH_KINDS
 # 中与对话相关的子集；birth 是服务自身首次引导的内部事件，不经此闸）。
-SERVICE_PASSTHROUGH_KINDS = {"message", "group_message"}
+# perception_signal（2026-11-16 咨询平台语音）：客户语音对话的载体事件——
+# 客户页语音会话说话即落该事件，服务嘴（send_chat_message）的语音并行回复
+# 依赖它唤醒。事件驱动闸：没有活跃语音会话就没有该事件落库，恒放行不等于
+# 凭空唤醒。
+SERVICE_PASSTHROUGH_KINDS = {"message", "group_message", "perception_signal"}
 
 # 调度循环判定"到期事件是否拉起 worker"的恒含集合 = 消息类 + 自设闹钟。
 # timer 只能由服务自己在 worker 内 set_alarm 产生（落在自己的 state.db），
