@@ -1,5 +1,5 @@
-# engine-test @ 25fcad1 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46434210788
+# engine-test @ 100e09c (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46434149266
 
 ## job/step 结论
 ```
@@ -13,7 +13,7 @@ job: engine-windows-test -> in_progress
   step: Publish report to ci-report branch -> in_progress
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> in_progress
+job: windows-build -> success
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run astral-sh/setup-uv@v5 -> success
@@ -22,13 +22,14 @@ job: windows-build -> in_progress
   step: Run swatinem/rust-cache@v2 -> success
   step: Package resources (runtime/deps/engine) -> success
   step: Cargo build (release, limited jobs) -> success
-  step: Build NSIS installer -> in_progress
-  step: Upload installer -> pending
-  step: Publish report to ci-report branch -> pending
-  step: Post Run swatinem/rust-cache@v2 -> pending
-  step: Post Run actions/setup-node@v4 -> pending
-  step: Post Run astral-sh/setup-uv@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
+  step: Build NSIS installer -> success
+  step: Upload installer -> success
+  step: Publish report to ci-report branch -> success
+  step: Post Run swatinem/rust-cache@v2 -> success
+  step: Post Run actions/setup-node@v4 -> success
+  step: Post Run astral-sh/setup-uv@v5 -> success
+  step: Post Run actions/checkout@v4 -> success
+  step: Complete job -> success
 ```
 ## 日志尾部（pytest-win.log）
 ```
@@ -140,5 +141,5 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
   +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
   ?            ^^
     ]
-4 failed, 1457 passed, 52 skipped, 3 warnings in 162.84s (0:02:42)
+4 failed, 1457 passed, 52 skipped, 3 warnings in 230.07s (0:03:50)
 ```
