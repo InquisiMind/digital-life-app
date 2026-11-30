@@ -305,10 +305,18 @@ def test_day_diary_includes_todays_session_digests(store: dict[str, Any]) -> Non
 
     cons = store["cons"]
     now = time.time()
+    # 跨零点防护：now-600 在 00:00–00:10 之间会落到昨天，被 session 层
+    # [day_start, day_end) 时间窗排除。改锚"今天 01:00"，任何时刻都在窗内。
+    from datetime import datetime, timedelta
+
+    _today_one_am = (
+        datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        + timedelta(hours=1)
+    ).timestamp()
     db = cons._get_db()
     try:
         for period, start in (
-            ("tx_message_0101_0900_abc123", now - 600),  # 今天
+            ("tx_message_0101_0900_abc123", _today_one_am),  # 今天
             ("tx_message_0101_0900_old00001", now - 3 * 86400),
         ):  # 前几天
             db.execute(
