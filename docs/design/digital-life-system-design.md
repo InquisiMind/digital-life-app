@@ -484,7 +484,7 @@ task_reminder 和 initiative 保持分开，它们的触发机制和提示词调
 
 #### 生产部署教训
 
-`configure_runtime_provider()`（注入 HermesSessionEvidenceReader 等 adapter）原本只在 CLI 路径被调用一次，生产 server/instance worker 启动时从未注入。`InMemorySessionEvidenceStore` 的 fallback 默认是 `NullSessionEvidenceReader`——导致整套"证据门禁"调用都返回 False。砍掉硬门禁后这条缺陷不再致命，但补注入仍是必要的（其它审计/记录路径可能依赖真实 reader），已在 `run_instance_gateway` 和 `run_master_gateway` 启动序列中各补一次。
+`configure_runtime_provider()`（注入 SqliteSessionEvidenceReader 等 adapter）原本只在 CLI 路径被调用一次，生产 server/instance worker 启动时从未注入。`InMemorySessionEvidenceStore` 的 fallback 默认是 `NullSessionEvidenceReader`——导致整套"证据门禁"调用都返回 False。砍掉硬门禁后这条缺陷不再致命，但补注入仍是必要的（其它审计/记录路径可能依赖真实 reader），已在 `run_instance_gateway` 和 `run_master_gateway` 启动序列中各补一次。
 
 ### 6.7 设计决策
 

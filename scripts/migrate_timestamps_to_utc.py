@@ -167,7 +167,7 @@ def discover_databases(root: Path) -> list[Path]:
             if not data.exists():
                 continue
             for name in ("state.db", "runtime_log.db", "memory.db", "tasks.db",
-                          "workflow.db", "sessions.db", "vitals.db", "hermes.db"):
+                          "workflow.db", "sessions.db", "vitals.db"):
                 p = data / name
                 if p.exists() and p.is_file():
                     dbs.append(p)

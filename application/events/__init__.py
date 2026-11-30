@@ -11,7 +11,7 @@ from .registry import InMemoryEventRegistry, SQLiteEventRegistry
 from .security import EventSecurityDecision, EventSecurityPolicy, sanitize_payload
 from .service import EventService
 from .triggers import EventTriggerRouter
-from domain.lifecycle.event_bus import LegacyEventBus
+from domain.lifecycle.event_bus import SqliteEventBus
 
 __all__ = [
     "EventConsumer",
@@ -23,9 +23,9 @@ __all__ = [
     "EventTriggerRouter",
     "InMemoryEventQueue",
     "InMemoryEventRegistry",
-    "LegacyEventBus",
     "SQLiteEventQueue",
     "SQLiteEventRegistry",
+    "SqliteEventBus",
     "discover_event_packages",
     "load_simple_manifest",
     "sanitize_payload",

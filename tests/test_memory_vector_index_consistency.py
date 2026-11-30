@@ -409,7 +409,7 @@ def _seed_state_db(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> li
     stamps = [base + 1, base + 2, base + 3]
     for idx, ts in enumerate(stamps, start=1):
         content = (
-            f"浩普交代第{idx}件事：把本周的数据拉取进展整理成文档，包含每天拉取的条数和份数，"
+            f"主人交代第{idx}件事：把本周的数据拉取进展整理成文档，包含每天拉取的条数和份数，"
             "并在文档末尾附上每一天的明细表格和异常说明，方便会上直接过一遍，明天上午开会前发到项目群。"
         )
         assert len(content) >= 80, "对话切片的入库门槛是 80 字，测试语料不能低于它"
@@ -498,8 +498,12 @@ def test_session_end_drains_pending_embeddings_in_one_go(
     assert cr._drain_pending_embeddings() == 0
 
 
-def test_llm_summary_replaces_skeleton_digest_in_vector_index(store: dict[str, Any]) -> None:
-    """仓库版这条路径此前必抛 NameError（sqlite3.Row）且被 debug 吞掉——总结从没进过向量索引。"""
+def test_digest_write_lands_without_embedding_and_replaces(store: dict[str, Any]) -> None:
+    """digest 向量写入：嵌入不可用时文本先落库待补嵌；同一 period 是替换不是追加。
+
+    仓库版此路径曾因写 sqlite3.Row 抛 NameError 被吞（session 摘要时代）；
+    v6 起统一走 _index_digest_to_vectors（slot/segment/day/week 同路）。
+    """
     from domain.memory.memory.summaries import consolidation_runtime as cr
 
     summary = (
@@ -508,13 +512,13 @@ def test_llm_summary_replaces_skeleton_digest_in_vector_index(store: dict[str, A
     )
 
     store["api"].down = True
-    cr._index_llm_summary("sess-llm", summary)
+    cr._index_digest_to_vectors(summary, "slot", "2026-11-30#上午")
 
     db = store["vec"]._get_db()
     try:
         row = db.execute(
-            "SELECT text, embedding FROM chunks WHERE source='digest_session' AND chunk_hash=?",
-            ("session:sess-llm",),
+            "SELECT text, embedding FROM chunks WHERE source='digest_slot' AND chunk_hash=?",
+            ("slot:2026-11-30#上午",),
         ).fetchone()
     finally:
         db.close()
@@ -523,17 +527,17 @@ def test_llm_summary_replaces_skeleton_digest_in_vector_index(store: dict[str, A
     store["api"].down = False
     assert store["vec"].embed_pending_embeddings() == 1
 
-    cr._index_llm_summary("sess-llm", summary + "补充一句。")
+    cr._index_digest_to_vectors(summary + "补充一句。", "slot", "2026-11-30#上午")
     db = store["vec"]._get_db()
     try:
         row = db.execute(
-            "SELECT text, embedding FROM chunks WHERE chunk_hash=?", ("session:sess-llm",)
+            "SELECT text, embedding FROM chunks WHERE chunk_hash=?", ("slot:2026-11-30#上午",)
         ).fetchone()
-        count = db.execute("SELECT COUNT(*) FROM chunks WHERE chunk_hash='session:sess-llm'").fetchone()[0]
+        count = db.execute("SELECT COUNT(*) FROM chunks WHERE chunk_hash='slot:2026-11-30#上午'").fetchone()[0]
     finally:
         db.close()
     assert row["text"] == summary + "补充一句。" and _dim_of(row["embedding"]) == DIM
-    assert count == 1, "同一会话的总结是替换，不是追加"
+    assert count == 1, "同一时段行是原地覆盖，不是追加"
 
 
 def test_file_reindex_does_not_hold_a_write_lock_across_the_embedding_call(

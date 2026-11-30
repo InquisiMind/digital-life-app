@@ -1,7 +1,7 @@
-"""Hermes-specific console adapter surface.
+"""Console adapter surface.
 
 Application workflows import this module through ``backend.application`` provider
-resolution, not directly. This keeps Hermes details out of the application
+resolution, not directly. This keeps console details out of the application
 package while preserving the existing console behavior.
 """
 

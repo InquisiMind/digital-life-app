@@ -8,7 +8,6 @@ description = "Documented placeholder IDs and empty example secret fields"
 paths = [
   '''config/templates/app.yaml''',
   '''docs/operations/instances.md''',
-  '''docs/analysis/hermes-dependency-analysis.md''',
 ]
 regexes = [
   '''cli_x{6,}''',

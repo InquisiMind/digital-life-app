@@ -1,7 +1,7 @@
 """Lifecycle orchestration_layer migration manifest.
 
 Owns wake decisions, event-to-work planning, task decomposition, and condition
-selection extracted from Hermes lifecycle modules.
+selection migrated from the legacy lifecycle modules.
 """
 
 from __future__ import annotations
@@ -36,28 +36,28 @@ LIFECYCLE_ORCHESTRATION_SLICES: tuple[LifecycleSourceSlice, ...] = (
         layer=LifecycleLayer.ORCHESTRATION,
         target_package="domain.orchestration.lifecycle_orchestration.bootstrap",
         responsibility="Create or locate a concrete digital-life instance before work can be planned.",
-        adapter_boundary="Hermes startup asks domain orchestration for the active life instance id.",
+        adapter_boundary="Runtime startup asks domain orchestration for the active life instance id.",
     ),
     LifecycleSourceSlice(
         source_module="events",
         layer=LifecycleLayer.ORCHESTRATION,
         target_package="domain.orchestration.lifecycle_orchestration.events",
         responsibility="Turn queued lifecycle events into schedulable work candidates.",
-        adapter_boundary="Hermes event table is accessed through adapters, not directly by orchestrators.",
+        adapter_boundary="The events table is accessed through adapters, not directly by orchestrators.",
     ),
     LifecycleSourceSlice(
         source_module="scheduler",
         layer=LifecycleLayer.ORCHESTRATION,
         target_package="domain.orchestration.lifecycle_orchestration.wakeup_policy",
         responsibility="Choose wake reason, priority, pending events, and next orchestration action.",
-        adapter_boundary="Hermes cron delegates wake policy to domain orchestration before invoking runtime.",
+        adapter_boundary="Cron delegates wake policy to domain orchestration before invoking runtime.",
     ),
     LifecycleSourceSlice(
         source_module="tasks",
         layer=LifecycleLayer.ORCHESTRATION,
         target_package="domain.orchestration.lifecycle_orchestration.task_planning",
         responsibility="Goal/task planning, milestones, daily plans, and due task selection.",
-        adapter_boundary="Hermes tools call orchestration services for task planning decisions.",
+        adapter_boundary="Runtime tools call orchestration services for task planning decisions.",
     ),
     LifecycleSourceSlice(
         source_module="nurture",

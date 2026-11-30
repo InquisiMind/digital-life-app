@@ -1,138 +1,16 @@
-"""Unit tests for session-continuation 段折叠 & token 压缩修复 (A+B).
+"""Unit tests for agent 应急压缩机制（原 A 部分）。
 
-B 部分: ``domain.lifecycle.scheduler._load_prior_messages_with_compression``
-  - 接续同 session 时，gap > 30min 的历史段(=历史 wake)原文折叠为摘要。
-  - 当前段(本轮 wake)永不折叠；整体任何失败都退回原文不抛异常。
-
-A 部分: ``infrastructure.ai.agent`` 的压缩机制
-  - A1: 中文 token 估算校准 (total_chars/1.8)
+2026-11-30 v6：B 部分（scheduler 段 gap 折叠 / SEGMENT_GAP_COMPRESS_S 硬窗）
+已随「经历流渲染器」重构退役——近期经历统一由
+``domain.memory.memory.experience.renderer`` 渲染（见 test_experience_renderer.py）。
+本文件保留仍存活的 agent 侧机制：
   - A2: ``_split_by_user_message`` 跳过带 ``_sys_tool`` 的 user 消息
+  - A1: 中文 token 估算校准 (total_chars/1.8)
 """
 
 from __future__ import annotations
 
-import time
-
 import pytest
-
-
-# ───────────────────────── B: 段 gap 折叠 ─────────────────────────
-
-
-class _FakeSessionDB:
-    """只实现 ``get_messages``，返回塑造好的全量 messages（按 segment_index 排序）。
-
-    每条 message 是个 dict，带 role / content / segment_index / timestamp，
-    模拟 ``session_db.get_messages`` 的真实 SELECT * 输出。
-    """
-
-    def __init__(self, messages: list[dict]):
-        # 服务端返回时间正序（最早→最近），按 timestamp,id 排
-        self._messages = sorted(messages, key=lambda m: (m.get("timestamp", 0), 0))
-
-    def get_messages(self, _session_id):
-        return list(self._messages)
-
-
-def _msg(role: str, content: str, *, seg: int, ts: float, sys_tool: str | None = None) -> dict:
-    m = {"role": role, "content": content, "segment_index": seg, "timestamp": ts}
-    if sys_tool:
-        m["_sys_tool"] = sys_tool
-    return m
-
-
-def test_segment_beyond_gap_is_folded():
-    """历史段（seg 0）距 now > 30min → 折叠为摘要；近期段（seg 1）保留原文。"""
-    from domain.lifecycle.scheduler import (
-        _load_prior_messages_with_compression,
-        SEGMENT_GAP_COMPRESS_S,
-    )
-
-    now = 10_000.0
-    old_ts = now - SEGMENT_GAP_COMPRESS_S - 60  # 31min 前
-    recent_ts = now - 120  # 2min 前
-
-    # seg 0：旧 wake，6 条消息（超过 _summarize_segment 的 shrink 阈值 4，
-    # 确保即使无 narrative 也会被 shrink 而非原样返回）。距 now ~31min。
-    messages = [
-        _msg("user", "九点的人类消息原文", seg=0, ts=old_ts),
-        _msg("assistant", "九点的回复原文", seg=0, ts=old_ts + 1),
-        _msg("user", "九点追问A", seg=0, ts=old_ts + 2),
-        _msg("assistant", "九点回复A", seg=0, ts=old_ts + 3),
-        _msg("user", "九点追问B", seg=0, ts=old_ts + 4),
-        _msg("assistant", "九点回复B", seg=0, ts=old_ts + 5),
-        _msg("user", "近期的人类消息", seg=1, ts=recent_ts),
-        _msg("assistant", "近期的回复", seg=1, ts=recent_ts + 1),
-    ]
-    db = _FakeSessionDB(messages)
-
-    prev = _load_prior_messages_with_compression(db, "sess-x", now)
-
-    contents = " ".join(str(m.get("content", "")) for m in prev)
-
-    # seg 0 的中段内容被丢弃（narrative 拿不到时 shrink 成首尾各 2 条）
-    assert "九点追问A" not in contents, "seg 0 中段应被折叠丢弃"
-    assert "九点回复A" not in contents, "seg 0 中段应被折叠丢弃"
-    # 30min 硬窗（2026-11-02 zhp"接续最多30分钟对话量"）：old 段被硬窗
-    # 整体丢弃（先于 gap 折叠——折叠是压缩、硬窗是截断）；近期段保留
-    assert "九点的人类消息原文" not in contents, "31min 前的段应被硬窗丢弃"
-
-    # seg 1 保留原文
-    assert any(m.get("content") == "近期的人类消息" for m in prev), "近期段应保留原文"
-    assert any(m.get("content") == "近期的回复" for m in prev), "近期段应保留原文"
-
-
-def test_recent_segments_kept_verbatim():
-    """所有段都在 30min 内 → 全部保留原文。"""
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
-    now = 10_000.0
-    ts0 = now - 600       # 10min 前
-    ts1 = now - 120       # 2min 前
-
-    messages = [
-        _msg("user", "seg0原话", seg=0, ts=ts0),
-        _msg("assistant", "seg0回复", seg=0, ts=ts0 + 1),
-        _msg("user", "seg1原话", seg=1, ts=ts1),
-        _msg("assistant", "seg1回复", seg=1, ts=ts1 + 1),
-    ]
-    db = _FakeSessionDB(messages)
-
-    prev = _load_prior_messages_with_compression(db, "sess-y", now)
-
-    contents = " ".join(str(m.get("content", "")) for m in prev)
-    assert "seg0原话" in contents and "seg0回复" in contents
-    assert "seg1原话" in contents and "seg1回复" in contents
-    assert "历史回顾" not in contents, "近期段不该出现折叠标记"
-
-
-def test_single_segment_short_circuits():
-    """只有一段（首轮接续）→ 走 _load_prior_messages 全量，不触发折叠逻辑。"""
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
-    # 单段的 user/assistant pair
-    messages = [
-        _msg("user", "唯一一条原话", seg=0, ts=100.0),
-        _msg("assistant", "唯一一条回复", seg=0, ts=101.0),
-    ]
-    db = _FakeSessionDB(messages)
-
-    prev = _load_prior_messages_with_compression(db, "sess-z", 10_000.0)
-    contents = " ".join(str(m.get("content", "")) for m in prev)
-    assert "唯一一条原话" in contents
-    assert "唯一一条回复" in contents
-
-
-def test_compression_never_raises_on_bad_db():
-    """session_db.get_messages 抛异常 → 必须退回空 list，绝不向外抛。"""
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
-    class _ExplodingDB:
-        def get_messages(self, _sid):
-            raise RuntimeError("DB 炸了")
-
-    prev = _load_prior_messages_with_compression(_ExplodingDB(), "sess-bad", time.time())
-    assert prev == []
 
 
 def test_sys_tool_msgs_do_not_create_extra_segments():

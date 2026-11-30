@@ -9,8 +9,8 @@
     GLM 协议入站字段叫 ``reasoning_content``。必须重命名，视觉模型才读得到。
   - turn 行还带 id/timestamp/segment_index/chat_id 等非协议字段，必须剥离，
     否则虽不致 400 但会污染。
-  - **绝不**调 ``recall_session(当前 session_id)``——当前 session 摘要只在
-    wake 结束后才生成，进行中调用只返回占位串。
+  - **绝不**调摘要接口补当前 session 背景——session 级摘要已删（v6），进行中
+    的经历只在 wake 注入链路（experience/renderer）里，不在检索面。
 
 本模块是纯读投影：不写库、不调 WakeContext 写入 API、不进 scheduler 注入链路。
 范本：infrastructure/ai/assembly.py 的"纯读、DB 唯一事实源、不写库"模式。

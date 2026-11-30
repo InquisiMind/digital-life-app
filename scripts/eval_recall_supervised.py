@@ -120,10 +120,12 @@ def run_path(query: str, path: str, topk: int, now: float, oracle: tuple[list[in
         sims = mat @ (q / (np.linalg.norm(q) or 1.0))
         return [{"chunk_id": ids[k], "score": float(sims[k]), "routes": ["oracle"]} for k in np.argsort(-sims)[:topk]], False
     from domain.memory.memory.consciousness.entity_index import extract_entities_from_context
+    from domain.memory.memory.recall.unified.fts import fts_search
 
-    entities = extract_entities_from_context(query)  # 生产路径的闸：没有已知实体就不检索
-    if not entities:
-        return [], True
+    entities = extract_entities_from_context(query)  # 生产同款闸（agent._passive_recall_allowed）：
+    if not entities:                                 # 抽不到实体时，本地 FTS5 词法预检有证据才放行
+        if not fts_search(query, limit=5):
+            return [], True
     hits = unified_recall(query, attention_tokens=entities, budget_kind="passive", cognition_only=True, center_time=now)
     # agent 侧的注入门槛（infrastructure.ai.agent._PASSIVE_MIN_WEIGHTED / _PASSIVE_TOP_N）：
     # 最新一轮权重 1.0，加权分 ≥ 0.18 才注入，至多 6 条。这里的「命中」= 真被注入的那几条里有没有金标。

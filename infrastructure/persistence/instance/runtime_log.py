@@ -79,8 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_injection_scope ON injection(instance_id, sys_too
 # sys_tool 名 → dedup 策略。未来新增 fake tool 在此扩表。
 DEDUP_STRATEGY: dict[str, str] = {
     "system_context": "latest",
-    "session_digest": "latest",
-    "consciousness": "latest",
+    "experience_stream": "latest",
     "social_context": "latest",
     "task_skill": "latest",
     "my_context": "latest",

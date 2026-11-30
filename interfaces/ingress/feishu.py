@@ -517,7 +517,7 @@ class FeishuAdapter(IngressAdapter):
 
     # ── Reaction API(三态收条:👀 收到 → ⚙️ 思考中 → 发送后撤回) ──
     # 设计动机:用户反馈循环 —— 真人发消息后能即时感知"被收到 / 在处理",
-    # 而不是等几十秒后才看到 bot 出声。类似 Hermes / Slack 收条机制。
+    # 而不是等几十秒后才看到 bot 出声。类似 Slack 收条机制。
 
     def _get_token(self) -> str:
         """获取 tenant_access_token(带 25 分钟缓存)。"""

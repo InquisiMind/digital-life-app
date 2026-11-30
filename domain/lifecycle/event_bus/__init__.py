@@ -1,5 +1,5 @@
 """Lifecycle event bus compatibility surface."""
 
-from .legacy_bus import LegacyEventBus
+from .sqlite_bus import SqliteEventBus
 
-__all__ = ["LegacyEventBus"]
+__all__ = ["SqliteEventBus"]
