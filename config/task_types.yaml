@@ -39,11 +39,6 @@ task_types:
     description: 反思类任务（自我审视、教训沉淀）。
     applies_to: 任何反思的员工
 
-  trading:
-    skill: todo_execution
-    description: 交易类任务（策略执行、仓位调整、复盘）。
-    applies_to: 交易员
-    note: 暂用 todo_execution 通用方法论，待 trading_workflow 成熟
 
   communication:
     skill: todo_execution

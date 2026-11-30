@@ -17,7 +17,7 @@ For the Chinese version, read [CLAUDE.zh.md](CLAUDE.zh.md).
 
 ## Project Context
 
-Digital Life is an event-driven autonomous LLM agent runtime. It supports long-lived digital employees or companions by routing human messages, timers, schedules, energy changes, and initiative triggers into the same lifecycle queue.
+Digital Life is an event-driven autonomous LLM agent runtime. It supports long-lived digital employees or companions by routing human messages, timers, schedules, and initiative triggers into the same lifecycle queue.
 
 The important product idea is continuity: an agent should resume goals, memory, and work state across wakeups instead of behaving like a single-turn chatbot.
 
@@ -26,7 +26,7 @@ The important product idea is continuity: an agent should resume goals, memory, 
 - `gateway/` starts the runtime and supervises digital-life instances.
 - `interfaces/` owns external surfaces: CLI, Feishu ingress, tool registry, skills, and the Vue employee console.
 - `application/` owns normalized message workflows, console API routes, deterministic ingress checks, event services, and use-case coordination.
-- `domain/` owns business capabilities: lifecycle, memory, orchestration, execution semantics, feedback, identity, project state, vital simulation, and flow event logs.
+- `domain/` owns business capabilities: lifecycle, memory, orchestration, execution semantics, feedback, identity, project state, and flow event logs.
 - `infrastructure/` owns technical adapters and primitives: AI runtime, HTTP server, SQLite persistence, scheduler, config, filesystem, observability, and tool selection.
 - `apps/{id}/` stores concrete instance configuration, persona files, memories, and runtime data.
 

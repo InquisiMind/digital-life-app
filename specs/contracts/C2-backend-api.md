@@ -20,7 +20,7 @@
 | application/api/perception_routes.py | `add_perception_routes`（server.py:1083） | `/internal/perception/trigger` | 1 |
 | application/api/voice_sense_routes.py | `add_voice_sense_routes`（server.py:1090） | `/internal/voice/control` | 1 |
 | infrastructure/http/openai_api.py | `add_openai_routes`（server.py:1118） | `/v1/*`,`/health` | 3 |
-| business/consulting + teamwork（extension.mount_api，server.py:1077） | activate.py 注册的 api_router/admin_router | `/customer`,`/services`,`/api/customer/`,`/api/admin/`,`/teamwork`,`/api/teamwork/` | ≈96 |
+| business/{app} 业务包（extension.mount_api） | activate.py 注册的 api_router/admin_router | `/customer`,`/services`,`/api/customer/`,`/api/admin/`,`/teamwork`,`/api/teamwork/` | ≈96 |
 | system_routes.py.bak_0921 | （遗留备份，未被任何代码 import） | 无 | 0 |
 
 中间件：employee_console `register()` 往 `app.middlewares` 追加 `_instance_context_middleware` —— 对所有带 `employee_id` 路径参数的请求做三件套染色（`set_instance_context` + `set_current_instance_id` + `os.environ`，finally 复原）。bare 形式（无 employee_id）不染色 → 落到 registry 默认实例（**当前云端默认=小张 7ff1170c，不是小满**，见 §7 发现）。
@@ -226,11 +226,11 @@ app-shell 消费约定：app-shell 用 **bare** 路径（todos/schedules/session
 | POST | /internal/perception/trigger | perception_routes.py | JSON: `source`(必填), `instance_id?`, `frame_paths?/audio_path?/audio_segment_paths?/media_path?` 或 `result{}` 直传, `session_id?/chat_id?` | `ok`,`event_id`,`perception_ok`,`summary`,`frames_used`,`asr_ok`,`vision_ok`；空结果 `ok:true,skipped:true` | 写（emit perception_signal 事件，唤醒实例） | 否 | — | 缺 source 400；空感知结果不唤醒（防幻觉烧 token）；实例上下文三件套染色后 finally 复原 |
 | POST | /internal/message-broadcast | broadcast_routes.py | JSON: `from_instance_id`,`from_display_name`,`chat_id`,`text`,`msg_ref`,`source_platform` | `ok`,`delivered` 等 | 写（消息总线投递） | 否 | — | 结果 ok=false 时 HTTP 400；注释声明"不需鉴权（内网/同机）"，但经 nginx 公网暴露时同样无额外鉴权（见 §7-F5） |
 
-## H. 业务扩展挂载（business/consulting + teamwork，经 infrastructure/extension.mount_api）
+## H. 业务扩展挂载（business/{app} 业务包，经 infrastructure/extension.mount_api）
 
 > 说明：业务面，app-shell 不消费。本节登记路径模板（静态扫描），仅抽样实测（标记 *），未逐条实测。子应用经 `add_subapp` 挂载：`/api/customer/`、`/api/admin/`、`/api/teamwork/`。
 
-**consulting 客户台（business/consulting/api_customer.py，18 条 + 页面）**
+**业务客户台（业务层 api_customer.py，18 条 + 页面）**
 
 | 方法 | 路径 | 备注 | 实测 |
 |---|---|---|---|
@@ -251,7 +251,7 @@ app-shell 消费约定：app-shell 用 **bare** 路径（todos/schedules/session
 | POST | /api/customer/sessions/{customer_id}/close | 关闭会话 | — |
 | GET | /services | 服务台配置页（Agent 注册管理） | 200* |
 
-**consulting 服务管理（services_admin_routes.py 9 条 + agent_admin_routes.py 29 条 + api_admin.py 19 条 → 同挂 /api/admin/ 子应用）**
+**服务管理（services_admin_routes.py 9 条 + agent_admin_routes.py 29 条 + api_admin.py 19 条 → 同挂 /api/admin/ 子应用）**
 
 | 方法 | 路径（/api/admin/ 前缀） | 备注 | 实测 |
 |---|---|---|---|

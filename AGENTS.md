@@ -6,7 +6,7 @@ Chinese version: [AGENTS.zh.md](AGENTS.zh.md). Detailed Claude guidance: [CLAUDE
 
 ## Quick Context
 
-Digital Life is an event-driven autonomous LLM agent runtime. The system turns human messages, timers, routines, energy changes, and initiative triggers into lifecycle events so an agent can continue work across wakeups.
+Digital Life is an event-driven autonomous LLM agent runtime. The system turns human messages, timers, routines, and initiative triggers into lifecycle events so an agent can continue work across wakeups.
 
 ## Progressive Loading
 
@@ -34,7 +34,7 @@ workflow. For Python review, use `python-review` and keep the review findings-fi
 - `gateway/` — runtime entry and instance supervisor.
 - `interfaces/` — CLI, Feishu ingress, tools, skills, employee-console frontend.
 - `application/` — use cases, normalized message workflow, console APIs, ingress checks, event service.
-- `domain/` — lifecycle, memory, orchestration, execution semantics, feedback, identity, projects, vital simulation, flow logs.
+- `domain/` — lifecycle, memory, orchestration, execution semantics, feedback, identity, projects, flow logs.
 - `infrastructure/` — AI runtime, HTTP, persistence, scheduler, config, filesystem, observability, extension registry.
 - `business/{app}/` — business applications on top of the base runtime. The extension
   registry is the only coupling: `business/*/activate.py` registers tool modules, HTTP

@@ -25,7 +25,7 @@
 
 ## 3. 会话与传输
 
-- 登录：`POST /api/auth/login {account, password}` → `{ok, token, expires_at}`；`POST /api/auth/register {account, password, invite?}`（邀请码可关）；token 服务端会话表（复用 consulting login 会话先例，独立表不与 customer 混）。
+- 登录：`POST /api/auth/login {account, password}` → `{ok, token, expires_at}`；`POST /api/auth/register {account, password, invite?}`（邀请码可关）；token 服务端会话表（复用业务层 login 会话先例，独立表不与 customer 混）。
 - 传输：页面 fetch wrapper 统一带 `Authorization: Bearer <token>`（与 X-Access-Code 并存过渡，最终 X-Access-Code 退役为运维面/机器码）。
 - token 过期：Mac 端 401 → 引导重新登录（登录窗复用首启向导样式）。
 - 密码存储：scrypt/PBKDF2 哈希+盐；不存明文；找回=运维者后台重置（v1 不做自助找回）。

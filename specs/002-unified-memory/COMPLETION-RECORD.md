@@ -34,7 +34,7 @@ description: "Feature 002 completion record per spec-kit-policy.md"
 - **持久化真实轨迹**:
   `promote_one(经历#3) → 认知#6928 → supersede_one → #6929`
   verify 双向链 + 5×access 不影响 authority (铁律一) — see `p1-eval-after.md` / `FINAL-eval.md`
-- **召回评估** `scripts/eval_memory_recall.py c2a5c8e8-*` →
+- **召回评估** `scripts/eval_memory_recall.py <实例短id>-*` →
   Entity 57% / Vector 10% / **Unified 66%** / Combined **83%** / Unified MRR **0.563**
 
 ## Constitution / Risk Exceptions

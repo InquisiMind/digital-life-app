@@ -4,8 +4,8 @@
 导出某实例的全部"该带走的记忆资产"到 bundle 目录（JSONL 语义中立, 不含 embedding/secrets）。
 
 用法:
-  python3 export_memory_bundle.py --app c2a5c8e8 [--out bundle_zero_v0.2]
-  python3 export_memory_bundle.py --app 5052c33a --out bundle_alpha_v0.2
+  python3 export_memory_bundle.py --app <实例短id> [--out bundle_v0.2]
+  python3 export_memory_bundle.py --app <实例短id> --out bundle_v0.2
 
 导出内容:
   cognitions.jsonl    认知相 chunks (phase='cognition', 全字段, embedding 置空)
@@ -147,7 +147,7 @@ def export_db_jsonl(db_path: Path, sql: str, out_path: Path, manifest: dict, lab
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--app', required=True, help='实例短 id, 如 c2a5c8e8')
+    ap.add_argument('--app', required=True, help='实例短 id（apps/<uuid> 前 8 位）')
     ap.add_argument('--out', default=None, help='输出目录')
     ap.add_argument('--root', default=None, help='项目根 (默认自动探测)')
     args = ap.parse_args()

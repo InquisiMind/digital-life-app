@@ -31,7 +31,7 @@ master 生命周期从此由 launchd 管理。KeepAlive 用 dict 形式 `Success
 
 ## 关联
 事故：2026-08-28 15:48 整机重启（OPS_CHANGELOG 首页）；ADR-0003（外围件守护先例）。
-预写物：apps/c2a5c8e8…/workspace/governance/launchd_prewrite/（plist+start_master.sh，
+预写物：apps/<uuid>/workspace/governance/launchd_prewrite/（plist+start_master.sh，
 拍板后 cp 落 scripts/ + ~/Library/LaunchAgents/）。
 ## 实施要点（坑清单）
 - TCC：master 现运行解释器是 miniconda python3.11（Framework 3.12 缺 fastapi 等依赖，

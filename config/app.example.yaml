@@ -5,7 +5,7 @@
 # ============================================================
 
 # ── 实例信息 ──
-display_name: zero                         # 实例显示名
+display_name: xiaoman                      # 实例显示名（出厂默认实例叫「小满」）
 
 # ── 模型 ──
 model:
@@ -29,8 +29,8 @@ channels:
 
 # ── 群聊行为 ──
 group_chat:
-  attention_keywords: ["zero", "Zero"]      # 含这些词的群消息立即响应
-  owner_names: ["zhp"]                    # 这些人发言立即响应
+  attention_keywords: ["xiaoman", "小满"]   # 含这些词的群消息立即响应
+  owner_names: ["主人"]                    # 这些人发言立即响应
 
 # ── 已注册技能 ──
 skills:

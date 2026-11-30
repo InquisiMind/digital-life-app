@@ -6,7 +6,7 @@
 
 ## 快速背景
 
-Digital Life 是事件驱动的自主 LLM Agent 运行时。系统把人类消息、定时器、作息、精力变化和主动探索都转为生命周期事件，让 Agent 能跨唤醒持续推进任务。
+Digital Life 是事件驱动的自主 LLM Agent 运行时。系统把人类消息、定时器、作息和主动探索都转为生命周期事件，让 Agent 能跨唤醒持续推进任务。
 
 ## 渐进式加载
 
@@ -33,7 +33,7 @@ Python 编写或重构使用项目级 `python-development` 工作流；Python �
 - `gateway/`：运行入口和实例 supervisor。
 - `interfaces/`：CLI、飞书入口、工具、技能、员工控制台前端。
 - `application/`：用例、规范化消息工作流、控制台 API、入口检查、事件服务。
-- `domain/`：生命周期、记忆、编排、执行语义、反馈、身份、项目、精力仿真、流转日志。
+- `domain/`：生命周期、记忆、编排、执行语义、反馈、身份、项目、流转日志。
 - `infrastructure/`：AI runtime、HTTP、持久化、调度、配置、文件系统、观测。
 - `apps/{id}/`：实例人设、配置、记忆和运行数据。
 

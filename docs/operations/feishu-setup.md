@@ -169,7 +169,7 @@ social:
     mode: allowlist          # all（默认，全拉）| allowlist（只拉白名单）| blocklist（排除黑名单）
     allowlist:               # mode=allowlist 时生效；群名或 chat_id（oc_ 开头）均可
       - 数字生命讨论群
-      - oc_52d66b75817fcc616a360a64ba9971f7
+      - oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
     blocklist:               # mode=blocklist 时生效；如排除家人群
       - 家庭群
 ```

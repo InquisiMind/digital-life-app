@@ -142,6 +142,7 @@ rsync -a --delete \
     --exclude='config/voice_sense.yaml' \
     --exclude='config/secrets.env' --exclude='secrets.env' \
     --exclude='config/voiceprint' \
+    --exclude='config/perception.yaml' \
     --exclude='.env' \
     "$REPO_ROOT/gateway" \
     "$REPO_ROOT/domain" \

@@ -22,7 +22,7 @@
   - 与 P1 改动无关——是 prompt 内容匹配脆性测试
 - P1 引入的**回归数 = 0**
 
-## 召回评估 (`scripts/eval_memory_recall.py c2a5c8e8-*`, 58.1s)
+## 召回评估 (`scripts/eval_memory_recall.py <实例短id>-*`, 58.1s)
 
 | 路由 | Pre-P1 (recon 记录) | Post-P1 | 状态 |
 |---|---|---|---|
@@ -37,7 +37,7 @@
 _direct HTTP POST → HTTP 200, dim=2048 ✓
 _embed_texts(['hello','world','foo']) → 3/3 success, all 2048-dim ✓
 memory_vectors.db chunks 全部 1461 行都有 embedding（0 个 NULL）✓
-manual vector recall('模拟炒股') → 返回 zhp 实盘比亚迪真实记忆片段 ✓
+manual vector recall('模拟经营') → 返回实盘记录真实记忆片段 ✓
 ```
 
 **8% 实际不是 vector 路退化,而是 eval 脚本本身的判定偏差**(recon 段末早就预告过):

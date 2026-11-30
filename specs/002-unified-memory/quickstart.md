@@ -54,14 +54,14 @@ python3 -m pytest tests/ -k "segment_narrative_indexed or digest_segment" -v
 手动验证——找最近一个会话的 segment narrative：
 
 ```bash
-sqlite3 apps/c2a5c8e8-*/data/memories/memory_layers.db \
+sqlite3 apps/<实例短id>-*/data/memories/memory_layers.db \
   "SELECT period, substr(llm_summary,1,80) FROM memory_layers WHERE layer='segment' ORDER BY created_at DESC LIMIT 5;"
 ```
 
 确认这些 `llm_summary` 也在向量库里：
 
 ```bash
-sqlite3 apps/c2a5c8e8-*/data/memories/memory_vectors.db \
+sqlite3 apps/<实例短id>-*/data/memories/memory_vectors.db \
   "SELECT source, COUNT(*) FROM chunks WHERE source='digest_segment' GROUP BY source;"
 # 改造前应为空或 source 缺；改造后应有行
 ```
@@ -73,7 +73,7 @@ python3 -c "
 from infrastructure.config import set_runtime_instance_id  # 或你的实例设置函数
 from domain.memory.memory.summaries.consolidation_runtime import backfill_existing_sessions
 import sqlite3
-sess_db = sqlite3.connect('apps/c2a5c8e8-*/data/state.db')
+sess_db = sqlite3.connect('apps/<实例短id>-*/data/state.db')
 backfill_existing_sessions(sess_db, limit=5)
 "
 ```
@@ -93,7 +93,7 @@ from domain.memory.memory.summaries.consolidation_runtime import update_entity_i
 update_entity_index_from_narrative('今天和 ZHP 聊了 A+ 策略，效果不错')
 # 检查 entity_index 是否有新条目
 import json
-data = json.load(open('apps/c2a5c8e8-*/data/memories/entity_index.json'))
+data = json.load(open('apps/<实例短id>-*/data/memories/entity_index.json'))
 print('ZHP' in data.get('entities', {}), 'A+' in data.get('entities', {}))
 "
 ```
@@ -107,7 +107,7 @@ python3 scripts/eval_memory_recall.py --output /tmp/recall_p1.json
 cat /tmp/recall_p1.json | python3 -m json.tool | head -20
 ```
 
-与 `apps/c2a5c8e8-*/data/memories/recall_eval_report.json`（改前基线）对比召回率。
+与 `apps/<实例短id>-*/data/memories/recall_eval_report.json`（改前基线）对比召回率。
 
 ## P2 验证（统一检索面）
 

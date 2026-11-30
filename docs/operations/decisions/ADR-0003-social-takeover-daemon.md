@@ -3,7 +3,7 @@
 
 ## 背景与动机
 2026-08-25 上线的飞书社交接管 daemon，事实常驻 6 天（LaunchAgent
-com.zhp.social-takeover），但代码散落：主逻辑在 apps/c2a5c8e8 workspace、
+com.zhp.social-takeover），但代码散落：主逻辑在当时实例的 workspace、
 hooks 在 interfaces/social/feishu_takeover.py。08-31 修复 import bug 时直接
 apply 未走流程——本 ADR 即补账，并升格为正式系统常驻件。
 

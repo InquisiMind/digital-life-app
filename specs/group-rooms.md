@@ -35,7 +35,7 @@
 - **跨房工具**：`notify_room(room_id, text)` 显式跨房投递；跨房消息在目标房标记来源徽标（房名·发言者）。防止"在 A 房说话漏到 B 房"与"想跨房却发错房"两类事故。
 
 ### 2.3 AI↔AI 只有两个动词
-- **consult**（咨询，期待回复）：`consult(room_id, target, question)` → 目标被唤醒并回答，回答入账。
+- **consult**（征询，期待回复）：`consult(room_id, target, question)` → 目标被唤醒并回答，回答入账。
 - **notify**（通知，不等待）：`notify(room_id, target, text)` → 投递即消费。
 - 不新增第三种协作动词；复杂协作（分工/汇总）= 管家实例用 spawn_subagent（E-08 ✅）+ 这两个动词编排。
 

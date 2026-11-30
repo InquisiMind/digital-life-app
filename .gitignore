@@ -16,7 +16,7 @@ apps/*/
 !apps/.gitkeep
 
 # === 业务层 ===
-# business/ 是业务产品实现（AI 战略咨询、团队协作等平台层），含业务细节，
+# business/ 是业务产品实现（外部业务平台层），含业务细节，
 # 不入公开远端 GitHub；本地由 business/ 内独立私有 git 仓库做版本管理。
 business/
 
@@ -76,6 +76,12 @@ docs/design/*
 !docs/blog/role-user-end-of-era.md
 !docs/philosophy/
 !docs/philosophy/fourth-quadrant-entity.md
+!docs/architecture/
+!docs/architecture/proactive-event-mechanism-v1.png
+!docs/architecture/proactive-event-mechanism-full.png
+!docs/theory/
+docs/architecture/*.html
+docs/architecture/proactive-event-mechanism.png
 # scripts/ 与 tests/ 现已纳入版本控制（运维脚本 + 单测都有保留价值）
 # __pycache__ 已全局 ignore，不影响 scripts/tests 子目录
 config/local.yaml
@@ -84,14 +90,6 @@ configs/local.yaml
 configs/secrets.env
 backups/
 
-# === 交易运行时数据（代码保留，数据忽略） ===
-invest/account.json
-invest/trade_log.md
-invest/decision_log.json
-invest/investment_journal.json
-invest/diary.md
-invest/morning_report.md
-invest/journal.md
 
 # === 状态文件 ===
 zero_state.json
@@ -199,10 +197,8 @@ interfaces/web/voice-panel/
 # UI 测试产物（截图/临时）
 tests-ui/artifacts/
 
-# 构建产物（前端控制台 build 输出）
-interfaces/web/employee-console/dist/
 
-# 业务层专属数据与测试（元理咨询部署所有，基座仓不带——基座禁 import business.*）
+# 业务层专属数据与测试（业务部署所有，基座仓不带——基座禁 import business.*）
 config/agent_defs/
 
 # shared 运行时数据与私有导出（工具注册账本/认知导出/内部研究不出仓）
@@ -214,3 +210,12 @@ config/agent_defs/
 /shared/mvp_*
 /shared/p2_*
 /shared/state.db
+
+# === 推公开仓前新增（2026-11-30） ===
+# 感知热键路由表是机器级配置（真实实例 UUID），仓库只留 config/perception.example.yaml
+config/perception.yaml
+# 模块注册/事件持久层是运行时自建状态（token 哈希等），缺失时引擎自动重建
+config/modules.json
+config/module_event_types.yaml
+# 内部商业化 rollout 方案（定价/收入线），不出公开仓
+specs/mac-product-commercial-rollout.md

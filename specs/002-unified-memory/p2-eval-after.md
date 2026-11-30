@@ -34,7 +34,7 @@ python3 -m pytest tests/
 
 **P2 引入的回归 = 0**
 
-## 召回评估 (`scripts/eval_memory_recall.py c2a5c8e8-*`, 111.8s)
+## 召回评估 (`scripts/eval_memory_recall.py <实例短id>-*`, 111.8s)
 
 | Metric | Entity | Vector | **Unified** ✨ | **Combined(三路并集)** ✨ |
 |---|---|---|---|---|

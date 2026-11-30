@@ -8,8 +8,6 @@ event_types:
       text: string
       sender_id: string?
       sender_name: string?
-      nurture_kinds: string[]?
-      deltas: object?
       attachments: object[]?
     description: 你发消息（打字或语音）时触发，TA 因此醒来回应
     debounce_window_s: 0
@@ -122,26 +120,24 @@ event_types:
   initiative:
     display_name: 主动探索
     trigger_type: condition
-    trigger_description: 精力充沛且长时间没有外界事件打扰时触发，鼓励你主动推进工作或探索新方向
+    trigger_description: 长时间没有外界事件打扰时触发，鼓励你主动推进工作或探索新方向
     priority: 4
     payload_schema:
       hours_idle: number?
-      energy: number?
-      urgency: number?
-    description: 精力超过阈值且长时间无活动时触发（主动找事做）
+    description: 长时间无活动时触发（主动找事做）
     debounce_window_s: 300
     merge_policy: latest
     consumption_policy: on_detail
     wake_prompt: '⚡ 主动推进的好时机——
 
-      精力：{energy}，已空闲：{hours_idle} 小时（综合 urgency={urgency}）。
+      已空闲：{hours_idle} 小时。
 
 
       看你注入的待办看板：有 in_progress 的事 → 接着推；有今天/过期未处理的 → 优先清掉；
 
-      看板干净且 urgency 高 → 想想有没有该做但没列上的，创建一条再开干；没什么真要做 → rest，别刷存在感。
+      看板干净 → 想想有没有该做但没列上的，创建一条再开干；没什么真要做 → rest，别刷存在感。
 
-      urgency≥7 优先推具体目标；≤6 可探索或整理。
+      有明确目标就优先推具体目标；没有则可以探索或整理。
 
       做完 `write_file(name="scratchpad")` 留进度。
 
@@ -408,8 +404,7 @@ event_types:
     trigger_type: system
     trigger_description: 模型在同一事件上下文中跑了太多轮，系统提醒考虑拆任务或休息
     priority: 1
-    payload_schema:
-      energy: number
+    payload_schema: {}
     description: 轮次预算耗尽时系统自动注入，提醒模型考虑拆任务、下次苏醒再做
     debounce_window_s: 0
     merge_policy: latest
@@ -419,8 +414,6 @@ event_types:
       - 当前任务是否可以拆分成更小的步骤？有些部分下次苏醒后再做？
 
       - 用 record_thought 或 write_file(name="scratchpad") 记下进度，收尾休息。
-
-      精力有限，合理分配比一次干完更重要。当前精力：{energy}。
 
       '
     allowed_tools: []
@@ -448,8 +441,10 @@ event_types:
       media_path: string?
       ok: boolean?
     description: 你的语音消息（每说一句，TA 就收到一条并回应）
-    debounce_window_s: 8
-    merge_policy: accumulate
+    # 8s 合批退役（2026-11-16 zhp「每句话即时回应」→ 11-18 小满壳同病同修）：
+    # 语音对话每句=一个即时事件，合批让每句话干等窗口到期才唤醒。
+    debounce_window_s: 0
+    merge_policy: latest
     consumption_policy: on_trigger
     wake_prompt: '👁️ 人类在呼唤你
 

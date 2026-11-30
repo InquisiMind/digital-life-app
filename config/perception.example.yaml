@@ -1,0 +1,16 @@
+# 感知热键单守护路由表（模板）
+#
+# 复制为 config/perception.yaml 后填写（已 gitignore，不入库）：
+#   cp config/perception.example.yaml config/perception.yaml
+#
+# 一个进程（master 内的 HotkeyRouterDaemon）持有全部全局热键监听，
+# 按键路由到对应实例：录音落盘、事件上报、ASR 配置都用被路由实例自己的。
+# 实例 UUID 在管理台「实例」面板复制。
+#
+# 不配置本文件时热键守护默认关闭，其余功能不受影响。
+daemon:
+  enabled: false
+routes: {}
+# routes:
+#   cmd+shift+p: <实例UUID>   # 录音 + 语音
+#   cmd+shift+h: <实例UUID>   # 语音备忘

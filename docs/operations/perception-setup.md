@@ -60,7 +60,7 @@ digital-life logs -f | grep -i perception
 应看到：
 
 ```
-Instance c2a5c8e8 perception daemon started
+Instance <uuid> perception daemon started
 ```
 
 然后按 **cmd+shift+p**：

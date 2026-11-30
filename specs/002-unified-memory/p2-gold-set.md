@@ -19,7 +19,7 @@
 ```jsonl
 {"query": "A+ 策略表现", "should_match_kinds": ["digest_session", "conversation", "rules", "lessons"], "should_mention_topic": "A+"}
 {"query": "涨停次日如何处理", "should_match_kinds": ["digest_session", "lessons", "rules"], "should_mention_topic": "次日"}
-{"query": "模拟炒股项目进展", "should_match_kinds": ["digest_session", "conversation"], "should_mention_topic": "模拟"}
+{"query": "模拟经营项目进展", "should_match_kinds": ["digest_session", "conversation"], "should_mention_topic": "模拟"}
 {"query": "companion 虚拟陪伴", "should_match_kinds": ["digest_session"], "should_mention_topic": "companion"}
 {"query": "情绪边界", "should_match_kinds": ["conversation", "rules", "consciousness"], "should_mention_topic": "情绪"}
 {"query": "断档恢复机制", "should_match_kinds": ["lessons", "rules"], "should_mention_topic": "断档"}

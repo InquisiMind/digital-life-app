@@ -7,7 +7,7 @@
 推荐使用 CLI：
 
 ```bash
-digital-life init --display-name "Zero"
+digital-life init --display-name "新实例名"
 ```
 
 创建过程会：
@@ -319,7 +319,7 @@ GLM / DeepSeek-Reasoner / Qwen3 / Kimi-K1.5 思考模型在响应 `message.reaso
 
 思考深度是**人**的基本配置：`agent.reasoning_depth: quick | standard | deep`（快答 / 标准 / 深思），
 三层合并 `config/default.yaml`（兜底 standard）→ `config/local.yaml` → 人的 `apps/<id>/config/app.yaml`。
-实例在控制台「实例配置 → 任务策略」改，咨询的人（def）在服务台 def 详情「模型」改；改完下次唤醒生效。
+实例在控制台「实例配置 → 任务策略」改，服务对象（def）在服务台 def 详情「模型」改；改完下次唤醒生效。
 每次模型调用就按这个档——运行时没有快答 / 自主升档 / 卡住兜底等场景规则（2026-10-20 定稿，旧 think_cycle 退役）。
 网关值域与家族声明表不同（newapi 只认 low/high/max）时，在机器层 `local.yaml` 声明 `model.reasoning_depth_map: {deep: max}`；
 声明错了端点会 400 并在日志里点名该档，改配置即可，不做运行时自学映射。

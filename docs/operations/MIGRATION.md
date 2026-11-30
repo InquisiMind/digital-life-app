@@ -29,8 +29,8 @@
 ### 3.1 新机准备
 ```
 # bootstrap 新实例（得到新 app id）后，先把旧机整个迁移目录复制过去（脚本+两份 bundle）：
-#   旧机: 数字生命/apps/c2a5c8e8-e4f5-4c69-be3e-aac49903081d/workspace/memory_migration/  （export v0.4 + restore 脚本 + bundle_zero_v0.4.tar.gz）
-#   旧机: 数字生命/apps/5052c33a-e700-44dd-aea3-00e04a661ab1/workspace/migration/bundle_alpha_v3.tar.gz  （挪进新机 memory_migration/）
+#   旧机: 数字生命/apps/<uuid>/workspace/memory_migration/  （export v0.4 + restore 脚本 + bundle_zero_v0.4.tar.gz）
+#   旧机: 数字生命/apps/<uuid>/workspace/migration/bundle_v3.tar.gz  （挪进新机 memory_migration/）
 #   新机: 数字生命/apps/<新实例id>/workspace/memory_migration/
 cd 数字生命/apps/<新实例id>/workspace/memory_migration
 ```

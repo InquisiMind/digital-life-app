@@ -90,7 +90,7 @@
 | GET /api/system/skills/content?key= | 技能详情（SKILL.md 全文） | Mac 应用·配置抽屉 | ✅ |
 | POST /api/system/skills/toggle | 技能启用/停用 | 管理台 | ✅ 能力已在（Mac 应用里技能列表目前只读展示，启用开关待接线这条） |
 | GET/POST/PUT/DELETE /api/system/event-types | 事件类型管理 | Mac 应用·配置抽屉（只读展示） | ✅ |
-| GET/POST /api/customer/model-config | 个人模型配置（服务台客户视角） | 咨询台 | ✅ |
+| GET/POST /api/customer/model-config | 个人模型配置（服务台客户视角） | 服务台 | ✅ |
 
 ## 八、系统与监控
 
@@ -113,7 +113,7 @@
 | GET /voice/panel | 菜单栏快速面板 | Mac 壳·托盘菜单 | ✅ |
 | GET /voice | ~~网页语音控制台~~ | — | 🚫 已下线（410），防第二客户端抢语音会话 |
 | GET /employee/{id} | 网页管理台（完整控制台 SPA） | 浏览器 | 🚫 待退役（specs/console-retirement.md 刀1，能力迁移账本已定） |
-| GET /customer、/teamwork、/services | 咨询客户台/协作台/服务管理台 | 对应产品面 | ✅（独立产品线，不在退役范围） |
+| GET /customer、/teamwork、/services | 客户服务台/协作台/服务管理台 | 对应产品面 | ✅（独立产品线，不在退役范围） |
 | GET /oauth/feishu/callback | 飞书授权回调 | 飞书 | ⚠️ 回调地址硬编码 localhost，云端部署下授权会失败 |
 
 ## 十、内部通道（产品勿动）
@@ -124,7 +124,7 @@
 
 ## 附：业务台接口（独立产品面，不属 Mac 应用）
 
-咨询客户台 `/api/customer/*`（18 条：登录/会话/附件/模型配置）· 服务管理台 `/api/admin/*`（57 条：服务定义/技能管理/项目/模板）· 协作台 `/api/teamwork/*`（17 条：群会话/员工目录）——已登记于 specs/contracts/C2-backend-api.md §H。
+客户服务台 `/api/customer/*`（18 条：登录/会话/附件/模型配置）· 服务管理台 `/api/admin/*`（57 条：服务定义/技能管理/项目/模板）· 协作台 `/api/teamwork/*`（17 条：群会话/员工目录）——已登记于 specs/contracts/C2-backend-api.md §H。
 
 ## 附：全部问题清单与处置建议
 
