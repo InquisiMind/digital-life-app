@@ -72,5 +72,32 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -q "DigitalLifeLo
 else
     echo "── 重签：adhoc（提示：钥匙串建一次 DigitalLifeLocal 代码签名证书，授权不再随升级丢失）──"
 fi
-codesign --force --deep --sign "$SIGN_ID" "$APP" 2>/dev/null
-codesign --verify --deep --strict "$APP" && echo "  ✅ 签名校验通过"
+# 2026-11-30 教训：证书私钥的钥匙串授权弹窗没人点时，codesign 会无限期阻塞
+# （11-14 与 11-30 两次构建都卡死在此，且 2>/dev/null 把失败吞掉、留下破封产物）。
+# 改为带界重签：120 秒未完成即杀掉、清 .cstemp 残留、退回 adhoc，保证产线总能出包。
+resign_app() {
+    local sign_id="$1"
+    codesign --force --deep --sign "$sign_id" "$APP" &
+    local pid=$!
+    for _ in $(seq 1 120); do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
+        sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null
+    echo "  ⚠️  证书签名 120 秒未完成（钥匙串授权弹窗待确认？），退回 adhoc —— 本次构建后 TCC 授权会随升级失效"
+    return 1
+}
+find "$APP" -name '*.cstemp*' -delete   # 上次被杀的 codesign 会留孤儿临时文件，卡住下一次重签
+if resign_app "$SIGN_ID"; then
+    :
+else
+    find "$APP" -name '*.cstemp*' -delete
+    resign_app "-"
+fi
+find "$APP" -name '*.cstemp*' -delete
+if codesign --verify --deep --strict "$APP" 2>&1; then
+    echo "  ✅ 签名校验通过"
+else
+    echo "  ❌ 签名校验失败——出包前必须修复，禁止带着破封产物发布" >&2
+    exit 1
+fi
