@@ -1,8 +1,24 @@
-# engine-test @ 2b1b025 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46360533548
+# engine-test @ 6da5db0 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46367336231
 
 ## job/step 结论
 ```
+job: windows-build -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run astral-sh/setup-uv@v5 -> success
+  step: Run actions/setup-node@v4 -> success
+  step: Run dtolnay/rust-toolchain@stable -> success
+  step: Run swatinem/rust-cache@v2 -> success
+  step: Package resources (runtime/deps/engine) -> success
+  step: Cargo build (release, limited jobs) -> success
+  step: Build NSIS installer -> in_progress
+  step: Upload installer -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run swatinem/rust-cache@v2 -> pending
+  step: Post Run actions/setup-node@v4 -> pending
+  step: Post Run astral-sh/setup-uv@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: engine-windows-test -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -13,23 +29,6 @@ job: engine-windows-test -> in_progress
   step: Publish report to ci-report branch -> in_progress
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> success
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run astral-sh/setup-uv@v5 -> success
-  step: Run actions/setup-node@v4 -> success
-  step: Run dtolnay/rust-toolchain@stable -> success
-  step: Run swatinem/rust-cache@v2 -> success
-  step: Package resources (runtime/deps/engine) -> success
-  step: Cargo build (release, limited jobs) -> success
-  step: Build NSIS installer -> success
-  step: Upload installer -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run swatinem/rust-cache@v2 -> success
-  step: Post Run actions/setup-node@v4 -> success
-  step: Post Run astral-sh/setup-uv@v5 -> success
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
 ```
 ## 日志尾部（pytest-win.log）
 ```
@@ -141,5 +140,5 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
   +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
   ?            ^^
     ]
-4 failed, 1438 passed, 52 skipped, 3 warnings in 305.09s (0:05:05)
+4 failed, 1438 passed, 52 skipped, 3 warnings in 138.41s (0:02:18)
 ```
