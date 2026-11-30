@@ -1,8 +1,18 @@
-# windows-build @ ec2b641 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46358115398
+# windows-build @ 2b1b025 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46360533548
 
 ## job/step 结论
 ```
+job: engine-windows-test -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run actions/setup-python@v5 -> success
+  step: Install engine + capabilities + dev -> success
+  step: Run engine test suite -> in_progress
+  step: Engine smoke (/health) -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -19,17 +29,6 @@ job: windows-build -> in_progress
   step: Post Run actions/setup-node@v4 -> pending
   step: Post Run astral-sh/setup-uv@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: engine-windows-test -> success
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run actions/setup-python@v5 -> success
-  step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> success
-  step: Engine smoke (/health) -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> success
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
 ```
 ## 日志尾部（mac-app/build-nsis.log）
 ```
@@ -53,7 +52,7 @@ job: engine-windows-test -> success
     [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life") generated 2 warnings (run `cargo fix --bin "digital-life" -p digital-life` to apply 1 suggestion)
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.62s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.42s
        Built application at: D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe
         Info Patching D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe with bundle type information: nsis
  Downloading https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip
@@ -64,13 +63,13 @@ job: engine-windows-test -> success
         Info Target: x64
      Running makensis to produce D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.27_x64-setup.exe
     Finished 1 bundle at:
-        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.27_x64-setup.exe (62.14 MiB)
+        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.27_x64-setup.exe (62.15 MiB)
 
 ── 阶段结果 ──
 NSIS_OK
 ── exe 产物 ──
-total 63632
-drwxr-xr-x 1 runneradmin 197121        0 Nov 30 05:23 .
-drwxr-xr-x 1 runneradmin 197121        0 Nov 30 05:21 ..
--rwxr-xr-x 1 runneradmin 197121 65158917 Nov 30 05:23 Digital Life_1.5.27_x64-setup.exe
+total 63640
+drwxr-xr-x 1 runneradmin 197121        0 Nov 30 05:40 .
+drwxr-xr-x 1 runneradmin 197121        0 Nov 30 05:38 ..
+-rwxr-xr-x 1 runneradmin 197121 65164404 Nov 30 05:40 Digital Life_1.5.27_x64-setup.exe
 ```
