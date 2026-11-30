@@ -1,5 +1,5 @@
-# engine-test @ e41285e (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46369648046
+# engine-test @ 041d1f9 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46376353325
 
 ## job/step 结论
 ```
@@ -140,5 +140,5 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
   +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
   ?            ^^
     ]
-4 failed, 1438 passed, 52 skipped, 3 warnings in 197.70s (0:03:17)
+4 failed, 1438 passed, 52 skipped, 3 warnings in 162.26s (0:02:42)
 ```
