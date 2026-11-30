@@ -1,5 +1,5 @@
-# windows-build @ e41285e (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46369648046
+# windows-build @ 041d1f9 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46376353325
 
 ## job/step 结论
 ```
@@ -53,7 +53,7 @@ job: windows-build -> in_progress
     [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life") generated 2 warnings (run `cargo fix --bin "digital-life" -p digital-life` to apply 1 suggestion)
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.45s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.44s
        Built application at: D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe
         Info Patching D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe with bundle type information: nsis
  Downloading https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip
@@ -69,8 +69,8 @@ job: windows-build -> in_progress
 ── 阶段结果 ──
 NSIS_OK
 ── exe 产物 ──
-total 63632
-drwxr-xr-x 1 runneradmin 197121        0 Nov 30 07:00 .
-drwxr-xr-x 1 runneradmin 197121        0 Nov 30 06:57 ..
--rwxr-xr-x 1 runneradmin 197121 65156072 Nov 30 07:00 Digital Life_1.5.27_x64-setup.exe
+total 63636
+drwxr-xr-x 1 runneradmin 197121        0 Nov 30 07:52 .
+drwxr-xr-x 1 runneradmin 197121        0 Nov 30 07:50 ..
+-rwxr-xr-x 1 runneradmin 197121 65160032 Nov 30 07:52 Digital Life_1.5.27_x64-setup.exe
 ```
