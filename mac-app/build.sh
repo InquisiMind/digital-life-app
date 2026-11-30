@@ -101,3 +101,21 @@ else
     echo "  ❌ 签名校验失败——出包前必须修复，禁止带着破封产物发布" >&2
     exit 1
 fi
+
+# ── 重封 DMG（2026-11-30 产线缺口：tauri 的 DMG 封装发生在本脚本清洗/重签之前，
+#    直接发 bundle/dmg 里的产物 = 破封 app；上一版发布即中招）。必须从上面这份
+#    清洗+重签过的 .app 重封，zlib-9 压缩。──
+APP_VER=$(/usr/bin/python3 -c "import json;print(json.load(open('tauri.conf.json'))['version'])")
+DMG_OUT="target/release/bundle/dmg/Digital Life_${APP_VER}_aarch64.dmg"
+DMG_STAGE=$(mktemp -d /tmp/dl-dmg-stage.XXXXXX)
+cp -R "$APP" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+if hdiutil create -volname "Digital Life" -srcfolder "$DMG_STAGE" -format UDZO \
+       -imagekey zlib-level=9 -ov -quiet "$DMG_OUT"; then
+    echo "  ✅ DMG 已重封: $DMG_OUT ($(du -h "$DMG_OUT" | cut -f1 | tr -d ' '))"
+else
+    echo "  ❌ DMG 重封失败——禁止发布破封产物" >&2
+    rm -rf "$DMG_STAGE"
+    exit 1
+fi
+rm -rf "$DMG_STAGE"
