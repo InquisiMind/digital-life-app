@@ -166,3 +166,48 @@ def test_recap_window_trims_old_digests():
 
     now = _time.time()
     msgs = []
+
+# ─────────────── 2026-11-30 加宽：5×100 → 10×200 ───────────────
+
+
+def test_window_context_default_limit_widened_to_10(monkeypatch):
+    """默认窗口 10 条（原 5 条）：连发指令串不能掉出窗口（11-30 事故）。"""
+    import domain.lifecycle.conversation_log as cl
+
+    seen = {}
+
+    def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
+        seen["limit"] = limit
+        return [
+            {"direction": "in", "text": f"第{i}句", "sender_name": "浩普",
+             "created_at": f"2026-11-30T22:{i:02d}:00"}
+            for i in range(20)
+        ]
+
+    monkeypatch.setattr(cl, "read_conversation", fake_read_conversation)
+    out = cl.read_window_context(conversation_id="c", platform="voice")
+    assert seen["limit"] == 12, "底层拉取 limit+2（10+2 防当前话占位）"
+    lines = [ln for ln in out.splitlines() if ln.startswith("[")]
+    assert len(lines) == 10, f"窗口应回 10 条，实际 {len(lines)}"
+
+
+def test_window_context_line_truncation_200_not_100(monkeypatch):
+    """单条截断 200 字（原 100）：「这个窗口你在这个窗口跟…」式指令不能被拦腰斩断。"""
+    import domain.lifecycle.conversation_log as cl
+
+    long_text = ("把这个对比文档投到左边那个「计划」窗口里去，投完给我留个记录，别发飞书链接；"
+                 "补充背景：这是记忆分级压缩方案的 M0 对比稿，工程那边等着拿去改打断策略，" + "细节" * 80)
+
+    def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
+        return [
+            {"direction": "in", "text": long_text, "sender_name": "浩普",
+             "created_at": "2026-11-30T22:04:00"},
+        ]
+
+    monkeypatch.setattr(cl, "read_conversation", fake_read_conversation)
+    out = cl.read_window_context(conversation_id="c", platform="voice")
+    line = [ln for ln in out.splitlines() if ln.startswith("[")][0]
+    kept = line.split("：", 1)[1]
+    assert len(kept) == 200, f"截断应为 200 字，实际 {len(kept)}"
+    # 100 字截断点之后的原文必须保留（旧实现在这里就断了）
+    assert "投完给我留个记录" in kept

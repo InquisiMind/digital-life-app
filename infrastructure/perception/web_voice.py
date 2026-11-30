@@ -454,6 +454,14 @@ class WebVoiceSession:
         "3. 接到需要干活的请求（查资料/跑工具/写文件等耗时的事），先用一句"
         "简短口语应声（如「稍等，我看一下」）让对方知道收到了，再去干活，"
         "做完再汇报结果——绝不能闷头干活让对方干等。\n"
+        "4. 对方一句连一句发过来时，如果这轮决定不展开回应，也要极简应一声"
+        "（「嗯」「收到」）让 TA 知道话进耳了——TA 靠这个确认没在对空气说话"
+        "（2026-11-30 事故：连发多条零回执，TA 以为上下文丢了）。回执跟着"
+        "当轮一起说，不用单独为一句话醒一次。\n"
+        "5. 干耗时活时让对方知道我活着：接活先应一声，干的过程中有进展或"
+        "卡住了就说一句（「投进去了」「卡在找窗口」）——对方靠这个确认我没死、"
+        "没干等。但每次开口要有新信息：同一个状态不重复播，应了声就真动手，"
+        "别拿「稍等我去看」代替去看。\n"
     )
 
     def __init__(
@@ -802,6 +810,18 @@ class WebVoiceSession:
         self._interrupted_agent_text.append(text)
         del self._interrupted_agent_text[:-12]   # 有界：只留最近 12 段
 
+    def _held_release_ready(self) -> bool:
+        """补播放行判据（2026-11-30 补播竞态守卫）。
+
+        水位由首个确认句抬升，而转写非实时——静默 2s 触发补播时确认句常常
+        没到，水位未抬 → 复查全放行 → 旧内容插播（zhp「不该播我输入完之前
+        的对话」）。ASR 还在吐新字或缓冲有未消费定稿 = 本轮输入未收口，
+        再扣一轮（迟放好过吞，语义不变）。
+        """
+        if time.time() - self._last_partial_new_at <= 2.0:
+            return False
+        return not self._buf.pending_content()
+
     def hold_tts_audio(self, wav_bytes: bytes, text: str, seq: int,
                        reply_ts: float = 0.0) -> None:
         """抢话扣住待放（2026-11-10 zhp B：扣而不吞）。
@@ -1095,7 +1115,7 @@ class WebVoiceSession:
         # 扣住 TTS 补播（2026-11-10 zhp B"迟放好过吞"）：连续 2s 无真声=窗口
         # 残烟散尽，把抢话期扣住的段按序补播。VAD 缺席时 _last_vad_speech_at
         # 恒 0 → 差值巨大 → 空队列检查直过，无副作用。
-        if self._held_tts and time.time() - self._last_vad_speech_at > 2.0:
+        if self._held_tts and time.time() - self._last_vad_speech_at > 2.0 and self._held_release_ready():
             self._release_held_tts()
         # ── PCM 门控（2026-10-30 zhp："说完了很久不转写完成"根治）──
         # VAD 优先（业界标准声学层）：silero 帧级判人声——键盘/空调/人声频

@@ -1,11 +1,16 @@
 """首轮速答降档（first_call_depth）机制测试。
 
-语音会话事件带 quick_first_reply → scheduler 传 first_call_depth="quick" →
-本 wake 第一次 LLM 调用降档，之后的调用回到人的基本档。
+每次唤醒的第一次 LLM 调用固定 quick（2026-11-29 zhp「事件首轮不思考，后续
+执行要思考」）→ scheduler 传 first_call_depth=FIRST_CALL_DEPTH → 本 wake 第一次
+LLM 调用降档，之后的调用回到人的基本档。
 """
 from __future__ import annotations
 
-from infrastructure.ai.agent import AIAgent
+import pytest
+
+from domain.lifecycle import scheduler
+from infrastructure.ai.agent import AIAgent, ChatCancelled
+from infrastructure.ai.providers import DeepSeekProvider
 
 
 def _bare_agent(depth: str, first_call_depth: str = "") -> AIAgent:
@@ -27,6 +32,12 @@ def test_first_call_quick_then_standard():
     assert third == {"depth": "standard"}
 
 
+def test_first_call_quick_then_deep():
+    agent = _bare_agent("deep", first_call_depth="quick")
+    assert agent._effective_reasoning_config() == {"depth": "quick"}
+    assert agent._effective_reasoning_config() == {"depth": "deep"}
+
+
 def test_no_override_uses_base_depth():
     agent = _bare_agent("deep")
     assert agent._effective_reasoning_config() == {"depth": "deep"}
@@ -41,14 +52,58 @@ def test_override_keeps_depth_map():
     assert out == {"depth": "quick", "depth_map": {"deep": "max"}}
 
 
-def test_scheduler_flag_scan_shape():
-    """scheduler 的 payload 扫描语义：任一待唤醒事件带 quick_first_reply 即命中。"""
-    events = [
-        {"payload": {"reply_channel": "voice"}},
-        {"payload": {"quick_first_reply": True, "reply_channel": "voice"}},
-    ]
-    assert any(bool((ev.get("payload") or {}).get("quick_first_reply")) for ev in events)
-    assert not any(
-        bool((ev.get("payload") or {}).get("quick_first_reply"))
-        for ev in [{"payload": {}}, {}]
-    )
+def test_scheduler_first_call_depth_is_quick_for_every_wake():
+    """首轮速答对所有事件成立——不再依赖事件 payload 的 quick_first_reply 标记。"""
+    assert scheduler.FIRST_CALL_DEPTH == "quick"
+
+
+def _loop_agent(tmp_path, monkeypatch, *, first_call_depth: str) -> tuple[AIAgent, list[str]]:
+    """最小可跑的唤醒循环：假 _chat 记下本次拿到的档位；第一次被抢占取消，
+    第二次直接抛哨兵异常退出循环。"""
+    agent = AIAgent.__new__(AIAgent)
+    agent.session_id = ""
+    agent.session_db = None
+    agent.audit_ctx = None
+    agent.session_log_file = tmp_path / "no-session-log.json"
+    agent.max_iterations = 3
+    agent._provider = DeepSeekProvider()
+    agent.reasoning_config = {"depth": "standard"}
+    agent._first_call_depth_pending = first_call_depth
+    agent._preempt_streak = 0
+    agent._preempt_disabled = False
+    depths: list[str] = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_chat(_messages):
+        depths.append(agent._effective_reasoning_config()["depth"])
+        if len(depths) == 1:
+            raise ChatCancelled()
+        raise _Stop()
+
+    monkeypatch.setattr(agent, "_chat", fake_chat)
+    monkeypatch.setattr(agent, "_append_message", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "_write_log", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "_dump_llm_input", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "_can_call_llm", lambda: True)
+    with pytest.raises(_Stop):
+        agent.run_conversation("在吗")
+    return agent, depths
+
+
+def test_preempt_cancel_rearms_first_call_quick(tmp_path, monkeypatch):
+    """首轮调用被抢占取消=这次唤醒还没有完成的调用：重拼后的首答仍是速答。
+
+    速答标记在 _chat 组请求时就被消费；取消后若不复位，重发的首答会带着思考
+    出来（「事件首轮不思考」在抢话路径上失效）。"""
+    agent, depths = _loop_agent(tmp_path, monkeypatch, first_call_depth="quick")
+    assert depths == ["quick", "quick"]
+    # 第二次调用同样消费了标记；之后再被取消也只会复位成空（不无限速答）
+    assert agent._preempt_streak == 1
+
+
+def test_preempt_cancel_after_first_completed_call_keeps_base_depth(tmp_path, monkeypatch):
+    """非首轮的调用被取消：复位的本来就是空，不会把基本档误降成速答。"""
+    _, depths = _loop_agent(tmp_path, monkeypatch, first_call_depth="")
+    assert depths == ["standard", "standard"]

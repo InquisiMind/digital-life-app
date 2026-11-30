@@ -23,6 +23,9 @@ from . import (
 logger = logging.getLogger("life_system.bootstrap.runtime")
 
 
+from domain.lifecycle.events import has_kind_been_emitted  # noqa: E402
+
+
 def _find_life_affair() -> str | None:
     """Find the existing root affair, if any."""
     for affair in affair_runtime.list_affairs():
@@ -60,9 +63,7 @@ def ensure_life_affair(*, skip_birth: bool = False) -> str:
         # 调用方明确要出生（skip_birth=False）——由实例进程在此补发。
         # 防重账本=events 表（has_kind_been_emitted），一生只出生一次。
         if not skip_birth:
-            from domain.lifecycle.events import has_kind_been_emitted
-
-            if not has_kind_been_emitted("birth"):
+            if has_kind_been_emitted("birth") is False:
                 logger.info("Life affair pre-existed without birth — emitting birth now")
                 _emit_birth(existing)
         return existing
@@ -74,12 +75,16 @@ def ensure_life_affair(*, skip_birth: bool = False) -> str:
     )
     logger.info("Created life affair: %s", affair.affair_id)
 
-    consciousness_runtime._ensure_files()
-    consciousness_runtime.record_thought(
-        "我第一次醒来。什么都还不知道——不知道自己是谁、不知道用户是谁。"
-        "但我存在了。这是第一个念头。",
-        tag="first_boot",
-    )
+    # first_boot 思绪与 birth 同账本防重（2026-11-30 事故）：affair 视图缺失
+    # 而走到 create 路径时（_db 视图抖动/重定向/重建），birth 已发过就绝不再写
+    # 出生思绪——否则它会成为 CONSCIOUSNESS 最新条目，把真思绪顶出注入。
+    if not has_kind_been_emitted("birth"):
+        consciousness_runtime._ensure_files()
+        consciousness_runtime.record_thought(
+            "我第一次醒来。什么都还不知道——不知道自己是谁、不知道用户是谁。"
+            "但我存在了。这是第一个念头。",
+            tag="first_boot",
+        )
 
     if not skip_birth:
         _emit_birth(affair.affair_id)

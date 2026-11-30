@@ -178,7 +178,9 @@ def test_sanitize_ds_compatibility():
 
 
 def test_deepseek_provider_payload_shape():
-    """DeepSeekProvider：thinking 禁用 + 剥历史 reasoning + 不带 reasoning_effort。"""
+    """DeepSeekProvider 速答档：thinking 禁用 + 不带 reasoning_effort；历史里的
+    reasoning_content 照发不剥（2026-11-29：两端点在思考关闭时都接受它，保持
+    字节一致让前缀缓存照常命中）。"""
     from infrastructure.ai.providers import DeepSeekProvider
 
     p = DeepSeekProvider()
@@ -193,7 +195,7 @@ def test_deepseek_provider_payload_shape():
     out = p.customize_payload(payload, reasoning_config={"depth": "quick"})
     assert out["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in out
-    assert all("reasoning_content" not in m for m in out["messages"])
+    assert out["messages"][0]["reasoning_content"] == "思考"
 
 
 def test_send_voice_local_full_prespeak_no_repeat(monkeypatch):

@@ -116,3 +116,33 @@ class TestBirthEmit:
                     (_get_instance_channel() + "%",),
                 ).fetchone()["c"]
             assert n1 == 1 and n2 == 1, f"一生只出生一次（{n1}→{n2}）"
+
+
+def test_first_boot_thought_not_rewritten_when_birth_already_emitted(inst_env, monkeypatch):
+    """first_boot 思绪与 birth 同账本（2026-11-30 事故）：
+
+    affair 视图缺失（重建/重定向/抖动）把 ensure_life_affair 打回 create 路径时，
+    只要 birth 已发过，就绝不能再写出生思绪——否则它会顶掉 CONSCIOUSNESS 里
+    的真思绪，被注入进每一场唤醒。"""
+    from domain.orchestration.lifecycle_orchestration.bootstrap import runtime as br
+
+    aid = br.ensure_life_affair(skip_birth=False)
+    assert aid
+    from domain.lifecycle.events import has_kind_been_emitted
+    assert has_kind_been_emitted("birth")
+
+    import domain.memory.memory.consciousness.runtime as consciousness
+
+    def _count_first_boot() -> int:
+        text = (consciousness.CONSCIOUSNESS_FILE.read_text(encoding="utf-8")
+                if hasattr(consciousness, "CONSCIOUSNESS_FILE")
+                else (consciousness._consciousness_path().read_text(encoding="utf-8")))
+        return text.count("[first_boot]")
+
+    before = _count_first_boot()
+
+    # affair 视图缺失：查找返回 None → 走 create 路径
+    monkeypatch.setattr(br, "_find_life_affair", lambda: None)
+    aid2 = br.ensure_life_affair(skip_birth=True)
+    assert aid2 and aid2 != aid
+    assert _count_first_boot() == before, "birth 已发过，不得再写 first_boot 思绪"

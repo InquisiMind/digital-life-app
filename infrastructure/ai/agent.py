@@ -180,9 +180,9 @@ class AIAgent:
     api_mode: str = "chat_completions"
     max_iterations: int = 90
     reasoning_config: Mapping[str, Any] | None = None
-    # 首轮降档（2026-10-28 网页语音会话）：事件 payload 带 quick_first_reply
-    # 时 scheduler 传 "quick"——本 wake 的**第一次** LLM 调用用该档（速答），
-    # 之后的调用回到人的基本档（继续干活可以思考）。空串 = 无覆盖。
+    # 首轮降档（2026-10-28 网页语音会话起；2026-11-29 扩到所有事件）：scheduler
+    # 传 "quick"——本 wake 的**第一次**调用用该档（速答），之后的调用回到人的
+    # 基本档（继续干活可以思考）。空串 = 无覆盖。
     first_call_depth: str = ""
     quiet_mode: bool = True
     platform: str = "l4"
@@ -456,6 +456,9 @@ class AIAgent:
             # 这一份是模型实际看到的，与前端渲染可能不一致——它是 ground truth。
             self._dump_llm_input(_messages_for_call)
 
+            # 速答档标记在 _chat 组请求时就被消费；记下调用前的值，被抢占取消时
+            # 重新武装（见 except ChatCancelled）。
+            _depth_pending = getattr(self, "_first_call_depth_pending", "")
             try:
                 response = self._chat(_messages_for_call)
             except ChatCancelled:
@@ -474,6 +477,9 @@ class AIAgent:
                     "CHAT_PREEMPTED streak=%d — 取消在飞调用，重拼新事件重新请求",
                     self._preempt_streak,
                 )
+                # 在飞调用作废=这次唤醒还没有任何一次完成的调用：速答标记复位，
+                # 重拼后的首答仍是速答（「事件首轮不思考」对抢占路径同样成立）。
+                self._first_call_depth_pending = _depth_pending
                 continue
             # 接通 LLM token usage（写 budget_log + 累加 session_*_tokens；预算闸门
             # 依赖它）。放在最小解析前，避免后续处理异常时丢这笔账。
@@ -1231,8 +1237,9 @@ class AIAgent:
         # 思考深度 = 这个人的基本档（reasoning_config.depth，来自 agent.reasoning_depth），
         # 每次调用都一样；运行时不再有快答/升档/卡住兜底等场景规则，也不做端点
         # 400 自学映射（2026-10-20 zhp 定稿：一个人一个档位，动态性归模型内部）。
-        # 唯一例外（2026-10-28 zhp 拍板，网页语音）：first_call_depth 让本 wake
-        # 第一次调用降档速答——语音对话要"先应一声再干活"，首答延迟是硬伤。
+        # 例外（2026-11-29 zhp「事件首轮不思考，后续执行要思考」，由 10-28 的
+        # 语音例外扩到所有事件）：first_call_depth 让本 wake 第一次调用降档速答
+        # ——先应一声，首答延迟是硬伤；之后的调用回基本档（干活可以思考）。
         reasoning_config = self._effective_reasoning_config()
         payload = self._provider.customize_payload(
             payload,

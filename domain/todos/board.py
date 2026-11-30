@@ -214,6 +214,20 @@ def _render_badges(item: dict, now_dt: Any) -> str:
     }.get(task.status, task.status)
     badges.append({"emoji": "·", "text": status_cn})
 
+    # 停滞时长（2026-11-30 zhp「待办要一定更新」）：updated_at 距今 ≥3 天
+    # 的活跃项、以及一切 paused——面板必须当场暴露"躺了多久"，对账才有抓手。
+    try:
+        from domain.lifecycle import clock as _clock
+        upd = _clock.parse_iso(task.updated_at) if task.updated_at else None
+        if upd is not None:
+            idle_days = (now_dt - upd).total_seconds() / 86400
+            if task.status == "paused":
+                badges.append({"emoji": "⏸", "text": f"停了 {max(1, int(idle_days))} 天"})
+            elif idle_days >= 3:
+                badges.append({"emoji": "💤", "text": f"{int(idle_days)} 天没动"})
+    except Exception:
+        pass
+
     # 优先级（只有 urgent / high 才标）
     if task.priority in ("urgent", "high"):
         badges.append({"emoji": "⚡", "text": CN_PRIORITIES.get(task.priority, task.priority)})
@@ -363,12 +377,34 @@ def _render_stats(items: list[dict]) -> str:
     no_criteria = sum(1 for i in items if not i["task"].acceptance_criteria)
     pending_plans = sum((i["plan_counts"] or {}).get("pending", 0) for i in items)
 
+    paused = sum(1 for i in items if i["task"].status == "paused")
+    stalled = 0
+    try:
+        from domain.lifecycle import clock as _clock
+        for i in items:
+            upd = _clock.parse_iso(i["task"].updated_at) if i["task"].updated_at else None
+            if upd is not None and (now_dt - upd).total_seconds() >= 3 * 86400:
+                stalled += 1
+    except Exception:
+        pass
+
     parts = [f"共 {total} 条（进行中 {in_progress}）"]
+    if paused > 0:
+        parts.append(f"⏸ 暂停 {paused}")
+    if stalled > 0:
+        parts.append(f"💤 {stalled} 条 ≥3 天没动")
     if no_criteria > 0:
         parts.append(f"⚠️ {no_criteria} 条缺完成标准")
     if pending_plans > 0:
         parts.append(f"📋 {pending_plans} 个待执行步骤")
-    return "\n".join(["", "> **面板状态**：" + " · ".join(parts)])
+    head = "\n".join(["", "> **面板状态**：" + " · ".join(parts)])
+    # 对账纪律（2026-11-30 zhp「要一定更新待办」）：面板每场都注入，纪律跟着面板走
+    rule = (
+        "> **待办纪律**：接下的事先建账再动手；状态跟事实走——动工 `in_progress`、"
+        "有进展就更新、卡住 `paused`+写明卡点（在等谁/缺什么，等人的主动去要）、"
+        "完成 `done`；rest 前面板必须与现实一致。"
+    )
+    return head + "\n" + rule
 
 
 def render_my_board(iid: str, now_dt: Any) -> str:

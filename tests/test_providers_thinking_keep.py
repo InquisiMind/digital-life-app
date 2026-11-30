@@ -1,17 +1,19 @@
 """LLM Provider — thinking_keep_mode 行为校验。
 
-覆盖三件事：
+覆盖四件事：
 1. resolve_provider 按模型名路由到正确 family class
 2. reuse 家族（GLMProvider）：跨轮 reasoning 拼回 assistant message 的 reasoning_content 字段
-3. drop 家族（GenericOpenAIProvider，DeepSeek/Qwen/Kimi/Moonshot 默认走这个）：
+3. drop 家族（GenericOpenAIProvider，Qwen/Kimi/Moonshot 默认走这个）：
    完全不动历史 messages，不写 reasoning_content —— 这是修 DeepSeek-Reasoner 多轮 400 的关键
+4. DeepSeekProvider（2026-11-29）：思考开关按档位，思考开启时回传 reasoning_content，
+   并给缺字段的 assistant 消息补空串（官方端点本轮工具链的硬约束）
 
-DeepSeek 服务端明确要求多轮 messages 不带 reasoning_content 字段，否则返回 400。
-本测试固化 GenericOpenAIProvider 默认 mode=drop 这一不变量。
+GenericOpenAIProvider 保持默认 mode=drop 这一不变量。
 """
 from __future__ import annotations
 
 from infrastructure.ai.providers import (
+    DeepSeekProvider,
     GLMProvider,
     GenericOpenAIProvider,
     OpenAIReasoningProvider,
@@ -54,11 +56,11 @@ def test_resolve_openai_reasoning_family():
 
 def test_resolve_generic_openai_for_domestic_models():
     # Qwen / Kimi / Moonshot / 裸 GPT 走 GenericOpenAIProvider（drop）；
-    # deepseek-* 走 DeepSeekProvider（2026-10-30 DS 官方直连接入后认领，同为 drop）
-    from infrastructure.ai.providers import DeepSeekProvider
+    # deepseek-* 走 DeepSeekProvider（2026-10-30 DS 官方直连接入后认领；2026-11-29
+    # 起按档位开思考，思考内容 reuse 回传）
     p = resolve_provider("deepseek-reasoner")
     assert isinstance(p, DeepSeekProvider), "deepseek-reasoner 应路由到 DeepSeekProvider"
-    assert p.thinking_keep_mode == "drop"
+    assert p.thinking_keep_mode == "reuse"
     for model in ["qwen-max", "kimi-k1.5", "moonshot-v1-8k", "gpt-4o", "unknown-model"]:
         p = resolve_provider(model)
         assert isinstance(p, GenericOpenAIProvider), f"{model} 应路由到 GenericOpenAIProvider"
@@ -284,3 +286,120 @@ def test_payload_not_mutated():
     src = {"model": "glm"}
     GLMProvider().customize_payload(src, reasoning_config={"depth": "standard"})
     assert src == {"model": "glm"}
+
+
+# ─────────────────── DeepSeek：思考开关按档位（2026-11-29）───────────────────
+
+
+def _mixed_turn() -> list[dict]:
+    """速答轮接思考轮的标准形状：事件 → 速答轮的工具调用（没有思考内容）→ 工具结果。"""
+    return [
+        {"role": "user", "content": "北京天气怎么样"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "晴"},
+    ]
+
+
+def test_deepseek_quick_disables_thinking():
+    """quick 档=首轮速答：思考整体关闭，不带 effort。"""
+    out = DeepSeekProvider().customize_payload({}, reasoning_config={"depth": "quick"})
+    assert out["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in out
+
+
+def test_deepseek_quick_drops_stale_reasoning_effort():
+    """上游若已带了 effort，思考关闭时一并去掉（关着思考谈 effort 没有意义）。"""
+    out = DeepSeekProvider().customize_payload(
+        {"reasoning_effort": "low"}, reasoning_config={"depth": "quick"},
+    )
+    assert out["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in out
+
+
+def test_deepseek_standard_and_deep_enable_thinking_with_effort():
+    p = DeepSeekProvider()
+    out = p.customize_payload({}, reasoning_config={"depth": "standard"})
+    assert out["thinking"] == {"type": "enabled"}
+    assert out["reasoning_effort"] == "high"
+    out = p.customize_payload({}, reasoning_config={"depth": "deep"})
+    assert out["thinking"] == {"type": "enabled"}
+    assert out["reasoning_effort"] == "max"
+
+
+def test_deepseek_missing_or_unknown_depth_disables_thinking():
+    """没给档位（或档位不认识）时保守关闭——DeepSeek 默认是开思考的，不能漏发开关。"""
+    p = DeepSeekProvider()
+    for cfg in (None, {}, {"depth": ""}, {"depth": "medium"}):
+        out = p.customize_payload({}, reasoning_config=cfg)
+        assert out["thinking"] == {"type": "disabled"}, cfg
+        assert "reasoning_effort" not in out
+
+
+def test_deepseek_depth_map_override_applies():
+    """配置层单档覆盖照常生效（网关值域不同时用）。"""
+    out = DeepSeekProvider().customize_payload(
+        {}, reasoning_config={"depth": "standard", "depth_map": {"standard": "low"}},
+    )
+    assert out["thinking"] == {"type": "enabled"}
+    assert out["reasoning_effort"] == "low"
+
+
+def test_deepseek_thinking_fills_empty_reasoning_key_on_quick_turn():
+    """官方端点硬约束：思考模式下，本轮工具链里速答轮的消息必须带 reasoning_content
+    字段（空串即可），否则 400「must be passed back」。"""
+    out = DeepSeekProvider().customize_payload(
+        {"messages": _mixed_turn()}, reasoning_config={"depth": "standard"},
+    )
+    assistant = out["messages"][1]
+    assert assistant["reasoning_content"] == ""
+    assert assistant["tool_calls"][0]["id"] == "call_1"   # 其余字段原样
+
+
+def test_deepseek_thinking_without_messages_key_adds_nothing():
+    """请求体没有消息列表时不凭空塞空列表——空 messages 发到端点就是 400。"""
+    out = DeepSeekProvider().customize_payload({}, reasoning_config={"depth": "standard"})
+    assert "messages" not in out
+    assert out["thinking"] == {"type": "enabled"}
+
+
+def test_deepseek_thinking_keeps_real_reasoning():
+    """思考轮自己的推理原样回传，不被空串覆盖，也不截短。"""
+    msgs = _mixed_turn() + [
+        {"role": "assistant", "content": "", "reasoning_content": "先查北京", "tool_calls": [
+            {"id": "call_2", "type": "function", "function": {"name": "get_wind", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_2", "content": "微风"},
+    ]
+    out = DeepSeekProvider().customize_payload({"messages": msgs}, reasoning_config={"depth": "standard"})
+    assert out["messages"][1]["reasoning_content"] == ""
+    assert out["messages"][3]["reasoning_content"] == "先查北京"
+    # user / tool 消息不被加字段
+    assert "reasoning_content" not in out["messages"][0]
+    assert "reasoning_content" not in out["messages"][2]
+
+
+def test_deepseek_customize_payload_does_not_mutate_input_messages():
+    """补字段落在副本上：agent 内存里的消息列表与其中每条 dict 都不能被改。"""
+    msgs = _mixed_turn()
+    src = {"messages": msgs}
+    out = DeepSeekProvider().customize_payload(src, reasoning_config={"depth": "standard"})
+    assert "reasoning_content" not in src["messages"][1]
+    assert "reasoning_content" not in msgs[1]
+    assert out["messages"] is not msgs
+    assert out["messages"][1] is not msgs[1]
+
+
+def test_deepseek_quick_leaves_messages_untouched():
+    """思考关闭时不碰消息：历史里已有的思考内容照发（两端点都接受），
+    与思考轮保持字节一致，前缀缓存照常命中。"""
+    msgs = _mixed_turn()
+    out = DeepSeekProvider().customize_payload({"messages": msgs}, reasoning_config={"depth": "quick"})
+    assert out["messages"] is msgs
+    assert "reasoning_content" not in out["messages"][1]
+
+
+def test_deepseek_reuses_bounded_rounds():
+    """DeepSeek 与 GLM 同上限：回传最近 5 轮推理，更早的由 agent 摘掉。"""
+    assert DeepSeekProvider().reuse_max_rounds == 5

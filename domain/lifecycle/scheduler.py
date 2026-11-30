@@ -53,6 +53,11 @@ _WAKE_FAIL_REDRIIVE_MAX = 3
 # 超过此阈值的 wake 视为僵尸,允许新 wake 抢占 lock。
 WAKE_ZOMBIE_SECONDS = float(os.environ.get("DIGITAL_LIFE_WAKE_ZOMBIE_SECONDS", "600"))  # 10 分钟
 
+# 每次唤醒第一次 LLM 调用的档位（2026-11-29 zhp「事件首轮不思考，后续执行要
+# 思考」）：固定速答——先应一声，之后的调用回到人的基本档（agent.reasoning_depth）。
+# 2026-10-28 的语音会话例外（事件 payload 带 quick_first_reply）由此扩到所有事件。
+FIRST_CALL_DEPTH = "quick"
+
 # 短间隔唤醒延续：记录每个实例上一轮 session 的结束时间。
 # 上轮结束 <15min 内的下一次唤醒复用同一 session（接上对话，而非新建）。
 _last_session_end: dict[str, dict] = {}  # instance_id → {"session_id": str, "at": datetime}
@@ -871,15 +876,9 @@ def _wake_digital_life_inner_safe(
             _rollback_to_blocked(affair_id)
             return summary
 
-        # 这个人的思考深度（agent.reasoning_depth，三层合并）——每次调用就按它
+        # 这个人的思考深度（agent.reasoning_depth，三层合并）——首轮速答之后的
+        # 每次调用就按它
         reasoning_config = parse_reasoning_depth(_cfg)
-
-        # 网页语音会话首轮速答（2026-10-28）：事件 payload 带 quick_first_reply
-        # → 本 wake 第一次 LLM 调用降 quick 档（先应一声再干活），后续回基本档。
-        _first_quick = any(
-            bool((ev.get("payload") or {}).get("quick_first_reply"))
-            for ev in (pending_events or [])
-        )
 
         # 来自实例 app.yaml 的 agent.max_turns（ConfigCenter「实例配置 → 任务策略」编辑）；
         # 没配置时默认 200——90 会让"一页制作+检查"型长任务频繁撞上限截断
@@ -1035,7 +1034,7 @@ def _wake_digital_life_inner_safe(
             api_mode=runtime.get("api_mode"),
             max_iterations=max_iterations,
             reasoning_config=reasoning_config,
-            first_call_depth="quick" if _first_quick else "",
+            first_call_depth=FIRST_CALL_DEPTH,
             quiet_mode=True,
             platform="l4_wake",
             session_id=session_id,

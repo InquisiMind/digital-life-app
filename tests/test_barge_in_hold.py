@@ -256,3 +256,39 @@ def test_silent_period_defers_interrupt_materials(monkeypatch):
     s._silent_buf = [(time.time(), "李明：小满你在吗")]
     WebVoiceSession._silent_flush(s, "李明：小满你在吗")
     assert captured.get("interrupted_agent_text") is None
+
+
+# ─────── 2026-11-30 补播竞态守卫：输入未收口不放行 ───────
+
+
+class _FakeBuf:
+    def __init__(self, pending: bool):
+        self._p = pending
+
+    def pending_content(self) -> bool:
+        return self._p
+
+
+def _session_for_release_gate(*, pending: bool, partial_new_ago: float):
+    s = _GateSession()
+    s._buf = _FakeBuf(pending)
+    s._last_partial_new_at = time.time() - partial_new_ago
+    return s
+
+
+def test_release_gate_blocks_while_asr_still_streaming():
+    """ASR 1s 前还在吐新字 = 本轮输入未收口 → 不补播。"""
+    s = _session_for_release_gate(pending=False, partial_new_ago=1.0)
+    assert s._held_release_ready() is False
+
+
+def test_release_gate_blocks_while_buffer_has_pending_definite():
+    """缓冲有未消费定稿（确认已到但还没提交完）→ 不补播。"""
+    s = _session_for_release_gate(pending=True, partial_new_ago=5.0)
+    assert s._held_release_ready() is False
+
+
+def test_release_gate_opens_when_input_settled():
+    """ASR 停止吐字且缓冲已清 → 放行补播（迟放好过吞语义保持）。"""
+    s = _session_for_release_gate(pending=False, partial_new_ago=5.0)
+    assert s._held_release_ready() is True

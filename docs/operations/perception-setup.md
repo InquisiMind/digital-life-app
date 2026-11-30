@@ -143,7 +143,7 @@ python scripts/perception_daemon.py --instance zero --mode cli
   → 讯飞 RTASR 大模型版实时转写（type=1 中间结果推浏览器实时字幕；
      type=0 确认句 = 云端断句点）
   → 每句 emit perception_signal（reply_channel=voice + quick_first_reply）
-  → 实例首轮 LLM 调用降 quick 档速答，之后回基本档继续干活
+  → 实例首轮 LLM 调用降 quick 档速答（所有事件皆然，2026-11-29），之后回基本档继续干活
   → 回复走 express_to_human → voice:speaker → 本地 TTS 扬声器
 ```
 

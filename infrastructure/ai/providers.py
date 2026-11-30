@@ -306,22 +306,36 @@ class StepFunProvider(_BaseProvider):
 
 
 class DeepSeekProvider(_BaseProvider):
-    """DeepSeek 官方端点家族（deepseek-chat / deepseek-flash / v4 系列）。
+    """DeepSeek 家族（deepseek-chat / deepseek-flash / V4 系；官方端点与火山方舟同协议）。
 
-    2026-10-28 实测接入（语音小张 deepseek-flash）踩的三个坑全部在此消化：
-      1. 历史里 assistant 消息带 reasoning_content → 400（"must be passed
-         back"）→ 出站剥掉（与 DeepSeek-Reasoner 官方要求一致）。
-      2. V4 系默认思考模式，payload 以 tool 消息结尾（agent 工具循环标准
-         形状）时要求回传思考 → 400。语音场景本来就要快 → 固定
-         ``thinking: {"type": "disabled"}``。要开思考需另立方案（回传
-         reasoning 或换端点），不要在这里偷偷打开。
-      3. 不认 reasoning_effort 字段 → 不带。
+    出站：message.reasoning_content（与 GLM 同名）。
+    入站：reuse —— 思考开启时，本次唤醒内最近几轮的 reasoning_content 原样回传
+      （官方文档：请求带 tools 时历史 assistant 的 reasoning_content 应回传）。
+
+    思考开关按档位（2026-11-29 zhp「事件首轮不思考，后续执行要思考」）：
+      quick → ``thinking: disabled``；standard / deep → ``enabled``，
+      reasoning_effort 取 high / max（官方值域 low / high / max）。
+      此前本类无条件 disabled——10-28 接语音时踩到的 400 被当成「不能开思考」，
+      真实规则见下，两端点流式实测于 2026-11-29。
+
+    速答轮接思考轮的回传规则：
+      - 官方端点：思考模式下，**本轮工具链里**缺 reasoning_content 字段的
+        assistant 消息（速答轮生成的）会 400「must be passed back」；补空串即
+        通过。上一轮的消息不需要，全历史都补也通过。
+      - 方舟端点：不校验，任何组合都通过。
+      所以思考开启时给所有缺该字段的 assistant 消息补 ``""``（速答轮确实没有
+      思考，空串是如实表示）。思考关闭时不动消息——两端点都接受带历史思考的
+      请求，保持字节一致，前缀缓存照常命中。
+
     流式：官方 SSE 完全 OpenAI 兼容（supports_stream=True，含 usage chunk）。
     """
 
     name = "deepseek"
-    thinking_keep_mode = "drop"
-    depth_map = None
+    thinking_keep_mode = "reuse"
+    # 与 GLM 同上限：只回传最近 5 轮推理，更早的由 agent._strip_old_reasoning 摘掉
+    reuse_max_rounds = 5
+    # quick 档思考整体关闭、没有 effort 可言，不在此表
+    depth_map = {"standard": "high", "deep": "max"}
     supports_stream = True
 
     def customize_payload(
@@ -330,17 +344,31 @@ class DeepSeekProvider(_BaseProvider):
         *,
         reasoning_config: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        payload = dict(payload)
-        payload.pop("reasoning_effort", None)
-        payload["thinking"] = {"type": "disabled"}
-        # 出站剥历史 reasoning_content（DS 400）。messages 为 list[dict]，
-        # 就地去键；非 dict 项（理论不该有）跳过。
-        msgs = payload.get("messages")
+        out = super().customize_payload(payload, reasoning_config=reasoning_config)
+        depth = str((reasoning_config or {}).get("depth") or "").strip()
+        if depth not in self.depth_map:
+            out["thinking"] = {"type": "disabled"}
+            out.pop("reasoning_effort", None)   # 思考关闭时 effort 无意义，不带
+            return out
+        out["thinking"] = {"type": "enabled"}
+        # 基类只浅拷贝 payload，messages 仍是入参那个 list——逐条复制后再补
+        # 字段，不动 agent 内存里的消息（隐性共享可变状态）。没有消息列表的
+        # 请求体原样放过（不能凭空塞一个空列表进去）。
+        msgs = out.get("messages")
         if isinstance(msgs, list):
-            for m in msgs:
-                if isinstance(m, dict):
-                    m.pop("reasoning_content", None)
-        return payload
+            out["messages"] = [self._with_reasoning_key(m) for m in msgs]
+        return out
+
+    @staticmethod
+    def _with_reasoning_key(message: Any) -> Any:
+        """assistant 消息缺 reasoning_content 字段 → 补空串；其余原样返回。"""
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+            or "reasoning_content" in message
+        ):
+            return message
+        return {**message, "reasoning_content": ""}
 
 
 class ClaudeProvider(_BaseProvider):

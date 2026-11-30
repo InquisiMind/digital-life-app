@@ -613,7 +613,7 @@ def read_window_context(
     conversation_id: str,
     platform: str = "lark",
     exclude_text: str = "",
-    limit: int = 5,
+    limit: int = 10,
     self_name: str = "我",
     platform_default: str = "feishu",
 ) -> str:
@@ -627,7 +627,7 @@ def read_window_context(
         conversation_id: 同窗口 ID（oc_xxx）
         platform: 平台，空串回退 feishu（写入侧 ingress pf=feishu）
         exclude_text: 当前正在注入的消息文本（拉取侧已 log，需排除防重复）
-        limit: 附带条数
+        limit: 附带条数（2026-11-30 从 5 加宽到 10：连发指令串不能掉出窗口）
         self_name: direction=out 时的显示名
     Returns:
         渲染好的多行文本；无记录返回 ""（调用方判空不拼接）
@@ -658,6 +658,8 @@ def read_window_context(
         ts = r["created_at"]
         stamp = ts[5:16].replace("T", " ") if len(ts) >= 16 else ts  # MM-DD HH:MM，跨天不误导
         who = self_name if r["direction"] == "out" else (r["sender_name"] or "对方")
-        text = r["text"][:100]
+        # 2026-11-30 事故：100 字截断把「这个窗口你在这个窗口跟」拦腰斩断，
+        # 指代类指令全靠句尾；200 字 + 10 条（5×100 → 10×200）覆盖连发指令串
+        text = r["text"][:200]
         lines.append(f"[{stamp}] {who}：{text}")
     return "\n".join(lines)
