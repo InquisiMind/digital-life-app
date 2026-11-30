@@ -1,8 +1,18 @@
-# engine-test @ 6da5db0 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46367336231
+# engine-test @ e41285e (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46369648046
 
 ## job/step 结论
 ```
+job: engine-windows-test -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run actions/setup-python@v5 -> success
+  step: Install engine + capabilities + dev -> success
+  step: Run engine test suite -> success
+  step: Engine smoke (/health) -> success
+  step: Publish report to ci-report branch -> in_progress
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -18,16 +28,6 @@ job: windows-build -> in_progress
   step: Post Run swatinem/rust-cache@v2 -> pending
   step: Post Run actions/setup-node@v4 -> pending
   step: Post Run astral-sh/setup-uv@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
-job: engine-windows-test -> in_progress
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run actions/setup-python@v5 -> success
-  step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> success
-  step: Engine smoke (/health) -> success
-  step: Publish report to ci-report branch -> in_progress
-  step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
 ```
 ## 日志尾部（pytest-win.log）
@@ -140,5 +140,5 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
   +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
   ?            ^^
     ]
-4 failed, 1438 passed, 52 skipped, 3 warnings in 138.41s (0:02:18)
+4 failed, 1438 passed, 52 skipped, 3 warnings in 197.70s (0:03:17)
 ```
