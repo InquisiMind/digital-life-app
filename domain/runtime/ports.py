@@ -1,7 +1,7 @@
 """Generic runtime contracts.
 
 Domain services depend on these small protocols instead of importing a concrete
-agent adapter such as Hermes.
+agent adapter implementation.
 """
 
 from __future__ import annotations

@@ -112,26 +112,22 @@ def test_consolidation_threads_carry_dispatch_instance(
     monkeypatch.delenv("DIGITAL_LIFE_INSTANCE_ID", raising=False)
     seen: dict[str, str] = {}
 
-    def _record_segment(session_db: Any, session_id: str, db_path: str) -> None:
-        seen["segment"] = cfg.get_app_instance_id()
+    def _record_worker(session_db: Any, session_id: str, db_path: str) -> None:
+        seen["worker"] = cfg.get_app_instance_id()
 
-    def _record_summary(session_db: Any, session_id: str, db_path: str) -> None:
-        seen["summary"] = cfg.get_app_instance_id()
-
-    monkeypatch.setattr(cons, "_generate_segment_narratives_worker", _record_segment)
-    monkeypatch.setattr(cons, "_llm_summary_worker", _record_summary)
+    monkeypatch.setattr(cons, "_consolidate_experience_worker", _record_worker)
 
     token = cfg.set_current_instance_id("inst-a")
     try:
-        t1 = cons._generate_segment_narratives_async(None, "s1")
-        t2 = cons.dispatch_llm_summary(None, "s1")
+        t1 = cons._spawn_instance_thread(
+            cons._consolidate_experience_worker, (None, "s1", "/tmp/nonexistent.db")
+        )
     finally:
         cfg.reset_current_instance_id(token)
 
-    assert t1 is not None and t2 is not None, "派发函数应返回线程句柄（可 join）"
+    assert t1 is not None, "派发函数应返回线程句柄（可 join）"
     t1.join(timeout=5)
-    t2.join(timeout=5)
-    assert seen == {"segment": "inst-a", "summary": "inst-a"}
+    assert seen == {"worker": "inst-a"}
 
 
 # ── 唤醒执行权：实例进程只执行本实例 ──────────────────────────────────────

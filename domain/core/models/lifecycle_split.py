@@ -1,6 +1,6 @@
 """Lifecycle migration split model.
 
-This file describes how the old Hermes lifecycle extension modules are split
+This file describes how the legacy lifecycle extension modules are split
 into L4's layer-first architecture during the migration.
 """
 

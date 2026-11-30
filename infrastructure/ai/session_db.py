@@ -348,7 +348,7 @@ class SessionDB:
         messages 表与 events 表同在本实例 state.db，同一连接内一个事务写两边——
         "模型看到消息"（消息行落库）与"事件已消费"（consumed_at 落库）要么都
         发生要么都不发生。消费侧 UPDATE 带 consumed_at IS NULL 幂等守卫，
-        与 legacy_bus.consume_event 写入格式一致（clock.now_iso()）。
+        与 sqlite_bus.consume_event 写入格式一致（clock.now_iso()）。
 
         失败上抛不吞——调用方（agent._consume_human_events）据此决定不 append
         live 上下文、不清内存池，下一轮 _chat 干净重试（模型从未看到过，
@@ -359,7 +359,7 @@ class SessionDB:
         if not event_ids:
             return self.append_message(session_id, role, content=content, **kwargs)
 
-        # events 表的 consumed_by_session_id 列由 LegacyEventBus.ensure_columns
+        # events 表的 consumed_by_session_id 列由 SqliteEventBus.ensure_columns
         # 懒加载补齐；全新库里首次走本方法时可能还没有——自确保（幂等，一次性）。
         if not getattr(self, "_events_cols_ensured", False):
             with self._lock:

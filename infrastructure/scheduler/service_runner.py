@@ -6,7 +6,7 @@ C 类"服务调度循环"，v1.1 补扫项）。
 
 语义：
   - 只扫 active 服务（archived = 服务开关关，"归档后再发不拉起"）。
-  - due 判断与 legacy_bus.pop_due_events 同一 SQL 语义（未消费 + 到期 +
+  - due 判断与 sqlite_bus.pop_due_events 同一 SQL 语义（未消费 + 到期 +
     channel 前缀），但这里是跨服务只读探测，直连各服务 state.db，
     不切 ContextVar。
   - 同一服务同时只允许一个 worker：spawn 前抢 DB lease（holder=master:pid），
@@ -40,7 +40,7 @@ def service_state_db_path(service_id: str) -> Path:
 
 
 def has_due_events(service_id: str, kinds: tuple[str, ...] | None = None) -> bool:
-    """只读探测服务的到期未消费事件（SQL 语义对齐 legacy_bus.pop_due_events）。
+    """只读探测服务的到期未消费事件（SQL 语义对齐 sqlite_bus.pop_due_events）。
 
     kinds: 订阅过滤（特性 3——闹钟等未订阅 kind 到期也不触发拉起）。
     None = 不过滤（订阅 all 或测试直查）。

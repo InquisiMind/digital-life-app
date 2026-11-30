@@ -12,7 +12,7 @@ from infrastructure.persistence.instance.wake_context import WakeContext
 
 def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
     """Simulate agent.run_conversation's external behavior:
-    - 7 slow_ctx injections at startup
+    - 6 slow_ctx injections at startup
     - user action_prompt
     - assistant tool_call
     - tool result
@@ -33,10 +33,9 @@ def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
         },
     )
 
-    # Before call 0: 7 slow_ctx items (matching what scheduler injects today).
+    # Before call 0: 6 slow_ctx items (matching what scheduler injects today).
     ctx.slow_ctx("system_context", "事件引用：5分钟前 张 在 lark:group:oc_chat_a 说了「在吗」")
-    ctx.slow_ctx("session_digest", "[最近经历] 上次 6/7 收到客户问题，回答后未跟进...")
-    ctx.slow_ctx("consciousness", "[上次留给自己的思绪] 我决定更主动地回访老客户")
+    ctx.slow_ctx("experience_stream", "[我的最近经历] 上午发了周报给张；临睡思绪：更主动地回访老客户")
     ctx.slow_ctx("social_context", "## 联系人 张=销售部老总 群=销售-总群")
     ctx.slow_ctx("task_skill", "## 任务执行方法论 客户回访 → 先问候 → 简述进展 → 邀请下次")
     ctx.slow_ctx("my_context", "- 待办: 跟进张的问题")
@@ -76,14 +75,14 @@ def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
 
     ctx.end(input_tokens=900, output_tokens=700, end_reason="normal")
 
-    # Verify call 0 input: persona + 7 slow_ctx (each as assistant+tool) + user.
+    # Verify call 0 input: persona + 6 slow_ctx (each as assistant+tool) + user.
     msgs_call_0 = ctx.render_input_for_call(0, persona_loader=lambda r: f"P[{r}]")
     assert msgs_call_0[0] == {"role": "system", "content": "P[persona/zero@hash1]"}
     # Each injection becomes a fake pair: assistant placeholder (content=None, _is_fake)
     # + tool result (real content, name=sys_tool, _is_fake). Only tool rows carry `name`.
     fake_tool_kinds = [m["name"] for m in msgs_call_0 if m.get("_is_fake") and m["role"] == "tool"]
     assert fake_tool_kinds == [
-        "system_context", "session_digest", "consciousness",
+        "system_context", "experience_stream",
         "social_context", "task_skill", "my_context", "task_board",
     ]
     user_msgs = [m for m in msgs_call_0 if m["role"] == "user"]
@@ -91,7 +90,7 @@ def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
     # No real turns yet (only assistant placeholders bundled with fake injections).
     # The "no real assistant" assertion is implicit in user_msgs == 1 above.
 
-    # Verify call 1 input: persona + 7 slow_ctx + user + assistant(c1) + tool + entity_recall.
+    # Verify call 1 input: persona + 6 slow_ctx + user + assistant(c1) + tool + entity_recall.
     msgs_call_1 = ctx.render_input_for_call(1, persona_loader=lambda r: f"P[{r}]")
     roles = [m["role"] for m in msgs_call_1]
     assert roles[0] == "system"
@@ -133,9 +132,9 @@ def test_slow_ctx_latest_dedup_via_wake_context(tmp_path: Path) -> None:
     """相同的 system_context scope="*" 写两次，只有一行进入审计（latest 策略）。"""
     db = RuntimeLogDB(db_path=tmp_path / "rt.db", instance_id="t1")
     ctx = WakeContext.start(db, meta={"trigger_type": "message"})
-    ctx.slow_ctx("session_digest", "v1")
-    ctx.slow_ctx("session_digest", "v2")
+    ctx.slow_ctx("experience_stream", "v1")
+    ctx.slow_ctx("experience_stream", "v2")
     injections = ctx.list_injections(before_call=0)
-    sd = [i for i in injections if i["sys_tool"] == "session_digest"]
+    sd = [i for i in injections if i["sys_tool"] == "experience_stream"]
     assert len(sd) == 1
     assert sd[0]["content"] == "v2"

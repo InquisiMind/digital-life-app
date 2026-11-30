@@ -3,7 +3,7 @@
 Skill 是系统级定义（interfaces/skills/），实例通过 app.yaml 注册使用。
 参考 Anthropic progressive disclosure 模型。
 
-核心工具（可直接复用 Hermes 代码）：
+核心工具：
 - parse_frontmatter()：解析 YAML frontmatter
 - skill_matches_platform()：平台过滤
 
@@ -41,7 +41,7 @@ def get_instance_skills_dir(instance_id: str | None = None) -> Path:
     return _cfg(instance_id)
 
 
-# ── Frontmatter 解析（复用 Hermes） ──────────────────────────────────────
+# ── Frontmatter 解析 ─────────────────────────────────────────────────────
 
 
 def parse_frontmatter(content: str):

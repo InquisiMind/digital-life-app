@@ -64,7 +64,7 @@ def test_segment_narrative_is_indexed_after_consolidate(
 
     from domain.memory.memory.recall.vector import _get_db_path, _embedding_to_blob, _get_db
     from domain.memory.memory.summaries.consolidation_runtime import (
-        _generate_segment_narratives_worker,
+        _consolidate_experience_worker,
     )
     from infrastructure.ai.session_db import SessionDB
 
@@ -108,20 +108,22 @@ def test_segment_narrative_is_indexed_after_consolidate(
 
     # SessionDB mock: worker 用 session_db 仅做 SELECT FROM sessions/messages(测试场景无)
     sess_db = SessionDB(tmp_path / "state.db")
-    # 不妨模拟"已生成 narrative"——直接调 worker 会触发 _generate_all_segment_narratives
-    # 这里改为直接调底层操作:绕过 LLM 调用,直接验证 segment 索引触发
 
     # Patch:让 _generate_all_segment_narratives 直接报告"已生成"并跳过 LLM;
-    # 同时 mock _embed_single 让 _index_digest_to_vectors 在无 real API key 下也能写入。
+    # 同时 mock _embed_single 让 _index_digest_to_vectors 在无 real API key 下也能写入;
+    # slot/day 层断粮（llm_call=None）——本测试只验证 segment 索引这一跳。
     fake_embedding = [0.1] * 2048
     with patch(
         "domain.memory.memory.summaries.consolidation_runtime._generate_all_segment_narratives",
         return_value=1,
     ), patch(
+        "domain.memory.memory.summaries.consolidation_runtime._resolve_llm_call",
+        return_value=None,
+    ), patch(
         "domain.memory.memory.recall.vector._embed_single",
         return_value=fake_embedding,
     ):
-        _generate_segment_narratives_worker(sess_db, session_id, str(layers_db_path))
+        _consolidate_experience_worker(sess_db, session_id, str(layers_db_path))
 
     sess_db._conn.close() if hasattr(sess_db, "_conn") else None
 

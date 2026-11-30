@@ -1,4 +1,4 @@
-"""Project-owned runtime primitives replacing Hermes Agent dependencies."""
+"""Project-owned runtime primitives backing the application and domain layers."""
 
 from .agent import AIAgent
 from .config import expand_env_vars, load_runtime_config, load_runtime_dotenv, parse_reasoning_depth, resolve_runtime_provider

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime
@@ -224,10 +225,8 @@ def test_consolidation_enforces_retention(
     store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cons, vec = store["cons"], store["vec"]
-    monkeypatch.setattr(
-        cons, "_generate_segment_narratives_async", lambda sdb, sid: None
-    )
-    monkeypatch.setattr(cons, "dispatch_llm_summary", lambda sdb, sid: None)
+    # 经历巩固 worker 改为单后台线程派发（v6）：本测试只验证留存期清理，不让后台真跑
+    monkeypatch.setattr(cons, "_spawn_instance_thread", lambda target, args: None)
 
     old_session, recent_session = (
         "tx_message_0101_0800_old00001",
@@ -298,7 +297,7 @@ def test_consolidation_enforces_retention(
     assert "conv-new" in conv
 
 
-# ── 日记的 Session 摘要一节 ─────────────────────────────────────────────
+# ── 日记的经历摘要一节（v6：day 行 → slot 行 → session 骨架 逐级兜底）────
 
 
 def test_day_diary_includes_todays_session_digests(store: dict[str, Any]) -> None:
@@ -329,10 +328,230 @@ def test_day_diary_includes_todays_session_digests(store: dict[str, Any]) -> Non
     assert files, "日记没写出来"
     text = files[-1].read_text(encoding="utf-8")
     assert (
-        "### Session 摘要" in text
-    ), "按 period LIKE 日期永远命不中会话 id——这一节从来是空的"
+        "### 今日经历" in text
+    ), "day/slot 都缺时按时间窗捞 session 骨架——这一节不能是空的"
     assert "摘要-tx_message_0101_0900_abc123" in text
     assert "old00001" not in text
+
+
+# ── Slot 时段层（L2，v6 新增）───────────────────────────────────────────
+
+_SLOT_DATE = "2026-11-30"
+
+
+def _insert_fold(db: Any, key: str, end_dt: datetime) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO memory_layers "
+        "(layer, period, digest, llm_summary, start_time, end_time, parent_ids, created_at) "
+        "VALUES ('segment', ?, ?, ?, ?, ?, '[]', ?)",
+        (key, f"骨架-{key}", f"叙事-{key}",
+         end_dt.timestamp() - 60, end_dt.timestamp(), end_dt.timestamp()),
+    )
+
+
+def _slot_now(hour: int = 15) -> datetime:
+    """固定「今天下午 15:00」作当前时刻（下午桶 14-18）。"""
+    return datetime.strptime(f"{_SLOT_DATE} {hour:02d}:00", "%Y-%m-%d %H:%M")
+
+
+def _slot_test_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+    return "时段合并稿"
+
+
+def _day_test_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+    return "当日合并稿"
+
+
+def test_slot_no_merge_below_absorb_threshold(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未吸收折叠 ≤6 → 不合并不产行（T1 注入层自持，稀疏场景零成本）。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        for i in range(6):
+            _insert_fold(db, f"s#{i}", _slot_now(14))
+        db.commit()
+        merged = cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+        rows = db.execute("SELECT period FROM memory_layers WHERE layer='slot'").fetchall()
+    finally:
+        db.close()
+    assert merged == 0
+    assert rows == [], "未到吸收线不该产 slot 行"
+
+
+def test_slot_rolls_at_overflow_and_absorbs_all_folds(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未吸收折叠 >6 → 滚动合并；原料=该时段全部折叠（全量重合并）；parent_ids 记全。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        for i in range(7):
+            _insert_fold(db, f"s#{i}", _slot_now(14))
+        db.commit()
+
+        merged = cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+
+        row = db.execute(
+            "SELECT period, llm_summary, parent_ids FROM memory_layers WHERE layer='slot'"
+        ).fetchone()
+    finally:
+        db.close()
+    assert merged == 1
+    assert row is not None
+    assert row["period"] == f"{_SLOT_DATE}#下午"
+    assert row["llm_summary"] == "时段合并稿"
+    assert len(json.loads(row["parent_ids"])) == 7, "全量重合并：吸收记录=全部 7 条折叠"
+
+
+def test_slot_terminal_merge_fires_for_closed_slots(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已过界时段（上午）有未吸收折叠就立即终版合并——不看阈值不看去抖（最后一班车）。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        _insert_fold(db, "s#morning-a", _slot_now(9))
+        _insert_fold(db, "s#morning-b", _slot_now(10))
+        db.commit()
+
+        merged = cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+
+        periods = sorted(
+            r["period"] for r in db.execute(
+                "SELECT period FROM memory_layers WHERE layer='slot'"
+            ).fetchall()
+        )
+    finally:
+        db.close()
+    assert merged == 1
+    assert periods == [f"{_SLOT_DATE}#上午"], "只有过界的上午桶产行；当前下午桶未到线不产"
+
+
+def test_slot_debounce_suppresses_rapid_remerge(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """当前时段两次合并至少隔 3 分钟：刚合并过（created_at 新）就攒一批下次再吸。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        for i in range(7):
+            _insert_fold(db, f"s#{i}", _slot_now(14))
+        db.commit()
+        assert cons._update_slot_summaries(db, _slot_now(), _slot_test_llm) == 1
+
+        # 再塞 7 条未吸收折叠（parent_ids 只记了前 7 条）
+        for i in range(7, 14):
+            _insert_fold(db, f"s#{i}", _slot_now(14))
+        db.commit()
+        merged_debounced = cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+
+        created_before = db.execute(
+            "SELECT created_at FROM memory_layers WHERE layer='slot'"
+        ).fetchone()[0]
+
+        # 把行的 created_at 拨回 10 分钟前 → 去抖窗过，这次该合并
+        db.execute(
+            "UPDATE memory_layers SET created_at=? WHERE layer='slot'",
+            (time.time() - 600,),
+        )
+        db.commit()
+        merged_after_window = cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+
+        row = db.execute(
+            "SELECT parent_ids FROM memory_layers WHERE layer='slot'"
+        ).fetchone()
+    finally:
+        db.close()
+    assert merged_debounced == 0, "去抖窗内的未吸收折叠应攒到下一轮"
+    assert merged_after_window == 1
+    assert len(json.loads(row["parent_ids"])) == 14, "窗口过了要全量重合并补齐"
+
+
+def test_slot_rows_never_created_for_empty_buckets(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """空档不产行：只在有折叠的桶出现 slot 行。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        _insert_fold(db, "s#night", _slot_now(2))       # 深夜
+        db.commit()
+        cons._update_slot_summaries(db, _slot_now(), _slot_test_llm)
+        periods = sorted(
+            r["period"] for r in db.execute(
+                "SELECT period FROM memory_layers WHERE layer='slot'"
+            ).fetchall()
+        )
+    finally:
+        db.close()
+    assert periods == [f"{_SLOT_DATE}#深夜"]
+
+
+def test_day_digest_merges_slot_rows(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L3 只吃 L2：日摘要=当天 slot 行合并；parent_ids=slot periods。"""
+    cons = store["cons"]
+    db = cons._get_db()
+    try:
+        for slot, body in (("上午", "上午做了周报"), ("下午", "下午发了文件给张")):
+            db.execute(
+                "INSERT OR REPLACE INTO memory_layers "
+                "(layer, period, digest, llm_summary, start_time, end_time, parent_ids, created_at) "
+                "VALUES ('slot', ?, ?, ?, ?, ?, '[]', ?)",
+                (f"{_SLOT_DATE}#{slot}", f"{_SLOT_DATE} {slot}: 骨架", body,
+                 _slot_now(9).timestamp(), _slot_now(16).timestamp(), time.time()),
+            )
+        db.commit()
+
+        out = cons._generate_day_digest(db, _SLOT_DATE, _day_test_llm)
+
+        row = db.execute(
+            "SELECT llm_summary, parent_ids, digest FROM memory_layers WHERE layer='day' AND period=?",
+            (_SLOT_DATE,),
+        ).fetchone()
+    finally:
+        db.close()
+    assert out
+    assert row is not None
+    assert row["llm_summary"] == "当日合并稿"
+    assert json.loads(row["parent_ids"]) == [f"{_SLOT_DATE}#上午", f"{_SLOT_DATE}#下午"]
+
+
+def test_day_digest_falls_back_to_session_rows_without_slots(
+    store: dict[str, Any],
+) -> None:
+    """无 slot 行的日子（历史日/稀疏日）退回 session 行拼接，不调 LLM，保底不空。"""
+    cons = store["cons"]
+    db = cons._get_db()
+    try:
+        start = _slot_now(10).timestamp()
+        db.execute(
+            "INSERT OR REPLACE INTO memory_layers "
+            "(layer, period, digest, llm_summary, start_time, end_time, parent_ids, created_at) "
+            "VALUES ('session', 'tx_message_1130_1000_aaa001', ?, ?, ?, ?, '[]', ?)",
+            ("2026-11-30: 骨架", "上午做了旧式摘要", start, start + 600, start),
+        )
+        db.commit()
+
+        out = cons._generate_day_digest(db, _SLOT_DATE, None)
+
+        row = db.execute(
+            "SELECT digest, llm_summary FROM memory_layers WHERE layer='day' AND period=?",
+            (_SLOT_DATE,),
+        ).fetchone()
+    finally:
+        db.close()
+    assert out
+    assert row is not None
+    assert "旧式摘要" in (row["llm_summary"] or "")
 
 
 # ── 会话末 LLM 评估 ─────────────────────────────────────────────────────

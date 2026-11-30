@@ -1,6 +1,6 @@
 """L4 事件总线桥接层 — 面向业务的事件发布/查询/消费 API。
 
-底层存储：LegacyEventBus（SQLite events 表），实现在 domain.lifecycle.event_bus 中。
+底层存储：SqliteEventBus（SQLite events 表），实现在 domain.lifecycle.event_bus 中。
 
 对外 API：
   emit_event(kind, payload)     — 发布事件（含防抖合并 + 实例隔离）
@@ -170,13 +170,13 @@ def _subscription_allows(kind: str, instance_channel: str) -> bool:
         return True
     return kind in subscribed
 
-from domain.lifecycle.event_bus import LegacyEventBus  # noqa: E402
+from domain.lifecycle.event_bus import SqliteEventBus  # noqa: E402
 from domain.lifecycle.affairs.runtime import _conn, init_db  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 
-_event_bus = LegacyEventBus(
+_event_bus = SqliteEventBus(
     connection_factory=_conn,
     init_database=init_db,
     now_iso=now_iso,
@@ -1158,7 +1158,7 @@ def cancel_pending_events(
     kind: Optional[str] = None,
     payload_filter: Optional[Dict] = None,
 ) -> int:
-    """Deprecated shim — LegacyEventBus.cancel_pending_events 的 facade 入口。
+    """Deprecated shim — SqliteEventBus.cancel_pending_events 的 facade 入口。
 
     向后兼容：历史调用方 / 测试从 ``domain.lifecycle.events`` 导入此名。
     生产已改走 alarms.cancel_alarm* 系列；保留这个 wrapper 维持公开 import 契约
@@ -1171,7 +1171,7 @@ def cancel_pending_events(
 
 
 def _row_to_dict(row):
-    """向后兼容的 SQLite Row → dict 转换，委托 LegacyEventBus.row_to_dict。"""
+    """向后兼容的 SQLite Row → dict 转换，委托 SqliteEventBus.row_to_dict。"""
     return _event_bus.row_to_dict(row)
 
 

@@ -1,7 +1,7 @@
 """Canonical execution trace events.
 
-These events describe project-owned execution semantics. Runtime engines such
-as Hermes translate into this contract through adapters; they do not define the
+These events describe project-owned execution semantics. Runtime engines
+translate into this contract through adapters; they do not define the
 canonical shape.
 """
 

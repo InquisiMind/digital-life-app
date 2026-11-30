@@ -1,10 +1,14 @@
-"""分层记忆巩固 — 自动从 session 中提取摘要，分层压缩，建立联想链接。
+"""经历金字塔巩固 — 压缩金字塔的生产侧（读侧在 experience/renderer）。
 
-记忆分层：
-  Layer 0  当前session  → _load_prev_session_summary（已有，scheduler.py）
-  Layer 1  session digest → 每个 L4 wake transaction 结束自动生成
-  Layer 2  日摘要       → 当天所有 session digest 合并
-  Layer 3  周摘要       → 7天日摘要压缩
+层次（2026-11-30 v6，zhp 拍板）：
+  L0  段原文        → messages 表（不归本模块管）
+  L1  段折叠        → layer='segment'，每次收权生成（LLM 叙事+骨架兜底）
+  L2  时段摘要      → layer='slot'，period=f"{date}#{时段桶}"，滚动吸收→终版原地覆盖
+  L3  日摘要        → layer='day'，当天 slot 行合并
+  L4  周/认知       → layer='week' + chunks cognition（不变）
+
+session 级 LLM 摘要已删：session 是调度容器不是信息边界，与时段摘要双份；
+注入消费统一走 experience.renderer.render_experience_stream。
 
 所有层存 SQLite (memory_layers 表)，向量索引存 memory_vectors.db，
 联想链接存 associations 表。支持 recall_memory 工具按需检索。
@@ -144,7 +148,7 @@ def configure_runtime_hooks(
     session_db_factory: Callable[[], Any] | None = None,
     llm_call: Callable[..., Any] | None = None,
 ) -> None:
-    """Inject runtime services supplied by adapters/Hermes."""
+    """Inject runtime services supplied by adapters."""
     global _now_dt_hook, _on_session_end_hook, _session_db_factory_hook, _llm_call_hook
     if now_dt is not None:
         _now_dt_hook = now_dt
@@ -653,7 +657,9 @@ def _build_segment_conversation_text(messages: list) -> str:
                         code = args.get('code', '')[:80]
                         lines.append(f"[执行代码]: {code}")
                     else:
-                        lines.append(f"[{name}]")
+                        # 同 _build_conversation_text：白名单外工具带关键参数
+                        brief = _brief_tool_args(name, args)
+                        lines.append(f"[{name}]: {brief}" if brief else f"[{name}]")
                 if lines:
                     content = " | ".join(lines)
             except Exception:
@@ -805,18 +811,21 @@ def _generate_segment_narrative_llm(
         if not conversation:
             return None
 
-        prompt = _SEGMENT_NARRATIVE_PROMPT.format(
-            session_id=session_id,
-            segment_index=segment_index,
-            conversation=conversation[:6000],
-        )
-
+        # 全文压缩：长段也分块 map-reduce，不再截断。
         # 后台守护线程里跑，不挡任何路径：段叙事要写上千字，30s 对长段必超时
         # （2026-11-26 实测：一段 151 条消息的叙事要 77s 才回），超时就只能落模板兜底。
-        summary = llm_call(
-            prompt=prompt, timeout=_SEGMENT_NARRATIVE_LLM_TIMEOUT_S
-        ).strip()
-        return _strip_code_fence(summary) or None
+        narrative = _summarize_full_conversation(
+            conversation,
+            llm_call,
+            single_prompt_builder=lambda m: _SEGMENT_NARRATIVE_PROMPT.format(
+                session_id=session_id, segment_index=segment_index, conversation=m
+            ),
+            reduce_prompt_builder=lambda m: _SEGMENT_REDUCE_PROMPT.format(
+                session_id=session_id, segment_index=segment_index, chunks=m
+            ),
+            timeout=_SEGMENT_NARRATIVE_LLM_TIMEOUT_S,
+        )
+        return _strip_code_fence(narrative) if narrative else None
 
     except Exception as e:
         logger.warning("LLM segment narrative failed for %s[%d]: %s", session_id[:20], segment_index, e)
@@ -917,40 +926,8 @@ def _generate_all_segment_narratives(session_db: Any, session_id: str, db: sqlit
     return generated
 
 
-def _lazy_generate_segment_narrative(
-    session_db: Any,
-    session_id: str,
-    segment_index: int,
-) -> Optional[str]:
-    """惰性补生成：压缩时发现某段无叙事，临时同步生成。"""
-    db = _get_db()
-    try:
-        period = f"{session_id}#{segment_index}"
-        existing = db.execute(
-            "SELECT llm_summary FROM memory_layers WHERE layer='segment' AND period=?",
-            (period,),
-        ).fetchone()
-        if existing and existing["llm_summary"]:
-            return existing["llm_summary"]
-
-        digest_data = _generate_segment_digest(session_db, session_id, segment_index)
-        if not digest_data:
-            return None
-
-        narrative = _generate_segment_narrative_llm(session_db, session_id, segment_index, str(_get_db_path()))
-        fallback = False
-        if not narrative:
-            narrative = _generate_segment_narrative_fallback(digest_data)
-            fallback = True
-
-        _save_segment_narrative(db, session_id, segment_index, narrative, digest_data, fallback)
-        return narrative
-    finally:
-        db.close()
-
-
 def load_segment_narrative(session_id: str, segment_index: int) -> Optional[str]:
-    """从 DB 加载段叙事。"""
+    """从 DB 加载段叙事。只读——读路径永不调 LLM（折叠原料降级链见 experience/renderer）。"""
     db = _get_db()
     try:
         period = f"{session_id}#{segment_index}"
@@ -1011,18 +988,221 @@ def update_entity_index_from_narrative(narrative: str) -> None:
             )
 
 
-_SESSION_SUMMARY_PROMPT = """你是一个数字生命的记忆总结助手。请根据以下对话记录，生成一段简洁的记忆摘要。
+# ---- 全文压缩基建（2026-11-30 zhp 拍板「理论上应该整个 session 全文压缩」）----
+# 旧 [:4000] 截头、后改 9000 保尾，都仍是截断：12:01 会话 21 处「发文件」在中段，
+# 保尾版照样看不见 → 下一场不知道发过就重发。正解是分块全文压缩（map-reduce）：
+# 素材按行切块、并行各写小结、最后合并成最终摘要——任何位置的动作都会被某块看到。
+
+_SUMMARY_CHUNK_CHARS = 8000
+_SUMMARY_CHUNK_TIMEOUT_S = 60.0
+_SUMMARY_MAP_WORKERS = 3
+_SUMMARY_MAX_CHUNKS = 24  # 熔断上限 ≈19 万字素材，正常会话远达不到；防失控会话烧穿端点
+
+_SUMMARY_MAP_PROMPT = """以下是同一场对话按时间顺序的一个切片。用 2-4 句中文概括这一段发生了什么。
 
 要求：
-- 2-5句话，提取关键信息（聊了什么、做了什么决定、用户表达了什么偏好或情绪、数字生命主动做了什么）
+- 对外交付必须点名：给谁发了什么消息/文件
+- 完成的待办、关键决定、写下的认知各半句带过
+- 忽略例行动作（读手册、查状态、获取时间）
+- 只输出概括，不要前缀
+
+对话切片：
+{chunk}
+""".strip()
+
+_FOLD_REDUCE_PROMPT = """你是数字生命的记忆总结助手。下面是同一段经历切成若干块后，每块的小结（按时间顺序）。
+请把它们合并成一段最终记忆摘要。
+
+要求：
+- 2-6句话，覆盖全程：发生了什么、做了什么决定、有什么成果或遗留
+- 对外交付必须逐条写清：给谁发了什么消息/文件
+- 重复的活动合并成一句，不要逐块复述
 - 忽略例行性的感知类动作（如查看状态、获取时间等）
-- 关注结论性、有意义的内容
 - 使用中文
 - 只输出摘要，不要前缀
 
-对话记录：
+各块小结：
+{chunks}
+""".strip()
+
+_SEGMENT_REDUCE_PROMPT = """你在为一段经历写结构化记忆。下面是这段经历切成若干块后，每块的小结（按时间顺序）。
+请合并成最终的结构化叙事，覆盖全部小结里的动作与交付。
+
+要求：
+- 第一人称"我"，不写流水账，写意图与结果
+- 决策写"为什么这么选"和"放弃了什么"
+- 对外交付（发给谁什么文件/消息）必须出现在 outputs 或 trajectory 里
+- 用 YAML 输出（schema 见下）
+
+## 输出 schema
+session_id: {session_id}
+segment_index: {segment_index}
+mission: | 这一段的使命是什么（不是"做了什么"，是"为什么"）
+decisions:
+  - choice: "做了什么选择"
+    reason: "为什么这么选"
+    rejected: ["放弃的替代方案"]
+trajectory:
+  - 阶段描述: 做了什么
+outputs:
+  files:
+    - path: "文件路径"
+  memory_writes:
+    - target: "写入目标（LESSONS.md等）"
+surprises:
+  - "意外情况及应对"
+open_threads:
+  - "留给下段的线头"
+entities:
+  - name: "实体名"
+    type: "实体类型"
+
+各块小结：
+{chunks}
+""".strip()
+
+
+def _split_conversation_chunks(text: str, size: int = _SUMMARY_CHUNK_CHARS) -> List[str]:
+    """把对话文本按行边界切块——全文压缩第一步，任何一行都不丢、不破单条记录。"""
+    if len(text) <= size:
+        return [text]
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    for line in text.split("\n"):
+        if buf and buf_len + len(line) + 1 > size:
+            chunks.append("\n".join(buf))
+            buf, buf_len = [], 0
+        buf.append(line)
+        buf_len += len(line) + 1
+    if buf:
+        chunks.append("\n".join(buf))
+    return chunks
+
+
+def _summarize_full_conversation(
+    conversation: str,
+    llm_call: Callable[..., Any],
+    *,
+    single_prompt_builder: Callable[[str], str],
+    reduce_prompt_builder: Callable[[str], str],
+    timeout: float = _SUMMARY_CHUNK_TIMEOUT_S,
+) -> Optional[str]:
+    """全文压缩：素材不超一块 → 单趟直出（与旧行为等价）；超了 → 按块并行小结、
+    再合并成最终摘要。截断不再发生。
+
+    单块小结失败降级为该块首尾行原文进合并（宁糙勿丢）；合并也失败时返回
+    各段小结拼接。彻底无货才返回 None（调用方走底稿兜底）。
+    """
+    chunks = _split_conversation_chunks(conversation)
+
+    map_chunks = chunks
+    head_n = len(chunks)
+    fuse_note: Optional[str] = None
+    if len(chunks) > _SUMMARY_MAX_CHUNKS:
+        # 成本熔断：极端长场只对首尾块小结，中段占位说明
+        head_n = _SUMMARY_MAX_CHUNKS // 2
+        tail_n = _SUMMARY_MAX_CHUNKS - head_n
+        skipped = len(chunks) - head_n - tail_n
+        map_chunks = chunks[:head_n] + chunks[-tail_n:]
+        fuse_note = f"[段中]（中段 {skipped} 块因熔断省略）"
+
+    if len(map_chunks) == 1:
+        try:
+            out = (llm_call(prompt=single_prompt_builder(map_chunks[0]), timeout=timeout) or "").strip()
+            return out or None
+        except Exception as e:
+            logger.warning("single-pass summary failed: %s", e)
+            return None
+
+    def _map_one(chunk: str) -> Optional[str]:
+        try:
+            out = (llm_call(prompt=_SUMMARY_MAP_PROMPT.format(chunk=chunk), timeout=timeout) or "").strip()
+            return out or None
+        except Exception as e:
+            logger.warning("summary chunk map failed: %s", e)
+            return None
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=_SUMMARY_MAP_WORKERS) as pool:
+        briefs = list(pool.map(_map_one, map_chunks))
+
+    entries: List[str] = []
+    for idx, (chunk, brief) in enumerate(zip(map_chunks, briefs), 1):
+        if brief:
+            entries.append(f"[段{idx}] {brief}")
+        else:
+            lines = [ln for ln in chunk.split("\n") if ln.strip()]
+            head = lines[0][:80] if lines else ""
+            tail = lines[-1][:80] if len(lines) > 1 else ""
+            entries.append(f"[段{idx}]（小结失败，原文首尾：{head} … {tail}）")
+    if fuse_note:
+        entries.insert(head_n, fuse_note)
+    merged = "\n".join(entries)
+
+    try:
+        out = (llm_call(prompt=reduce_prompt_builder(merged), timeout=timeout) or "").strip()
+        if out:
+            return out
+    except Exception as e:
+        logger.warning("summary reduce failed: %s", e)
+
+    return merged  # 合并也失败 → 段小结拼接照样是可用摘要，不返回 None
+
+
+_SLOT_SUMMARY_PROMPT = """你是一个数字生命的记忆总结助手。下面是「{date} {slot_label}」这个时段内若干段活动的小结（按时间顺序）。
+请把它们合并成一段时段记忆。
+
+要求：
+- 3-6句话：这个时段做了什么、推进了什么、对外交付了什么
+- 对外交付逐条写清：给谁发了什么消息/文件（出现 [发消息]/[发文件] 行就一定要写）
+- 重复的活动合并成一句，不要逐段复述
+- 忽略例行性的感知类动作（如查看状态、获取时间等）
+- 使用中文
+- 只输出摘要，不要前缀
+
+各段小结：
 {conversation}
 """.strip()
+
+_DAY_SUMMARY_PROMPT = """你是一个数字生命的记忆总结助手。下面是 {date} 这一天各时段的记忆小结（按时间顺序）。
+请把它们合并成一段当天总结。
+
+要求：
+- 4-8句话：这一天的主线、完成的事、对外交付、留下的线头
+- 按时段顺序自然衔接，不要逐段复述
+- 使用中文
+- 只输出摘要，不要前缀
+
+各时段小结：
+{conversation}
+""".strip()
+
+
+def _brief_tool_args(name: str, args: dict) -> str:
+    """把一个工具调用的参数压成一行可读摘要（白名单外的通用渲染）。
+
+    摘要管线是给 LLM 看的「他干了什么」素材：白名单只认旧熟人工具，
+    新工具/自注册工具（发文件、todo、register_tool……）此前只渲染光杆
+    [工具名]，发送了什么、完成了什么都看不见——12:01 会话 6 连发进不了
+    摘要的帮凶之一。通用规则：挑短而信息量大的键值对拼一行。
+    """
+    if not isinstance(args, dict) or not args:
+        return ""
+    skip = {"code", "command", "content", "text"}  # 大字段/已有专属行，不进通用摘要
+    pieces: List[str] = []
+    for k, v in args.items():
+        if k in skip or v is None:
+            continue
+        s = str(v).replace("\n", " ").strip()
+        if not s or len(s) > 120:  # 长值多半是载荷正文，跳过
+            continue
+        pieces.append(f"{k}={s}")
+        if len(pieces) >= 3:
+            break
+    out = " ".join(pieces)
+    return out[:100]
 
 
 def _build_conversation_text(rows: list, session_id: str) -> str:
@@ -1059,7 +1239,10 @@ def _build_conversation_text(rows: list, session_id: str) -> str:
                     elif name == "execute_code":
                         lines.append(f"[执行代码]: {args.get('code', '')[:80]}")
                     else:
-                        lines.append(f"[{name}]")
+                        # 白名单外的工具（todo/自注册工具/register_tool……）也要带关键参数：
+                        # 光杆 [工具名] 让摘要看不见「发了什么文件、完成了哪个待办」
+                        brief = _brief_tool_args(name, args)
+                        lines.append(f"[{name}]: {brief}" if brief else f"[{name}]")
                 if lines:
                     content = " | ".join(lines)
             except Exception:
@@ -1069,6 +1252,8 @@ def _build_conversation_text(rows: list, session_id: str) -> str:
             # Cap user messages at 120 chars — long ref_context blobs are noise for summaries
             if m["role"] == "user":
                 content = content[:120]
+            elif m["role"] == "assistant":
+                content = content[:200]  # 长篇自述压到 200，保住动作密度
             parts.append(f"[{ts}] {role}: {content}")
     return "\n".join(parts)
 
@@ -1117,22 +1302,171 @@ def _spawn_instance_thread(target: Callable[..., Any], args: tuple) -> threading
     return t
 
 
-def _generate_segment_narratives_async(session_db: Any, session_id: str) -> threading.Thread:
-    """后台线程：生成所有段的叙事，不阻塞主流程。返回线程句柄。"""
-    return _spawn_instance_thread(
-        _generate_segment_narratives_worker,
-        (session_db, session_id, str(_get_db_path())),
-    )
+# ──────────────────── Slot 时段层（L2）────────────────────
+# 设计（2026-11-30 zhp 拍板 v6）：L1 个体折叠攒多了，静默吸收进 L2 时段行。
+# 时段=深夜/上午/中午/下午/晚上五桶（与人类认知对齐，桶定义单一来源在 renderer）；
+# 同一时段永远只有一行：滚动合并→终版原地覆盖；空档不产行。
+# 合并原料=折叠小结（不是原文），每次全量重合并（不增量拼接，避免误差复利）。
+
+from domain.memory.memory.experience.renderer import (  # noqa: E402
+    T1_MAX_ITEMS,
+    slot_of_hour,
+    slot_period,
+)
+
+_SLOT_MERGE_MIN_INTERVAL_S = 180   # 去抖：同一时段两次合并至少隔 3 分钟
+_SLOT_LOOKBACK_HOURS = 48          # 扫描窗口：覆盖跨天未终版的时段
 
 
-def _generate_segment_narratives_worker(session_db: Any, session_id: str, db_path: str) -> None:
-    """后台线程 worker：生成段叙事并更新 entity_index。"""
+def _load_slot_folds(db: sqlite.Connection, now_dt: datetime) -> List[Any]:
+    """取最近 48h 的段折叠行（layer='segment'），按归属时段的锚点时间升序。"""
+    cutoff = now_dt.timestamp() - _SLOT_LOOKBACK_HOURS * 3600
     try:
+        return db.execute(
+            "SELECT period, digest, llm_summary, start_time, end_time, created_at "
+            "FROM memory_layers WHERE layer='segment' "
+            "AND COALESCE(NULLIF(end_time,0), created_at) >= ? "
+            "ORDER BY COALESCE(NULLIF(end_time,0), created_at)",
+            (cutoff,),
+        ).fetchall()
+    except Exception as e:
+        logger.warning("slot fold scan failed: %s", e)
+        return []
+
+
+def _fold_slot_period(row: Any) -> Optional[str]:
+    """折叠行归属的时段 period（f"{date}#{slot}"，本地时间）。"""
+    ts = row["end_time"] or row["created_at"]
+    if not ts:
+        return None
+    local = datetime.fromtimestamp(ts)
+    slot = slot_of_hour(local.hour)
+    if not slot:
+        return None
+    return slot_period(local.strftime("%Y-%m-%d"), slot[0])
+
+
+def _slot_fold_text(row: Any) -> str:
+    """单个折叠的合并原料：优先叙事小结，退骨架 digest。"""
+    body = (row["llm_summary"] or row["digest"] or "").strip()
+    ts = row["end_time"] or row["created_at"]
+    label = datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "??"
+    return f"[{label}段] {body[:600]}"
+
+
+def _merge_slot(
+    db: sqlite.Connection,
+    period: str,
+    folds: List[Any],
+    llm_call: Callable[..., Any],
+) -> bool:
+    """全量重合并一个时段行（滚动与终版共用）：原料=该时段**全部**折叠。
+
+    INSERT OR REPLACE 原地覆盖同一行；parent_ids 记录本次已吸收的折叠键
+    （供「未吸收>6」触发判定）；created_at 每次覆盖即刷新，兼作去抖时钟。
+    """
+    material = "\n".join(_slot_fold_text(f) for f in folds).strip()
+    if not material:
+        return False
+
+    date_str, slot_label = period.split("#", 1)
+    summary = _summarize_full_conversation(
+        material,
+        llm_call,
+        single_prompt_builder=lambda m: _SLOT_SUMMARY_PROMPT.format(
+            date=date_str, slot_label=slot_label, conversation=m
+        ),
+        reduce_prompt_builder=lambda m: _FOLD_REDUCE_PROMPT.format(chunks=m),
+        timeout=60.0,
+    )
+    topics = _extract_topics(material)
+    digest_text = f"{date_str} {slot_label}: " + (", ".join(topics[:3]) or f"{len(folds)}段活动")
+
+    fold_keys = [f["period"] for f in folds]
+    start_ts = min(f["start_time"] or f["created_at"] or 0 for f in folds)
+    end_ts = max(f["end_time"] or f["created_at"] or 0 for f in folds)
+    db.execute(
+        "INSERT OR REPLACE INTO memory_layers "
+        "(layer, period, digest, llm_summary, tool_summary, start_time, end_time, parent_ids, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("slot", period, digest_text, summary, "{}",
+         start_ts, end_ts, json.dumps(fold_keys), time.time()),
+    )
+    db.commit()
+
+    # 子层（segment）chunks 在段叙事生成时先建；父层（slot）上一行刚建——
+    # 先索引后链接，顺序不能反（旧 day 摘要就是先链接后索引，从未建成过一条）。
+    _index_digest_to_vectors(summary or digest_text, "slot", period)
+    _build_cross_layer_links("slot", period, "segment", fold_keys)
+    logger.info(
+        "Slot digest %s: %d folds absorbed%s",
+        period, len(folds), "" if summary else "（LLM 失败，骨架兜底）",
+    )
+    return True
+
+
+def _update_slot_summaries(
+    db: sqlite.Connection,
+    now_dt: datetime,
+    llm_call: Callable[..., Any],
+) -> int:
+    """滚动吸收入口：每次收权检查最近 48h 各时段的折叠，按需合并。
+
+    - 当前时段（未终版）：未吸收折叠 > T1 注入上限才合并（去抖 3 分钟内不重跑）
+    - 已过界时段：有未吸收折叠就立即终版合并（最后一班车，不看去抖）
+    稀疏场景永远到不了阈值 → 零触发零成本，注入恒定 2-3k 字。
+    """
+    folds = _load_slot_folds(db, now_dt)
+    if not folds:
+        return 0
+
+    cur_slot = slot_of_hour(now_dt.hour)
+    current_period = slot_period(now_dt.strftime("%Y-%m-%d"), cur_slot[0]) if cur_slot else ""
+    groups: Dict[str, List[Any]] = {}
+    for f in folds:
+        p = _fold_slot_period(f)
+        if p:
+            groups.setdefault(p, []).append(f)
+
+    merged = 0
+    for period in sorted(groups):
+        group = groups[period]
+        row = db.execute(
+            "SELECT parent_ids, created_at FROM memory_layers WHERE layer='slot' AND period=?",
+            (period,),
+        ).fetchone()
+        absorbed = set(json.loads(row["parent_ids"] or "[]")) if row else set()
+        unabsorbed = [f for f in group if f["period"] not in absorbed]
+        if not unabsorbed:
+            continue
+        if period == current_period:
+            if len(unabsorbed) <= T1_MAX_ITEMS:
+                continue  # 未到吸收线：折叠留在 T1 注入层，不烧 LLM
+            if row and (time.time() - row["created_at"]) < _SLOT_MERGE_MIN_INTERVAL_S:
+                continue  # 去抖：刚合并过，攒一批下次再吸
+        if _merge_slot(db, period, group, llm_call):
+            merged += 1
+    return merged
+
+
+def _consolidate_experience_worker(
+    session_db: Any,
+    session_id: str,
+    db_path: str,
+) -> None:
+    """后台线程：经历金字塔巩固。顺序固定 L1→L2→L3/L4→索引→链接。
+
+    每层只吃下一层的产物（折叠不是原文）；任何一层失败只影响该层，
+    不向上传染；全程静默，绝不阻塞唤醒路径。
+    """
+    try:
+        llm_call = _resolve_llm_call()
+
         db = sqlite.connect(db_path)
         db.row_factory = sqlite.Row
-        generated = _generate_all_segment_narratives(session_db, session_id, db)
 
-        # 从已生成的叙事中提取实体并更新 index
+        # L1：段折叠叙事（生成+向量索引+实体抽取，沿用既有管线）
+        generated = _generate_all_segment_narratives(session_db, session_id, db)
         if generated > 0:
             rows = db.execute(
                 "SELECT llm_summary, period FROM memory_layers WHERE layer='segment' AND period LIKE ?",
@@ -1140,11 +1474,7 @@ def _generate_segment_narratives_worker(session_db: Any, session_id: str, db_pat
             ).fetchall()
             for row in rows:
                 if row["llm_summary"]:
-                    # P1 T015: segment narrative 必须进向量索引。
-                    # recon 确认:旧实现写进 memory_layers 后从不切片,造成
-                    # "最该读到的第一人称经历在检索里蒸发"。修复:与 session 摘要
-                    # 一样走 _index_digest_to_vectors(layer="segment", period=row["period"])。
-                    # period 形如 f"{session_id}#{seg_idx}",作为 chunk_hash 用。
+                    # 段叙事必须进向量索引（P1 T015），period 作 chunk_hash。
                     try:
                         _index_digest_to_vectors(
                             row["llm_summary"], "segment", row["period"]
@@ -1156,99 +1486,64 @@ def _generate_segment_narratives_worker(session_db: Any, session_id: str, db_pat
                         )
                     update_entity_index_from_narrative(row["llm_summary"])
 
-        db.close()
-        logger.info("Segment narratives generated for %s: %d segments", session_id[:20], generated)
-    except Exception as e:
-        logger.warning("Segment narrative generation failed for %s: %s", session_id[:20], e)
+        # L2：时段吸收（依赖 L1 折叠已落库，必须在其后）
+        if llm_call is not None:
+            try:
+                _update_slot_summaries(db, _now_dt_hook(), llm_call)
+            except Exception as e:
+                logger.warning("Slot merge failed: %s", e)
 
-
-def _llm_summary_worker(
-    session_db: Any,
-    session_id: str,
-    db_path: str,
-) -> None:
-    """后台线程：调 LLM 生成 session 摘要并写回 DB。"""
-    try:
-        llm_call = _resolve_llm_call()
-        if llm_call is None:
-            return
-
-        rows = session_db._conn.execute(
-            "SELECT role, content, tool_calls, timestamp "
-            "FROM messages WHERE session_id=? ORDER BY timestamp",
-            (session_id,),
-        ).fetchall()
-
-        conversation = _build_conversation_text(rows, session_id)
-        if not conversation:
-            return
-
-        prompt = _SESSION_SUMMARY_PROMPT.format(conversation=conversation[:4000])
-
-        summary = llm_call(prompt=prompt, timeout=30.0).strip()
-        if not summary:
-            return
-
-        # 写回 memory_layers 表
-        db = sqlite.connect(db_path)
-        db.row_factory = sqlite.Row
-        db.execute(
-            "UPDATE memory_layers SET llm_summary=? WHERE layer='session' AND period=?",
-            (summary, session_id),
-        )
-        db.commit()
-        db.close()
-
-        logger.info("LLM session summary generated for %s: %s", session_id[:20], summary[:60])
-
-        # 更新向量索引（用 llm_summary 替换旧 digest）
+        # L3/L4：日/周摘要（依赖 L2 时段行；日摘要无 LLM 也有骨架拼接兜底）
+        now = _now_dt_hook()
+        date_str = now.strftime("%Y-%m-%d")
         try:
-            _index_llm_summary(session_id, summary)
+            _generate_day_digest(db, date_str, llm_call)
         except Exception as e:
-            logger.warning("LLM session summary vector index failed for %s: %s", session_id[:20], e)
+            logger.debug("Day digest skipped: %s", e)
+        try:
+            _maybe_generate_week_digest(db)
+        except Exception as e:
+            logger.debug("Week digest skipped: %s", e)
 
+        # 索引日/周 + 跨层链接：先索引后链接（链接查 chunks 表，父 chunk 得先存在）
+        try:
+            for row in db.execute(
+                "SELECT layer, period, digest FROM memory_layers "
+                "WHERE layer IN ('day','week') ORDER BY created_at DESC LIMIT 2"
+            ):
+                _index_digest_to_vectors(row["digest"], row["layer"], row["period"])
+        except Exception:
+            pass
+        try:
+            drow = db.execute(
+                "SELECT period, parent_ids FROM memory_layers WHERE layer='day' AND period=?",
+                (date_str,),
+            ).fetchone()
+            if drow:
+                _build_cross_layer_links(
+                    "day", drow["period"], "slot", json.loads(drow["parent_ids"] or "[]")
+                )
+            wrow = db.execute(
+                "SELECT period, parent_ids FROM memory_layers WHERE layer='week' "
+                "ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if wrow:
+                _build_cross_layer_links(
+                    "week", wrow["period"], "day", json.loads(wrow["parent_ids"] or "[]")
+                )
+        except Exception:
+            pass
+
+        db.close()
+        logger.info("Experience consolidation done for %s (%d segments)", session_id[:20], generated)
     except Exception as e:
-        logger.warning("LLM session summary failed for %s: %s", session_id[:20], e)
+        logger.warning("Experience consolidation failed for %s: %s", session_id[:20], e)
 
 
-def _index_llm_summary(session_id: str, summary: str) -> None:
-    """用 LLM 总结替换向量索引里该会话的骨架摘要。
-
-    文本先落库，拿不到向量则留空待补嵌——写入不依赖嵌入接口。
-    2026-11-27 修复：此前写的是 ``sqlite3.Row``，而本模块只有门面 ``sqlite``——
-    NameError 被 debug 日志吞掉，仓库版这条路径从未成功过（壳 root 上被单独改对，
-    但没回仓库）。
-    """
-    from domain.memory.memory.recall.vector import (
-        _embed_single,
-        _embedding_to_blob,
-        _get_db as _get_vec_db,
-    )
-
-    emb = _embed_single(summary)
-    vdb = _get_vec_db()
-    try:
-        vdb.execute(
-            "INSERT OR REPLACE INTO chunks "
-            "(source, chunk_hash, text, embedding, file_mtime, created_at, "
-            " phase, source_kind, session_id, provenance, cognition_state) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("digest_session", f"session:{session_id}", summary,
-             _embedding_to_blob(emb) if emb else None, time.time(), time.time(),
-             "experience", "digest", session_id,
-             f"digest_session:{session_id}", "active"),
-        )
-        vdb.commit()
-    finally:
-        vdb.close()
-
-
-def dispatch_llm_summary(session_db: Any, session_id: str) -> threading.Thread:
-    """后台线程 dispatch LLM 总结，不阻塞主流程。返回线程句柄。"""
-    return _spawn_instance_thread(
-        _llm_summary_worker,
-        (session_db, session_id, str(_get_db_path())),
-    )
+# session 级 LLM 摘要线已删（2026-11-30 v6）：session 是调度容器不是信息边界，
+# 与时段摘要双份；近期经历由 experience/renderer 统一渲染（T0/T1/T1.5/T2/T3），
+# 检索中间粒度由 slot 行承接。_llm_summary_worker/_session_summary_fallback/
+# _index_llm_summary/dispatch_llm_summary/_SESSION_SUMMARY_PROMPT 一并退役。
 
 
 # ──────────────────── Day Digest ────────────────────
@@ -1256,120 +1551,95 @@ def dispatch_llm_summary(session_db: Any, session_id: str) -> threading.Thread:
 def _generate_day_digest(
     db: sqlite.Connection,
     date_str: str,
+    llm_call: Callable[..., Any] | None = None,
 ) -> Optional[str]:
-    """合并当天所有 session digest 成日摘要。"""
-    # session_id 格式如 tx_initiative_0715_1914_xxx，含 MMDD 而非 YYYY-MM-DD。
-    # 用 start_time 时间戳（UTC > UTC 当天的 start/end）精确过滤，
-    # 而非依赖 period 字符串 LIKE。
-    day_start_ts = 0
-    day_end_ts = 0
-    try:
-        from datetime import datetime as _dt, timezone as _tz
-        day_dt = _dt.strptime(date_str, "%Y-%m-%d").replace(tzinfo=_tz.utc)
-        day_start_ts = day_dt.timestamp()
-        day_end_ts = day_start_ts + 86400
-    except Exception:
-        pass
+    """合并当天各时段（slot）摘要成日摘要；无时段行时退回 session 行拼接。
 
-    if day_start_ts > 0:
-        rows = db.execute(
-            "SELECT * FROM memory_layers WHERE layer='session' "
-            "AND start_time >= ? AND start_time < ? ORDER BY start_time",
-            (day_start_ts, day_end_ts),
-        ).fetchall()
+    L3 只吃 L2（slot 行，llm_call 给到时单趟 LLM 合并）；slot 线上线前的
+    历史日/稀疏无 slot 的日子退回按 start_time 捞 session 行纯拼接——
+    不调 LLM，保底不空。
+    """
+    rows = db.execute(
+        "SELECT * FROM memory_layers WHERE layer='slot' "
+        "AND period LIKE ? ORDER BY start_time",
+        (f"{date_str}#%",),
+    ).fetchall()
+
+    llm_summary: Optional[str] = None
+    parents: List[str] = []
+
+    if rows:
+        # L2→L3：时段行合并
+        parents = [r["period"] for r in rows]
+        all_text = "\n".join((r["llm_summary"] or r["digest"] or "") for r in rows)
+        key_topics = _extract_topics(all_text)
+        day_digest = f"{date_str}: " + (", ".join(key_topics[:5]) or f"{len(rows)}个时段")
+
+        if llm_call is not None:
+            material = "\n".join(
+                f"[{(r['period'] or '').split('#', 1)[-1]}] {r['llm_summary'] or r['digest']}"
+                for r in rows if (r["llm_summary"] or r["digest"])
+            )
+            if material:
+                llm_summary = _summarize_full_conversation(
+                    material,
+                    llm_call,
+                    single_prompt_builder=lambda m: _DAY_SUMMARY_PROMPT.format(
+                        date=date_str, conversation=m
+                    ),
+                    reduce_prompt_builder=lambda m: _FOLD_REDUCE_PROMPT.format(chunks=m),
+                    timeout=60.0,
+                )
+        start_ts = rows[0]["start_time"] or 0
+        end_ts = rows[-1]["end_time"] or 0
     else:
-        # fallback: 旧逻辑
-        rows = db.execute(
-            "SELECT * FROM memory_layers WHERE layer='session' "
-            "AND period LIKE ? ORDER BY start_time",
-            (f"%{date_str[5:]}%",),  # 取 MM-DD 部分
-        ).fetchall()
+        # 兜底：历史日 / 稀疏日——session 行拼接（历史行还留着旧 LLM 摘要可用）
+        day_start_ts = 0
+        day_end_ts = 0
+        try:
+            day_dt = datetime.strptime(date_str, "%Y-%m-%d")
+            day_start_ts = day_dt.timestamp()
+            day_end_ts = day_start_ts + 86400
+        except Exception:
+            pass
+        if day_start_ts > 0:
+            rows = db.execute(
+                "SELECT * FROM memory_layers WHERE layer='session' "
+                "AND start_time >= ? AND start_time < ? ORDER BY start_time",
+                (day_start_ts, day_end_ts),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT * FROM memory_layers WHERE layer='session' "
+                "AND period LIKE ? ORDER BY start_time",
+                (f"%{date_str[5:]}%",),  # 取 MM-DD 部分
+            ).fetchall()
+        if not rows:
+            return None
 
-    if not rows:
-        return None
+        parents = [r["period"] for r in rows]
+        all_text = " ".join(
+            s for s in ((r["llm_summary"] or r["digest"] or "") for r in rows) if s
+        )
+        key_topics = _extract_topics(all_text)
+        day_digest = f"{date_str}: " + (", ".join(key_topics[:5]) or f"{len(rows)}场活动")
+        llm_summary = "\n".join(
+            f"[{r['period']}] {r['llm_summary']}" for r in rows if r["llm_summary"]
+        ) or None
+        start_ts = rows[0]["start_time"] or 0
+        end_ts = rows[-1]["end_time"] or 0
 
-    # 收集当天所有工具统计
-    all_tool_counts: Dict[str, int] = {}
-    session_ids: List[str] = []
-    express_count = 0
-
-    for row in rows:
-        session_ids.append(row["period"])
-        ts = json.loads(row["tool_summary"] or "[]")
-        for entry in ts:
-            if entry.startswith("发消息:"):
-                express_count += 1
-        if row["tool_summary"]:
-            try:
-                tc = json.loads(row.get("tool_summary") or "{}")
-            except Exception:
-                tc = {}
-            for k, v in tc.items():
-                all_tool_counts[k] = all_tool_counts.get(k, 0) + v
-
-    # 聚合主题
-    topics = []
-    tool_words = {
-        "write_diary": "写日记",
-        "express_to_human": "发消息",
-        "record_thought": "记录思绪",
-        "update_scratchpad": "更新笔记",
-        "manage_goals": "管理目标",
-        "manage_daily": "管理计划",
-    }
-    for tool, word in tool_words.items():
-        cnt = all_tool_counts.get(tool, 0)
-        if cnt > 0:
-            topics.append(f"{word}{cnt}次")
-
-    # 优先用 llm_summary，没生成的话 fallback 到 digest
-    session_summaries = []
-    for row in rows:
-        s = row["llm_summary"] or row["digest"]
-        if s:
-            session_summaries.append(s)
-    digest_text = " ".join(session_summaries)
-    key_topics = _extract_topics(digest_text)
-
-    parts = [f"{date_str}: {', '.join(topics)}"]
-    if key_topics:
-        parts.append(", ".join(key_topics))
-    if express_count:
-        parts.append(f"给哥发了{express_count}条消息")
-
-    day_digest = " | ".join(parts)
-
-    # 如果有 LLM 生成的 session 摘要，拼接成日级 llm_summary
-    llm_parts = []
-    for row in rows:
-        sid = row["period"]
-        llm = row["llm_summary"]
-        if llm:
-            llm_parts.append(f"[{sid}] {llm}")
-    day_llm_summary = "\n".join(llm_parts) if llm_parts else None
-
-    # 存储日摘要
     db.execute(
         "INSERT OR REPLACE INTO memory_layers "
         "(layer, period, digest, llm_summary, tool_summary, start_time, end_time, parent_ids, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            "day",
-            date_str,
-            day_digest,
-            day_llm_summary,
-            json.dumps(all_tool_counts),
-            rows[0]["start_time"] if rows else 0,
-            rows[-1]["end_time"] if rows else 0,
-            json.dumps(session_ids),
-            time.time(),
-        ),
+        ("day", date_str, day_digest, llm_summary, "{}",
+         start_ts, end_ts, json.dumps(parents), time.time()),
     )
     db.commit()
 
-    # 建立层间联想链接
-    _build_cross_layer_links("day", date_str, "session", session_ids)
-
+    # 跨层链接移到调用方（先索引后链接）——旧版在这里建链接时父 chunk 还不存在，
+    # 一条都没建成过
     return day_digest
 
 
@@ -1405,7 +1675,7 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
         if all(d in covered for d in recent_day_ids):
             return None
 
-    # 优先用 llm_summary（包含所有 session 的 LLM 摘要），fallback 到 digest。
+    # 优先用 llm_summary（日摘要合并稿），fallback 到 digest。
     # 行是 sqlite3.Row：按下标取（2026-11-26 修复：此前对 Row 调 .get → AttributeError
     # 被外层吞掉，周摘要从未生成）。
     def _summary(r: Any) -> str:
@@ -1453,9 +1723,7 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
     )
     db.commit()
 
-    # 建立层间链接
-    _build_cross_layer_links("week", period, "day", dates)
-
+    # 跨层链接移到调用方（先索引后链接——旧版在这里建时周 chunk 还不存在）
     logger.info("Generated week digest: %s", week_digest[:80])
     return week_digest
 
@@ -1545,7 +1813,8 @@ def _index_digest_to_vectors(
 
         # 所有 digest_* 都是 experience(经历摘要),按 data-model.md 相位映射表。
         # P3 T040: session_id + segment_index 填入(用于时序邻居连边 §4 三类连边②)。
-        # segment 的 period 形如 "{session_id}#{seg_idx}";session/day 的 period 直接是 session_id/日期。
+        # segment 的 period 形如 "{session_id}#{seg_idx}";slot 的 period 形如
+        # "{date}#{slot}";session/day 的 period 直接是 session_id/日期。
         seg_id = ""
         seg_idx = None
         if layer == "segment" and "#" in period:
@@ -1555,7 +1824,7 @@ def _index_digest_to_vectors(
                 seg_idx = int(rest)
             except Exception:
                 pass
-        elif layer in ("session", "day", "week"):
+        elif layer in ("session", "slot", "day", "week"):
             seg_id = period  # 完整 period 作为 session identifier
         vec_db.execute(
             "INSERT OR REPLACE INTO chunks "
@@ -1592,7 +1861,7 @@ def _drain_pending_embeddings() -> int:
 
 
 def consolidate_after_session(session_db: Any, session_id: str) -> None:
-    """Session 结束后调用：生成 digest，尝试生成日摘要/周摘要，建立向量索引。"""
+    """Session 结束后调用：同步写 session 骨架行，异步跑经历金字塔巩固。"""
     if not session_db:
         return
 
@@ -1630,36 +1899,15 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
 
         logger.info("Session digest generated: %s → %s", session_id[:40], digest_data["narrative"][:60])
 
-        # 1.5 生成段叙事（异步，不阻塞主流程）
-        # 在 LLM session 总结之后执行，共享上下文
-        _generate_segment_narratives_async(session_db, session_id)
+        # 1.5 经历金字塔巩固（异步，不阻塞主流程）：
+        # L1 段折叠 → L2 时段吸收 → L3/L4 日/周摘要 → 索引+跨层链接，全在后台线程
+        _spawn_instance_thread(
+            _consolidate_experience_worker,
+            (session_db, session_id, str(_get_db_path())),
+        )
 
-        # 1.6 异步 LLM 总结（不阻塞主流程）
-        dispatch_llm_summary(session_db, session_id)
-
-        # 2. 向量索引 session digest
+        # 2. 向量索引 session 骨架（skeleton 闸自会拦截纯统计行）
         _index_digest_to_vectors(digest_text, "session", session_id)
-
-        # 3. 尝试生成日摘要（当天可能还有其他 session）
-        try:
-            now = _now_dt_hook()
-            date_str = now.strftime("%Y-%m-%d")
-            _generate_day_digest(db, date_str)
-        except Exception as e:
-            logger.debug("Day digest skipped: %s", e)
-
-        # 4. 尝试生成周摘要
-        try:
-            _maybe_generate_week_digest(db)
-        except Exception as e:
-            logger.debug("Week digest skipped: %s", e)
-
-        # 5. 向量索引日摘要和周摘要
-        try:
-            for row in db.execute("SELECT layer, period, digest FROM memory_layers WHERE layer IN ('day','week') ORDER BY created_at DESC LIMIT 2"):
-                _index_digest_to_vectors(row["digest"], row["layer"], row["period"])
-        except Exception:
-            pass
 
     except Exception as e:
         logger.error("Consolidation failed for %s: %s", session_id, e)
@@ -1702,39 +1950,8 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
         pass
 
 
-def backfill_existing_sessions(session_db: Any, limit: int = 50) -> int:
-    """回填已有的 session digest（用于冷启动）。"""
-    if not session_db:
-        return 0
-
-    try:
-        rows = session_db._conn.execute(
-            "SELECT id FROM sessions "
-            "WHERE id LIKE 'tx_%' OR id LIKE 'l4_wake_%' "
-            "ORDER BY started_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    except Exception:
-        return 0
-
-    count = 0
-    for row in rows:
-        sid = row["id"]
-        db = _get_db()
-        try:
-            existing = db.execute(
-                "SELECT 1 FROM memory_layers WHERE layer='session' AND period=?", (sid,)
-            ).fetchone()
-            if existing:
-                continue
-            consolidate_after_session(session_db, sid)
-            count += 1
-        finally:
-            db.close()
-
-    logger.info("Backfilled %d session digests", count)
-    return count
-
+# backfill_existing_sessions 已退役（2026-11-30 v6）：回填对象是 session 级摘要，
+# 该层已删；历史数据由 slot/day 兜底路径自然接管。
 
 # ──────────────────── Recall (供工具使用) ────────────────────
 
@@ -1813,26 +2030,9 @@ def recall_memories(
     return "".join(lines)
 
 
-def recall_session(session_id: str) -> str:
-    """检索指定 session 的完整 digest + 工具摘要。"""
-    db = _get_db()
-    try:
-        row = db.execute(
-            "SELECT * FROM memory_layers WHERE layer='session' AND period=?", (session_id,)
-        ).fetchone()
-        if not row:
-            return f"(未找到 session {session_id} 的 digest)"
-        result = f"[Session Digest: {session_id}]\n\n{row['digest']}"
-        if row["tool_summary"]:
-            try:
-                tc = json.loads(row["tool_summary"])
-                if tc:
-                    result += f"\n\n工具统计: {json.dumps(tc, ensure_ascii=False)}"
-            except Exception:
-                pass
-        return result
-    finally:
-        db.close()
+# recall_session 已删（2026-11-30 v6）：session 层不再是检索面，时段/日摘要走
+# recall_memories 的 digest 深度；context.py 的「绝不调 recall_session(当前 session)」
+# 纪律随之失效为「无此接口」。
 
 
 # ──────────────────── 飞书对话索引 ────────────────────
@@ -2161,6 +2361,7 @@ def backfill_conversations(limit: int = 500) -> int:
 # ──────────────────── Retention / Cleanup ────────────────────
 
 _DIGEST_SESSION_RETENTION_HOURS = 720  # 30天
+_DIGEST_SLOT_RETENTION_HOURS = 720     # 30天（时段行承接原 session 摘要的中间检索粒度）
 _DIGEST_DAY_RETENTION_HOURS = 2160    # 90天
 _DIGEST_WEEK_RETENTION_HOURS = 4320   # 180天
 _DIGEST_SEGMENT_RETENTION_HOURS = 168 # 7天
@@ -2175,6 +2376,10 @@ def _cleanup_old_digests(db) -> dict:
     cutoff = now - _DIGEST_SESSION_RETENTION_HOURS * 3600
     result = db.execute("DELETE FROM memory_layers WHERE layer=? AND created_at < ?", ("session", cutoff))
     stats["session"] = result.rowcount
+
+    cutoff = now - _DIGEST_SLOT_RETENTION_HOURS * 3600
+    result = db.execute("DELETE FROM memory_layers WHERE layer=? AND created_at < ?", ("slot", cutoff))
+    stats["slot"] = result.rowcount
 
     cutoff = now - _DIGEST_DAY_RETENTION_HOURS * 3600
     result = db.execute("DELETE FROM memory_layers WHERE layer=? AND created_at < ?", ("day", cutoff))
@@ -2202,26 +2407,26 @@ def _cleanup_vector_index() -> dict:
         from domain.memory.memory.recall.vector import _get_db as _get_vec_db
     except ImportError:
         return {}
-    
-    # 先获取memory_layers中所有有效的period
+
+    # 先获取memory_layers中所有有效的period（segment/slot 的孤儿 chunks 此前从不清理）
     layers_db = _get_db()
     valid_periods = {}
-    for layer in ["session", "day", "week"]:
+    for layer in ["session", "slot", "day", "week", "segment"]:
         rows = layers_db.execute("SELECT period FROM memory_layers WHERE layer=?", (layer,)).fetchall()
         valid_periods[layer] = set(r[0] for r in rows)
     layers_db.close()
-    
+
     vec_db = _get_vec_db()
     stats = {}
-    
+
     try:
         # 清理conversation按时间
         cutoff = time.time() - _CONVERSATION_RETENTION_HOURS * 3600
         result = vec_db.execute("DELETE FROM chunks WHERE source=? AND created_at < ?", ("conversation", cutoff))
         stats["conversation"] = result.rowcount
-        
+
         # 清理digest的orphan记录（不在memory_layers中的）
-        for layer in ["session", "day", "week"]:
+        for layer in ["session", "slot", "day", "week", "segment"]:
             source = "digest_" + layer
             rows = vec_db.execute("SELECT chunk_hash FROM chunks WHERE source=?", (source,)).fetchall()
             deleted = 0
@@ -2234,13 +2439,13 @@ def _cleanup_vector_index() -> dict:
                         deleted += 1
             if deleted > 0:
                 stats[source] = deleted
-        
+
         if any(v > 0 for v in stats.values()):
             vec_db.commit()
             logger.info("Cleaned up vector index: %s", stats)
     finally:
         vec_db.close()
-    
+
     return stats
 
 
@@ -2258,14 +2463,11 @@ def cleanup_all() -> dict:
 __all__ = [
     "cleanup_all",
     "consolidate_after_session",
-    "backfill_existing_sessions",
     "recall_memories",
-    "recall_session",
     "_get_db",
     "index_conversations",
     "backfill_conversations",
     # Segment narrative APIs
     "load_segment_narrative",
-    "_lazy_generate_segment_narrative",
     "update_entity_index_from_narrative",
 ]

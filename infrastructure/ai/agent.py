@@ -49,6 +49,21 @@ _PASSIVE_TOP_N = 6                # 单次注入条数上限(原 10)
 _RECALL_COOLDOWN_MSGS = 2         # 距上次注入至少间隔的消息条数
 _RECALL_ESCALATE_RATIO = 1.5      # 冷却期内仅当最高分 ≥ 阈值×此倍数才放行(升级注入)
 
+
+def _passive_recall_allowed(text: str, entities: list[str]) -> bool:
+    """被动联想的放行判定：已知实体命中，或本地词法有证据，才值得花一次向量往返。
+
+    旧闸是「抽不到已知实体 → 整体放弃」——回归集 128 题里 46 道有答案的题死在这道
+    门上：话题性问题（"周报改成几点发"）天然不含任何已注册实体名。现在抽不到实体时
+    做一次 FTS5 词法预检（本地、毫秒级、零成本）：消息与记忆库有任何词汇交集就放行
+    全量检索（2026-11-30 实测：被挡的 46 题里 43 题可被放行，其中 31 题词法 top5 直接
+    含金标）；纯闲聊等无词汇交集的轮次保持零成本跳过。
+    """
+    if entities:
+        return True
+    from domain.memory.memory.recall.unified.fts import fts_search
+    return bool(fts_search(text, limit=5))
+
 from infrastructure.ai.toolcall_adapters import normalize_inbound_tool_calls
 from infrastructure.config import get_runtime_home
 from interfaces.tools.registry import registry
@@ -62,7 +77,7 @@ logger = logging.getLogger(__name__)
 # 压成指针即可, 需要原文时调 recall_tool_result。
 TOOL_CALLS_COMPACT_WHITELIST: frozenset[str] = frozenset({
     # ── sys 环境注入 (每轮重新注入, 旧值有参考价值) ──
-    "my_context", "social_context", "session_digest", "entity_recall",
+    "my_context", "social_context", "experience_stream", "entity_recall",
     "wake_signal", "schedule", "workspace", "social_feed",
     "system_context", "sense_status", "sense_schedule",
     # ── 写操作 (agent 要回看"我做了什么") ──
@@ -1666,7 +1681,7 @@ class AIAgent:
         # slow_ctx: fake tool calls injected as user-role messages by the
         # scheduler. The result list goes into the in-memory prompt; we don't
         # persist these old-style — the audit ctx records them via slow_ctx().
-        slow_ctx_kinds = {"system_context", "session_digest", "consciousness", "task_board", "social_context", "task_skill", "my_context", "chat_stream", "schedule", "workspace", "social_feed"}
+        slow_ctx_kinds = {"system_context", "experience_stream", "task_board", "social_context", "task_skill", "my_context", "chat_stream", "schedule", "workspace", "social_feed"}
         for m in messages:
             role = m.get("role")
             if role != "user":
@@ -2514,10 +2529,9 @@ class AIAgent:
         return segments
 
     def _load_narrative_for_segment(self, segment: list[dict[str, Any]]) -> str | None:
-        """从段中提取 session_id 和 segment_index，加载叙事。"""
+        """从段中提取 session_id 和 segment_index，加载叙事（只读）。"""
         from domain.memory.memory.summaries.consolidation_runtime import (
             load_segment_narrative,
-            _lazy_generate_segment_narrative,
         )
 
         # 尝试从段中提取 session_id 和 segment_index
@@ -2567,21 +2581,8 @@ class AIAgent:
         if not session_id or segment_index is None:
             return None
 
-        # 先尝试加载已有叙事
-        narrative = load_segment_narrative(session_id, segment_index)
-        if narrative:
-            return narrative
-
-        # 惰性生成
-        if self.session_db:
-            try:
-                narrative = _lazy_generate_segment_narrative(self.session_db, session_id, segment_index)
-                return narrative
-            except Exception as e:
-                logger.debug("Lazy segment narrative generation failed for %s#%d: %s",
-                             session_id[:20], segment_index, e)
-
-        return None
+        # 只读加载（惰性补生成已退役：读路径永不调 LLM，应急压缩走 _shrink_segment 兜底）
+        return load_segment_narrative(session_id, segment_index)
 
     def _append_narrative_to_messages(
         self,
@@ -3208,7 +3209,7 @@ class AIAgent:
         # review 2026-07-23 用户反馈"召回内容场景略有偏差"的真根因。
         _BREADCRUMB_MARKERS = (
             "🎯[", "[联想命中", "[命中:", "命中:", "score=", "[统一召回]", "框架自动注入",
-            "[Route A", "如需更多调 sense_entity",
+            "[Route A", "如需更多调 sense_entity", "如需更多调 recall_memory",
         )
 
         def _strip_breadcrumbs(text: str) -> str:
@@ -3288,21 +3289,26 @@ class AIAgent:
                     seen.add(e)
             self._prefetched_entities = None  # 消费后清空
 
-        if not entities:
+        # 闸：实体命中，或词法预检有证据（_passive_recall_allowed docstring 有改制依据）
+        if not _passive_recall_allowed(combined_all, entities):
             return
 
         # 不做 entity 级去重——每轮都基于当前上下文重新召回。
         # 旧设计 new_entities = [e for e in entities if e not in self._injected_entities]
         # 导致前 3 轮注入后后续全部跳过（实体没变但上下文变了，该召回的新记忆被漏掉）。
         # memory 级去重仍然保留（exclude_ids），避免同一条记忆重复注入。
-        memories = query_entities_ranked(
-            entities,
-            current_context=combined_all,
-            exclude_ids=self._injected_memory_ids,
-            limit=3,
+        # Route A 只负责兜底面包屑与 attention 提权，不再做「实体索引无记忆 → 放弃」
+        # 的第二道硬门（2026-11-30）：统一检索才是主路径，实体命中但索引为空也放行。
+        memories = (
+            query_entities_ranked(
+                entities,
+                current_context=combined_all,
+                exclude_ids=self._injected_memory_ids,
+                limit=3,
+            )
+            if entities
+            else []
         )
-        if not memories:
-            return
 
         # 旧 entity_recall 只保留最近 3 轮（省 token 且保留近期联想脉络）。
         # 3 轮以外的旧召回基于过时上下文，对新决策价值低，删掉。
@@ -3410,8 +3416,9 @@ class AIAgent:
                 exc_info=True,
             )
 
-        # 兜底:fallback 仍保留 Route A entity_index 片段(行为严格不退化)
-        if not entity_breadcrumbs:
+        # 兜底:fallback 仍保留 Route A entity_index 片段(行为严格不退化)。
+        # memories 为空时不注入空壳（"实体触发/0 条"没有信息量，白占上下文）。
+        if not entity_breadcrumbs and memories:
             lines = ["[联想命中 — 实体触发]"]
             for mem in memories:
                 mtype = str(mem.get("memory_type", "")).upper()
@@ -3426,9 +3433,11 @@ class AIAgent:
                     lines.append(f"🎯 [{mtype}]{tag} {snippet}")
             lines.append(
                 f"(🎯触发: {len(entities)} 实体/{len(memories)} 条"
-                "。如需更多调 sense_entity('实体名'))"
+                "。如需更多调 recall_memory('实体名'))"
             )
             entity_breadcrumbs = "\n".join(lines)
+        if not entity_breadcrumbs:
+            return  # 统一检索与 Route A 都没货 → 静默
 
         # 归因标识: 明示框架自动注入(联想推荐), 非模型发起的调用 —
         # 防模型侧误判为自身调用走排查弯路(zhp 2026-10-20 反馈)

@@ -9,7 +9,7 @@ This test synthetically walks one full wake through agent.run_conversation
 matches what was sent. Specifically covers:
 
 - system_message (4-segment _full_system from scheduler)
-- slow_ctx injections (system_context / session_digest / consciousness /
+- slow_ctx injections (system_context / experience_stream /
   social_context / task_skill / my_context / task_board / chat_stream)
 - continuation_history (prior session turns when is_continuation=True)
 - multi-call LLM flow (user → assistant(tool_call) → tool → next_call → final)
@@ -69,8 +69,7 @@ class AuditFidelityTest(unittest.TestCase):
 
             # ── Slow_ctx before call 0 (mirror agent._convert_user_to_tool) ──
             ctx.slow_ctx("system_context", "事件引用：张在群里说了...")
-            ctx.slow_ctx("session_digest", "[最近经历]\n- 上一轮做了 X")
-            ctx.slow_ctx("consciousness", "[休息前思绪]\n明天计划 Y")
+            ctx.slow_ctx("experience_stream", "[我的最近经历]\n- 上午做了 X\n── 临睡前留下的思绪 ──\n明天计划 Y")
             ctx.slow_ctx("social_context", "## 社交关系\n- 张 = 维护者")
             ctx.slow_ctx("task_skill", "## 方法论\n客户回访 3 步")
             ctx.slow_ctx("my_context", "- 待办: 跟进 alpha")
@@ -135,8 +134,7 @@ class AuditFidelityTest(unittest.TestCase):
             # slow_ctx injections before call 0 (each is assistant+tool pair)
             for sys_tool, content, scope in [
                 ("system_context", "事件引用：张在群里说了...", None),
-                ("session_digest", "[最近经历]\n- 上一轮做了 X", None),
-                ("consciousness", "[休息前思绪]\n明天计划 Y", None),
+                ("experience_stream", "[我的最近经历]\n- 上午做了 X\n── 临睡前留下的思绪 ──\n明天计划 Y", None),
                 ("social_context", "## 社交关系\n- 张 = 维护者", None),
                 ("task_skill", "## 方法论\n客户回访 3 步", None),
                 ("my_context", "- 待办: 跟进 alpha", None),

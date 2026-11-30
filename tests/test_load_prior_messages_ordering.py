@@ -1,31 +1,70 @@
-"""段间按时间排序防御测试。
+"""段间按时间排序防御测试（2026-11-30 v6：语义迁移到 experience.renderer）。
 
 历史 bug：当 SessionDB 的 segment_index 写入算法出错（曾经 -1 段 + 0 段混合）时，
-_load_prior_messages_with_compression 旧逻辑按 sorted(seg_indices) 排段，
-导致 -1 < 0 让所有 assistant 被压到所有 user 之前——因果错乱。
+旧读取端按 sorted(seg_indices) 排段，导致 -1 < 0 让所有 assistant 被压到所有
+user 之前——因果错乱。
 
-修复后：段间排序按"每段最早消息 timeastamp" 而非段号数字序，确保即便写盘
-侧再出 bug，读取端仍能正确按真实时间排段。
+修复后：renderer 收集段后按「每段结束时间」排序（因果序，不信任段号），
+即便写盘侧再出 bug，读取端仍能按真实时间排段。T0 原文带与 T1 折叠带
+两条路都锁在这里。折叠带的段身份用 monkeypatch 的段叙事标签标识
+（折叠是摘要不是原文——旧断言里的消息原文不会再出现在折叠带）。
 """
 from __future__ import annotations
 
+import time
+
+import pytest
+
+from domain.memory.memory.experience.renderer import render_experience_stream
+
 
 class _FakeSessionDB:
-    """只实现 get_messages，返回塑造好的全量 messages。
-
-    每条 message 是个 dict，带 role / content / segment_index / timestamp，
-    模拟 session_db.get_messages 的真实 SELECT * 输出。
-    """
+    """只实现 get_messages/_conn，返回塑造好的全量 messages。"""
 
     def __init__(self, messages: list[dict]):
         self._messages = sorted(messages, key=lambda m: (m.get("timestamp", 0), 0))
+        self._conn = _FakeConn()
 
     def get_messages(self, _session_id):
         return list(self._messages)
 
 
+class _FakeConn:
+    def execute(self, sql, params=()):
+        if "FROM sessions" in sql:
+            return _Rows([])
+        raise AssertionError(f"unexpected sql: {sql}")
+
+
+class _Rows:
+    def __init__(self, items):
+        self._items = items
+
+    def fetchall(self):
+        return list(self._items)
+
+    def fetchone(self):
+        return self._items[0] if self._items else None
+
+
 def _msg(role: str, content: str, *, seg: int, ts: float) -> dict:
     return {"role": role, "content": content, "segment_index": seg, "timestamp": ts}
+
+
+@pytest.fixture(autouse=True)
+def _no_thought(monkeypatch: pytest.MonkeyPatch):
+    from domain.memory.memory.consciousness import runtime as consciousness
+
+    monkeypatch.setattr(consciousness, "read_last_thought", lambda: "")
+
+
+def _label_folds(monkeypatch: pytest.MonkeyPatch):
+    """段叙事标签 = f"[段{idx}]"：折叠带里每段的身份标识。"""
+    from domain.memory.memory.summaries import consolidation_runtime as cons
+
+    monkeypatch.setattr(
+        cons, "load_segment_narrative", lambda sid, idx: f"[段{idx}] 叙事"
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -33,102 +72,87 @@ def _msg(role: str, content: str, *, seg: int, ts: float) -> dict:
 # ─────────────────────────────────────────────────────────────────────
 
 
-def test_segments_ordered_by_time_not_by_index_when_indices_messy():
+def test_segments_ordered_by_time_not_by_index_when_indices_messy(monkeypatch):
     """段号 -1（确定污染过）和段号 0 混合时，读取端应按真实时间正确排序。
 
-    这是 wake #1923 raw 错乱的复现：alpha 报告（最早）应在前、模型回复（晚）
-    应在后；段号是 -1 vs 0 的乱序也挡不住正确排序。
+    这是 wake #1923 raw 错乱的复现：alpha 报告（最早，seg=-1）应在前、
+    模型回复（晚，seg=0）应在后；段号数字序挡不住按时间的正确排序。
     """
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
-    # 故意制造污染：alpha 报告在 seg=-1（早）、模型回复在 seg=0（晚）
-    # 按数字序 sorted([-1, 0]) = [-1, 0]，会先输出报告、再输出回复——
-    # 但段排序按数字时，seg=-1 这一段反而被排在 seg=0 之前 = 报告被排到回复之前？
-    # 我们要的是"按真实时间"，所以报告（ts 早）必须出现在回复（ts 晚）之前。
+    _label_folds(monkeypatch)
+    now = time.time()
     messages = [
-        _msg("user", "alpha 报告候选池", seg=-1, ts=100.0),
-        _msg("assistant", "@alpha 板块分散度确认 ✅", seg=-1, ts=101.0),
-        _msg("tool", '{"sent":true}', seg=-1, ts=102.0),
+        _msg("user", "alpha 报告候选池", seg=-1, ts=now - 3600),
+        _msg("assistant", "@alpha 板块分散度确认 ✅", seg=-1, ts=now - 3599),
+        _msg("tool", '{"sent":true}', seg=-1, ts=now - 3598),
         # 5 分钟后模型进一步响应（同一对话回合的延续）
-        _msg("assistant", "已确认对齐，进入休息", seg=0, ts=400.0),
-        _msg("tool", '{"started":true}', seg=0, ts=401.0),
+        _msg("assistant", "已确认对齐，进入休息", seg=0, ts=now - 3300),
+        _msg("tool", '{"started":true}', seg=0, ts=now - 3299),
     ]
 
-    fake_db = _FakeSessionDB(messages)
-    out = _load_prior_messages_with_compression(fake_db, "sid", 1700.0)
+    out = render_experience_stream(_FakeSessionDB(messages), "sid", now)
+    text = "\n".join(b.get("content") or "" for b in out["sys_blocks"])
 
-    # 期望：所有内容保留（gap < 30min 不折叠），且按真实时间排序输出
-    assert len(out) == 5
-    contents = [m["content"] for m in out]
-    # alpha 报告（user）必须出现在所有 assistant 回复之前
-    user_idx = contents.index("alpha 报告候选池")
-    assert all(contents.index(c) > user_idx for c in [
-        "@alpha 板块分散度确认 ✅",
-        "已确认对齐，进入休息",
-    ]), "user 报告必须在回复之前——按时间因果序"
+    # seg=-1 的段（早）必须排在 seg=0 的段（晚）之前——按时间因果序，不按段号数字序
+    assert text.index("[段-1]") < text.index("[段0]"), "折叠带按段尾时间排序，不受段号污染影响"
 
 
-def test_segments_with_negative_then_positive_index_keep_time_order():
-    """-1 段是已污染历史数据。读取不应让 -1 排到 0 之前。"""
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
+def test_segments_with_negative_then_positive_index_keep_time_order(monkeypatch):
+    """-1 段是已污染历史数据。读取不应让段号数字序压过时间序。"""
+    _label_folds(monkeypatch)
+    now = time.time()
     messages = [
         # seg=0 段：早期（ts 早）
-        _msg("user", "wake-1 早 prompt", seg=0, ts=100.0),
-        _msg("assistant", "wake-1 response", seg=0, ts=110.0),
+        _msg("user", "wake-1 早 prompt", seg=0, ts=now - 7200),
+        _msg("assistant", "wake-1 response", seg=0, ts=now - 7190),
         # seg=-1 段：稍后（ts 晚）— 读后写污染产生
-        _msg("user", "wake-2 晚 prompt", seg=-1, ts=200.0),
-        _msg("assistant", "wake-2 response", seg=-1, ts=210.0),
+        _msg("user", "wake-2 晚 prompt", seg=-1, ts=now - 3600),
+        _msg("assistant", "wake-2 response", seg=-1, ts=now - 3590),
     ]
-    fake_db = _FakeSessionDB(messages)
-    out = _load_prior_messages_with_compression(fake_db, "sid", 1700.0)
-    contents = [m["content"] for m in out]
-    # wake-1 在 wake-2 之前（按 ts）
-    assert contents[0].startswith("wake-1")
-    assert contents[-1].startswith("wake-2"), "实际顺序应该是 wake-1 在前、wake-2 在后"
+    text = "\n".join(
+        b.get("content") or ""
+        for b in render_experience_stream(_FakeSessionDB(messages), "sid", now)["sys_blocks"]
+    )
+    # seg=0（早）在 seg=-1（晚）之前（按 ts，尽管段号 -1 < 0）
+    assert text.index("[段0]") < text.index("[段-1]"), (
+        "实际顺序应该是 wake-1 在前、wake-2 在后——按时间而非段号"
+    )
 
 
-def test_normal_monotonic_segments_still_sorted_correctly():
-    """健康数据（段号 != 时间序单调）依然正常工作。"""
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
+def test_normal_monotonic_segments_still_sorted_correctly(monkeypatch):
+    """健康数据（段号单调）依然正常工作。"""
+    _label_folds(monkeypatch)
+    now = time.time()
     messages = [
-        _msg("user", "wake1", seg=1, ts=100.0),
-        _msg("assistant", "r1", seg=1, ts=101.0),
-        _msg("user", "wake2", seg=2, ts=200.0),
-        _msg("assistant", "r2", seg=2, ts=201.0),
-        _msg("user", "wake3", seg=3, ts=300.0),
-        _msg("assistant", "r3", seg=3, ts=301.0),
+        _msg("user", "wake1", seg=1, ts=now - 10800),
+        _msg("assistant", "r1", seg=1, ts=now - 10799),
+        _msg("user", "wake2", seg=2, ts=now - 7200),
+        _msg("assistant", "r2", seg=2, ts=now - 7199),
+        _msg("user", "wake3", seg=3, ts=now - 3600),
+        _msg("assistant", "r3", seg=3, ts=now - 3599),
     ]
-    fake_db = _FakeSessionDB(messages)
-    out = _load_prior_messages_with_compression(fake_db, "sid", 1700.0)
-    contents = "".join(m["content"] for m in out)
+    text = "\n".join(
+        b.get("content") or ""
+        for b in render_experience_stream(_FakeSessionDB(messages), "sid", now)["sys_blocks"]
+    )
     # 段间是 1→2→3 顺序
-    assert contents.index("wake1") < contents.index("wake2") < contents.index("wake3")
-    # 段内 user 在 assistant 之前
-    for wake_n, resp_n in [("wake1", "r1"), ("wake2", "r2"), ("wake3", "r3")]:
-        assert contents.index(wake_n) < contents.index(resp_n)
+    assert text.index("[段1]") < text.index("[段2]") < text.index("[段3]")
 
 
-def test_old_segments_get_folded_but_correctly_positioned(monkeypatch):
-    """远段（gap > 30min）会折叠：折叠机制仍依赖真实 SessionDB（_conn），
-    这里跳过用 FakeSessionDB 触发，转而只验证——在同一秒内（gap=0）的污染段不
-    被错误折叠 + 正确按时间排序。折叠本身的正确性已有 test_scheduler_segment_compression 锁定。
+def test_t0_raw_window_keeps_time_order_across_polluted_indices():
+    """T0 原文带（全部在 15min 窗内）同样按时间正序，段号乱不影响。
+
+    原文回放是逐条原文（不折叠），所以直接断言消息原文的顺序。
     """
-    from domain.lifecycle.scheduler import _load_prior_messages_with_compression
-
-    # 全部在 gap 窗口内（不折叠），但段号混乱
+    now = time.time()
     messages = [
-        _msg("user", "wake-1 早", seg=-1, ts=100.0),
-        _msg("assistant", "r-1", seg=-1, ts=101.0),
-        _msg("user", "wake-2 晚", seg=0, ts=105.0),
-        _msg("assistant", "r-2", seg=0, ts=106.0),
+        _msg("user", "t0-wake-1 早", seg=-1, ts=now - 600),
+        _msg("assistant", "t0-r-1", seg=-1, ts=now - 599),
+        _msg("user", "t0-wake-2 晚", seg=0, ts=now - 300),
+        _msg("assistant", "t0-r-2", seg=0, ts=now - 299),
     ]
-    fake_db = _FakeSessionDB(messages)
-    out = _load_prior_messages_with_compression(fake_db, "sid", 200.0)
-    contents = [m.get("content") for m in out]
-    # 不折叠 → 全部 4 条；按时间排序：wake-1 在 wake-2 之前
-    assert len(out) == 4
-    assert contents.index("wake-1 早") < contents.index("wake-2 晚")
-    for prompt, resp in [("wake-1 早", "r-1"), ("wake-2 晚", "r-2")]:
+    out = render_experience_stream(_FakeSessionDB(messages), "sid", now)
+    contents = [m.get("content") for m in out["raw_messages"]]
+    assert len(contents) == 4, "窗内段原文全量回放"
+    assert contents.index("t0-wake-1 早") < contents.index("t0-wake-2 晚")
+    for prompt, resp in [("t0-wake-1 早", "t0-r-1"), ("t0-wake-2 晚", "t0-r-2")]:
         assert contents.index(prompt) < contents.index(resp), "段内顺序保留"

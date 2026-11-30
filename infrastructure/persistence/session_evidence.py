@@ -1,4 +1,7 @@
-"""Hermes-backed implementation of the generic session evidence port."""
+"""SQLite-backed implementation of the generic session evidence port.
+
+Reads tool-call evidence from the instance runtime's sessions/messages tables.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ from domain.runtime.session_evidence import (
 )
 
 
-class HermesSessionEvidenceReader(SessionEvidenceReader):
+class SqliteSessionEvidenceReader(SessionEvidenceReader):
     def __init__(self, *, db_path: Path | str | None = None) -> None:
         self._db_path = Path(db_path) if db_path else None
 
@@ -101,4 +104,4 @@ def _row_get(row: Any, key: str, default: Any = None) -> Any:
         return getattr(row, key, default)
 
 
-__all__ = ["HermesSessionEvidenceReader"]
+__all__ = ["SqliteSessionEvidenceReader"]

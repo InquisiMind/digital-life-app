@@ -1,4 +1,4 @@
-"""Wake prompt policy helpers that are independent of Hermes storage."""
+"""Wake prompt policy helpers that are independent of instance storage."""
 
 from __future__ import annotations
 

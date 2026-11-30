@@ -19,7 +19,6 @@ class LayerName(str, Enum):
     DOMAIN_FLOW_EVENT_LOG = "domain_flow_event_log"
     RUNTIME_INTEGRATION_ADAPTER = "runtime_integration_adapter"
     INFRASTRUCTURE = "infrastructure"
-    VENDOR_RUNTIME = "vendor_runtime"
     RUNTIME_DATA = "runtime_data"
     UNKNOWN = "unknown"
 
@@ -85,7 +84,7 @@ LAYER_RULES: dict[LayerName, LayerRule] = {
         name=LayerName.DOMAIN_ORCHESTRATION,
         purpose="Decompose Prompt Bundles into executable Task Lists.",
         owns=("task decomposition", "capability requirements", "task-list structure"),
-        does_not_own=("tool invocation", "Hermes runtime calls", "external side effects"),
+        does_not_own=("tool invocation", "runtime engine calls", "external side effects"),
         allowed_downstream_layers=(LayerName.DOMAIN_MEMORY_CONTEXT,),
         example_paths=("domain/orchestration",),
     ),
@@ -116,9 +115,9 @@ LAYER_RULES: dict[LayerName, LayerRule] = {
     LayerName.RUNTIME_INTEGRATION_ADAPTER: LayerRule(
         name=LayerName.RUNTIME_INTEGRATION_ADAPTER,
         purpose="Translate project-owned intent to external runtime and integration providers.",
-        owns=("Hermes adapters", "Feishu adapters", "LLM adapters", "MCP adapters", "tool adapters"),
+        owns=("runtime adapters", "Feishu adapters", "LLM adapters", "MCP adapters", "tool adapters"),
         does_not_own=("digital-life business semantics", "lifecycle policy"),
-        allowed_downstream_layers=(LayerName.INFRASTRUCTURE, LayerName.VENDOR_RUNTIME),
+        allowed_downstream_layers=(LayerName.INFRASTRUCTURE,),
         example_paths=("adapters/feishu", "adapters/llm", "adapters/mcp", "adapters/tools"),
     ),
     LayerName.INFRASTRUCTURE: LayerRule(
@@ -160,8 +159,6 @@ def classify_path(path: str | Path) -> LayerName:
         return LayerName.RUNTIME_INTEGRATION_ADAPTER
     if normalized.startswith("infrastructure/"):
         return LayerName.INFRASTRUCTURE
-    if normalized.startswith("vendor/hermes-agent/"):
-        return LayerName.VENDOR_RUNTIME
     if normalized.startswith("runtime/"):
         return LayerName.RUNTIME_DATA
     return LayerName.UNKNOWN

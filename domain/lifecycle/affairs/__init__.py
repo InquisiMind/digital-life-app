@@ -1,7 +1,7 @@
 """Affair and wait-intent lifecycle contracts.
 
-These are pure execution_layer models. Hermes keeps the SQLite repository shell
-until the persistence adapter is fully extracted.
+These are pure execution_layer models. The SQLite repository shell stays in
+the persistence adapter layer.
 """
 
 from __future__ import annotations

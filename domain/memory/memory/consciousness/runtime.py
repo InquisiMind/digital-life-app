@@ -114,7 +114,7 @@ def configure_runtime_hooks(
     emit_event: Callable[..., Any] | None = None,
     list_recent_events: Callable[..., List[Dict[str, Any]]] | None = None,
 ) -> None:
-    """Inject runtime services supplied by adapters/Hermes."""
+    """Inject runtime services supplied by adapters."""
     global _memory_dir_override, _now_iso_hook, _now_dt_hook, _emit_event_hook, _list_recent_events_hook
     if memory_dir is not None:
         _memory_dir_override = memory_dir
@@ -458,10 +458,9 @@ def consolidate_day_diary() -> None:
         if today_entries:
             sections.append("### 意识残留\n\n" + "\n\n".join(today_entries))
 
-    # 3. 今天的 session digest —— 按时间窗取（start_time 落在今天）。
-    #    2026-11-26 修复：此前用 period LIKE '%YYYY-MM-DD%' 匹配，而 period 是会话 id
-    #    （形如 tx_message_1126_1219_xxxxxx，只有月日没有年份），永远命不中——
-    #    日记里的「Session 摘要」一节从来是空的。
+    # 3. 今天的经历摘要 —— 优先 day 行（LLM 合并稿），退 slot 行，再退 session 骨架。
+    #    2026-11-26 修复：此前用 period LIKE '%YYYY-MM-DD%' 匹配命不中；2026-11-30
+    #    v6 再改：session 级摘要已删，日记按金字塔从上往下取最高可得的层。
     try:
         from infrastructure.persistence import sqlite
         db_path = _mem_dir() / "memory_layers.db"
@@ -471,20 +470,34 @@ def consolidate_day_diary() -> None:
             db = sqlite.connect(str(db_path))
             try:
                 rows = db.execute(
-                    "SELECT digest FROM memory_layers WHERE layer='session' "
-                    "AND start_time >= ? AND start_time < ? ORDER BY start_time",
-                    (day_start.timestamp(), day_end.timestamp()),
+                    "SELECT digest, llm_summary FROM memory_layers "
+                    "WHERE layer='day' AND period=? ",
+                    (now.strftime("%Y-%m-%d"),),
                 ).fetchall()
+                if not rows or not any((r[1] or r[0]) for r in rows):
+                    rows = db.execute(
+                        "SELECT digest, llm_summary FROM memory_layers "
+                        "WHERE layer='slot' AND period LIKE ? ORDER BY start_time",
+                        (now.strftime("%Y-%m-%d") + "#%",),
+                    ).fetchall()
+                if not rows or not any((r[1] or r[0]) for r in rows):
+                    rows = db.execute(
+                        "SELECT digest, llm_summary FROM memory_layers "
+                        "WHERE layer='session' "
+                        "AND start_time >= ? AND start_time < ? ORDER BY start_time",
+                        (day_start.timestamp(), day_end.timestamp()),
+                    ).fetchall()
             finally:
                 db.close()
-            digests = [r[0] for r in rows if r[0]]
+            digests = [(r[1] or r[0] or "").strip() for r in rows]
+            digests = [d for d in digests if d]
             if digests:
-                sections.append("### Session 摘要\n\n" + "\n\n".join(digests))
+                sections.append("### 今日经历\n\n" + "\n\n".join(digests))
     except Exception as exc:
         import logging
 
         logging.getLogger(__name__).debug(
-            "day diary: session digest section skipped: %s", exc
+            "day diary: experience digest section skipped: %s", exc
         )
 
     # 4. 今日实体热力图

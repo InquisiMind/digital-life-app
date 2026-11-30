@@ -1,10 +1,10 @@
-"""LegacyEventBus — 基于 SQLite 的事件持久化存储层。
+"""SqliteEventBus — 基于 SQLite 的事件持久化存储层。
 
 这是整个事件系统的最底层——所有事件的 CRUD 操作最终都通过这里操作 events 表。
 
 设计原则：
-  - 存储、时钟、预测器通过依赖注入传入，与 Hermes 运行时解耦
-  - events 表是 Hermes 时代的遗产表结构，通过 ensure_columns() 扩展了 L4 需要的列
+  - 存储、时钟、预测器通过依赖注入传入，与运行时解耦
+  - events 表沿用早期遗留的表结构，通过 ensure_columns() 扩展了 L4 需要的列
   - 多实例隔离通过 channel 列 + LIKE 前缀匹配实现
 
 events 表结构（L4 扩展后）：
@@ -55,11 +55,11 @@ def _channel_clause(prefix: str | None) -> tuple[str, list]:
     return "(1=1)", []
 
 
-class LegacyEventBus:
-    """事件总线 — 兼容旧 Hermes lifecycle schema 的 SQLite 事件存储。
+class SqliteEventBus:
+    """事件总线 — 基于 SQLite events 表的事件存储（兼容早期遗留 schema）。
 
     所有 CRUD 操作通过注入的 connection_factory、init_database、now_iso、now_dt 实现。
-    events 事件表在 Hermes 运行时中，L4 通过 ensure_columns() 扩展必要列。
+    events 事件表由运行时初始化，本层通过 ensure_columns() 扩展必要列。
 
     核心操作流程：
       emit_event  → INSERT INTO events (channel, payload, created_at, kind, fire_at)
@@ -444,4 +444,4 @@ class LegacyEventBus:
         }
 
 
-__all__ = ["LegacyEventBus"]
+__all__ = ["SqliteEventBus"]

@@ -1,7 +1,7 @@
 """Affair / WaitIntent 数据模型 + SQLite 持久化。
 
 所有 L4 持久状态落在实例的 state.db（apps/{uuid}/data/state.db），
-与 Hermes 现有 session/messages 共用一个库。
+与实例库中既有的 sessions/messages 表共用一个库。
 
 新增表（L4 核心持久化）：
   affairs      — 长程事务元数据（状态机：BLOCKED ↔ RUNNING → DONE）
@@ -75,7 +75,7 @@ def configure_runtime_hooks(
     now_dt: Any | None = None,
     parse_iso: Any | None = None,
 ) -> None:
-    """注入适配器/Hermes 提供的运行时服务（db_path / now_iso / now_dt / parse_iso）。"""
+    """注入适配器提供的运行时服务（db_path / now_iso / now_dt / parse_iso）。"""
     global _db_path_hook, _now_iso_hook, _now_dt_hook, _parse_iso_hook
     if db_path is not None:
         _db_path_hook = db_path if callable(db_path) else lambda: Path(db_path)

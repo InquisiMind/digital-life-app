@@ -1,7 +1,7 @@
 """Lifecycle feedback_layer migration manifest.
 
-Owns result, error, audit, recovery, and state-signal feedback extracted from
-Hermes lifecycle modules.
+Owns result, error, audit, recovery, and state-signal feedback migrated from
+the legacy lifecycle modules.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ LIFECYCLE_FEEDBACK_SLICES: tuple[LifecycleSourceSlice, ...] = (
         layer=LifecycleLayer.FEEDBACK,
         target_package="domain.feedback.lifecycle_feedback.run_results",
         responsibility="Wake run timeout, empty response, rollback, auto-rest, and completion feedback.",
-        adapter_boundary="Hermes runner returns outcomes; domain feedback decides recovery feedback.",
+        adapter_boundary="Runtime runner returns outcomes; domain feedback decides recovery feedback.",
     ),
     LifecycleSourceSlice(
         source_module="memory_consolidation",
@@ -39,7 +39,7 @@ LIFECYCLE_FEEDBACK_SLICES: tuple[LifecycleSourceSlice, ...] = (
         layer=LifecycleLayer.FEEDBACK,
         target_package="domain.feedback.lifecycle_feedback.event_audit",
         responsibility="Event consumption acknowledgement, dead-letter decisions, and audit trail.",
-        adapter_boundary="Hermes event rows are acknowledged through package event feedback.",
+        adapter_boundary="Runtime event rows are acknowledged through package event feedback.",
     ),
 )
 

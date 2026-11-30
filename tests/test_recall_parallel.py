@@ -178,8 +178,8 @@ def test_agent_auto_recall_issues_turn_queries_concurrently(monkeypatch: pytest.
     )
 
     messages = [
-        {"role": "user", "content": "浩普让我把本周的数据拉取进展整理成一份文档，包含每天的条数和份数，明天上午开会前发到群里。"},
-        {"role": "assistant", "content": "我先逐个核对工作区里的拉取日志，再按日期汇总成表格，然后写成文档发给浩普确认格式。"},
+        {"role": "user", "content": "主人让我把本周的数据拉取进展整理成一份文档，包含每天的条数和份数，明天上午开会前发到群里。"},
+        {"role": "assistant", "content": "我先逐个核对工作区里的拉取日志，再按日期汇总成表格，然后写成文档发给主人确认格式。"},
     ]
     agent._inject_entity_recall(messages)
 

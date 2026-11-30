@@ -22,7 +22,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, List
 
 import pytest
 
@@ -99,13 +99,13 @@ def test_a_long_hit_does_not_crowd_out_the_other_results(store: dict[str, Any]) 
     for text in _DISTRACTORS:
         _add(text, "lesson", _unit(0.0, 0.0), store["vectors"])
 
-    query = "给浩普发飞书之前要确认接收人是谁"
+    query = "给主人发飞书之前要确认接收人是谁"
     store["vectors"][query] = _unit(1.0, 0.0)
-    long_text = "给浩普发飞书之前要确认接收人是谁。" + "合并进来的另一条规则。" * 200
+    long_text = "给主人发飞书之前要确认接收人是谁。" + "合并进来的另一条规则。" * 200
     store["vectors"][long_text[:512]] = _unit(0.99, 0.14)  # 认知库只对前 512 字取向量
     long_rule = _add(long_text, "rule", None, store["vectors"])
     near = _add("发飞书之前先确认接收人，接收人不对就撤回重发。" + "撤回后要在群里说明原因并重新核对一遍通讯录再发。" * 8, "lesson", _unit(0.0, 1.0), store["vectors"])
-    other = _add("确认接收人之后还要在群里回话并 @浩普。" + "群里回话要带上事项编号和预计完成时间方便对方跟进。" * 8, "insight", _unit(0.0, 1.0), store["vectors"])
+    other = _add("确认接收人之后还要在群里回话并 @主人。" + "群里回话要带上事项编号和预计完成时间方便对方跟进。" * 8, "insight", _unit(0.0, 1.0), store["vectors"])
 
     results = unified_recall(query, budget_kind="on_demand", timeout_seconds=8.0)
     ids = [r["chunk_id"] for r in results]
@@ -133,7 +133,7 @@ def test_vector_route_ranks_by_similarity_regardless_of_source(store: dict[str, 
     query = "标注集里系统提示消息该怎么处理"
     store["vectors"][query] = _unit(1.0, 0.0)
     specific = _add("标注集里的系统提示消息要单独成段，不并入对话", "insight", _unit(0.90, math.sqrt(1 - 0.81)), store["vectors"])
-    hub = _add("关于浩普的操作偏好、复盘顺序、飞书发送、认知维护、晨检、出报流程的总账", "rule", _unit(0.80, 0.6), store["vectors"])
+    hub = _add("关于主人的操作偏好、复盘顺序、飞书发送、认知维护、晨检、出报流程的总账", "rule", _unit(0.80, 0.6), store["vectors"])
 
     ranked = _route_vector(query, max_chars=4000)
 
@@ -202,10 +202,10 @@ def test_superseded_memory_stays_out_of_results(store: dict[str, Any], caplog: p
     from domain.memory.memory.recall.unified import cognition_store as cs, spread
     from domain.memory.memory.recall.unified.facade import unified_recall
 
-    old_text = "周报只在周五下午发，发给浩普一个人"
+    old_text = "周报只在周五下午发，发给主人一个人"
     store["vectors"][old_text[:512]] = _unit(1.0, 0.0)
     old = _add(old_text, "rule", None, store["vectors"])
-    new_text = "周报改为周五上午发，发到项目群并 @浩普"
+    new_text = "周报改为周五上午发，发到项目群并 @主人"
     store["vectors"][new_text] = _unit(1.0, 0.0)  # 接班认知入库时就取向量，要先登记好
     out = cs.supersede_one(old, new_text)
     assert out["ok"], out
@@ -273,3 +273,104 @@ def _ids(raw: str) -> list[int]:
 
 def _dumps(ids: list[int]) -> str:
     return json.dumps(ids)
+
+
+def test_passive_gate_allows_entity_or_lexical_evidence(store: dict[str, Any]) -> None:
+    """实体闸改制（2026-11-30）：抽不到实体时，词法预检有证据就放行，无交集仍跳过。
+
+    旧闸一刀切「无实体 → 放弃」：回归集 128 题里 46 道有答案的题死在门上
+    （话题性问题不含任何已注册实体名），其中 31 道词法 top5 直接含金标。
+    """
+    from infrastructure.ai.agent import _passive_recall_allowed
+
+    assert _passive_recall_allowed("随便聊点什么", ["周报"]), "实体命中必须放行"
+
+    _add("周报改成周五上午十点发到项目群，抄送全体成员。", "rule", None, store["vectors"])
+    # 注意 trigram 边界：预检靠 ≥3 字连续片段，「周报现在改成几点」只共享两字词，救不了
+    assert _passive_recall_allowed("周报改成几点发了？", []), "词法有交集的话题性问题要放行"
+    assert not _passive_recall_allowed("囧噩囧龘囧", []), "与记忆库毫无词汇交集的轮次仍要零成本跳过"
+
+
+def test_passive_gate_is_wired_into_injection() -> None:
+    """_inject_entity_recall 必须走 _passive_recall_allowed，不许退回「无实体一刀切」。"""
+    import inspect
+
+    from infrastructure.ai.agent import AIAgent
+
+    src = inspect.getsource(AIAgent._inject_entity_recall)
+    assert "_passive_recall_allowed(combined_all, entities)" in src
+    assert "if not entities:" not in src, "实体闸退回了一刀切"
+    assert "if not memories:" not in src, "「实体索引无记忆→放弃」的第二道硬门又回来了"
+
+
+def test_session_summary_full_text_compression_and_custom_tools() -> None:
+    """近期经历摘要的失灵（2026-11-30 实案）不许回归：
+
+    1. 素材截断（[:4000] 截头 → 9000 保尾仍是截断）——中段动作照样丢，
+       zhp 拍板「理论上应该整个 session 全文压缩」：切块后任何位置的动作
+       必须被某块看到；
+    2. 白名单外工具只渲染光杆 [工具名]，发了什么文件、完成了哪个待办看不见。
+    """
+    from domain.memory.memory.summaries.consolidation_runtime import (
+        _build_conversation_text,
+        _brief_tool_args,
+        _split_conversation_chunks,
+        _summarize_full_conversation,
+    )
+
+    rows = [
+        {"role": "assistant", "content": None,
+         "tool_calls": json.dumps([{"function": {"name": "app_feishu_send_file",
+                                                  "arguments": json.dumps({"paths": ["/x/技术报.docx"],
+                                                                           "receive_ids": ["oc_abc"]})}}]),
+         "timestamp": 1.0},
+    ]
+    text = _build_conversation_text(rows, "s")
+    assert "app_feishu_send_file" in text and "oc_abc" in text, "白名单外工具必须带关键参数"
+    assert _brief_tool_args("todo", {"action": "done", "todo_id": "abc"}) != ""
+
+    # 全文压缩：交付放在中段（不是头也不是尾），切块不许丢行，
+    # map 阶段必须有一块看到它，reduce 必须收到按序的段小结
+    filler = [{"role": "assistant", "content": "读手册" * 400, "tool_calls": None, "timestamp": float(i)}
+              for i in range(120)]
+    filler.insert(60, {"role": "assistant", "content": None,
+                       "tool_calls": json.dumps([{"function": {"name": "express_to_human",
+                                                                "arguments": json.dumps({"text": "中段交付：报告发了",
+                                                                                          "channel": "oc_x"})}}]),
+                       "timestamp": 60.5})
+    long_text = _build_conversation_text(filler, "s")
+    assert len(long_text) > 8000
+
+    chunks = _split_conversation_chunks(long_text)
+    assert len(chunks) > 1, "超预算素材必须切块走全文压缩"
+    assert "报告发了" in "\n".join(chunks), "切块本身不许丢任何一行"
+
+    seen_map: List[str] = []
+    seen_reduce: List[str] = []
+
+    def fake_llm(prompt: str, timeout: float = 60.0) -> str:
+        if prompt.startswith("reduce:"):  # helper 把段小结交给注入的 reduce builder
+            seen_reduce.append(prompt)
+            return "合并摘要"
+        if prompt.startswith("single:"):
+            return "单趟摘要"
+        if "对话切片：" in prompt:  # helper 内建 map 模板
+            seen_map.append(prompt)
+            return f"小结{len(seen_map)}"
+        raise AssertionError(f"不该走到的 prompt: {prompt[:80]}")
+
+    out = _summarize_full_conversation(
+        long_text, fake_llm,
+        single_prompt_builder=lambda m: f"single:{m}",
+        reduce_prompt_builder=lambda m: f"reduce:{m}",
+    )
+    assert out == "合并摘要"
+    assert any("报告发了" in p for p in seen_map), "中段交付必须被某块的小结看到"
+    assert seen_reduce and "小结1" in seen_reduce[0], "reduce 必须收到按序的段小结"
+
+    # 单块素材走单趟，不引入 map-reduce 开销
+    assert _summarize_full_conversation(
+        "短素材", fake_llm,
+        single_prompt_builder=lambda m: f"single:{m}",
+        reduce_prompt_builder=lambda m: f"reduce:{m}",
+    ) == "单趟摘要"

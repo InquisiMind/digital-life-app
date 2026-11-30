@@ -37,11 +37,11 @@ class ArchitectureClassifier:
         ):
             violations.append("ingress_checks_contains_domain_reasoning")
         if layer == LayerName.DOMAIN_ORCHESTRATION and any(
-            token in text for token in ("call hermes", "invoke tool", "write file", "send message")
+            token in text for token in ("call runtime", "invoke tool", "write file", "send message")
         ):
             violations.append("orchestration_contains_execution")
         if layer == LayerName.DOMAIN_EXECUTION_SEMANTICS and any(
-            token in text for token in ("vendor/hermes-agent", "from agent.", "import agent.")
+            token in text for token in ("vendor runtime internals", "from agent.", "import agent.")
         ):
             violations.append("execution_imports_vendor_runtime")
 
