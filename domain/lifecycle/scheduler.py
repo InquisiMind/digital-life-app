@@ -438,6 +438,44 @@ def _load_preempt_kinds(instance_id: str) -> list[str]:
     return []
 
 
+def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
+    """wake 失败释放后的决策：有限次立即重驱，超过上限转事件指数退避。
+
+    2026-11-12 61s 卡顿案收尾：原状=失败释放后 due 事件只能等 60s 网格
+    tick（当晚实锤——knock 早 tick 撞在锁释放前 2 秒上，1617 干等 61s），
+    且每 60s 无退避地重试。规则两级：
+      - 连续失败 ≤3：立即重驱（本人开口撞上失败释放的 race 时此刻重驱=秒回；
+        快速失败型被 3 次上限封死）
+      - 超过 3：接线 delay_pending_events（设计文档 5.5/22.1 的失败退避，
+        函数 11-06 建成起生产零接线——「每分钟重试」的既定修法在此落地）
+        → 指数退避 2/4/8…60min，fire_at SQL 守卫令退避窗口对 cron 隐身，
+        网格 tick 到期自然捞起；本人再开口=新事件→knock→立即唤醒。
+    成功释放即清零计数（见调用方）。
+    """
+    try:
+        from domain.lifecycle.events import pop_due_events, delay_pending_events
+        due = pop_due_events(limit=20)
+        if not due:
+            return
+        streak = _wake_fail_streak.get(instance_id, 0)
+        if streak < _WAKE_FAIL_REDRIIVE_MAX:
+            logger.info(
+                "wake failed: redrive %d/%d due=%d for %s",
+                streak + 1, _WAKE_FAIL_REDRIIVE_MAX, len(due), instance_id,
+            )
+            # instance_id 通过 ContextVar(已 set) 传递,无需显式 kwarg
+            wake_digital_life(affair_id, reason=due[0].get("kind", "timer"),
+                              pending_events=due)
+        else:
+            n = delay_pending_events(due)
+            logger.info(
+                "wake failed x%d: %d due events -> exponential backoff for %s",
+                streak, n, instance_id,
+            )
+    except Exception as exc:
+        logger.debug("wake failure redrive/backoff scan failed: %s", exc)
+
+
 def wake_digital_life(
     affair_id: str,
     reason: str,
