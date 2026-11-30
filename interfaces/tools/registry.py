@@ -268,9 +268,6 @@ class ToolRegistry:
         entry = self._tools.get(name)
         return entry.toolset if entry else None
 
-    def get_emoji(self, name: str, default: str = "⚡") -> str:
-        entry = self._tools.get(name)
-        return entry.emoji or default if entry else default
 
     def get_tool_to_toolset_map(self) -> dict[str, str]:
         return {name: entry.toolset for name, entry in self._tools.items()}
@@ -285,18 +282,6 @@ class ToolRegistry:
             logger.debug("Toolset %s check failed", toolset, exc_info=True)
             return False
 
-    def check_toolset_requirements(self) -> dict[str, bool]:
-        return {toolset: self.is_toolset_available(toolset) for toolset in self._all_toolsets()}
-
-    def check_tool_availability(self, quiet: bool = False):
-        available: list[str] = []
-        unavailable: list[dict[str, Any]] = []
-        for toolset in self._all_toolsets():
-            if self.is_toolset_available(toolset):
-                available.append(toolset)
-            else:
-                unavailable.append({"name": toolset, "tools": self._tools_for_toolset(toolset)})
-        return available, unavailable
 
     def get_available_toolsets(self) -> dict[str, dict[str, Any]]:
         return {
@@ -308,23 +293,6 @@ class ToolRegistry:
             for toolset in self._all_toolsets()
         }
 
-    def get_toolset_requirements(self) -> dict[str, dict[str, Any]]:
-        return {
-            toolset: {
-                "name": toolset,
-                "env_vars": sorted({env for entry in self._tools.values() if entry.toolset == toolset for env in entry.requires_env}),
-                "tools": self._tools_for_toolset(toolset),
-                "check_fn": self._toolset_checks.get(toolset),
-                "setup_url": None,
-            }
-            for toolset in self._all_toolsets()
-        }
-
-    def get_max_result_size(self, name: str, default: int | float | None = None) -> int | float | None:
-        entry = self._tools.get(name)
-        if entry and entry.max_result_size_chars is not None:
-            return entry.max_result_size_chars
-        return default
 
     def tool_error(self, message: Any, **extra: Any) -> str:
         return tool_error(message, **extra)

@@ -105,7 +105,7 @@ def test_pruned_tools_stay_deregistered():
 
     names = set(registry.get_all_tool_names())
     sample = {"send_chat_message", "create_work_group", "write_diary",
-              "sense_nurture_log", "manage_work", "revise_memory", "recall_entity"}
+              "sense_daily", "manage_work", "revise_memory", "recall_entity"}
     assert sample <= set(_PRUNED_TOOLS), "裁剪样本名不在清单——清单被漂移"
     leaked = sample & names
     assert not leaked, f"已裁工具重新出现在注册表: {sorted(leaked)}"

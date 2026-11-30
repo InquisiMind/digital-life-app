@@ -1,7 +1,7 @@
 """Configuration helpers for the project-owned Digital Life runtime.
 
 配置层级（2026-06-17 重构）：
-  1. config/default.yaml          — 系统级（端口/tick/精力/budget）
+  1. config/default.yaml          — 系统级（端口/tick/budget）
   2. apps/<id>/config/app.yaml    — 实例级（模型/飞书/技能/群聊）
   3. apps/<id>/config/secrets.env — 实例密钥（LLM_API_KEY / FEISHU_APP_SECRET）
 
@@ -401,13 +401,4 @@ def resolve_runtime_provider(requested: str | None = None, config: dict[str, Any
         "model": model,
     }
 
-
-def resolve_channel_name(platform: str, name: str = "default") -> str:
-    if name != "default":
-        return name
-    return (
-        os.getenv(f"{platform.upper()}_HOME_CHANNEL")
-        or os.getenv("LARK_HOME_CHANNEL")
-        or ""
-    ).strip()
 

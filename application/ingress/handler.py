@@ -579,8 +579,6 @@ def _route_to_life(
 # emit_event 在 affair==RUNNING 时自动调用,handler 不再自己决定何时 inject。
 
 
-
-
 _GROUP_CHAT_CONFIG_CACHE: dict[str, dict] = {}
 _GROUP_CHAT_CONFIG_MTIME: dict[str, float] = {}
 
@@ -613,20 +611,6 @@ def _load_group_chat_config() -> dict:
                        get_app_instance_id() if 'get_app_instance_id' in dir() else "?", exc,
                        exc_info=True)
         return {}
-
-
-def _unused_classify_urgency_removed() -> None:
-    """Placeholder.
-
-    refactor/emit-driven-wake 之后 handler 不再做 urgency 分流——延迟归
-    ``group_buffer``(消息系统层,慢 timer 20-30s / 快 timer 0-5s),叫醒
-    归 ``events._wake_or_inject``。这里曾经是 ``_classify_group_urgency``,
-    但已经无人调用:外部 ``feishu.py`` 直接复用 ``_load_group_chat_config``
-    读 keyword/owner list(它实际的判定逻辑在 group_buffer 的 ``_is_priority``
-    里实现),不影响。
-
-    若将来确实需要 emergency 内联分类,放在 ``wakeup_policy.py``
-    (它已经是事件→wake 的策略集散地)。"""
 
 
 def _sender_notes(sender_id: str, sender_name: str = "") -> str:
@@ -675,24 +659,9 @@ def _emit_l4_human_event(
       2. 私聊 → emit_event("message", channel="gateway:lark:user")
 
     返回 event_id（-1 表示失败）。
-
-    注：精力系统不挂消息入站钩子。前置版本的 apply_nurture(parse_message(text))
-    实际只对 play 类关键词扣 -2 energy 而已,而且 NURTURE_KINDS 表设计本身就不
-    是为了影响 energy（目标维度是 satiety/mood/bond,这些维度未实现）,所以本
-    调用是个伪调用。精力只通过两个通道影响：consume_energy(agent LLM call）
-    和 nurture_energy(前端加鸡腿）。
     """
     # 平台前缀（source/channel 用）：feishu→feishu（旧版曾归一为 lark，现在统一直观）
     pf = "feishu" if platform == "feishu" else platform
-
-    # 已废弃的精力入站钩子残留——前置版本会在这里调 apply_nurture(parse_message(text))
-    # 得到 kinds/deltas，但精力系统重构后这个调用被判定为"伪调用"删掉了。
-    # 历史 BUG：删除时只删了 parse 调用，没把 kinds/deltas 也清空 → emit_event
-    # payload 字段引用未定义变量 → NameError → 外层 except return -1 → 全部群消息
-    # event_id=-1（无事件、空 wake、channel 错位"多个事件同时触发了"假警报）。
-    # 14:12 wake #1220 / 15:06 / 15:08 复现链路就是这个 BUG 一路吃下去的。
-    kinds: list = []
-    deltas: dict = {}
 
     # 同函数内还引用了 now_iso() —— 也被当时的清理一并移除了 import 但留下了引用。
     # 不引入模块级 import 避免循环依赖，按需局部导入。
@@ -771,8 +740,6 @@ def _emit_l4_human_event(
                     "mentions_bot": mentions_bot,
                     "mention_names": "、".join(mention_names or []),
                     "source": f"gateway:{pf}",
-                    "nurture_kinds": kinds,
-                    "deltas": deltas,
                     "at": now_iso(),
                     "gateway_handled": True,
                     # batch 历史（adapter 30s + offset buffer 合并出来的,可能空）
@@ -799,6 +766,34 @@ def _emit_l4_human_event(
                 pass
             return event_id
 
+        # ── DM 入站落账闸门（11-17 与群分支同构）：群落账、私聊漏账病根——
+        # 飞书私聊从不写 messages.db，通道投影（过程台/壳投影/审计）全盲。
+        # record 先行 emit 后置；平台重推同 msg_id 幂等短路；落库失败照投
+        # （宁重复不丢失，与群分支同一语义）。
+        rid_dm: int | None = None
+        inserted_dm = True
+        try:
+            from domain.conversations import record_inbound_message
+            rid_dm, inserted_dm = record_inbound_message(
+                chat_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                text=text,
+                msg_id=msg_id,
+                sender_kind="human",
+                attachments=attachment_ids if attachment_ids else None,
+            )
+        except Exception as exc:
+            logger.warning("record_inbound_message failed (dm chat=%s sender=%s): %s",
+                           chat_id[:16], sender_name, exc, exc_info=True)
+            rid_dm, inserted_dm = None, True
+        if inserted_dm is False and rid_dm is not None:
+            logger.info(
+                "L4 dedup gate (dm): duplicate msg skipped (chat=%s msg_ref=%r row_id=%s)",
+                chat_id[:16], msg_id, rid_dm,
+            )
+            return 0
+
         event_id = emit_event(
             kind="message",
             payload={
@@ -808,8 +803,6 @@ def _emit_l4_human_event(
                 "sender_notes_block": _sender_notes(sender_id, sender_name),
                 "chat_id": chat_id,
                 "source": f"gateway:{pf}",
-                "nurture_kinds": kinds,
-                "deltas": deltas,
                 "at": now_iso(),
                 "gateway_handled": True,
                 # 多模态附件摘要（与 group_message 一致）
@@ -817,7 +810,7 @@ def _emit_l4_human_event(
             },
             channel=f"gateway:{pf}:user",
         )
-        logger.info("L4 human event emitted: nurture=%s", kinds)
+        logger.info("L4 human event emitted")
         # 记录到对话日志 + 设置当前对话上下文
         try:
             from domain.lifecycle.runtime_context import set_current_conversation_id

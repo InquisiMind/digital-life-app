@@ -157,138 +157,45 @@ def _unified_layer_stats() -> tuple[str, list[str]]:
         return ([], [])
 
 
-def _memory_health_snapshot() -> str:
-    """记忆体检面板:扫各文件状态 + 统一切片层统计,生成简短摘要 + ⚠️ 异常标记。
+_RECENT_LESSONS_LIMIT = 3
+_RECENT_LESSONS_LINE_CHARS = 150
+_RECENT_LESSONS_TOTAL_CHARS = 400
 
-    每次 wake 注入到 prompt 顶部,让模型自觉到记忆系统健康度。
-    ~150 token 预算内。
 
-    两段组成:
-    - 老 markdown 体检(保留,skill step 0-2 仍依赖 CONSCIOUSNESS status 警告)
-    + 新统一切片层体检(phase 计数 / 认知状态分布 / 取代诞生链 / freshness)
+def _recent_lessons_block(limit: int = _RECENT_LESSONS_LIMIT) -> str:
+    """「近期教训」常驻块：认知库里**最近**写入的存活教训，新的在前。
+
+    V6 起 LESSONS 注入从 .md 迁到认知库，但此前是拿一句固定查询
+    （"近期教训 经验 反思"）做语义检索取前三——选出来的是最像"经验/反思"
+    这几个词的教训，不是最近的，每次唤醒一字不变（2026-11-26 活库 dump
+    实证）。"近期"是新近度语义，用确定性的按时间倒序查询，不依赖嵌入接口。
     """
     try:
-        from pathlib import Path as _P
-        from domain.memory.memory.consciousness.runtime import _get_runtime_home
-        mem_dir = _get_runtime_home() / "memories"
-        if not mem_dir.exists():
-            return ""
+        from domain.memory.memory.recall.vector import latest_structured
 
-        import time as _time
-        now = _time.time()
-        warn_items = []
-        scan_files = [
-            ("意识流",   "CONSCIOUSNESS.md", 100),
-            ("教训",     "LESSONS.md",       80),
-            ("规则",     "RULES.md",         40),
-            ("草稿",     "SCRATCHPAD.md",    2000),  # chars
-            ("洞察",     "INSIGHTS.md",      30),
-            ("上下文",   "CONTEXT.md",       2000),  # chars
-        ]
-        lines = ["## 记忆体检"]
-        for label, fname, threshold in scan_files:
-            p = mem_dir / fname
-            if not p.exists():
-                continue
-            try:
-                # 读基础指标
-                text = p.read_text(encoding="utf-8")
-                if fname.endswith("SCRATCHPAD.md") or fname.endswith("CONTEXT.md"):
-                    # char-based 阈值
-                    size = len(text)
-                    if size <= threshold:
-                        continue  # 不展示
-                    extra = f"{size} 字"
-                    # SCRATCHPAD 段数(## 标题数,> 2 算多)
-                    if fname == "SCRATCHPAD.md":
-                        seg_count = sum(1 for L in text.split("\n") if L.startswith("## "))
-                        if seg_count > 2:
-                            warn_items.append(f"{label} {seg_count} 个并行任务(建议 ≤2)")
-                        extra += f" · {seg_count} 段"
-                    lines.append(f"  · {label}  {extra}")
-                else:
-                    # 条目计算 --- count
-                    if fname == "CONSCIOUSNESS.md":
-                        # status tag 数(应清理)
-                        status_count = text.count("[status]") + text.count("[trading_wait]") + \
-                                       text.count("[system_wait]") + text.count("[final_status]")
-                        entries = sum(1 for L in text.split("\n") if L.startswith("## "))
-                        extra = f"{entries} 段"
-                        if status_count >= 5:
-                            warn_items.append(f"{label} {status_count} 个状态报告(more_hygiene 该清)")
-                            extra += f" · {status_count} 状态报告"
-                        lines.append(f"  · {label}  {extra}")
-                    elif fname == "LESSONS.md":
-                        sections = sum(1 for L in text.split("\n") if L.startswith("## "))
-                        entries = text.count("---\n[")
-                        warn = ""
-                        if any(k in text for k in ["交易策略", "代码工程", "工具使用"]):
-                            for sec in ["交易策略", "代码工程", "工具使用", "工作方式", "沟通规则", "其他"]:
-                                if f"## {sec}" in text:
-                                    # 数 section 内条数(粗略,--- + [ts])
-                                    sec_text = text.split(f"## {sec}", 1)[1].split("## ", 1)[0] if f"## {sec}" in text else ""
-                                    sec_count = sec_text.count("---\n[")
-                                    if sec_count > threshold / 4:
-                                        warn += f" {sec}={sec_count}"
-                        if warn:
-                            warn_items.append(f"{label}{warn}(其中某 section 超 {threshold // 4} 条)")
-                        lines.append(f"  · {label}  {sections} 节 / {entries} 条{warn}")
-                    elif fname == "RULES.md":
-                        sections = sum(1 for L in text.split("\n") if L.startswith("## "))
-                        if sections > threshold:
-                            warn_items.append(f"规则 {sections} 节(建议 ≤ {threshold})")
-                        lines.append(f"  · {label}  {sections} 节")
-                    elif fname == "INSIGHTS.md":
-                        # kind 分布
-                        idea_cnt = text.count("[idea]")
-                        warn_cnt = text.count("[warning]")
-                        block_cnt = text.count("[block]")
-                        total = idea_cnt + warn_cnt + block_cnt
-                        if total > threshold:
-                            warn_items.append(f"洞察 {total} 条(建议 ≤ {threshold}, 跑 memory_hygiene 清)")
-                        lines.append(f"  · {label}  idea={idea_cnt}/ warning={warn_cnt}/ block={block_cnt}")
-
-                # 文件超过 7 天没动 → 提示 dead
-                try:
-                    mtime = p.stat().st_mtime
-                    age_days = int((now - mtime) / 86400)
-                    if age_days >= 7:
-                        warn_items.append(f"{label} {age_days} 天没动(可能 dead)")
-                except Exception:
-                    pass
-            except Exception:
-                continue
-
-        # 时间戳末次整理
+        lessons = latest_structured(["lesson", "lessons"], limit=limit)
+    except Exception:
+        # fallback: 认知库不可用 (冷启动 / 库损坏) 时读 LESSONS.md 兜底
+        lessons = []
         try:
-            consol_p = mem_dir / "CONSCIOUSNESS.md"
-            if consol_p.exists():
-                text = consol_p.read_text(encoding="utf-8")
-                # 搜 [整理] YYYY-MM-DD HH:MM
-                import re as _re
-                m = _re.findall(r"\[整理\]\s*(\d{4}-\d{2}-\d{2})", text)
-                if m:
-                    last = m[0]
-                    lines.append(f"  上次 memory_hygiene 跑过: {last}")
-                else:
-                    warn_items.append("还未跑过 memory_hygiene skill(evening_review)")
+            from domain.memory.memory.consciousness.runtime import read_lessons
+            text = read_lessons(n=limit)
+            if text and text.strip():
+                return f"## 近期教训\n\n{text.strip()}"
         except Exception:
             pass
-
-        # P2.1 / feature 002 — 统一切片层体检追加。memory_vectors.db 的 phase /
-        # cognition_state / freshness / 取代链统计算入面板。失败时不破坏老逻辑。
-        layer_lines, layer_warns = _unified_layer_stats()
-        lines.extend(layer_lines)
-        warn_items.extend(layer_warns)
-
-        if warn_items:
-            lines.append("  ⚠ 待清理: " + " · ".join(warn_items))
-        else:
-            lines.append("  ✓ 记忆状态健康")
-
-        return "\n".join(lines) if len(lines) > 2 else ""
-    except Exception:
-        return ""
+    lines: list[str] = []
+    used = 0
+    for h in lessons:
+        t = (h.get("text") or "").strip().replace("\n", " ")
+        if not t:
+            continue
+        line = f"- {t[:_RECENT_LESSONS_LINE_CHARS]}"
+        if lines and used + len(line) > _RECENT_LESSONS_TOTAL_CHARS:
+            break
+        lines.append(line)
+        used += len(line)
+    return "## 近期教训\n\n" + "\n".join(lines) if lines else ""
 
 
 def _build_memory_context(reason: str = "", extra: str = "", events_text: str = "", policy: dict | None = None) -> str:
@@ -310,32 +217,9 @@ def _build_memory_context(reason: str = "", extra: str = "", events_text: str = 
     """
     parts = []
 
-    # 最近 3 条教训 — 从认知库 recall (不再读 LESSONS.md)
-    try:
-        from domain.memory.memory.recall.vector import recall_structured
-        lessons_hits = recall_structured(
-            "近期教训 经验 反思",
-            max_total_chars=400,
-            sources=["lesson"],
-            include_obsolete=False,
-        )
-        if lessons_hits:
-            lesson_lines = []
-            for h in lessons_hits[:3]:
-                t = (h.get("text") or "").strip().replace("\n", " ")
-                if t:
-                    lesson_lines.append(f"- {t[:150]}")
-            if lesson_lines:
-                parts.append("## 近期教训\n\n" + "\n".join(lesson_lines))
-    except Exception:
-        # fallback: 如果认知库 recall 失败 (cold start / API down), 读 .md 兜底
-        try:
-            from domain.memory.memory.consciousness.runtime import read_lessons
-            lessons = read_lessons(n=3)
-            if lessons and lessons.strip():
-                parts.append(f"## 近期教训\n\n{lessons.strip()}")
-        except Exception:
-            pass
+    block = _recent_lessons_block()
+    if block:
+        parts.append(block)
 
     return "\n\n---\n\n".join(parts) if parts else ""
 from domain.lifecycle.event_registry import get_event_type as _get_event_type  # noqa: E402
@@ -424,7 +308,7 @@ def _render_backlog_block(exclude_ids: set) -> str:
 def _resolve_event_prompt(reason: str, pending_events: list | None = None) -> str:
     """从事件注册表解析 prompt 模板，兜底用通用唤醒 prompt。
 
-    模板占位符（如 {prompt}, {action_label}, {energy_added}）从第一个匹配
+    模板占位符（如 {prompt}, {action_label}）从第一个匹配
     事件的 payload 中通过 str.format() 解析。
 
     缺失字段会用空字符串代替（不会 fallback 到原文带 {xxx} 的样子），
@@ -568,7 +452,7 @@ def _resolve_event_prompt(reason: str, pending_events: list | None = None) -> st
 
     return (
         f"我醒了（唤醒原因：{reason}。先 sense_time 看时间，"
-        "sense_vitals 看精力，sense_todos 看待办，然后继续推进。"
+        "sense_todos 看待办，然后继续推进。"
     )
 
 
@@ -617,7 +501,7 @@ def _build_multi_event_base(
         return (
             "事件队列是空的，本轮没有需要我主动处理的事件。"
             "如果刚发完消息发现什么都没发生，那是 wake 误触——我不需要处理任何事。"
-            "可以 `sense_vitals`/`sense_time` 看看状态，或直接 `rest`。",
+            "可以 `sense_time` 看看状态，或直接 `rest`。",
             [],
         )
 
@@ -636,7 +520,7 @@ def _build_multi_event_base(
     lines.append(
         "\n> **一个一个做**：按优先级顺序调 `sense_event_detail(event_id)`——调用会消费该事件并展示完整 payload"
         "（含作息类的 skill 引导文本、闹钟的 mental_context、消息的发送人/正文等）。"
-        "**处理完一件接着调下一件，不要批量拉取详情**。精力够就处理完清单，不需要每件结束 rest。"
+        "**处理完一件接着调下一件，不要批量拉取详情**。处理完清单，不需要每件结束 rest。"
         "如果中途因 rest 中断，未消费的事件会自动在下次醒来时重新进入清单。"
     )
 
@@ -647,7 +531,7 @@ def _event_title(ev: Dict[str, Any]) -> str:
     """提炼一句话标题(≤40 字)——只用于清单一行展示，不是完整 payload。
 
     不同 kind 的关键字段不同：routine→name, timer→reason/mental/manage_daily 文案,
-    message→sender_name, task_todo_due→todo_id, task_reminder→content, initiative→urgency。
+    message→sender_name, task_todo_due→todo_id, task_reminder→content, initiative→hours_idle。
     """
     payload = ev.get("payload") or {}
     if not isinstance(payload, dict):
@@ -668,10 +552,8 @@ def _event_title(ev: Dict[str, Any]) -> str:
     if kind == "task_reminder":
         return str(payload.get("content") or "").strip()[:40]
     if kind == "initiative":
-        eh = payload.get("elapsed_hours", 0)
-        en = payload.get("energy", "?")
-        ur = payload.get("urgency", "?")
-        return f"空闲 {eh:.1f}h | energy {en} | urgency {ur}"
+        # payload 的键是 hours_idle（此前读的是不存在的 elapsed_hours，恒显示 0.0h）
+        return f"空闲 {float(payload.get('hours_idle') or 0):.1f}h"
     return str(payload.get("reason") or payload.get("text") or payload.get("name") or "").strip()[:40]
 
 

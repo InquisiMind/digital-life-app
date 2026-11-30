@@ -203,3 +203,55 @@ def test_gate_emits_on_first_insert(monkeypatch):
     """首次入库(inserted=True) → 正常投递。"""
     ret, n = _emit_l4(monkeypatch, record_ret=(7, True))
     assert n == 1 and ret == 12345
+
+
+# ── DM 入站落账闸门（11-17 私聊漏账病根）：群分支 9/21 已闸，DM 分支此前
+#    从不调 record_inbound_message → messages.db 里私聊全盲（主管对话泳道
+#    看不到张总输入的根因）。闸门语义与群分支完全同构。
+
+
+def _emit_l4_dm(monkeypatch, record_ret):
+    """is_group=False 驱动 DM 分支，打桩 record 与 emit_event。"""
+    import application.ingress.handler as H
+    import domain.lifecycle.events as EV
+    import domain.conversations as CV
+
+    calls = {"emit": 0}
+
+    def _fake_record_inbound(*a, **kw):
+        return record_ret
+
+    def _fake_emit(*, kind, payload, channel, **kw):
+        calls["emit"] += 1
+        assert kind == "message", f"DM 分支应投 message 事件，实投 {kind}"
+        return 12345
+
+    monkeypatch.setattr(CV, "record_inbound_message", _fake_record_inbound)
+    monkeypatch.setattr(EV, "emit_event", _fake_emit)
+    ret = H._emit_l4_human_event(
+        "你帮我查一下，麦德龙集团，9月份的销售额", is_group=False,
+        sender_name="测试用户", sender_id="ou_z", chat_name="",
+        chat_id="oc_dm_1", mentions_bot=False, mention_names=[],
+        msg_id="om_dm_1", platform="feishu",
+    )
+    return ret, calls["emit"]
+
+
+def test_dm_gate_skips_emit_on_confirmed_duplicate(monkeypatch):
+    """DM 确认重复(inserted=False) → 跳过 emit，不产生新事件。"""
+    ret, n = _emit_l4_dm(monkeypatch, record_ret=(7, False))
+    assert ret == 0
+    assert n == 0, "DM 重复消息不应再投事件"
+
+
+def test_dm_gate_emits_on_first_insert(monkeypatch):
+    """DM 首投：record 先行落账，事件照投。"""
+    ret, n = _emit_l4_dm(monkeypatch, record_ret=(7, True))
+    assert n == 1 and ret == 12345
+
+
+def test_dm_gate_emits_on_db_failure(monkeypatch):
+    """DM 落库失败(row_id=None) → 照投不误（宁重复不丢失）。"""
+    ret, n = _emit_l4_dm(monkeypatch, record_ret=(None, False))
+    assert n == 1, "DM 落库失败必须照投，否则丢消息"
+    assert ret == 12345

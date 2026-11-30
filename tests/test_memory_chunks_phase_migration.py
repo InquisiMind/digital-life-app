@@ -15,8 +15,7 @@ import pytest
 
 
 def _redirect_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """把 infrastructure.config.get_instance_dir 重定向到 tmp_path/apps/<id>,
-    并重置 vector / consolidation 的 _mem_dir_cache。"""
+    """把 infrastructure.config.get_instance_dir 重定向到 tmp_path/apps/<id>。"""
     instance_id = "test-phase-mig"
     apps_root = tmp_path / "apps"
     apps_root.mkdir(parents=True, exist_ok=True)
@@ -32,11 +31,6 @@ def _redirect_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         "get_instance_dir",
         lambda iid=None: expected_dir,
     )
-
-    # 重置 _mem_dir_cache,否则会缓存首次访问的路径
-    import domain.memory.memory.recall.vector as vec_mod
-
-    vec_mod._mem_dir_cache = None
     return expected_dir / "data" / "memories"
 
 

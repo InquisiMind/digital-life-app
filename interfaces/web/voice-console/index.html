@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>小满 · 语音对话</title>
 <style>
-  /* ══ 设计语言：对齐 AI 战略咨询平台（business/consulting/web/customer）══
+  /* ══ 设计语言：对齐服务客户页（同栈单文件设计）══
      浅色三灰底 + 品牌蓝 + 语义色 chip；气泡流对话 + 折叠步骤卡。
      这里是 WS 实时驱动版：同样的展示形态，数据来自 /internal/voice/ws 推流。 */
   :root {
@@ -148,7 +148,7 @@
   .chat-empty .hero-t { font-size: 15px; font-weight: 600; color: var(--tx); }
   .chat-empty .hero-s { font-size: 12.5px; color: var(--tx-3); line-height: 1.9; }
 
-  /* 用户消息：右对齐蓝底气泡（咨询台 .msg-u） */
+  /* 用户消息：右对齐蓝底气泡（服务台 .msg-u） */
   .msg-u { width: 100%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
   .msg-u .who { font-size: 11px; color: var(--tx-3); }
   .msg-u .bub {
@@ -189,7 +189,7 @@
   .msg-u.voice-other .bub { background: var(--panel); border: 1.5px solid var(--bd-2); color: var(--tx-3); }
   .msg-u.voice-other .who { color: var(--tx-3); }
 
-  /* 小满消息：头像 + 白卡气泡（咨询台 .msg-a） */
+  /* 小满消息：头像 + 白卡气泡（服务台 .msg-a） */
   .msg-a { display: flex; gap: 10px; width: 100%; }
   .msg-a .ava {
     flex: none; width: 32px; height: 32px; border-radius: 50%; color: #fff;
@@ -237,7 +237,7 @@
   .hist-sep { display: flex; align-items: center; gap: 12px; margin: 6px 0; color: var(--tx-2); font-size: 11.5px; letter-spacing: .5px; }
   .hist-sep::before, .hist-sep::after { content: ''; flex: 1; height: 1px; background: var(--bd); }
   /* 长文/链接/代码卡片（消息内容分型：与短口语气泡区分） */
-  /* markdown 正文（咨询台同款）：标题/列表/表格/行内代码在气泡里正确显示 */
+  /* markdown 正文（服务台同款）：标题/列表/表格/行内代码在气泡里正确显示 */
   .bub h1, .bub h2, .bub h3 { margin: .45em 0 .2em; font-size: 1em; font-weight: 700; }
   .bub h2 { font-size: 1.08em; } .bub h1 { font-size: 1.15em; }
   .bub p { margin: .3em 0; } .bub ul, .bub ol { margin: .3em 0; padding-left: 1.3em; }
@@ -280,7 +280,7 @@
     line-height: 1.7; color: var(--tx); max-height: 360px; overflow-y: auto;
   }
 
-  /* 正在思考（typing）：咨询台三点律动 */
+  /* 正在思考（typing）：服务台三点律动 */
   .msg-a .typing { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; background: var(--panel); border: 1px solid var(--bd); border-radius: 4px 14px 14px 14px; color: var(--tx-3); font-size: 12.5px; box-shadow: var(--sh-1); }
   .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--tx-3); animation: tp 1.2s infinite; }
   .typing i:nth-child(2) { animation-delay: .18s; } .typing i:nth-child(3) { animation-delay: .36s; }
@@ -361,7 +361,7 @@
   .msg-u.pending .bub { animation: breathe 1.6s ease-in-out infinite; }
   .steps-empty { color: var(--tx-3); font-size: 12px; padding: 14px 6px; line-height: 1.9; text-align: center; }
 
-  /* 步骤卡（咨询台 .step/.tool-row 折叠卡形态） */
+  /* 步骤卡（服务台 .step/.tool-row 折叠卡形态） */
   .stp { border: 1px solid var(--bd); border-radius: var(--r-m); background: var(--panel); margin-bottom: 8px; overflow: hidden; }
   .stp.running { border-color: rgba(47,107,255,.45); box-shadow: 0 2px 10px rgba(47,107,255,.10); }
   .stp-h { display: flex; align-items: center; gap: 7px; padding: 8px 10px; font-size: 12.5px; }
@@ -612,7 +612,7 @@ function scrollChat(force) {
   if (force || near) chatScroll.scrollTop = chatScroll.scrollHeight;
 }
 
-/* ═════════════════ 对话流渲染（复刻咨询台气泡形态，WS 实时驱动）═══════════════ */
+/* ═════════════════ 对话流渲染（复刻服务台气泡形态，WS 实时驱动）═══════════════ */
 
 function clearEmptyHint() { if (chatEmpty) chatEmpty.remove(); }
 $("heroMic").addEventListener("click", () => { if (!running) startSession(); });
@@ -691,7 +691,7 @@ function isLongForm(text) {
   const t = text || "";
   return t.length > 180 || /https?:\/\//.test(t) || t.includes("```");
 }
-/* ── markdown 管线（2026-11-01 复用咨询台客户页：同栈单文件，直接搬）── */
+/* ── markdown 管线（2026-11-01 复用服务台客户页：同栈单文件，直接搬）── */
 const MDv = (window.marked ? window.marked.parse : null);
 if (window.marked) { marked.use({ extensions: [{ name: 'tildeLiteral', level: 'inline',
   start(src) { return src.match(/~/)?.index; },
@@ -708,7 +708,7 @@ const trustify = h => h
 function renderAgentBody(bub, text) {
   bub.textContent = "";
   if (!isLongForm(text)) {
-    // 短消息也走 markdown（加粗/行内代码/序号列表——咨询台同款显示效果）
+    // 短消息也走 markdown（加粗/行内代码/序号列表——服务台同款显示效果）
     bub.innerHTML = trustify(mdRender(text));
     return;
   }
@@ -889,7 +889,7 @@ function ensureReplyBlock() {
   setTyping(null);
   currentReply = addAgentMsg(null, true);
   currentReply.turn = lastStepTurn || 0;
-  // 过程 chip（咨询台同款交互）：点气泡跳到这轮输出的执行过程起点。
+  // 过程 chip（服务台同款交互）：点气泡跳到这轮输出的执行过程起点。
   // 闭包必须捕获本块 rb——全局 currentReply 在收口后即置 null，旧气泡点击
   // 会 null.turn 静默失败（2026-11-02 zhp"跳转不生效"根因）
   const rb = currentReply;
@@ -1023,7 +1023,7 @@ function updateReplyMeta(rb) {
   for (const s of stats) addMetaChip(rb, s[0], s[1]);
 }
 
-/* ── 思考中 typing 指示（咨询台三点律动）── */
+/* ── 思考中 typing 指示（服务台三点律动）── */
 let typingEl = null, typingLabelEl = null;
 let typingRemoveTimer = null;
 function setTyping(label) {
@@ -1535,7 +1535,7 @@ function setMicMuted(on) {
 muteBtn.addEventListener("click", () => { if (running) setMicMuted(!micMuted); });
 
 /* ── 文字输入（2026-11-01 zhp：通道只是来源，消息对模型没区别）─────────────
-   走后端复用的咨询台入站（record_inbound + 标准 message 事件 +
+   走后端复用的服务台入站（record_inbound + 标准 message 事件 +
    reply_channel=voice）——回复自动回语音会话（TTS 出声 + 文字上屏）。 */
 async function sendTextMessage() {
   const input = $("textInput");

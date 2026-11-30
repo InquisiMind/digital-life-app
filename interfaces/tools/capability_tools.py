@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 from domain.capability import lifecycle
 from interfaces.tools.registry import registry
-from interfaces.tools.sense_tools import _burn, _j
+from interfaces.tools.sense_tools import _j
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,6 @@ def _get_instance_id() -> str:
 
 
 def _handle_register_tool(args: Dict[str, Any], **kwargs: Any) -> str:
-    _burn(0.2)
     result = lifecycle.register_tool(
         name=(args.get("name") or "").strip(),
         description=(args.get("description") or "").strip(),
@@ -87,7 +86,6 @@ registry.register(
 
 
 def _handle_register_skill(args: Dict[str, Any], **kwargs: Any) -> str:
-    _burn(0.2)
     result = lifecycle.register_skill(
         name=(args.get("name") or "").strip(),
         content=args.get("content") or "",
@@ -130,7 +128,6 @@ registry.register(
 
 def _handle_sense_my_tools(args: Dict[str, Any], **kwargs: Any) -> str:
     """List all tools and skills the instance has registered."""
-    _burn(0.1)
     from domain.capability.store import list_my_tools_and_skills
     from interfaces.tools.registry import registry
     inv = list_my_tools_and_skills(_get_instance_id())

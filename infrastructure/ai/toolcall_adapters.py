@@ -8,7 +8,7 @@ normalize_inbound_tool_calls 一个入口）。
 已注册：
 - glm_native_text: GLM 原生工具调用文本协议（<arg_key>名</arg_key><arg_value>值</arg_value>
   序列）经中转网关未转 OpenAI tool_calls 格式，整块漏进 function.name——
-  按协议恢复工具名与参数（2026-11-02 咨询5 实证：name='project_info</arg_value>'、
+  按协议恢复工具名与参数（2026-11-02 生产实证：name='project_info</arg_value>'、
   arguments={}，原始响应复现于 NewAPI 上游侧，Demo 解析无罪）。
 
 恢复是尽力而为：能确定工具名与可解析参数就恢复；解析不了的参数丢弃——
@@ -70,11 +70,6 @@ def _glm_native_recover(fn: Mapping[str, Any]) -> dict:
 _CHANNEL_ADAPTERS: list[ChannelAdapter] = [
     ChannelAdapter(name="glm_native_text", match=_glm_native_match, recover=_glm_native_recover),
 ]
-
-
-def register_channel_adapter(adapter: ChannelAdapter) -> None:
-    """新接入来源注册新适配器（先注册先匹配）。"""
-    _CHANNEL_ADAPTERS.append(adapter)
 
 
 def normalize_inbound_tool_calls(

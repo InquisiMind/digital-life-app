@@ -121,7 +121,7 @@ def handler(args: Dict[str, Any], **kwargs: Any) -> str:
 
     # shared 工具的可见范围 = 显式授予（默认面排除，见 domain.tool_visibility）。
     # 注册者天然该看见自己写的工具——注册时即授予；其他实例/服务要用须另行授予，
-    # 不再漫灌到全员（2026-10-16：zero/alpha 的 Bing 爬虫漫灌进咨询服务事故）。
+    # 不再漫灌到全员（2026-10-16 爬虫事件漫灌事故后收口）。
     note_tail = "名字加了 app_ 前缀以防和系统工具冲突。"
     if scope == "shared" and instance_id:
         try:

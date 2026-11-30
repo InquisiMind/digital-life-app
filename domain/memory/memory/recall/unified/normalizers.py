@@ -203,7 +203,7 @@ def index_projects_and_todos(*, max_total: int = 60, now: float | None = None) -
         now = time.time()
 
     # 1. 构造一批 Slice 候选
-    # 项目归属过滤（2026-11-06 zhp：小满认知里不该出现别人的炒股项目）：
+    # 项目归属过滤（2026-11-06 zhp：实例认知里不该出现别人的项目）：
     # 项目声明了成员（positions[].assignees）且当前实例不在其中 → 不写进
     # 本实例的认知库。成员为空的旧格式项目保持索引（向后兼容个人项目）。
     me = ""

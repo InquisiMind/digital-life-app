@@ -153,13 +153,6 @@ def test_todo_tool_handler_passes_acceptance_criteria(tmp_path, monkeypatch):
     """
     _setup_isolated_db(tmp_path, monkeypatch)
 
-    captured = {}
-
-    def _capture_consume(amount):
-        import types
-        captured["called"] = True
-        return types.SimpleNamespace(energy=99.0)
-
     import domain.todos.tools as tools_mod
 
     # 备份原 registry 并用一个假 registry 接住 register 调用，拿 handler 出来
@@ -174,7 +167,7 @@ def test_todo_tool_handler_passes_acceptance_criteria(tmp_path, monkeypatch):
             }
 
     fake = _FakeRegistry()
-    tools_mod.register_task_tools(registry=fake, consume_energy=_capture_consume)
+    tools_mod.register_task_tools(registry=fake)
 
     handler = fake.registered["todo"]["handler"]
 

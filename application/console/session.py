@@ -165,7 +165,7 @@ class SessionConsoleWorkflow:
                     if not text and kind == "timer":
                         text = payload.get("mental_context") or payload.get("reason") or ""
                     elif not text and kind == "initiative":
-                        text = f"精力={payload.get('energy','?')} 空闲={payload.get('hours_idle','?')}h"
+                        text = f"空闲={payload.get('hours_idle','?')}h"
                 except Exception:
                     text = raw_payload[:200] if raw_payload else ""
                 events.append({

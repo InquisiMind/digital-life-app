@@ -184,11 +184,6 @@ _event_bus = LegacyEventBus(
 )
 
 
-def _ensure_columns() -> None:
-    """幂等扩展 events 表列（fire_at、kind、consumed_by_session_id）。"""
-    _event_bus.ensure_columns()
-
-
 def _caller_summary() -> list[str]:
     """返回 3 帧调用栈摘要（模块.函数:行），用于消费日志反向追踪是谁消费了事件。
 
@@ -834,6 +829,23 @@ def _inject_to_running_session(event_id: int, instance_id: str) -> None:
         except Exception as exc:
             logger.debug("signal_new_events failed: %s", exc)
 
+        # LLM 节点抢占（response_policy.preempt_kinds，zhp 2026-11-16 定模型）：
+        # 注入是单事件 peek（天然单事件链路）；kind 在该 agent 配置清单内 →
+        # fire 取消事件，在飞 LLM 调用被抛弃、下一轮 _chat 软注入拾取本事件
+        # 重拼重请求。清单空（缺省）→ fire 无注册者，纯软注入行为不变。
+        try:
+            from domain.lifecycle.scheduler import _load_preempt_kinds
+            from domain.lifecycle.session_events import fire_cancel
+
+            if kind in _load_preempt_kinds(instance_id):
+                if fire_cancel(instance_id):
+                    logger.info(
+                        "PREEMPT_FIRED kind=%s event=%d instance=%s",
+                        kind, eid, instance_id,
+                    )
+        except Exception:
+            logger.debug("preempt fire failed", exc_info=True)
+
         # 语音呼唤注入 RUNNING session 时，也要把 event_platform 切到 voice，
         # 否则 express_to_human 默认走飞书（用户的语音会被飞书文字回复）。
         # wake 启动路径在 scheduler._wake_digital_life_inner 里检测 reply_channel，
@@ -1119,7 +1131,7 @@ def consume_events_by_kind(kind: str, session_id: Optional[str] = None) -> int:
     """按类型批量消费到期事件——一次性把同类型未消费事件全部标记已消费。
 
     常用于 session 结束时由 system 批量消费 system 类事件
-    （routine/timer/vital_threshold/initiative 等）。
+    （routine/timer/initiative 等）。
     返回实际消费的事件数量。
     """
     from infrastructure.config import get_current_session_id
@@ -1155,57 +1167,6 @@ def cancel_pending_events(
     channel_prefix = _get_instance_channel()
     return _event_bus.cancel_pending_events(
         kind=kind, payload_filter=payload_filter, channel_prefix=channel_prefix,
-    )
-
-
-def schedule_vital_threshold_events(
-    predictor,
-    *,
-    clear_previous: bool = True,
-    horizon_hours: float = 72.0,
-    segment_filter: Optional[set] = None,
-) -> List[Dict]:
-    """Deprecated shim — vital_threshold 已改走 emit_event 路径
-    （domain.vital.simulation.energy_events.check_energy_events）。
-
-    保留以兼容旧版本调用方与本仓 import 契约，签名与
-    LegacyEventBus.schedule_vital_threshold_events 对齐。
-    """
-    return _event_bus.schedule_vital_threshold_events(
-        predictor,
-        clear_previous=clear_previous,
-        horizon_hours=horizon_hours,
-        segment_filter=segment_filter,
-    )
-
-
-def count_pending_by_kind_and_payload(kind: str, payload_key: str, payload_value: str) -> int:
-    """统计队列里未消费的同源事件数。
-
-    产品语义（设计文档 6.4 + 你确认的「一次提醒就够」原则）：
-    - 「待办太久没动」是一种状态性提醒——同一待办只要队列里已经有一个
-      未消费的提醒，就不该再发第二个。
-    - 第一次发出后，要么模型推进了（更新 updated_at）→ 状态自然消除，
-      要么模型没推进（系统挂 / 失败 / 忙别的）→ 那 1 个未消费的事件
-      就是充足的通知，再多也是噪音 + 浪费 token。
-
-    用法：emit_task_reminder 前先 check_count_pending_by_payload('task_reminder',
-    'task_id', 'xxx')——如果 >0 就静默跳过。
-
-    Args:
-        kind: 事件类型，如 "task_reminder"
-        payload_key: payload 中的去重 key，如 "task_id"
-        payload_value: 该 key 的目标值
-
-    Returns:
-        队列里未消费的同源事件数（0 表示没有，可以发新的）。
-    """
-    channel_prefix = _get_instance_channel()
-    return _event_bus.count_pending_by_payload_key(
-        kind=kind,
-        payload_key=payload_key,
-        payload_value=payload_value,
-        channel_prefix=channel_prefix,
     )
 
 

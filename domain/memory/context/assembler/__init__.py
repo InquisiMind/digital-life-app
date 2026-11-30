@@ -23,7 +23,7 @@ class EventPackageContextAssembler:
     """Assemble context from an event type definition.
 
     This is the new default direction: event packages own their wakeup prompt,
-    allowed tools, and context policy; selectors for memory/workspaces/vitals can
+    allowed tools, and context policy; selectors for memory/workspaces can
     be attached behind this assembler without changing callers.
     """
 

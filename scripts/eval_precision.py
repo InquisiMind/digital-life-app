@@ -18,8 +18,8 @@
   - 同一 batch 多切片一起问节省 api 调用
 
 用法:
-  python3 scripts/eval_precision.py [instance_id] [--sample 30] [--topk 5]
-  默认: instance=c2a5c8e8-e4f5-4c69-be3e-aac49903081d,sample=30,topk=5,
+  python3 scripts/eval_precision.py <instance_id> [--sample 30] [--topk 5]
+  默认: sample=30,topk=5,
         base on scripts/eval_memory_recall.py 的 eval cases (= 同一批 100,
         random sample 30)。
 """
@@ -111,7 +111,6 @@ def eval_precision_on_cases(
                 query,
                 attention_tokens=case["expected_entities"],
                 budget_kind="passive",
-                max_total_chars=topk * 200,  # 限制 topk 条
             )
         except Exception as exc:
             print(f"  [{i}] unified_recall error: {exc}", file=sys.stderr)
@@ -176,8 +175,7 @@ def eval_precision_on_cases(
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("instance_id", nargs="?",
-                   default="c2a5c8e8-e4f5-4c69-be3e-aac49903081d")
+    p.add_argument("instance_id")
     p.add_argument("--sample", type=int, default=30,
                    help="从 100 个 eval case 抽多少跑本次精度评估")
     p.add_argument("--topk", type=int, default=5,

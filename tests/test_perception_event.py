@@ -24,8 +24,10 @@ def test_perception_signal_registered():
     assert et.display_name == "语音消息"
     assert et.priority == 10
     assert et.consumption_policy == "on_trigger"
-    assert et.debounce_window_s == (8, 8)  # registry 解析为 (min, max) 元组
-    assert et.merge_policy == "accumulate"
+    # 2026-11-18 zhp 合批退役：8s 窗口把每句话轮唤醒拖 8s，与「每说一句
+    # 就回应」冲突——归零/latest，连续句合并交给 mid-session 注入。
+    assert et.debounce_window_s == (0, 0)  # registry 解析为 (min, max) 元组
+    assert et.merge_policy == "latest"
     # allowed_tools 应含回看工具
     assert "sense_media" in et.allowed_tools
     assert "express_to_human" in et.allowed_tools

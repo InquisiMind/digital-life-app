@@ -20,7 +20,7 @@
     对等链语义不同，服务侧则必须经岗位授予才可见（这是岗位收紧能成立的
     前提）；实例今后经授予同样可获得（接管类场景的预留通路）。
   - host_only=True：服务默认面排除。express_to_human——服务没有"对人的
-    嘴"；web 咨询部署无飞书凭据时调用必败诱发模型连环重试（2026-10-13
+    嘴"；web 部署无飞书凭据时调用必败诱发模型连环重试（2026-10-13
     svc-657a5b078201 事故），对客户/群发言统一走 send_chat_message。
   - capability_scope="shared"：agent 自注册（register_tool）的 shared 层
     工具，从所有默认面排除。注册者注册时即获授予；其他实例/服务显式授予才
@@ -32,7 +32,7 @@
     中枢——服务型实例该文件不存在，白名单层对服务恒 None。行为与旧
     管线一致。
   - capability 闸消费 domain/service/capabilities.py 的既有函数；该模块
-    的其他消费方（vitals 持久化、记忆索引、精力话术）不经过本引擎。
+    的其他消费方不经过本引擎。
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def assemble(
         wl = set(whitelist)
         names = [n for n in names if n in wl or registry.get_toolset_for_tool(n) in wl]
 
-    # ③ capability 闸：服务型默认无精力/作息"躯体"，对应工具默认面不给。
+    # ③ capability 闸：服务型默认无作息/感知"躯体"，对应工具默认面不给。
     #    不靠提示词自觉，装配层就不给（设计文档 v1.1 特性 4）。
     blocked = _capability_blocked(runtime_id)
     if blocked:

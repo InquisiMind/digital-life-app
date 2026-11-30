@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 
 from infrastructure.config import get_runtime_home
@@ -32,7 +31,6 @@ _set_alarm_hook: Callable[..., int] = lambda *args, **kwargs: 0
 _cancel_alarms_by_filter_hook: Callable[..., int] = lambda *args, **kwargs: 0
 _pop_due_events_hook: Callable[..., List[Dict[str, Any]]] = lambda *args, **kwargs: []
 _consume_event_hook: Callable[..., Any] = _noop
-_consume_energy_hook: Callable[[float], Any] = lambda amount: SimpleNamespace(energy=0.0)
 _session_evidence: InMemorySessionEvidenceStore
 _EXECUTION_TOOL_NAMES = DEFAULT_EXECUTION_TOOL_NAMES
 
@@ -59,14 +57,13 @@ def configure_runtime_hooks(
     cancel_alarms_by_filter: Callable[..., int] | None = None,
     pop_due_events: Callable[..., List[Dict[str, Any]]] | None = None,
     consume_event: Callable[..., Any] | None = None,
-    consume_energy: Callable[[float], Any] | None = None,
     session_evidence: SessionEvidenceReader | None = None,
 ) -> None:
     """注入适配器提供的运行时服务。"""
     global _now_iso_hook, _parse_iso_hook, _now_dt_hook
     global _emit_event_hook, _pop_due_events_hook
     global _set_alarm_hook, _cancel_alarms_by_filter_hook
-    global _consume_event_hook, _consume_energy_hook, _session_evidence
+    global _consume_event_hook, _session_evidence
 
     if now_iso is not None:
         _now_iso_hook = now_iso
@@ -84,8 +81,6 @@ def configure_runtime_hooks(
         _pop_due_events_hook = pop_due_events
     if consume_event is not None:
         _consume_event_hook = consume_event
-    if consume_energy is not None:
-        _consume_energy_hook = consume_energy
     if session_evidence is not None:
         if isinstance(_session_evidence, InMemorySessionEvidenceStore):
             _session_evidence.set_fallback(session_evidence)
@@ -249,10 +244,6 @@ def pop_due_events(limit: int = 20) -> list[dict]:
 
 def consume_event(event_id: str) -> None:
     return _consume_event_hook(event_id)
-
-
-def consume_energy(amount: float) -> Any:
-    return _consume_energy_hook(amount)
 
 
 def session_evidence_store() -> InMemorySessionEvidenceStore:

@@ -93,7 +93,7 @@ def _setup_logging(instance_id: str = "") -> None:
     # 路径必须显式按 instance_id 解析：
     #   - instance 子进程 → apps/{id}/data/var/logs/digital-life.log（per-instance 审计）
     #   - master 进程     → 项目根 var/logs/digital-life.log（项目级审计）
-    # 不能用 get_runtime_home()：它走 ContextVar/env fallback 到 registry 第一个（=c2a5c8e8），
+    # 不能用 get_runtime_home()：它走 ContextVar/env fallback 到注册表第一个实例，
     # 结果 3 个子进程的 logger 全绑到 zero 的文件 —— alpha/beta 的实例日志自启动起从未被打开。
     # master 必须避开 per-instance 路径（和 _var_run_dir / PID 文件那条同款姿势）。
     try:

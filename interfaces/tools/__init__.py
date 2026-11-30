@@ -35,7 +35,8 @@ TOOL_MODULES = [
 _loaded = False
 
 # 产品版裁剪清单（2026-11-10 zhp：独立产品仓，内部/实验工具取消注册）。
-# 装载后按名注销；恢复某工具=从本清单删名即可（模块代码一律保留）。
+# 装载后按名注销。2026-11-30 起清单内工具的注册块与实现代码已从仓里删除
+# （全仓零引用核验后清理）；恢复某工具 = git 历史找回实现后从本清单删名。
 _PRUNED_TOOLS = {
     # memory 工具组·内部健康/冲突检测件：toolset=memory 恒隐藏（模型永不可见），
     # 域内代码直调 domain 函数不经 registry——纯注册面死重（11-10 盘点）
@@ -47,7 +48,7 @@ _PRUNED_TOOLS = {
     "tag_social_message",
     # ── 二刀·数据裁决（2026-11-10 zhp"按照你的来，死件都删了"）──
     # 依据：六库+生产115 十二万+真实调用行聚合（桌面判定 Excel），
-    # 全部为取消注册（代码保留），老仓/咨询生产零影响。
+    # 全部为取消注册（代码保留），存量生产零影响。
     # [retired] 历史别名（描述自称 retired，模型从未调用）
     "manage_daily", "manage_goals", "manage_plan", "manage_work", "remember_him",
     "sense_daily", "sense_goals", "sense_plans", "sense_work",
@@ -56,7 +57,7 @@ _PRUNED_TOOLS = {
     "send_group_message", "send_team_message", "sense_employee_catalog",
     "group_todo_create", "group_todo_list", "group_todo_update",
     "group_file_list", "group_file_read", "group_file_write",
-    # 项目栈：仅零星咨询调用（≤27），产品无此场景
+    # 项目栈：调用极少（≤27），产品无此场景
     "project_bootstrap", "project_complete", "project_deliver", "project_info",
     "project_todo", "project_todo_create", "project_todo_list", "project_todo_update",
     "project_file_list", "project_file_read", "project_file_write",
@@ -65,8 +66,7 @@ _PRUNED_TOOLS = {
     # 自我文本细分口：write_file 万能口 1078 次在用，细分读写 12 件全零
     "update_context", "update_rules", "update_scratchpad", "update_self_knowledge",
     "write_diary", "sense_context", "sense_rules", "sense_scratchpad",
-    "sense_self_knowledge", "sense_memory", "sense_time", "sense_vitals",
-    "sense_wake_reason",
+    "sense_self_knowledge", "sense_memory", "sense_time", "sense_wake_reason",
     # 认知写冗余变体：add/update 在用，其余变体全零
     "delete_cognition", "mark_obsolete", "promote_memory", "cluster_born_memory",
     "revise_memory", "supersede_memory", "set_entity_profile",
@@ -74,8 +74,6 @@ _PRUNED_TOOLS = {
     "recall_entity", "sense_entity",
     # 业务发送口：express 是唯一嘴（本地+生产双零）
     "send_chat_message", "deliver_group_file", "deliver_to_shared",
-    # 咨询专属
-    "sense_nurture_log",
     # 灵感/教训写口零调用（沉淀走 add_cognition/record_thought；机制注入保留）
     "add_insight", "add_lesson",
 }

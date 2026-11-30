@@ -4,7 +4,6 @@
   1. truncate_result：head/tail 截断范式与小结果原样返回
   2. registry.dispatch：默认 8KB 兜底截断（str 与 dict 两条路径）
   3. per-tool 自定义上限（max_result_size_chars 覆盖默认值）
-  4. sense_nurture_log：默认限 20 条 + count/returned/note 语义完整
   5. todo list/search：默认限条 + count 保留
 
 设计参见 docs：tool 结果是上下文最大膨胀源（占 ~70%），实测 >8KB 的少数
@@ -171,53 +170,6 @@ def test_dispatch_per_tool_large_limit_allows_big_result():
 
 def test_default_limit_constant():
     assert DEFAULT_RESULT_SIZE_LIMIT == 8000
-
-
-# ── 4. sense_nurture_log 限条（测真实 handler，mock get_nurture_log）───────────
-
-
-def test_sense_nurture_log_limits_to_default_20():
-    """真实 _handle_sense_nurture_log：50 条输入 → 默认只回 20 条，count=50。"""
-    from unittest.mock import patch
-
-    with patch("interfaces.tools.sense_tools.get_nurture_log") as m:
-        m.return_value = [
-            {"at": i, "kind": "feed", "delta": {"energy": 0.1}} for i in range(50)
-        ]
-        from interfaces.tools.sense_tools import _handle_sense_nurture_log
-
-        data = json.loads(_handle_sense_nurture_log({}))
-    assert data["count"] == 50
-    assert data["returned"] == 20
-    assert len(data["log"]) == 20
-    assert "note" in data and "50" in data["note"]
-
-
-def test_sense_nurture_log_respects_custom_limit():
-    from unittest.mock import patch
-
-    with patch("interfaces.tools.sense_tools.get_nurture_log") as m:
-        m.return_value = [{"at": i} for i in range(50)]
-        from interfaces.tools.sense_tools import _handle_sense_nurture_log
-
-        data = json.loads(_handle_sense_nurture_log({"limit": 5}))
-    assert data["count"] == 50
-    assert data["returned"] == 5
-    assert len(data["log"]) == 5
-
-
-def test_sense_nurture_log_all_fits_no_note():
-    """数据量 ≤ limit 时不应有 note（避免误导模型）。"""
-    from unittest.mock import patch
-
-    with patch("interfaces.tools.sense_tools.get_nurture_log") as m:
-        m.return_value = [{"at": i} for i in range(10)]
-        from interfaces.tools.sense_tools import _handle_sense_nurture_log
-
-        data = json.loads(_handle_sense_nurture_log({}))
-    assert data["count"] == 10
-    assert data["returned"] == 10
-    assert "note" not in data
 
 
 # ── 5. todo list/search 限条（独立 ToolRegistry + 真实 register_task_tools）────

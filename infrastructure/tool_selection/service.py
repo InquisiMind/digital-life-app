@@ -12,5 +12,3 @@ class ToolSelectionService:
     def __init__(self, registry: ToolRegistry) -> None:
         self._registry = registry
 
-    def for_event_type(self, definition: EventTypeDefinition) -> tuple[ToolDefinition, ...]:
-        return self._registry.list_allowed(definition.allowed_tools)

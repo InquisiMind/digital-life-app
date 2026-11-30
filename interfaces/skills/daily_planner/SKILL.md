@@ -30,7 +30,7 @@ platforms: []
 **调 `sense_my_projects`**——拿到当前 portfolio 全景：
 
 ```
-- 项目 A：模拟炒股 (策略师)
+- 项目 A：模拟经营 (策略师)
   - goal / KPI / thesis / 81d 后到期
   - 我的 todos: 0 / 项目 deliverables: 0 / 同项目实例: 交易员(alpha)
 - 项目 B：数字生命开发 (架构师)
@@ -157,7 +157,7 @@ platforms: []
 - **依赖关系**：哪些先做哪些后做 / 哪些可以并行 / 哪些必须等 sibling
 - **冲突**：同一时段 / 同一资源 抢占吗？
 - **可合并**：两个 todo 其实是同一根问题（比如发完 trading 报告同时吼 给自己更新 KPI）
-- **时间感**：今天预计花多久？精力够吗？做不完就标 future
+- **时间感**：今天预计花多久？做不完就标 future
 - **AI 自我认知**：你能力很强，可以做很多事。不要 lita 的 1-3 件，按真实可行性安排今天的批次
 
 **结论**：今天全部 todos（可以 N 件，不限 1-3），加上 dependency note。
@@ -184,7 +184,7 @@ todo(action="create",
 ```
 todo(action="create",
      title="...",
-     assignee_instance="5052c33a-xxxx")   # 分配给另一个实例
+     assignee_instance="<另一实例的完整UUID>")   # 分配给另一个实例
 ```
 
 **到点提醒**：如果某件事有时间约束（比如 09:30 开盘操作），用 `todo_trigger` 设闹钟：

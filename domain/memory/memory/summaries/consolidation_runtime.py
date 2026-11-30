@@ -19,6 +19,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from domain.lifecycle.clock import now_dt as _default_now_dt
@@ -27,13 +28,20 @@ from infrastructure.persistence import sqlite
 from domain.memory.memory.summaries import (  # noqa: E402
     IGNORE_TOOLS,
     dedup_tool_summaries,
-    extract_energy,
     extract_topics,
     format_session_digest,
     summarize_tool_call,
 )
 
 logger = logging.getLogger("domain.memory.summaries.consolidation")
+
+# 固化管线里两处大模型调用的超时（秒）。
+#   · 段叙事：后台守护线程，不挡任何路径 → 给足（长段要写上千字）。
+#   · 会话末认知裁判：同步跑在唤醒收尾里 → 封顶，模型迟迟不答就放弃本轮评估。
+_SEGMENT_NARRATIVE_LLM_TIMEOUT_S = 120.0
+_ASSESS_LLM_TIMEOUT_S = 30.0
+# 会话收尾补嵌向量的批数上限（每批 32 条、一次请求）：欠费 / 离线攒下的账一次还清。
+_EMBED_BACKFILL_MAX_BATCHES = 8
 
 
 # B 治源 (用户 2026-07-17 指引): 前置过滤 conversation 索引阶段的垃圾内容。
@@ -74,14 +82,13 @@ def _is_noise_content(text: str) -> bool:
             pass
     return False
 
-_mem_dir_cache: Path | None = None
-
-
 def _get_mem_dir() -> Path:
-    global _mem_dir_cache
-    if _mem_dir_cache is None:
-        _mem_dir_cache = get_runtime_memories_dir()
-    return _mem_dir_cache
+    """当前实例的 memories 目录——每次调用按**当前实例上下文**解析，不做进程级缓存。
+
+    与 recall.vector._get_mem_dir 同一约定、同一教训（2026-11-26）：进程级
+    缓存会把首个实例的目录钉死给整个进程，一个进程先后承载多个实例时摘要库串库。
+    """
+    return get_runtime_memories_dir()
 
 
 def _get_db_path() -> Path:
@@ -158,11 +165,6 @@ _TOOL_SUMMARIZERS = {}
 def _summarize_tool_call(name: str, args: Dict[str, Any]) -> str:
     """将 tool call 压缩为一行摘要。"""
     return summarize_tool_call(name, args)
-
-
-def _extract_energy(text: str) -> Optional[float]:
-    """从 assistant 消息中提取精力数值。"""
-    return extract_energy(text)
 
 
 # ──────────────────── SQLite ────────────────────
@@ -257,15 +259,7 @@ def _generate_session_digest(
             except Exception:
                 pass
 
-    # 提取精力轨迹
-    energies: List[float] = []
-    for m in rows:
-        if m["role"] == "assistant" and m["content"]:
-            e = _extract_energy(m["content"])
-            if e is not None:
-                energies.append(e)
-
-    # 提取 assistant 关键文本（精力描述、决策性语句）
+    # 提取 assistant 关键文本（决策性语句）
     assistant_texts: List[str] = []
     for m in rows:
         if m["role"] == "assistant" and m["content"] and m["content"].strip():
@@ -293,13 +287,6 @@ def _generate_session_digest(
     else:
         end_reason = "session结束"
 
-    # 精力范围
-    energy_str = ""
-    if energies:
-        e_start = energies[0]
-        e_end = energies[-1]
-        energy_str = f"精力{e_start:.0f}→{e_end:.0f}"
-
     # 去重 tool summaries（连续相同的合并计数）
     deduped = _dedup_tool_summaries(tool_summaries)
 
@@ -313,8 +300,6 @@ def _generate_session_digest(
         narrative_parts.append(f"唤醒:{wake_reason}")
     if tool_counts_str:
         narrative_parts.append(f"动作:{tool_counts_str}")
-    if energy_str:
-        narrative_parts.append(energy_str)
     narrative_parts.append(f"结束:{end_reason}")
 
     # 时间戳格式化
@@ -328,7 +313,6 @@ def _generate_session_digest(
         "duration_sec": round(duration),
         "tool_summary": deduped,
         "tool_counts": tool_counts,
-        "energy_range": (energies[0], energies[-1]) if energies else None,
         "end_reason": end_reason,
         "narrative": " | ".join(narrative_parts),
         "message_count": len(rows),
@@ -393,10 +377,15 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
       - 输入: 本轮对话 + 被注入的联想认知 (面包屑里的 #id + text)
       - LLM 判断: 每条认知 → positive/negative/neutral
       - 输出: positive → apply_signal verified, negative → apply_signal falsified
+        （"据此行动且结果正确"才算 verified；"只是看到"=neutral 不动，铁律一不被破坏）
       - neutral → 不动
 
     纯规则的部分只保留 supersede 的自动质疑 (这个不需要 LLM 判断):
       - supersede_memory 老认知 → 自动 falsified (被覆盖 = 被质疑)
+
+    2026-11-26 修复：rows 是 sqlite3.Row（SessionDB 连接的 row_factory），此前对它调
+    .get 必抛 AttributeError 被外层吞掉——评估从未执行（日志 LLM assessed 0 次）。
+    另加范围闸：裁判返回的 id 必须在本轮召回清单里，臆造的 id 一律忽略。
     """
     # === 1. 纯规则: supersede → 老认知自动 falsified ===
     try:
@@ -409,45 +398,50 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
     negative_signals: list[int] = []
 
     for m in rows:
-        if not m["tool_calls"]:
+        keys = m.keys()
+        tool_calls = m["tool_calls"] if "tool_calls" in keys else None
+        if not tool_calls:
             continue
         try:
-            calls = json.loads(m["tool_calls"])
+            calls = json.loads(tool_calls)
         except Exception:
             continue
         for call in calls:
             fname = call.get("function", {}).get("name", "")
-            if fname in ("update_cognition", "supersede_memory"):
-                args_str = call.get("function", {}).get("arguments", "{}")
+            if fname not in ("update_cognition", "supersede_memory"):
+                continue
+            args_str = call.get("function", {}).get("arguments", "{}")
+            try:
+                args = json.loads(args_str) if isinstance(args_str, str) else args_str
+            except Exception:
+                args = {}
+            action = args.get("action", "")
+            old_id = args.get("old_chunk_id") or args.get("chunk_id")
+            if action == "supersede" and isinstance(old_id, int):
                 try:
-                    args = json.loads(args_str) if isinstance(args_str, str) else args_str
-                except Exception:
-                    args = {}
-                action = args.get("action", "")
-                old_id = args.get("old_chunk_id") or args.get("chunk_id")
-                if action == "supersede" and isinstance(old_id, int):
-                    try:
-                        r = apply_signal(old_id, "falsified", reason=f"session {session_id[:30]}: 被新认知覆盖")
-                        if r.get("ok"):
-                            negative_signals.append(old_id)
-                    except Exception:
-                        pass
+                    r = apply_signal(
+                        old_id, "falsified", reason=f"session {session_id[:30]}: 被新认知覆盖"
+                    )
+                    if r.get("ok"):
+                        negative_signals.append(old_id)
+                except Exception as e:
+                    logger.debug("supersede auto-falsify failed for #%s: %s", old_id, e)
 
     # === 2. 收集本轮被注入的联想认知 ===
-    recalled = []
+    recalled: list[dict] = []
+    seen_ids: set[int] = set()
     for m in rows:
-        content = m.get("content") or ""
-        if m.get("role") == "tool" and "联想命中" in content:
-            # 从面包屑里提取 #id 和 text
-            import re
-            for match in re.finditer(r'#(\d+)\s.*?[\]】]\s*(.*?)(?:\n|$)', content):
-                cid = int(match.group(1))
-                text = match.group(2).strip()[:100]
-                if cid > 0 and text:
-                    recalled.append({"id": cid, "text": text})
-    # 去重
-    seen_ids = set()
-    recalled = [r for r in recalled if r["id"] not in seen_ids and not seen_ids.add(r["id"])]
+        keys = m.keys()
+        content = m["content"] if "content" in keys else None
+        role = m["role"] if "role" in keys else None
+        if role != "tool" or not content or "联想命中" not in content:
+            continue
+        # 面包屑行形如: "- 🔍[LESSON·长期] #1234 (1d前) 认知正文…"
+        for match in re.finditer(r"#(\d+)(?:\s*\([^)\n]*\))?[ \t]*(.*)", content):
+            cid = int(match.group(1))
+            if cid > 0 and cid not in seen_ids:
+                seen_ids.add(cid)
+                recalled.append({"id": cid, "text": match.group(2).strip()[:100]})
 
     if not recalled:
         # 没有召回认知 → 只返回 supersede 质疑结果
@@ -470,44 +464,44 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
     # 构建对话摘要 (压缩, 避免太长)
     conversation_parts = []
     for m in rows:
-        role = m.get("role", "")
-        content = (m.get("content") or "").strip()
+        keys = m.keys()
+        role = m["role"] if "role" in keys else ""
+        content = ((m["content"] if "content" in keys else None) or "").strip()
         if role in ("user", "assistant") and content and len(content) > 5:
             conversation_parts.append(f"[{role}] {content[:300]}")
     conversation = "\n".join(conversation_parts[-20:])[:4000]  # 最近 20 条, 最多 4000 字符
 
-    recalled_text = "\n".join(
-        f"- #{r['id']}: {r['text']}" for r in recalled[:15]  # 最多 15 条
-    )
-
+    recalled_text = "\n".join(f"- #{r['id']}: {r['text']}" for r in recalled[:15])
     prompt = _COGNITION_ASSESSMENT_PROMPT.format(
-        conversation=conversation,
-        recalled_cognitions=recalled_text,
+        conversation=conversation, recalled_cognitions=recalled_text
     )
 
     try:
-        resp = llm_call(
-            messages=[{"role": "user", "content": prompt}],
-            model=None,  # 用默认模型
-            temperature=0.1,
-            max_tokens=1000,
-        )
-        # 解析 LLM 返回的 JSON
-        import re as _re
-        json_match = _re.search(r'\[.*\]', resp, _re.DOTALL)
+        # call_llm 的入参是 prompt（辅助调用不是聊天接口）。2026-11-26 修复：此前按
+        # 聊天接口的写法传 messages=/temperature=/max_tokens=——多余的键被吞掉，必需的
+        # prompt 缺失，必抛 TypeError；单测用的假 LLM 收 **kw 所以没拦住。
+        # 同步跑在唤醒收尾里：超时封顶，模型迟迟不答就放弃本轮评估（下次会话再评）。
+        resp = llm_call(prompt=prompt, timeout=_ASSESS_LLM_TIMEOUT_S)
+        json_match = re.search(r"\[.*\]", resp, re.DOTALL)
         if not json_match:
             logger.debug("_assess_session_cognition: LLM 没返回 JSON, resp=%r", resp[:200])
             return None
-
         assessments = json.loads(json_match.group(0))
-        assessed_count = 0
+        if not isinstance(assessments, list):
+            return None
 
+        allowed_ids = {r["id"] for r in recalled}
+        assessed_count = 0
         for a in assessments:
-            cid = a.get("id")
-            verdict = str(a.get("verdict", "")).lower()
-            reason = a.get("reason", "")
-            if not isinstance(cid, int) or cid <= 0:
+            if not isinstance(a, dict):
                 continue
+            cid = a.get("id")
+            if isinstance(cid, float) and cid.is_integer():
+                cid = int(cid)
+            verdict = str(a.get("verdict", "")).lower()
+            reason = str(a.get("reason") or "")
+            if not isinstance(cid, int) or cid not in allowed_ids:
+                continue  # 不在本轮召回清单里的 id：裁判臆造，忽略
 
             if verdict == "positive":
                 try:
@@ -515,16 +509,16 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
                     if r.get("ok"):
                         positive_signals.append(cid)
                         assessed_count += 1
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug("apply verified failed for #%s: %s", cid, e)
             elif verdict == "negative":
                 try:
                     r = apply_signal(cid, "falsified", reason=f"LLM评估: {reason[:50]}")
                     if r.get("ok"):
                         negative_signals.append(cid)
                         assessed_count += 1
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug("apply falsified failed for #%s: %s", cid, e)
 
         logger.info("[cognition_audit] LLM assessed %d cognitions: %d positive, %d negative, %d neutral",
                     len(assessments), len(positive_signals), len(negative_signals),
@@ -541,24 +535,6 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
     except Exception as e:
         logger.warning("_assess_session_cognition: LLM 调用失败: %s", e)
         return None
-
-    # 0 信号 → return None (不影响 digest, 只是不增加字段)
-    if not positive_signals and not negative_signals and not added_chunk_ids and not superseded_old_ids and not deleted_ids and not has_error:
-        return None
-
-    return {
-        "added": len(added_chunk_ids),
-        "superseded": len(superseded_old_ids),
-        "deleted": len(deleted_ids),
-        "auto_verified": len(positive_signals),
-        "auto_falsified": len(negative_signals),
-        "has_error": has_error,
-        "summary": (
-            f"沉淀{len(added_chunk_ids)} 覆盖{len(superseded_old_ids)} 删除{len(deleted_ids)} "
-            f"自动强化{len(positive_signals)} 自动质疑{len(negative_signals)} "
-            f"{'error信号' if has_error else 'ok'}"
-        ).strip(),
-    }
 
 
 def _format_session_digest(d: Dict[str, Any]) -> str:
@@ -694,7 +670,10 @@ def _generate_segment_digest(session_db: Any, session_id: str, segment_index: in
     """从 messages 表提取 segment digest。纯文本分析，不调 LLM。"""
     try:
         rows = session_db._conn.execute(
-            "SELECT role, content, tool_calls, tool_name, timestamp "
+            # id / 起止时间都要取：下方 digest 读 rows[i]["id"]，_save_segment_narrative
+            # 按 digest 的 start_time/end_time 落库（2026-11-26 修复：此前 SELECT 没取 id
+            # 却读 ["id"] → IndexError，段叙事从未生成）。
+            "SELECT id, role, content, tool_calls, tool_name, timestamp "
             "FROM messages WHERE session_id=? AND segment_index=? ORDER BY timestamp",
             (session_id, segment_index),
         ).fetchall()
@@ -765,6 +744,10 @@ def _generate_segment_digest(session_db: Any, session_id: str, segment_index: in
         "session_id": session_id,
         "segment_index": segment_index,
         "time": time_str,
+        # 起止时间取消息时间戳（秒）：_save_segment_narrative 据此落 start_time/end_time，
+        # 缺了会写成 0——按时间排序、日摘要归并都会错位。
+        "start_time": start_time,
+        "end_time": end_time,
         "wake_reason": wake_reason,
         "duration_sec": round(duration),
         "tool_summary": deduped,
@@ -776,6 +759,20 @@ def _generate_segment_digest(session_db: Any, session_id: str, segment_index: in
     }
 
     return digest
+
+
+_CODE_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*[ \t]*\n(.*?)\n?```\s*$", re.DOTALL)
+
+
+def _strip_code_fence(text: str) -> str:
+    """去掉模型惯手包上的 Markdown 代码围栏（```yaml … ```）。
+
+    段叙事之后会原样进提示词（折叠旧唤醒时的复述）和向量索引——围栏是纯噪音。
+    只剥"整体被一层围栏包住"的形态，正文里的围栏不动。
+    """
+    t = (text or "").strip()
+    m = _CODE_FENCE_RE.match(t)
+    return m.group(1).strip() if m else t
 
 
 def _generate_segment_narrative_llm(
@@ -814,8 +811,12 @@ def _generate_segment_narrative_llm(
             conversation=conversation[:6000],
         )
 
-        summary = llm_call(prompt=prompt, timeout=30.0).strip()
-        return summary if summary else None
+        # 后台守护线程里跑，不挡任何路径：段叙事要写上千字，30s 对长段必超时
+        # （2026-11-26 实测：一段 151 条消息的叙事要 77s 才回），超时就只能落模板兜底。
+        summary = llm_call(
+            prompt=prompt, timeout=_SEGMENT_NARRATIVE_LLM_TIMEOUT_S
+        ).strip()
+        return _strip_code_fence(summary) or None
 
     except Exception as e:
         logger.warning("LLM segment narrative failed for %s[%d]: %s", session_id[:20], segment_index, e)
@@ -1075,14 +1076,53 @@ def _build_conversation_text(rows: list, session_id: str) -> str:
 _SEGMENT_NARRATIVE_RETENTION_HOURS = 168  # 7天
 
 
-def _generate_segment_narratives_async(session_db: Any, session_id: str) -> None:
-    """后台线程：生成所有段的叙事，不阻塞主流程。"""
-    t = threading.Thread(
-        target=_generate_segment_narratives_worker,
-        args=(session_db, session_id, str(_get_db_path())),
-        daemon=True,
+def _spawn_instance_thread(target: Callable[..., Any], args: tuple) -> threading.Thread:
+    """起后台线程，并把**派发时刻的实例身份**带进线程。
+
+    threading.Thread 不继承 ContextVar：线程内的路径解析会回落到进程级 env
+    （= 最后被唤醒的那个实例），与派发者未必是同一个实例。显式捕获、线程内
+    显式复位两套实例上下文（infrastructure 实例 id + lifecycle 事件通道）。
+    """
+    from infrastructure.config import (
+        get_app_instance_id,
+        reset_current_instance_id,
+        set_current_instance_id,
     )
+
+    instance_id = get_app_instance_id()
+
+    def _run() -> None:
+        cfg_token = set_current_instance_id(instance_id)
+        evt_token = None
+        try:
+            from domain.lifecycle.events import set_instance_context
+
+            evt_token = set_instance_context(instance_id)
+        except Exception:
+            evt_token = None
+        try:
+            target(*args)
+        finally:
+            if evt_token is not None:
+                try:
+                    from domain.lifecycle.events import reset_instance_context
+
+                    reset_instance_context(evt_token)
+                except Exception:
+                    pass
+            reset_current_instance_id(cfg_token)
+
+    t = threading.Thread(target=_run, daemon=True)
     t.start()
+    return t
+
+
+def _generate_segment_narratives_async(session_db: Any, session_id: str) -> threading.Thread:
+    """后台线程：生成所有段的叙事，不阻塞主流程。返回线程句柄。"""
+    return _spawn_instance_thread(
+        _generate_segment_narratives_worker,
+        (session_db, session_id, str(_get_db_path())),
+    )
 
 
 def _generate_segment_narratives_worker(session_db: Any, session_id: str, db_path: str) -> None:
@@ -1161,42 +1201,54 @@ def _llm_summary_worker(
 
         logger.info("LLM session summary generated for %s: %s", session_id[:20], summary[:60])
 
-        # 更新向量索引（用 llm_summary 替代旧 digest）
+        # 更新向量索引（用 llm_summary 替换旧 digest）
         try:
-            from domain.memory.memory.recall.vector import _embed_single, _embedding_to_blob
-            emb = _embed_single(summary)
-            if emb:
-                vec_db_path = str(_get_mem_dir() / "memory_vectors.db")
-                vdb = sqlite.connect(vec_db_path)
-                vdb.row_factory = sqlite.Row
-                blob = _embedding_to_blob(emb)
-                chunk_hash = f"session:{session_id}"
-                vdb.execute(
-                    "INSERT OR REPLACE INTO chunks "
-                    "(source, chunk_hash, text, embedding, file_mtime, created_at, "
-                    " phase, source_kind, session_id, provenance, cognition_state) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (f"digest_session", chunk_hash, summary, blob, time.time(), time.time(),
-                     "experience", "digest", session_id,
-                     f"digest_session:{session_id}", "active"),
-                )
-                vdb.commit()
-                vdb.close()
+            _index_llm_summary(session_id, summary)
         except Exception as e:
-            logger.debug("Failed to update vector index with LLM summary: %s", e)
+            logger.warning("LLM session summary vector index failed for %s: %s", session_id[:20], e)
 
     except Exception as e:
         logger.warning("LLM session summary failed for %s: %s", session_id[:20], e)
 
 
-def dispatch_llm_summary(session_db: Any, session_id: str) -> None:
-    """后台线程 dispatch LLM 总结，不阻塞主流程。"""
-    t = threading.Thread(
-        target=_llm_summary_worker,
-        args=(session_db, session_id, str(_get_db_path())),
-        daemon=True,
+def _index_llm_summary(session_id: str, summary: str) -> None:
+    """用 LLM 总结替换向量索引里该会话的骨架摘要。
+
+    文本先落库，拿不到向量则留空待补嵌——写入不依赖嵌入接口。
+    2026-11-27 修复：此前写的是 ``sqlite3.Row``，而本模块只有门面 ``sqlite``——
+    NameError 被 debug 日志吞掉，仓库版这条路径从未成功过（壳 root 上被单独改对，
+    但没回仓库）。
+    """
+    from domain.memory.memory.recall.vector import (
+        _embed_single,
+        _embedding_to_blob,
+        _get_db as _get_vec_db,
     )
-    t.start()
+
+    emb = _embed_single(summary)
+    vdb = _get_vec_db()
+    try:
+        vdb.execute(
+            "INSERT OR REPLACE INTO chunks "
+            "(source, chunk_hash, text, embedding, file_mtime, created_at, "
+            " phase, source_kind, session_id, provenance, cognition_state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("digest_session", f"session:{session_id}", summary,
+             _embedding_to_blob(emb) if emb else None, time.time(), time.time(),
+             "experience", "digest", session_id,
+             f"digest_session:{session_id}", "active"),
+        )
+        vdb.commit()
+    finally:
+        vdb.close()
+
+
+def dispatch_llm_summary(session_db: Any, session_id: str) -> threading.Thread:
+    """后台线程 dispatch LLM 总结，不阻塞主流程。返回线程句柄。"""
+    return _spawn_instance_thread(
+        _llm_summary_worker,
+        (session_db, session_id, str(_get_db_path())),
+    )
 
 
 # ──────────────────── Day Digest ────────────────────
@@ -1239,7 +1291,6 @@ def _generate_day_digest(
     # 收集当天所有工具统计
     all_tool_counts: Dict[str, int] = {}
     session_ids: List[str] = []
-    energy_values: List[float] = []
     express_count = 0
 
     for row in rows:
@@ -1255,17 +1306,6 @@ def _generate_day_digest(
                 tc = {}
             for k, v in tc.items():
                 all_tool_counts[k] = all_tool_counts.get(k, 0) + v
-
-    # 从 session digest 提取精力
-    for row in rows:
-        digest = row["digest"]
-        energies = re.findall(r"精力([\d.]+)→", digest)
-        energies.extend(re.findall(r"→([\d.]+)", digest))
-        for e_str in energies:
-            try:
-                energy_values.append(float(e_str))
-            except ValueError:
-                pass
 
     # 聚合主题
     topics = []
@@ -1291,18 +1331,11 @@ def _generate_day_digest(
     digest_text = " ".join(session_summaries)
     key_topics = _extract_topics(digest_text)
 
-    # 精力范围
-    energy_str = ""
-    if energy_values:
-        energy_str = f"精力{min(energy_values):.0f}→{max(energy_values):.0f}"
-
     parts = [f"{date_str}: {', '.join(topics)}"]
     if key_topics:
         parts.append(", ".join(key_topics))
     if express_count:
         parts.append(f"给哥发了{express_count}条消息")
-    if energy_str:
-        parts.append(energy_str)
 
     day_digest = " | ".join(parts)
 
@@ -1335,7 +1368,7 @@ def _generate_day_digest(
     db.commit()
 
     # 建立层间联想链接
-    _build_cross_layer_links(db, "day", date_str, session_ids)
+    _build_cross_layer_links("day", date_str, "session", session_ids)
 
     return day_digest
 
@@ -1372,12 +1405,13 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
         if all(d in covered for d in recent_day_ids):
             return None
 
-    # 优先用 llm_summary（包含所有 session 的 LLM 摘要），fallback 到 digest
-    all_summaries = []
-    for r in recent_days:
-        s = r.get("llm_summary") or r["digest"]
-        if s:
-            all_summaries.append(s)
+    # 优先用 llm_summary（包含所有 session 的 LLM 摘要），fallback 到 digest。
+    # 行是 sqlite3.Row：按下标取（2026-11-26 修复：此前对 Row 调 .get → AttributeError
+    # 被外层吞掉，周摘要从未生成）。
+    def _summary(r: Any) -> str:
+        return (r["llm_summary"] if "llm_summary" in r.keys() and r["llm_summary"] else "") or r["digest"] or ""
+
+    all_summaries = [s for s in (_summary(r) for r in recent_days) if s]
     all_text = "\n".join(all_summaries)
 
     topics = _extract_topics(all_text)
@@ -1391,17 +1425,14 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
 
     week_digest = f"本周主线: {', '.join(topics[:5])}"
 
-    # 计算周数
-    if recent_days:
-        start_dt = datetime.fromtimestamp(recent_days[-1]["start_time"])
-        week_num = start_dt.isocalendar()[1]
-        period = f"W{week_num}"
+    # 周数：period 带上 ISO 年份，否则"W45"逐年互相覆盖（UNIQUE(layer, period)）
+    earliest = recent_days[-1]
+    iso = datetime.fromtimestamp(earliest["start_time"] or earliest["created_at"] or time.time()).isocalendar()
+    period = f"{iso[0]}-W{iso[1]:02d}"
 
     # 周级 llm_summary = 所有日摘要的 llm_summary 拼接
     week_llm_summary = "\n".join(
-        f"[{r['period']}] {r.get('llm_summary') or r['digest']}"
-        for r in recent_days
-        if r.get("llm_summary") or r["digest"]
+        f"[{r['period']}] {_summary(r)}" for r in recent_days if _summary(r)
     )
 
     db.execute(
@@ -1423,7 +1454,7 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
     db.commit()
 
     # 建立层间链接
-    _build_cross_layer_links(db, "week", period, dates)
+    _build_cross_layer_links("week", period, "day", dates)
 
     logger.info("Generated week digest: %s", week_digest[:80])
     return week_digest
@@ -1432,43 +1463,51 @@ def _maybe_generate_week_digest(db: sqlite.Connection) -> Optional[str]:
 # ──────────────────── Cross-layer Links ────────────────────
 
 def _build_cross_layer_links(
-    db: sqlite.Connection,
     parent_layer: str,
     parent_period: str,
+    child_layer: str,
     child_periods: List[str],
 ) -> None:
-    """建立父层 digest 与子层 digest 之间的联想链接。"""
-    # 获取父层 chunk id
+    """建立父层 digest 与子层 digest 之间的联想链接（写 memory_vectors.db 的 associations）。
+
+    chunks / associations 两张表只在 memory_vectors.db 里（2026-11-26 修复：此前拿
+    memory_layers 的连接来查写，no such table → 从未写入过一条链接）。子层类型由
+    调用方显式给出：日摘要的子层是 session、周摘要的子层是 day——不能再靠 period
+    前缀猜（会话 id 形如 tx_message_… / l4_wake_…，猜法对不上）。
+    """
+    from domain.memory.memory.recall.vector import _get_db as _get_vec_db
+
     parent_hash = f"{parent_layer}:{parent_period}"
-    parent_row = db.execute(
-        "SELECT id FROM chunks WHERE chunk_hash=?", (parent_hash,)
-    ).fetchone()
-
-    if not parent_row:
-        return
-
-    parent_id = parent_row["id"]
     now = time.time()
-
-    for child_period in child_periods:
-        child_layer = "session" if child_period.startswith("l4_") else "day"
-        child_hash = f"{child_layer}:{child_period}"
-        child_row = db.execute(
-            "SELECT id FROM chunks WHERE chunk_hash=?", (child_hash,)
+    db = _get_vec_db()
+    try:
+        parent_row = db.execute(
+            "SELECT id FROM chunks WHERE chunk_hash=?", (parent_hash,)
         ).fetchone()
+        if not parent_row:
+            return
 
-        if not child_row:
-            continue
+        parent_id = parent_row["id"]
+        for child_period in child_periods:
+            child_hash = f"{child_layer}:{child_period}"
+            child_row = db.execute(
+                "SELECT id FROM chunks WHERE chunk_hash=?", (child_hash,)
+            ).fetchone()
+            if not child_row:
+                continue
 
-        child_id = child_row["id"]
-        a, b = min(parent_id, child_id), max(parent_id, child_id)
-
-        db.execute(
-            "INSERT OR REPLACE INTO associations (chunk_a, chunk_b, weight, last_activated) "
-            "VALUES (?, ?, 3.0, ?)",
-            (a, b, now),
-        )
-    db.commit()
+            child_id = child_row["id"]
+            a, b = min(parent_id, child_id), max(parent_id, child_id)
+            db.execute(
+                "INSERT OR REPLACE INTO associations (chunk_a, chunk_b, weight, last_activated) "
+                "VALUES (?, ?, 3.0, ?)",
+                (a, b, now),
+            )
+        db.commit()
+    except Exception as e:
+        logger.debug("cross-layer links skipped (%s:%s): %s", parent_layer, parent_period, e)
+    finally:
+        db.close()
 
 
 # ──────────────────── Vector Index ────────────────────
@@ -1486,15 +1525,14 @@ def _index_digest_to_vectors(
         return
 
     embedding = _embed_single(digest_text)
-    if not embedding:
-        return
 
     import hashlib
     chunk_hash = f"{layer}:{period}"
 
     try:
         vec_db = _get_vec_db()
-        blob = _embedding_to_blob(embedding)
+        # 文本先落库（词法路可召回），拿不到向量则留空待补嵌——写入不依赖嵌入接口。
+        blob = _embedding_to_blob(embedding) if embedding else None
         # P1 T016:顺便写入 phase 字段(P1 不消费,但 schema 已就位 — 见 spec Clarifications Q1)。
         # 准入门槛: 骨架格式 digest (无 LLM 总结, 只是时间戳+工具列表) 不索引
         stripped_digest = digest_text.strip()
@@ -1535,6 +1573,23 @@ def _index_digest_to_vectors(
 
 
 # ──────────────────── Main Entry Point ────────────────────
+
+def _drain_pending_embeddings() -> int:
+    """会话收尾把欠账向量一次补清，返回本次补齐的条数。
+
+    连续补到没有欠账为止（每批 32 条、一次请求，批数有上限）——欠费 / 离线攒下的
+    账一次还清，不用等好几次会话收尾；接口仍不可用时首批即返回 0。
+    """
+    from domain.memory.memory.recall.vector import embed_pending_embeddings
+
+    total = 0
+    for _ in range(_EMBED_BACKFILL_MAX_BATCHES):
+        done = embed_pending_embeddings(limit=32)
+        total += done
+        if done < 32:
+            break
+    return total
+
 
 def consolidate_after_session(session_db: Any, session_id: str) -> None:
     """Session 结束后调用：生成 digest，尝试生成日摘要/周摘要，建立向量索引。"""
@@ -1611,18 +1666,34 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
     finally:
         db.close()
 
-    # 5.5. 索引当前session的对话消息（动态源）
+    # 5.5 索引当前session的对话消息（动态源）
     try:
         index_conversations(session_db, max_age_hours=24.0)
     except Exception as e:
         logger.debug("Conversation indexing skipped: %s", e)
 
-    # 6. 定期清理旧数据（每10次session清理一次）
+    # 5.6 补齐欠账向量：嵌入接口此前不可用时落库的切片（写入耐久），接口恢复了就补上
+    try:
+        backfilled = _drain_pending_embeddings()
+        if backfilled:
+            logger.info("Embedding backfill at session end: %d chunks", backfilled)
+    except Exception as e:
+        logger.debug("pending embedding backfill skipped: %s", e)
+
+    # 6. 定期清理旧数据（每10次session清理一次）。
+    # 必须用**打开的**连接：2026-11-26 修复——此前把上方 finally 里已 close 的 db 传进来，
+    # 必抛 ProgrammingError 被吞，30/90/180 天留存期与 7 天对话切片清理从未执行。
     try:
         if hash(session_id) % 10 == 0:
-            _cleanup_old_digests(db)
+            cleanup_db = _get_db()
+            try:
+                stats = _cleanup_old_digests(cleanup_db)
+            finally:
+                cleanup_db.close()
+            if any(v > 0 for v in stats.values()):
+                logger.info("Session-end digest cleanup: %s", stats)
     except Exception as e:
-        logger.debug("Cleanup skipped: %s", e)
+        logger.warning("Digest cleanup failed: %s", e)
 
     # 7. 关联到活跃任务
     try:
@@ -1786,75 +1857,6 @@ def _conversation_role_labels() -> dict[str, str]:
     }
 
 
-def _index_single_conversation(
-    vec_db: sqlite.Connection,
-    session_id: str,
-    role: str,
-    content: str,
-    timestamp: float,
-) -> bool:
-    """将单条对话消息向量化并存入 memory_vectors.db。"""
-    if not content or len(content.strip()) < 5:
-        return False
-
-    # 跳过纯工具输出（JSON、纯数字等）
-    text = content.strip()
-    if text.startswith("{") or text.startswith("["):
-        return False
-    if len(text) < 10:
-        return False
-
-    # 截断过长内容，保留核心语义
-    text = text[:300]
-
-    # 构建 chunk
-    role_label = _conversation_role_labels().get(role, role)
-    indexed_text = f"[{role_label}] {text}"
-
-    chunk_hash_val = f"conversation:{session_id}:{timestamp}"
-
-    # 检查是否已索引
-    existing = vec_db.execute(
-        "SELECT 1 FROM chunks WHERE source='conversation' AND chunk_hash=?",
-        (chunk_hash_val,),
-    ).fetchone()
-    if existing:
-        return False
-
-    try:
-        from domain.memory.memory.recall.vector import _embed_single, _embedding_to_blob
-    except ImportError:
-        return False
-
-    embedding = _embed_single(indexed_text)
-    if not embedding:
-        return False
-
-    blob = _embedding_to_blob(embedding)
-    # P1-3 fix: conversation 写入时填 entity_links (之前 1% 填充率 = 导航骨架形同虚设)
-    entity_links_json = "[]"
-    try:
-        from domain.memory.memory.consciousness.entity_index import (
-            extract_entities_from_context,
-        )
-        entities = extract_entities_from_context(content)
-        if entities:
-            import json as _j
-            entity_links_json = _j.dumps(entities, ensure_ascii=False)
-    except Exception:
-        pass
-    vec_db.execute(
-        "INSERT OR REPLACE INTO chunks "
-        "(source, chunk_hash, text, embedding, file_mtime, created_at, "
-        " phase, source_kind, session_id, entity_links, provenance, cognition_state) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("conversation", chunk_hash_val, indexed_text, blob, timestamp, timestamp,
-         "experience", "conversation", session_id, entity_links_json,
-         f"conversation:{session_id}:{timestamp}", "active"),
-    )
-    return True
-
-
 def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> int:
     """索引最近的飞书对话消息到向量库。
 
@@ -1923,7 +1925,7 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                     is_process = any(p in stripped[:20] for p in (
                         "现在", "让我", "让我看", "让我尝试", "让我检查", "先看",
                         "接下来", "再看看", "再试试", "好了，我已经",
-                        "修复方案清晰", "Alpha 回复确认", "精力",
+                        "修复方案清晰", "Alpha 回复确认",
                     ))
                     if is_process and not has_conclusion:
                         continue
@@ -1944,6 +1946,10 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
             indexed_texts = []
             # P0-1 fix: 保留 session_id 跟随 INSERT (之前丢了, 导致 session_id 100% 空)
             conv_sids = []
+            # 时间戳同理——且必须与 embed_texts 同步收集：此前取的是过滤前的
+            # texts_to_index 的时间列，批内一旦有已入库的消息被跳过，后面全部错位，
+            # 对话切片就带上别人的时间（衰减与排序跟着错）。
+            conv_times = []
             for sid, role, text, ts in texts_to_index:
                 chunk_hash_val = f"conversation:{sid}:{ts}"
                 existing = vec_db.execute(
@@ -1958,6 +1964,7 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                 chunk_hashes.append(chunk_hash_val)
                 indexed_texts.append(indexed_text)
                 conv_sids.append(sid or "")
+                conv_times.append(ts)
 
             if not embed_texts:
                 return 0
@@ -1965,12 +1972,11 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
             # 分批 embedding（每批最多 20 条）
             count = 0
             batch_size = 20
-            all_times = [ts for _, _, _, ts in texts_to_index]
             for i in range(0, len(embed_texts), batch_size):
                 batch_texts = embed_texts[i:i + batch_size]
                 batch_hashes = chunk_hashes[i:i + batch_size]
                 batch_indexed = indexed_texts[i:i + batch_size]
-                batch_times = all_times[i:i + batch_size]
+                batch_times = conv_times[i:i + batch_size]
                 batch_sids = conv_sids[i:i + batch_size]
 
                 # 过滤已存在的 hash
@@ -1992,14 +1998,11 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                     continue
 
                 ft, fh, fi, ftimes, fsids = zip(*filtered)
-                embeddings = _embed_texts(list(ft))
-                if not embeddings:
-                    continue
+                # 文本先落库（词法路可召回），拿不到向量则留空待补嵌——写入不依赖嵌入接口。
+                embeddings = _embed_texts(list(ft)) or [None] * len(ft)
 
                 for emb, h, text, ts, sid in zip(embeddings, fh, fi, ftimes, fsids):
-                    if emb is None:
-                        continue
-                    blob = _embedding_to_blob(emb)
+                    blob = _embedding_to_blob(emb) if emb else None
                     # P1-3 fix: conversation INSERT 现在写 entity_links
                     ent_links = "[]"
                     try:
@@ -2153,8 +2156,6 @@ def backfill_conversations(limit: int = 500) -> int:
         return 0
     finally:
         state_db.close()
-
-
 
 
 # ──────────────────── Retention / Cleanup ────────────────────

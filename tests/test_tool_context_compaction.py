@@ -584,19 +584,19 @@ def test_pointer_format_is_compact():
 def test_pointer_preserves_semantic_preview():
     """指针的 preview 字段必须含 content 头部信息，让模型不调 recall 就粗判语义。
 
-    例：``{CMP} name=recall_entity id=... pv='{"entity": "模拟炒股"...' →`` 让模型
-    看到 pv 知道这条结果讲的是"模拟炒股"实体。如果完全剥掉 preview，模型失去
+    例：``{CMP} name=recall_entity id=... pv='{"entity": "模拟经营"...' →`` 让模型
+    看到 pv 知道这条结果讲的是"模拟经营"实体。如果完全剥掉 preview，模型失去
     上下文判断能力，频繁调 recall 反而拖低效果。
     """
     from infrastructure.ai.agent import AIAgent
 
-    content = '{"entity": "模拟炒股", "profile": {"summary": "3个月目标..."}}'
+    content = '{"entity": "模拟经营", "profile": {"summary": "3个月目标..."}}'
     ptr = AIAgent._render_tool_pointer(
         {"content": content},
         tid="call_-1",
         name="recall_entity",
     )
     # preview 必须 forward 时露出 entity 名（模型粗读）
-    assert "模拟炒股" in ptr or "entity" in ptr, (
+    assert "模拟经营" in ptr or "entity" in ptr, (
         f"preview 应让模型读到语义（entity 名/类型）；实际指针: {ptr!r}"
     )

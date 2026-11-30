@@ -82,43 +82,11 @@ def write_versioned(path: Path, content: str, note: str = "") -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def list_versions(path: Path) -> list[dict]:
-    """按时间倒序返回 [{version, ts, size, note}]。"""
-    d = _store_dir(Path(path))
-    if not d.exists():
-        return []
-    meta = _read_meta(d)
-    out = []
-    for f in sorted(d.glob("v*.bak"), reverse=True):
-        vid = f.name[:-4]
-        ts = vid[1:]
-        # 规整成人类可读：20261012-143015-123456 → 2026-10-12 14:30:15
-        pretty = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}:{ts[13:15]}" if len(ts) >= 15 else ts
-        out.append({
-            "version": vid,
-            "ts": pretty,
-            "size": f.stat().st_size,
-            "note": meta.get(vid, ""),
-        })
-    return out
-
-
 def read_version(path: Path, version: str) -> Optional[str]:
     f = _store_dir(Path(path)) / f"{version}.bak"
     if not f.exists() or not version.startswith("v"):
         return None
     return f.read_text(encoding="utf-8")
-
-
-def restore_version(path: Path, version: str, note: str = "") -> bool:
-    """回滚到指定版本。当前内容先自动快照——回滚本身可撤销。"""
-    content = read_version(path, version)
-    if content is None:
-        return False
-    snapshot(Path(path), note=f"回滚到 {version} 前的自动快照{('：' + note) if note else ''}")
-    Path(path).write_text(content, encoding="utf-8")
-    logger.info("CONFIG_RESTORED path=%s version=%s", path, version)
-    return True
 
 
 def _meta_file(d: Path) -> Path:

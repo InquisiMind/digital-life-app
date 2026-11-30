@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """业务扩展装载总闸测试（2026-11-10 zhp 政策：取消注册而非删除）。
 
-business/* 代码原样保留（AI 战略咨询相关工具不删），config/local.yaml
+business/* 代码原样保留（业务工具不删），config/local.yaml
 business.enabled 默认 false = 不激活（25 个业务工具/路由/定时任务全部
 不注册）。支撑项目（老仓）是独立代码不受影响；置 true 即整线回装。
 """

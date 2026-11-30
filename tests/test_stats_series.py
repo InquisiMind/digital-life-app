@@ -1,11 +1,9 @@
-"""前端图表后端数据层测试：token 消耗序列 + 精力采样 + 429/摘要区分。
+"""前端图表后端数据层测试：token 消耗序列 + 429/摘要区分。
 
 覆盖本轮新增的数据生产与聚合逻辑：
 1. TokenUsageTracker.usage_series —— 桶聚合 + kind 拆分（主调用/摘要/429）
 2. record() 允许零 token 事件 kind（429 可写入，total=0 不影响 SUM）
 3. call_llm 摘要路径记 kind=session_summary（补盲区）
-4. state._persist_snapshot_for_tick 写入 vital_history（连续采样）
-5. vital_history_series 读取
 """
 from __future__ import annotations
 

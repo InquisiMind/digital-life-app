@@ -11,7 +11,6 @@ import logging
 
 from domain.lifecycle.affairs import runtime as affair_runtime
 from domain.lifecycle.clock import now_iso
-from domain.vital import get_current_vitals as _vitals_get_current
 from domain.memory.memory.consciousness import runtime as consciousness_runtime
 
 from . import (
@@ -74,9 +73,6 @@ def ensure_life_affair(*, skip_birth: bool = False) -> str:
         meta=life_affair_metadata(now_iso()),
     )
     logger.info("Created life affair: %s", affair.affair_id)
-
-    snap = _vitals_get_current()
-    logger.info("Initial vitals: energy=%.1f", snap.energy)
 
     consciousness_runtime._ensure_files()
     consciousness_runtime.record_thought(

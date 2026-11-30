@@ -9,21 +9,22 @@
   Route K: FTS5 BM25(domain.memory.memory.recall.unified.fts)
   Route E: attention_tokens 提权(从 entity_index 抽 entity + 给 chunks 加权)
 + 时序邻居候选(P3 才完整启用 session_id/segment_index,P2 暂不产)
-+ RRF 融合打分 = Σ 1/(k + rank_in_route),k=60
++ RRF 融合打分 = Σ 1/(k + rank_in_route),k=_RRF_K
 + 硬时间上限 5s(ThreadPoolExecutor + wait(timeout=5)) 超时返回已完成部分
 
 任一路失败 → 降级到下一路;全部失败 → 返回 [] 让常驻层兜底(FR-001)。
 消费侧:
 - infrastructure.ai.agent._inject_entity_recall
 - domain.lifecycle.heartbeat._build_memory_context
-- interfaces.tools.sense_tools(recall_memory / recall_entity)
+- interfaces.tools.sense_tools(recall_memory)
 """
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any, Literal
 
 from domain.memory.memory.recall.unified import fts
@@ -37,20 +38,53 @@ logger = logging.getLogger("domain.memory.recall.unified")
 _RRF_K = 5
 _DEFAULT_TIMEOUT = 12.0  # vector embedding 冷启动需 ~8s, 留足空间避免向量路永远 silent fail
 _MAX_ROUTES = 3  # 向量 / 词法 / 注意力
+_MAX_PARALLEL_QUERIES = 4  # 多条查询并发检索的并发上限（对话里的自动联想至多 4 条）
+
+
+def _submit_with_context(pool: ThreadPoolExecutor, fn: Any, /, *args: Any, **kwargs: Any) -> Future:
+    """把任务连同调用方的上下文一起提交到线程池。
+
+    线程池里的线程看不到调用线程的 ContextVar——实例身份、会话 id 都放在那里。
+    不带上下文的话，路由函数在线程里解析出来的是"环境变量 / 默认实例"：实例进程
+    靠环境变量侥幸正确，一个进程承载多个实例时（master 统一执行、控制台按实例查询）
+    就落到别的实例的库上。每次提交各拷一份上下文（同一个 Context 对象不能被两个
+    线程同时 run）。
+    """
+    return pool.submit(contextvars.copy_context().run, fn, *args, **kwargs)
 
 BudgetKind = Literal["resident", "passive", "on_demand"]
 
-_BUDGET_MAX_CHARS: dict[BudgetKind, int] = {
-    "resident": 300,
-    # passive (联想自动注入): 提升 600→1500 — 单条复杂规则可能上百字, 600 容易塞 3 条
-    # 残缺面包屑。1500 字符 ≈ 500 tokens, 对 LLM 完全无压力, 但能让完整规则被看到。
-    # review 2026-07-23 #3.
-    "passive": 1500,
-    "on_demand": 2000,
-}
+# 候选深度与返回上限。文本预算不在这里做：消费侧看到的是 render_breadcrumbs 渲染出的
+# 面包屑（每条 200 字摘要），检索层若再按**全文长度**截一遍，口径对不上——2026-11-30
+# 评测实证（scripts/eval_recall_supervised.py，真实记忆库 128 题）：一条两千字的合并
+# 规则按全文计就占满 recall_memory 的 1000 字预算，抽取类 52 题里 16 题只返回 1 条；
+# 两路各自前五的并集能覆盖 85%，融合后只交出 35%。检索层只管「排好序、最多返回多少条」，
+# 渲染层按它自己的单位（每条摘要）管预算——预算只在一处做。
+_ROUTE_DEPTH = 20  # 每路各取多少候选进入融合（与输出预算无关）
+_MAX_RESULTS = 20  # 一次检索最多返回多少条
+# 一条面包屑的最大长度：头部约 80 + 正文摘要 200 + 背景/理由各 140（见 render_breadcrumbs）
+_BREADCRUMB_ENTRY_MAX_CHARS = 560
 
 
 # ───────────────── subroute primitives ─────────────────
+
+# 词法路门槛（BM25 分值随语料与查询长度变化，不是一个跨查询可比的绝对量）：
+#   · 被动联想（每轮自动注入）沿用既有绝对门槛——宁缺勿滥，行为不变；
+#   · 按需检索（agent 主动 recall_memory）用相对门槛截掉长尾：保留与本次查询
+#     最强命中同一量级的命中 + 一个近零地板。2026-11-26 活库实测：词法路修通后
+#     多条明显相关的命中落在 2.85~2.95，被 3.0 绝对门槛切掉。
+_LEXICAL_PASSIVE_MIN_SCORE = 3.0
+_LEXICAL_RELATIVE_FLOOR = 0.2
+_LEXICAL_ABSOLUTE_FLOOR = 0.5
+# 最低终排分门槛（V6 #4）：RRF k=5 下，只被一路命中时要排进该路前五才保留
+# （第 5 名 = 1/10），被两路同时命中时名次可以更深。被动联想在 agent 侧另有
+# _PASSIVE_MIN_WEIGHTED（0.18）的注入门槛。
+# 2026-11-30 之前这里按「可见性衰减之前」的分数判定，衰减再把长期无证据的认知
+# 排序分乘 0.5~1.0；衰减已整体移除（真实题集上它让按需检索前五命中率少 11 个点，
+# 且乘的是 30 分钟热信号——刚重启的进程里所有低证据认知一律减半），排序与筛选
+# 现在是同一个分数。
+MIN_FINAL_SCORE = 0.10
+
 
 def _route_vector(query: str, *, extra_context: str = "", max_chars: int, include_obsolete: bool = False) -> list[dict]:
     """向量语义路 — 调 recall_structured 拿 list[dict](含真实 chunk_id)。
@@ -66,11 +100,14 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
     if not hits:
         return []
     # 加上 metadata 让 lexical bonus 路径与 vector 共享同一字段
-    # Fix 1 (Zero audit 2026-08-18): freshness + activation 接入 vector 路
-    #   原状: vector 路完全时间盲, 一个月前和今天的认知同等权重
-    #   修复: 加载 chunk 元数据, 应用 bonus = 0.4*activation + 0.2*freshness
-    #         乘法融入 score * (1 + bonus), 避免 bonus 压过语义相关性
-
+    # freshness 接入 vector 路 (Zero audit 2026-08-18): 原状是 vector 路完全时间盲,
+    #   一个月前和今天的认知同等权重。bonus 乘法融入 score * (1 + bonus), 避免 bonus
+    #   压过语义相关性。
+    # 运行时激活度不进排序 (2026-11-30 移除，原先 bonus = 0.4*activation + …)：
+    #   激活度是 30 分钟半衰期的热信号，被召回过的条目会在接下来半小时里越排越靠前
+    #   ——同一会话里反复召回同几条（回音），结果还取决于「之前查过什么」和进程是否
+    #   刚重启，同一问题两次检索可以不一样。真实题集上它和 unified_recall 里的可见性
+    #   衰减一起，让按需检索前五命中率少了 11 个百分点。
     # 批量加载 freshness + phase from chunks 表
     chunk_ids = [int(h.get("chunk_id", -1)) for h in hits if int(h.get("chunk_id", -1)) >= 0]
     meta_map: dict[int, dict] = {}
@@ -97,29 +134,20 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
         except Exception as meta_e:
             logger.debug("vector route: meta load failed (bonus skipped): %s", meta_e)
 
-    # 从运行时 cache 批量读 activation
-    try:
-        from domain.memory.memory.recall.unified.attention_cache import get_activations
-        cache_acts = get_activations(chunk_ids)
-    except Exception as act_e:
-        logger.debug("vector route: attention_cache read failed (treat as 0): %s", act_e)
-        cache_acts = {}
-
     out: list[dict] = []
     for h in hits:
         cid = int(h.get("chunk_id", -1))
         meta = meta_map.get(cid, {})
-        activation = cache_acts.get(cid, 0.0)
         freshness = meta.get("freshness", h.get("freshness", 0.0))
         phase = meta.get("phase", h.get("phase", "experience"))
 
-        # bonus 公式与 lexical 路一致
-        bonus = 0.4 * activation + 0.2 * freshness
+        # bonus 公式与 lexical 路一致：只看新鲜度
+        bonus = 0.2 * freshness
         if phase == "cognition":
             bonus += 0.05
 
         raw_score = float(h.get("score", 0.0))
-        # 乘法融入: bonus 不改变 score 的相对量纲, 只是让新鲜/活跃的认知微提
+        # 乘法融入: bonus 不改变 score 的相对量纲, 只是让新鲜的认知微提
         adjusted_score = raw_score * (1.0 + bonus)
 
         out.append({
@@ -140,13 +168,24 @@ def _route_vector(query: str, *, extra_context: str = "", max_chars: int, includ
     return out[:20]
 
 
-def _route_lexical(query: str, *, limit: int) -> list[dict]:
-    """词法 BM25 路。返回 [{chunk_id, score(-bm25), source, text}]。"""
+def _route_lexical(query: str, *, limit: int, passive: bool = False) -> list[dict]:
+    """词法 BM25 路。返回 [{chunk_id, score(-bm25), source, text}]。
+
+    passive=True（每轮自动注入）用绝对门槛；否则按本次查询最强命中做相对截尾。
+    """
     try:
         hits = fts.fts_search(query, limit=limit)
     except Exception as e:
         logger.warning("lexical route failed (will degrade): %s", e)
         return []
+    if not hits:
+        return []
+
+    if passive:
+        floor = _LEXICAL_PASSIVE_MIN_SCORE
+    else:
+        floor = max(_LEXICAL_ABSOLUTE_FLOOR, _LEXICAL_RELATIVE_FLOOR * max(s for _c, s in hits))
+    hits = [(cid, score) for cid, score in hits if score >= floor]
     if not hits:
         return []
 
@@ -158,9 +197,7 @@ def _route_lexical(query: str, *, limit: int) -> list[dict]:
             ids = tuple(cid for cid, _ in hits)
             placeholders = ",".join("?" * len(ids))
             rows = db.execute(
-                # P3+ 改: SELECT 里不再读 activation 列 — 因为 chunks.activation 是
-                # 持久字段不应作为"动态注意力"源(用户文档 §5.1); activation 真值
-                # 由 attention_cache (运行时)提供, 这里读其它静态字段。
+                # 这里读的是排序要用的静态字段；激活度（运行时热信号）不参与排序。
                 # V6 #7: 加 created_at 透传给 render_breadcrumbs
                 f"""SELECT id, source, text, phase, freshness, horizon,
                           cognition_state, derived_from, entity_links, created_at
@@ -183,33 +220,17 @@ def _route_lexical(query: str, *, limit: int) -> list[dict]:
             }
         finally:
             db.close()
-        # 从运行时 cache 读 activation(替代原 SQL 列)
-        try:
-            from domain.memory.memory.recall.unified.attention_cache import (
-                get_activations,
-            )
-            cache_acts = get_activations([r["id"] for r in rows])
-            for cid, act in cache_acts.items():
-                if cid in meta_by_id:
-                    meta_by_id[cid]["activation"] = act
-        except Exception as act_e:
-            logger.debug("attention_cache read failed (treat as 0): %s", act_e)
     except Exception as e:
         logger.warning("lexical route: failed to load chunk text: %s", e)
         meta_by_id = {}
 
     out: list[dict] = []
     for cid, score in hits:
-        # BM25 过滤: FTS5 对中文常见词泛匹配
-        # BM25=3.0 是平衡点: 正常 query 关键词 BM25 通常>=3, 泛匹配常见词通常 1-2.5
-        if score < 3.0:
-            continue
         meta = meta_by_id.get(cid, {})
-        # E2E 修复: lexical base + 新鲜度/活度 bonus,
+        # E2E 修复: lexical base + 新鲜度 bonus,
         # 让刚写进来的晋升认知/项目/待办能挤进 RRF top(没这个 bonus 时新切片
-        # 因 base score 低、被高频老对话挤出)。
-        bonus = (0.4 * meta.get("activation", 0.0)
-                 + 0.2 * meta.get("freshness", 0.0))
+        # 因 base score 低、被高频老对话挤出)。与向量路一致，不含激活度。
+        bonus = 0.2 * meta.get("freshness", 0.0)
         if meta.get("phase") == "cognition":
             bonus += 0.05
         out.append({
@@ -408,22 +429,30 @@ def render_breadcrumbs(
     *,
     new_entities: list[str] | None = None,
     max_total_chars: int = 1500,
+    max_items: int | None = None,
 ) -> str:
     """把 unified_recall 结果渲染成面包屑,注入 agent.messages 用。
     语义要兼容既有 _inject_entity_recall 的 🎯/🔍 标注(spec §User Story 2)。
 
     V3 (2026-07-23 #3): 若该 result 带 payload.premise/rationale, 追加背景条目让
     model 看到决策推理链路(Zero 反馈"醒来后必须重新推导才能确认前提没变"的修复点).
+
+    文本预算只在这里做（每条是一段 200 字摘要，不是全文）。max_items 给了就保证渲染到
+    这么多条：预算下限抬到 max_items × 单条上限，不让「返回 5 条」被字符预算截成 4 条。
     """
     if not results:
         return ""
+
+    budget = max_total_chars
+    if max_items:
+        budget = max(budget, max_items * _BREADCRUMB_ENTRY_MAX_CHARS)
 
     lines = ["[联想命中 — 统一召回]"]
     total = 0
     shown = 0
     import json as _j
     for r in results:
-        if total >= max_total_chars:
+        if total >= budget or (max_items is not None and shown >= max_items):
             break
         # icon:优先按 route(已融合过)
         route_names = r.get("routes") or ["vector"]
@@ -489,7 +518,7 @@ def render_breadcrumbs(
     tail = f"(命中 {len(new_entities or [])} 实体" \
            + (f": {', '.join(new_entities[:6])}" if new_entities else "") \
            + (f" 等{len(new_entities) - 6}个" if new_entities and len(new_entities) > 6 else "") \
-           + f"; 召回 {shown} 条。如需更多调 recall_entity('实体名'))"
+           + "; 召回 " + str(shown) + " 条。如需更多调 recall_memory('关键词'))"
     lines.append(tail)
     return "\n".join(lines)
 
@@ -503,7 +532,6 @@ def unified_recall(
     attention_tokens: list[str] | None = None,
     exclude_chunk_ids: set[int] | None = None,
     budget_kind: BudgetKind = "passive",
-    max_total_chars: int | None = None,
     timeout_seconds: float = _DEFAULT_TIMEOUT,
     scene_hint: str | None = None,
     cognition_only: bool = False,
@@ -524,7 +552,7 @@ def unified_recall(
     horizon 存续层 (2026-11-15 zhp 统一规划): 'short'=只召回短期记忆(现场事实/
       临时状态/经历), 'long'=只召回长期记忆(知识/规则/教训), None=两层都召回。
 
-    返回 list[dict]:
+    返回 list[dict]（按相关度排好序，至多 _MAX_RESULTS 条；文本预算由 render_breadcrumbs 管）:
       chunk_id, text, source, source_kind, rrf_score, routes[],
       matched_attention_token(None 或 str), max_route_score
     (消费侧 render_breadcrumbs 决定怎么展示给 model。)
@@ -547,7 +575,6 @@ def unified_recall(
     except Exception:
         pass
 
-    max_chars = max_total_chars or _BUDGET_MAX_CHARS.get(budget_kind, 600)
     exclude = exclude_chunk_ids or set()
 
     # cognition_only 模式: 联想路径只召回认知, 不召回经历
@@ -568,16 +595,19 @@ def unified_recall(
     # 1. 三路并发,各在未来里跑;超时返回已完成部分(检索非阻断点 FR-001/FR-104)
     routes_raw: dict[str, list[dict]] = {}
 
+    _is_passive = budget_kind == "passive"
+
     def _run_vector():
         _incl_obs = center_time is not None  # P4: center_time 需要召回已被 supersede 的旧认知
-        return _filter_cognition(_route_vector(query, extra_context=extra_context, max_chars=max_chars, include_obsolete=_incl_obs))
+        # recall_structured 按 200 字切片计预算：_ROUTE_DEPTH 条 = _ROUTE_DEPTH × 200
+        return _filter_cognition(_route_vector(query, extra_context=extra_context, max_chars=_ROUTE_DEPTH * 200, include_obsolete=_incl_obs))
     def _run_lexical():
-        return _filter_cognition(_route_lexical(query, limit=20))
+        return _filter_cognition(_route_lexical(query, limit=_ROUTE_DEPTH, passive=_is_passive))
 
     with ThreadPoolExecutor(max_workers=_MAX_ROUTES) as pool:
         futures = {
-            "vector": pool.submit(_run_vector),
-            "lexical": pool.submit(_run_lexical),
+            "vector": _submit_with_context(pool, _run_vector),
+            "lexical": _submit_with_context(pool, _run_lexical),
         }
         done, not_done = wait(futures.values(), timeout=timeout_seconds)
         # 把 done 的对应结果取出
@@ -681,6 +711,10 @@ def unified_recall(
 
     for s in spread_candidates:
         cid = s["chunk_id"]
+        # cognition_only（被动联想只出认知）对扩散候选同样成立。此前这道闸只加在两路
+        # 结果上，经历可以借着「同会话邻居 / 诞生链上游」混进联想注入（2026-11-30 补）。
+        if cognition_only and s.get("source", "") not in _COGNITION_SOURCES:
+            continue
         # 用户认知 2026-07-16: spread 不应跨主题串扰(尤其是 unrelated cognition 派生
         # 把复盘话题带进 project X query 的情况)。这里对 spread 候选加 source
         # 一致性硬过滤——派生跨 phase/source 类型的联想默认不生效, 保持每个 query
@@ -739,48 +773,6 @@ def unified_recall(
                 "scene_mult": weight_multiplier(cand_source, scene),
             }
 
-    # --- visibility_decay: 压低陈旧认知可见性 (Fix 2b, 2026-08-18) ---
-    # 认知类切片如果长期无新证据、无矛盾触及、runtime activation 低，
-    # 乘以 decay factor (0.5~1.0) 降低排序可见性。
-    # 不影响 experience 类(由 freshness 处理)。
-    cog_ids = [
-        r["chunk_id"] for r in final_pool.values()
-        if r.get("meta_phase") == "cognition"
-        and isinstance(r.get("chunk_id"), int)
-        and r["chunk_id"] >= 0
-    ]
-    if cog_ids:
-        try:
-            from domain.memory.memory.recall.vector import _get_db
-            from domain.memory.memory.recall.unified.attention_cache import get_activations
-            db = _get_db()
-            cursor = db.cursor()
-            placeholders = ",".join("?" * len(cog_ids))
-            cursor.execute(
-                f"SELECT id, evidence_count, challenge_count FROM chunks WHERE id IN ({placeholders})",
-                cog_ids
-            )
-            meta_map = {
-                row[0]: {"evidence": row[1] or 0, "challenge": row[2] or 0}
-                for row in cursor.fetchall()
-            }
-            act_map = get_activations(cog_ids)
-            for r in final_pool.values():
-                if r.get("meta_phase") != "cognition":
-                    continue
-                cid = r.get("chunk_id")
-                if not isinstance(cid, int) or cid < 0:
-                    continue
-                meta = meta_map.get(cid, {"evidence": 0, "challenge": 0})
-                if meta["challenge"] > 0 or meta["evidence"] >= 3:
-                    continue  # still active, no decay
-                act = act_map.get(cid, 0.0)
-                decay_factor = 0.5 + 0.5 * act
-                r["final_score"] *= decay_factor
-                r["visibility_decay"] = decay_factor
-        except Exception as e:
-            logger.debug("visibility_decay batch failed (will skip): %s", e)
-
     # 排序:final_score 为主
     sorted_pool = sorted(
         final_pool.values(),
@@ -825,7 +817,7 @@ def unified_recall(
                 logger.debug("center_time filter: skipped %d chunks (not valid at %s)",
                              len(_skip_ids), center_time)
 
-    # 5. 排除 + 预算 + 最低相似度阈值过滤
+    # 5. 排除 + 最低相似度阈值过滤 + 条数上限（文本预算在 render_breadcrumbs 做，见 _ROUTE_DEPTH 说明）
     filtered = [r for r in sorted_pool if r.get("chunk_id", -1) not in exclude]
     # horizon 存续层过滤 (2026-11-15 zhp 统一规划): horizon='short'/'long' 只留
     # 对应层(None=不过滤)。老行无值按 source 兜底派生, 与衰减/晋升同一判定。
@@ -836,36 +828,58 @@ def unified_recall(
                 if r.get("horizon") in ("short", "long")
                 else horizon_for_source(r.get("source", ""))) == horizon
         ]
-    # V6 #4: 最低 final_score 阈值 — 不是排完 top-K 就完事,
-    # 而是先过滤掉分值太低的(确保至少有一定相似性), 再做字符预算裁剪.
-    # 阈值 0.10 是 RRF 后的最低门槛: 比纯 RRF 贡献(1/(5+rank)) ~0.05 高,
-    # 留出 boost (entity_links/attention) 的提权空间.
-    MIN_FINAL_SCORE = 0.10
-    filtered = [r for r in filtered if r.get("final_score", 0.0) >= MIN_FINAL_SCORE]
-    # 截到预算字符上限
-    out: list[dict] = []
-    total = 0
-    for r in filtered:
-        body_len = len(r.get("text", ""))
-        if total + body_len > max_chars and out:
-            break
+    # V6 #4: 最低终排分门槛 — 先滤掉分值太低的(确保至少有一定相似性)。
+    out = [
+        r for r in filtered
+        if r.get("final_score", 0.0) >= MIN_FINAL_SCORE
+    ][:_MAX_RESULTS]
+    for r in out:
         r["rrf_score"] = r.get("final_score", 0.0)
-        out.append(r)
-        total += body_len
-
-    # V6: 去掉 access signal 写库 — on_access 只写运行时 cache(热信号),
-    # 调 apply_signal 会触发 _persist_slice + db.commit 空写库.
-    # 想保留热信号 → 直接写 attention_cache 即可, 不走 apply_signal.
-    try:
-        from domain.memory.memory.recall.unified.attention_cache import bump_activation
-        for r in out[:5]:
-            cid = r.get("chunk_id", -1)
-            if cid and cid > 0:
-                bump_activation(cid)
-    except Exception:
-        pass  # 非关键路径
 
     return out
 
 
-__all__ = ["unified_recall", "render_breadcrumbs"]
+def unified_recall_many(
+    queries: list[str],
+    *,
+    timeout_seconds: float = _DEFAULT_TIMEOUT,
+    **recall_kwargs: Any,
+) -> list[list[dict]]:
+    """多条查询并发检索，结果与查询一一对应（第 i 项 = 第 i 条查询的命中）。
+
+    对话里的自动联想会拿最近几轮的话各查一次。串行时耗时是条数 × 单次
+    （2026-11-27 实测：小满 2 条 0.74s）；并发后约等于一次——单次里 0.2s 是把
+    这句话发给向量接口算向量的往返，压不掉，但不必重复等。其余参数同
+    ``unified_recall``。单条失败或超时只让它自己返回空列表，不连坐。
+    """
+    if not queries:
+        return []
+    pool = ThreadPoolExecutor(
+        max_workers=min(len(queries), _MAX_PARALLEL_QUERIES), thread_name_prefix="recall-query",
+    )
+    try:
+        # 每条查询各发一次、各拿各的结果对象（就是串行时的逐条调用，只是同时在跑）
+        futures = [
+            _submit_with_context(pool, unified_recall, q, timeout_seconds=timeout_seconds, **recall_kwargs)
+            for q in queries
+        ]
+        # 比单条的预算多等 1s：各条自己做完融合与裁剪还要一点时间
+        done, _ = wait(futures, timeout=timeout_seconds + 1.0)
+        results: list[list[dict]] = []
+        for fut in futures:
+            if fut not in done:
+                logger.warning("recall query timed out after %.0fs — returned no hits", timeout_seconds)
+                results.append([])
+                continue
+            try:
+                results.append(fut.result())
+            except Exception as e:
+                logger.warning("recall query raised (will skip): %s", e)
+                results.append([])
+    finally:
+        # 不等掉队的查询：调用方的延迟上限就是上面的 wait
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
+
+
+__all__ = ["unified_recall", "unified_recall_many", "render_breadcrumbs"]

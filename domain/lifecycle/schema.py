@@ -94,7 +94,7 @@ def init_all_schemas() -> None:
 
     failed: list[str] = []
 
-    # 1) affairs / wait_intents / events / heartbeats / vitals / wallet / nurture_log / timers
+    # 1) affairs / wait_intents / events / heartbeats / timers
     try:
         from domain.lifecycle.affairs.runtime import init_db as _affairs_init
         _affairs_init()
@@ -155,15 +155,15 @@ def init_all_schemas() -> None:
         failed.append(f"tasks: {exc}")
         logger.warning("schema init tasks failed: %s", exc)
 
-    # 8) 新版分库：runtime_log / memory / vitals / workflow
-    #    （每实例 4 个 .db，Schema 在 InstanceDB.__init__ 时自动建）
+    # 8) 新版分库：runtime_log / memory / workflow
+    #    （每实例 3 个 .db，Schema 在 InstanceDB.__init__ 时自动建）
     try:
         from infrastructure.persistence.instance import get_instance_bundle
         bundle = get_instance_bundle()
         # Force schema creation by touching each connection. The InstanceDB
         # base class executes SCHEMA_SQL on init, so simply resolving the
         # bundle is enough. Bundle is memoized; later callers get the same.
-        _ = (bundle.audit, bundle.memory, bundle.vitals, bundle.workflow)
+        _ = (bundle.audit, bundle.memory, bundle.workflow)
     except Exception as exc:
         failed.append(f"instance_db: {exc}")
         logger.warning("schema init instance_db failed: %s", exc)

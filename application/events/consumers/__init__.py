@@ -27,27 +27,6 @@ class EventConsumer:
         self._queue = queue
         self._handler = handler
 
-    def consume_next(self, *, agent_id: str | None = None) -> EventConsumptionResult:
-        event = self._queue.next_pending(agent_id)
-        if event is None:
-            return EventConsumptionResult(status="idle")
-
-        try:
-            output = self._handler(event)
-        except Exception as exc:
-            self._mark_blocked(event.id)
-            return EventConsumptionResult(status="blocked", event_id=event.id, error=str(exc))
-
-        if output is False:
-            self._mark_blocked(event.id)
-            return EventConsumptionResult(status="blocked", event_id=event.id)
-
-        self._queue.mark_done(event.id)
-        return EventConsumptionResult(
-            status="done",
-            event_id=event.id,
-            output=output if isinstance(output, Mapping) else {},
-        )
 
     def _mark_blocked(self, event_id: str) -> None:
         marker = getattr(self._queue, "mark_blocked", None)

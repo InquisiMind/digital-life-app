@@ -28,7 +28,7 @@ logger = logging.getLogger("digital_life.domain.service.delegate")
 
 # 通用子代理定义（apps/subagent-def，runtime_kind: definition 本地资产）。
 SUBAGENT_DEF_ID = "subagent-def"
-# 子代理消息在委托人侧的窗口与来源标记（区别于 consulting 的 svcgroup/service）。
+# 子代理消息在委托人侧的窗口与来源标记（区别于业务服务侧的 svcgroup/service）。
 SUBAGENT_PLATFORM = "subagent"
 
 DEFAULT_TTL_HOURS = 24.0
@@ -62,7 +62,7 @@ def split_owner_ref(owner_ref: str) -> tuple[str, str]:
 def _runtime_context(runtime_id: str) -> Iterator[None]:
     """切到某运行体的库上下文（联系人/消息/事件都按 ContextVar 路由）。
 
-    与 business.consulting.social._service_context 同一姿势的基座版——
+    业务层 _service_context 的基座同构版——
     委托人可能是实例，所以叫 runtime 而不叫 service。
     """
     from domain.lifecycle.events import reset_instance_context, set_instance_context
@@ -404,18 +404,3 @@ def _record_own_outbound(
         logger.warning("SUBAGENT_OUTBOUND_RECORD_FAILED", exc_info=True)
 
 
-def list_subagents_for(owner_ref: str, *, status: Optional[str] = None) -> list[dict]:
-    """委托人名下的子代理列表（工具 sense/管理面聚合用）。"""
-    from infrastructure.persistence import services_registry
-
-    return [
-        {
-            "service_id": s["service_id"],
-            "display_name": s.get("display_name") or "",
-            "status": s.get("status") or "",
-            "created_at": s.get("created_at") or "",
-        }
-        for s in services_registry.list_services_by_owner(
-            owner_ref, status=status, agent_def_id=SUBAGENT_DEF_ID
-        )
-    ]

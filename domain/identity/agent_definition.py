@@ -41,25 +41,6 @@ def persona_path(service_id: str) -> Optional[Path]:
     return (d / "persona" / "LIFE_PERSONA.md") if d else None
 
 
-def read_persona(service_id: str) -> Optional[str]:
-    p = persona_path(service_id)
-    if p is None or not p.exists():
-        return None
-    try:
-        return p.read_text(encoding="utf-8")
-    except OSError:
-        return None
-
-
-def write_persona(service_id: str, content: str) -> bool:
-    p = persona_path(service_id)
-    if p is None:
-        return False
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    return True
-
-
 # ── L4 生命周期段落覆盖（默认=引擎常量，覆盖后整段替换） ────────────────
 
 
@@ -81,19 +62,17 @@ def read_l4(service_id: str) -> Optional[str]:
             return dp.read_text(encoding="utf-8")
         except OSError:
             return None
+    # 普通实例按实例覆盖（FR-014，006 小镇沙盒 2026-11-29 zhp 拍板）：
+    # apps/{iid}/persona/L4_PROMPT.md 存在则整段替换——与服务覆盖同一约定。
+    # 仅非服务 id 走到此分支（服务已由 overlay/定义层处理，行为不变）。
+    if dp is None:
+        ip = _instance_persona_file(service_id, "L4_PROMPT.md")
+        if ip is not None and ip.exists():
+            try:
+                return ip.read_text(encoding="utf-8")
+            except OSError:
+                return None
     return None
-
-
-def write_l4(service_id: str, content: str) -> bool:
-    p = l4_path(service_id)
-    if p is None:
-        return False
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if not content.strip():
-        p.unlink(missing_ok=True)
-        return True
-    p.write_text(content, encoding="utf-8")
-    return True
 
 
 # ── 附加指令（追加到 system prompt 尾部的服务级段落） ──────────────────
@@ -133,24 +112,23 @@ def _def_persona_file(service_id: str, name: str) -> Optional[Path]:
     return get_project_root() / "apps" / def_id / "persona" / name
 
 
+def _instance_persona_file(instance_id: str, name: str) -> Optional[Path]:
+    """实例自身的 persona 文件（apps/{iid}/persona/{name}）。
+
+    与 _def_persona_file 的差别：不经过服务注册表——实例就是自己的定义
+    作用域（FR-014）。不查存在性，交给调用方的 .exists()。
+    """
+    from infrastructure.config import get_project_root
+
+    return get_project_root() / "apps" / instance_id / "persona" / name
+
+
 def def_persona_dir(def_id: str) -> Optional[Path]:
     """定义层 persona 目录（agent 类型的配置作用域）。"""
     from infrastructure.config import get_project_root
 
     d = get_project_root() / "apps" / def_id / "persona"
     return d if d.parent.is_dir() else None
-
-
-def write_extra_prompt(service_id: str, content: str) -> bool:
-    p = extra_prompt_path(service_id)
-    if p is None:
-        return False
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if not content.strip():
-        p.unlink(missing_ok=True)  # 清空 = 删除覆盖，回到无附加态
-        return True
-    p.write_text(content, encoding="utf-8")
-    return True
 
 
 # ── agent 元数据（头像等展示性配置） ────────────────────────────────────
@@ -177,17 +155,6 @@ def read_agent_meta(service_id: str) -> dict:
     return {}
 
 
-def write_agent_meta(service_id: str, updates: dict) -> bool:
-    p = _meta_path(service_id)
-    if p is None:
-        return False
-    meta = read_agent_meta(service_id)
-    meta.update({k: v for k, v in updates.items() if v is not None})
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return True
-
-
 # ── skills（服务级技能目录：同名覆盖定义层） ────────────────────────────
 
 
@@ -197,18 +164,6 @@ def service_skills_dir(service_id: str) -> Optional[Path]:
 
 
 # ── 定义层直写（配置作用域=agent 类型，同定义全部服务生效） ─────────────
-
-
-def write_def_file(def_id: str, name: str, content: str) -> bool:
-    d = def_persona_dir(def_id)
-    if d is None:
-        return False
-    d.mkdir(parents=True, exist_ok=True)
-    if not content.strip():
-        (d / name).unlink(missing_ok=True)
-        return True
-    (d / name).write_text(content, encoding="utf-8")
-    return True
 
 
 def read_def_file(def_id: str, name: str) -> Optional[str]:
@@ -234,20 +189,3 @@ def read_def_agent_meta(def_id: str) -> dict:
         return {}
 
 
-def write_def_agent_meta(def_id: str, updates: dict) -> bool:
-    meta = read_def_agent_meta(def_id)
-    meta.update({k: v for k, v in updates.items() if v is not None})
-    d = def_persona_dir(def_id)
-    if d is None:
-        return False
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "agent.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return True
-
-
-def def_skills_dir(def_id: str) -> Optional[Path]:
-    from infrastructure.config import get_project_root
-
-    d = get_project_root() / "apps" / def_id / "skills"
-    return d if d.parent.is_dir() else None

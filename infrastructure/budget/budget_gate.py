@@ -4,11 +4,10 @@
   数字生命醒来时，系统先问"这个小时还能烧么？"不能烧，再说。
   除非有人 @ 他（高优先级真人消息），否则一律推迟到下个窗口。
 
-为什么这件事必须独立于精力值、独立于事件优先级：
-  - 精力值低不阻断 cron 触发新 wake（产品上"数字生命累"但还能被叫醒处理真事）
+为什么这件事必须独立于事件优先级：
   - 事件优先级决定了"哪个最重要"，但不能回答"还能不能烧"
-  - 历史教训：06-14 一夜 130MB 日志 + GLM 配额爆掉死循环——精力是满的
-    (账面 99+),但 token 已经被烧光。预算闸门是基础设施级别的硬保护，用
+  - 历史教训：06-14 一夜 130MB 日志 + GLM 配额爆掉死循环——账面上什么
+    都没拦，但 token 已经被烧光。预算闸门是基础设施级别的硬保护，用
     fix 单点 bug 没法替代。
 
 设计要点：
@@ -172,6 +171,3 @@ class BudgetGate:
     def should_allow_wake(reason: str, instance_id: str = "") -> Tuple[bool, str, BudgetState]:
         return should_allow_wake(reason, instance_id)
 
-    @staticmethod
-    def get_state(instance_id: str = "") -> BudgetState:
-        return get_budget_state(instance_id)

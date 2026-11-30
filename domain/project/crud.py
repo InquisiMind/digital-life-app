@@ -17,12 +17,6 @@ import logging
 logger = logging.getLogger("digital_life.domain.project")
 
 
-def _new_id() -> str:
-    """新 id 生成 — create_task 内部用 uuid4,这里只保留给少量老调用方。"""
-    import uuid
-    return uuid.uuid4().hex[:8]
-
-
 def _now_iso() -> str:
     try:
         from domain.lifecycle.clock import now_iso

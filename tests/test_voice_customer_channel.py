@@ -1,4 +1,4 @@
-"""客户语音会话通道绑定测试（2026-11-16 咨询平台语音·阶段 2）。
+"""客户语音会话通道绑定测试（2026-11-16 外部业务语音·阶段 2）。
 
 锁定语义：
   · 握手 customer=<cid> → 语音挂到客户既有窗口通道 customer:{cid}
@@ -88,7 +88,7 @@ def test_service_wake_kinds_include_perception_signal():
 
 def test_send_chat_message_customer_branch_speaks(tmp_path, monkeypatch):
     """PM 回客户：文本落账照写 + speak 语音并行（盲调，master 侧裁决）。"""
-    import business.consulting.social as social
+    social = pytest.importorskip("business.consulting.social", reason="business/ 业务层不在基座仓（外部部署）")
     calls: list[dict] = []
 
     import domain.messages as dm
@@ -106,7 +106,7 @@ def test_send_chat_message_customer_branch_speaks(tmp_path, monkeypatch):
 
 def test_send_chat_message_speak_failure_not_fatal(tmp_path, monkeypatch):
     """speak 异常（如引擎未起）不得影响文字出站——声音失败可观测但不拦截。"""
-    import business.consulting.social as social
+    social = pytest.importorskip("business.consulting.social", reason="business/ 业务层不在基座仓（外部部署）")
 
     import domain.messages as dm
 

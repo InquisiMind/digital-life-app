@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS service_leases (
 );
 """
 
-# 旧库增量列（业务 projects 表已拆至 business/consulting/projects_registry 独立库）
+# 旧库增量列（业务 projects 表已拆至业务层独立库）
 _MIGRATION_COLUMNS = {
     "services": {
         "tools_json": "TEXT",
@@ -283,38 +283,6 @@ def set_service_status(service_id: str, status: str) -> bool:
     return cur.rowcount > 0
 
 
-def update_service_fields(service_id: str, *, project_id: str | None = None,
-                          display_name: str | None = None,
-                          capabilities: dict | None = None,
-                          subscriptions: list | None = None,
-                          tools: list | None = None) -> bool:
-    """部分更新服务配置（刀 3 管理面的落点，先备好最小写入）。"""
-    _ensure_schema()
-    sets: list[str] = ["updated_at = ?"]
-    params: list[Any] = [_now_iso()]
-    if project_id is not None:
-        sets.append("project_id = ?")
-        params.append(project_id)
-    if display_name is not None:
-        sets.append("display_name = ?")
-        params.append(display_name)
-    if capabilities is not None:
-        sets.append("capabilities_json = ?")
-        params.append(json.dumps(capabilities, ensure_ascii=False))
-    if subscriptions is not None:
-        sets.append("subscriptions_json = ?")
-        params.append(json.dumps(subscriptions, ensure_ascii=False))
-    if tools is not None:
-        sets.append("tools_json = ?")
-        params.append(json.dumps(tools, ensure_ascii=False))
-    params.append(service_id)
-    with closing(_connect()) as conn, conn:
-        cur = conn.execute(
-            f"UPDATE services SET {', '.join(sets)} WHERE service_id = ?", params
-        )
-    return cur.rowcount > 0
-
-
 # ── id → def 二跳（路径中枢热路径，正命中缓存） ────────────────────────
 
 # 只增不减：service_id → agent_def_id 在 create_service 后不可变（无删除/
@@ -372,13 +340,6 @@ def resolve_service_def(service_id: str) -> Optional[str]:
         return None
     _def_cache[service_id] = row["agent_def_id"]
     return row["agent_def_id"]
-
-
-def reset_cache_for_test() -> None:
-    """测试专用：清掉映射缓存（测试内多次建/换库后调用）。"""
-    global _def_cache, _neg_cache
-    _def_cache = {}
-    _neg_cache = {}
 
 
 def reset_for_test() -> None:

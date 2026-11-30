@@ -160,7 +160,6 @@ export const instanceApi = (iid) => ({
   wakeCallInput: (wakeId, callSeq) => api.get(`/api/employee/${iid}/wakes/${wakeId}/input/${callSeq}`),
   budget:        () => api.get(`/api/employee/${iid}/budget`),
   budgetSeries:  (hours = 24, bucket = 'hour') => api.get(`/api/employee/${iid}/budget/series`, { hours, bucket }),
-  vitalsSeries:  (hours = 24) => api.get(`/api/employee/${iid}/vitals/series`, { hours }),
   socialStatus:  () => api.get(`/api/employee/${iid}/social/status`),
   socialRevoke:  () => api.post(`/api/employee/${iid}/social/revoke`),
   events:        () => api.get(`/api/employee/${iid}/events`),

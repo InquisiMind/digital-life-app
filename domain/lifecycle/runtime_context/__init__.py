@@ -137,13 +137,6 @@ def get_current_context_token() -> str:
     return _context_token.get()
 
 
-def reset_current_context_token(token) -> None:
-    try:
-        _context_token.reset(token)
-    except Exception:
-        pass
-
-
 # 当前 wake 事件携带的图片附件（2026-11-06 ⑤图片直传）。
 # scheduler wake 入口从 pending_events payload 收集（kind=image 且带本地 path），
 # agent._chat 按型号支持度决定是否转 image_url content-parts 直传模型；
@@ -178,18 +171,6 @@ def set_current_reply_msg_id(msg_id: str) -> object:
     return _reply_msg_id.set(msg_id or "")
 
 
-def get_current_reply_msg_id() -> str:
-    """返回当前 wake 的入站原消息 id(用于收条表情管理)。空表示无关联消息。"""
-    return _reply_msg_id.get()
-
-
-def reset_current_reply_msg_id(token) -> None:
-    try:
-        _reply_msg_id.reset(token)
-    except Exception:
-        pass
-
-
 # 当前在跑的 wake 的 audit id（runtime_log.wake 表主键）。
 # scheduler 在 WakeContext.start 之后 set，wake 结束后 reset。
 # mid-session 注入（_inject_to_running_session / _mirror_inject_to_audit_turn）读它，
@@ -201,11 +182,6 @@ _current_wake_id: ContextVar[str] = ContextVar("digital_life_current_wake_id", d
 def set_current_wake_id(wake_id: str) -> object:
     """记录当前在跑的 wake 的 audit id。返回 token 供 reset 使用。"""
     return _current_wake_id.set(wake_id or "")
-
-
-def get_current_wake_id() -> str:
-    """返回当前在跑的 wake id；空表示当前没在 wake 作用域内。"""
-    return _current_wake_id.get()
 
 
 def reset_current_wake_id(token) -> None:

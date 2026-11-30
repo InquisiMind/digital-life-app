@@ -156,7 +156,7 @@ onMounted(loadProjects)
       <el-dialog v-model="createDialogVisible" title="新建项目" width="500px">
         <el-form label-position="top">
           <el-form-item label="项目名称" required>
-            <el-input v-model="createForm.name" placeholder="如：模拟炒股" />
+            <el-input v-model="createForm.name" placeholder="如：市场调研" />
           </el-form-item>
           <el-form-item label="项目描述">
             <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="一句话描述项目做什么" />

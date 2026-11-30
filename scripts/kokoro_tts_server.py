@@ -83,33 +83,6 @@ def health():
     return {"status": "ok", "model": MODEL.name,
             "default_voice": DEFAULT_VOICE, "sample_rate": 24000}
 
-@app.post("/api/tts")
-def api_tts(req: TTSReq):
-    return Response(synth(req.text, req.voice, req.rate),
-                    media_type="audio/wav")
-
-@app.websocket("/ws/tts")
-async def ws_tts(ws: WebSocket):
-    await ws.accept()
-    try:
-        while True:
-            msg = await ws.receive_json()
-            if msg.get("action") != "start":
-                await ws.send_json({"type": "error", "detail": "expected action=start"})
-                continue
-            try:
-                await ws.send_json({"type": "started",
-                                    "voice": msg.get("voice") or DEFAULT_VOICE,
-                                    "rate": msg.get("rate") or DEFAULT_RATE})
-                wav = await asyncio.to_thread(
-                    synth, msg.get("text", ""), msg.get("voice"), msg.get("rate"))
-                await ws.send_bytes(wav)
-                await ws.send_json({"type": "finished", "bytes": len(wav)})
-            except Exception as e:
-                log.exception("tts failed")
-                await ws.send_json({"type": "error", "detail": str(e)})
-    except WebSocketDisconnect:
-        pass
 
 if __name__ == "__main__":
     import uvicorn

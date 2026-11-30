@@ -47,11 +47,27 @@ def call_llm(
     # 协议端点（anthropic BYOK）下摘要即坏。URL/头/payload/解析全部走协议实现，
     # 与 agent._chat 同一层；base_url 空串时默认域由协议实现各自决定。
     from infrastructure.ai.protocols import get_protocol
+    from infrastructure.ai.providers import resolve_provider
 
     proto = get_protocol(str(runtime.get("api_mode") or "chat_completions"))
     url = proto.chat_url(resolved_base_url)
     headers = proto.headers(resolved_api_key)
-    wire = proto.build_payload(model=model_name, messages=messages, tools=[], extra={})
+    # 与 agent._chat 同一个家族定制入口（2026-11-26）：此前这里 extra={}，辅助调用
+    # 绕过了 provider.customize_payload。DeepSeek V4 家族主对话固定关思考，辅助
+    # 调用却带着默认思考模式跑——实测段叙事 77s 才回、会话末认知裁判 150s 仍
+    # 超时，固化管线里两条大模型路径等于从未工作。
+    # reasoning_config=None：不带任何档位字段，带 depth_map 的家族行为不变；只有
+    # "无条件定制"的家族（DeepSeek：关思考）在这里生效。anthropic wire 下家族由
+    # 协议定（ClaudeProvider 对 None 会按 standard 开思考），维持原样不定制。
+    payload: dict[str, Any] = {"model": model_name, "messages": messages, "tools": []}
+    if proto.name != "anthropic":
+        payload = resolve_provider(model_name).customize_payload(payload, reasoning_config=None)
+    wire = proto.build_payload(
+        model=payload.get("model") or model_name,
+        messages=payload.get("messages") or messages,
+        tools=[],
+        extra={k: v for k, v in payload.items() if k not in ("model", "messages", "tools")},
+    )
     with httpx.Client(timeout=timeout) as client:
         response = client.post(url, headers=headers, json=wire)
         response.raise_for_status()

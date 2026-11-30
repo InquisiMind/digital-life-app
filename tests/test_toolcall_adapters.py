@@ -1,4 +1,4 @@
-"""渠道适配器（toolcall_adapters）回归——用咨询5 生产实测的畸形样本锁定恢复行为。
+"""渠道适配器（toolcall_adapters）回归——用生产实测的畸形样本锁定恢复行为。
 
 样本全部来自 2026-11-02 真实故障（NewAPI glm-5.3 渠道把 GLM 原生
 <arg_key>/<arg_value> 文本协议漏进 function.name）。

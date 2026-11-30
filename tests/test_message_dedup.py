@@ -147,7 +147,7 @@ def test_open_id_regex_matches_underscore_and_hyphen():
     pat = r'<at user_id="(ou_[a-zA-Z0-9_-]+)"></at>'
 
     cases = {
-        "ou_eb5083ebd79e1135d2af74fb72ce758f": "纯 hex（最常见）",
+        "ou_0123456789abcdef0123456789abcdef": "纯 hex（最常见）",
         "ou_alpha_bot": "含下划线",
         "ou_7f9a4c2e-1b3d-4a5f": "含连字符",
     }

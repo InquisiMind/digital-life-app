@@ -129,15 +129,27 @@ def _result_text(result: Any) -> str:
     return "\n".join(parts) or "(empty result)"
 
 
-async def _with_session(cfg: dict[str, Any], action) -> Any:
-    """按传输方式建立会话并执行 action(session)；按次连接。"""
+def caller_headers(caller: str) -> dict[str, str]:
+    """调用者身份 → HTTP 头（FR-046，006 小镇沙盒）。空 caller → 不带头。"""
+    return {"X-DL-Instance": caller} if caller else {}
+
+
+async def _with_session(
+    cfg: dict[str, Any], action, extra_headers: dict[str, str] | None = None,
+) -> Any:
+    """按传输方式建立会话并执行 action(session)；按次连接。
+
+    extra_headers：本次调用的附加头（调用者身份），叠加在 server 配置头
+    之上；stdio 传输无头可带，保持原样（town 是 http）。
+    """
     from mcp import ClientSession
 
     if cfg["transport"] == "http":
         from mcp.client.streamable_http import streamablehttp_client
 
+        merged = {**(cfg.get("headers") or {}), **(extra_headers or {})}
         async with streamablehttp_client(
-            cfg["url"], headers=cfg.get("headers") or None,
+            cfg["url"], headers=merged or None,
         ) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -175,8 +187,15 @@ async def list_server_tools(server: str) -> list[dict[str, Any]]:
     return await _with_session(cfg, action)
 
 
-async def call_server_tool(server: str, tool: str, args: dict[str, Any] | None) -> str:
-    """调用某 server 的工具，返回文本结果。连接失败/工具报错抛异常。"""
+async def call_server_tool(
+    server: str, tool: str, args: dict[str, Any] | None, caller: str = "",
+) -> str:
+    """调用某 server 的工具，返回文本结果。连接失败/工具报错抛异常。
+
+    caller：调用者实例 ID（FR-046，006 小镇沙盒）——由引擎从实例上下文取
+    （interfaces/tools/mcp_tools.py，与发言工具的发送者标注同模式），经
+    X-DL-Instance 头带给 server；空 = 无实例上下文，行为与从前完全一致。
+    """
     cfg = _server_cfg(server)
     if not cfg:
         raise ValueError(f"MCP server 未配置或配置不完整: {server}")
@@ -184,17 +203,7 @@ async def call_server_tool(server: str, tool: str, args: dict[str, Any] | None) 
     async def action(session):
         return await session.call_tool(tool, args or {})
 
-    return _result_text(await _with_session(cfg, action))
-
-
-def server_status() -> dict[str, Any]:
-    """配置摘要（服务台/诊断用）：server → {transport, configured}。"""
-    return {
-        name: {"transport": (cfg.get("transport")
-                             or ("http" if cfg.get("url") else "stdio")),
-               "configured": _server_cfg(name) is not None}
-        for name, cfg in mcp_servers_config().items()
-    }
+    return _result_text(await _with_session(cfg, action, caller_headers(caller)))
 
 
 def sanitize_tool_name(server: str, tool: str) -> str:

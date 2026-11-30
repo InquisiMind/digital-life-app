@@ -10,11 +10,6 @@ def interrupt() -> None:
     _interrupted = True
 
 
-def clear_interrupt() -> None:
-    global _interrupted
-    _interrupted = False
-
-
 def is_interrupted() -> bool:
     return _interrupted
 

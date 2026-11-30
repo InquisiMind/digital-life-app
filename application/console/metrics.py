@@ -15,19 +15,6 @@ class MetricsCollector:
     # 使用默认registry
     _registry = REGISTRY
     
-    # 精力相关指标
-    energy_gauge = Gauge(
-        'digital_life_energy_current',
-        'Current energy level',
-        registry=_registry
-    )
-    
-    energy_segment_gauge = Gauge(
-        'digital_life_energy_segment',
-        'Energy segment (0=exhausted, 1=tired, 2=normal, 3=active, 4=excited)',
-        registry=_registry
-    )
-    
     # 存储指标
     state_db_size_bytes = Gauge(
         'digital_life_state_db_size_bytes',
@@ -71,7 +58,7 @@ class MetricsCollector:
     # 工作模式
     mode_gauge = Gauge(
         'digital_life_mode',
-        'Current mode (0=idle, 1=working, 2=resting, 3=blocked, 4=conserving)',
+        'Current mode (0=idle, 1=working, 3=blocked)',
         registry=_registry
     )
     
@@ -79,22 +66,10 @@ class MetricsCollector:
     def collect_from_status(cls, status_data: dict[str, Any]) -> None:
         """从status数据收集指标"""
         try:
-            # 精力
-            vitals = status_data.get('vitals', {})
-            energy = vitals.get('energy', 0) if isinstance(vitals, dict) else 0
-            cls.energy_gauge.set(float(energy))
-            
-            # 能量段
-            segment_map = {'exhausted': 0, 'tired': 1, 'normal': 2, 'active': 3, 'excited': 4}
-            vitals_detail = status_data.get('vitals_detail', {})
-            energy_detail = vitals_detail.get('energy', {}) if isinstance(vitals_detail, dict) else {}
-            segment = energy_detail.get('segment', 'normal') if isinstance(energy_detail, dict) else 'normal'
-            cls.energy_segment_gauge.set(segment_map.get(segment, 2))
-            
             # 工作模式
             runtime = status_data.get('runtime', {})
             mode = runtime.get('mode', 'idle') if isinstance(runtime, dict) else 'idle'
-            mode_map = {'idle': 0, 'working': 1, 'resting': 2, 'blocked': 3, 'conserving': 4}
+            mode_map = {'idle': 0, 'working': 1, 'blocked': 3}
             cls.mode_gauge.set(mode_map.get(mode, 0))
             
         except Exception:
@@ -128,10 +103,6 @@ class MetricsCollector:
         except Exception:
             pass
     
-    @classmethod
-    def set_health_status(cls, healthy: bool) -> None:
-        """设置健康状态"""
-        cls.health_status.set(1.0 if healthy else 0.0)
     
     @classmethod
     def get_metrics_output(cls) -> bytes:

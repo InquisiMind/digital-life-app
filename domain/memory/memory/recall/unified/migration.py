@@ -106,6 +106,26 @@ def backfill_slice_fields_if_needed(*, force: bool = False) -> int:
         updated += cur.rowcount if cur.rowcount > 0 else 0
         cur = db.execute("UPDATE chunks SET horizon='short' WHERE horizon=''")
         updated += cur.rowcount if cur.rowcount > 0 else 0
+
+        # 被取代的认知必须有失效时间（2026-11-30）。时序过滤（unified_recall 的 center_time）
+        # 只认 valid_at / invalid_at，不看 cognition_state。supersede() 一直会写 invalid_at，
+        # 但活库里一半被取代的行是空的（早期的写入路径没写）——被动联想每轮都带
+        # center_time=now 并为此放开向量路的废止过滤，这些行就借着「在该时刻有效」回到
+        # 结果里，和现行说法并排出现。失效时刻取接班认知的生效时刻（没有就取它的写入
+        # 时刻，再没有就取自己的写入时刻）。幂等：只补空值。
+        cur = db.execute(
+            """
+            UPDATE chunks
+            SET invalid_at = COALESCE(
+                (SELECT COALESCE(s.valid_at, s.created_at) FROM chunks s WHERE s.id = chunks.supersede_by),
+                created_at)
+            WHERE cognition_state = 'replaced' AND invalid_at IS NULL AND supersede_by IS NOT NULL
+            """
+        )
+        if cur.rowcount > 0:
+            logger.info("backfill: %d replaced chunks had no invalid_at; filled from their successors", cur.rowcount)
+        updated += cur.rowcount if cur.rowcount > 0 else 0
+
         db.commit()
         _backfill_done = True
         logger.info("Slice backfill: %d chunk rows updated with baseline values", updated)

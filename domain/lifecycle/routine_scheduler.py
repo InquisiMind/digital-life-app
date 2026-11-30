@@ -93,7 +93,7 @@ def _default_routines() -> list[dict[str, Any]]:
             "name": "早起计划",
             "time": "08:00",
             "description": "制定今日计划",
-            "prompt_template": "🌅 早上好。`sense_time` + `sense_vitals` + `sense_self` 看状态。`sense_daily` 看计划。如果没有计划，用 `manage_daily plan` 制定。做事 → `update_scratchpad`。",
+            "prompt_template": "🌅 早上好。`sense_time` + `sense_self` 看状态。`sense_daily` 看计划。如果没有计划，用 `manage_daily plan` 制定。做事 → `update_scratchpad`。",
             "recurrence": "daily",
             "priority": 4,
             "enabled": True,
@@ -325,6 +325,8 @@ def get_quiet_hours() -> tuple[int, int]:
     latest = max(times)
 
     return (latest // 60, earliest // 60)
+
+
 
 
 def resolve_routine_prompt(payload: dict) -> str:

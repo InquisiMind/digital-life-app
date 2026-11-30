@@ -8,7 +8,7 @@
 
 last_active.json 格式：
   {
-    "instances": ["c2a5c8e8-...", "5052c33a-..."],
+    "instances": ["<uuid-1>", "<uuid-2>"],
     "updated_at": "2026-06-03T17:30:00+08:00"
   }
 """
@@ -278,12 +278,6 @@ class InstanceSupervisor:
             logger.error("Failed to spawn instance %s: %s", instance_id[:8], exc)
             return False
 
-    async def _refresh_last_active(self) -> list[str]:
-        """读取 last_active.json，与 self._procs 对比，返回当前应该运行的实例列表。
-
-        过滤 inactive，always 尊重 is_instance_active。
-        """
-        return read_last_active()
 
     async def add_instance(self, instance_id: str) -> bool:
         """前端开新实例时调用：spawn 子进程 + append 到 last_active.json。

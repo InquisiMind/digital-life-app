@@ -1,0 +1,327 @@
+# 勇者小镇·曦望镇 —— 内置世界规格（FR-005），也是一句话生成的样例。
+# 全部内容可手改；重置/重开时按改后内容执行（FR-006）。
+id: xiwang
+name: 勇者小镇·曦望镇
+logline: 魔王封印松动，勇者小镇的平静日子进入倒计时
+backstory: |
+  二十年前，勇者团把魔王封印在镇北古墓之下，小镇从此叫曦望镇——
+  "曦光所望之地"。镇子不大：广场、酒馆、旅店、铁匠铺、杂货铺、
+  神殿、练武场，再往外是猎场、墓园和黑森林边缘。
+  最近怪事渐多：井水微苦、牲畜夜惊、墓园的土翻动过。
+  老人们说，封印在松动。而镇上新来了一个笑脸迎人的杂货商人。
+rules:
+  - 夜晚（night 时段）请在室内休息，镇外有危险
+  - 墓园夜间禁止进入，除神官与勇者
+  - 买卖公平，偷窃与伤人会被全镇敌视
+
+locations:
+  - {id: square, name: 中央广场, description: 小镇的心脏，告示牌立在这儿, x: 0, y: 0}
+  - {id: tavern, name: 流霞酒馆, description: 消息最灵的地方, x: 0.9, y: 0.2}
+  - {id: inn, name: 晚枫旅店, description: 旅人与新人落脚处, x: 0.6, y: -0.8}
+  - {id: forge, name: 凯尔铁匠铺, description: 火星四溅，剑与农具都出自这里, x: -1.0, y: 0.3}
+  - {id: shop, name: 瓦尔杂货铺, description: 新开的杂货铺，货很全, x: -0.6, y: -0.9}
+  - {id: chapel, name: 曦光神殿, description: 供奉曦光女神，封印的守望者在此, x: 0.5, y: 1.1}
+  - {id: training_ground, name: 练武场, description: 勇者的日常在此度过, x: -1.8, y: -0.6}
+  - {id: forest_edge, name: 黑森林边缘, description: 猎场尽头，禁林入口, x: 2.0, y: 1.0}
+  - {id: graveyard, name: 墓园, description: 镇北古墓的地面部分, x: 1.6, y: 2.2}
+
+stats:
+  - {id: seal, name: 封印, init: 70}
+  - {id: stability, name: 安定, init: 60}
+  - {id: threat, name: 威胁, init: 20}
+
+stages:
+  - {id: calm, name: 平静, when: "threat < 40"}
+  - {id: omen, name: 异变, when: "threat >= 40 and threat < 70", announce: 井水泛苦，牲畜夜惊——有什么在镇外蠢动}
+  - {id: reveal, name: 现身, when: "threat >= 70", announce: 夜里黑森林方向传来低吼，魔物现形了}
+
+endings:   # 数组顺序 = 优先级（多个同时满足取最前）
+  - {id: victory, name: 讨伐成功, when: "threat <= 0"}
+  - {id: fall, name: 小镇陷落, when: "stability <= 5"}
+  - {id: reseal, name: 封印重铸, when: "seal >= 90"}
+  - {id: stalemate, name: 僵持, when: "day >= 14"}
+
+residents:
+  - id: lin
+    name: 林语
+    role: 勇者
+    home: inn
+    public_story: |
+      二十年前勇者团的后人，从小在练武场长大。性格耿直，认死理，
+      镇里人都信她。最近总觉得夜里睡不安稳。
+    secret_story: |
+      她臂上的旧疤最近开始发烫——和父亲留下的手记里"封印松动"的
+      描述一模一样。她还没告诉任何人。
+    combat: {atk: 6, def: 5}
+    relations: {kai: 从小一起长大的好友, saul: 尊敬的长辈, val: 觉得眼生}
+    tools:
+      - id: train
+        name: 练剑
+        at: [training_ground]
+        when: "energy >= 30"
+        cost: {energy: -15, satiety: -5}
+        effects: {atk: 1, world.threat: -1}
+      - id: patrol
+        name: 巡夜
+        at: [square, graveyard, forest_edge]
+        when: "energy >= 20"
+        cost: {energy: -12}
+        effects: {world.stability: 1}
+      - id: attack
+        name: 攻击
+        when: "energy >= 20"
+        cost: {energy: -10}
+    triggers:
+      - when: "threat >= 40"
+        headline: 臂上旧疤发烫
+        body: 手记里写过：封印松动时，勇者血脉会先感知到。是时候行动了。
+      - when: "stage == 'reveal'"
+        headline: 魔物现形
+        body: 黑森林的低吼你听见了。全镇的命运落在你肩上。
+    schedule:
+      dawn: {at: training_ground, doing: 晨练}
+      morning: {at: training_ground, doing: 练剑}
+      afternoon: {at: square, doing: 看告示牌、接受委托}
+      dusk: {at: tavern, doing: 打听消息}
+      night: {at: inn, doing: 休息}
+    path:
+      - {when: "day >= 2", intent: 去墓园查看异动}
+      - {when: "threat >= 40", intent: 找神官确认封印状态}
+      - {when: "stage == 'reveal'", intent: 追踪魔物巢穴，准备决战}
+      - {when: "threat >= 70", intent: 与魔王决一死战}
+
+  - id: val
+    name: 瓦尔
+    role: 杂货商人
+    home: shop
+    public_story: |
+      半年前来到镇上的杂货商人，货齐全、笑容周到，孩子们都喜欢他。
+      没人知道他从哪来。
+    secret_story: |
+      他就是被封印的魔王。封印松动让他挣脱了一部分力量，但远未恢复。
+      他在暗中削弱封印：走私魔物血肉做"腌货"，夜里往墓园送信物。
+      计划完全恢复后血洗小镇。行动路径只有他自己知道。
+    combat: {atk: 8, def: 6}
+    stats: {secret_progress: 0}   # 走私进度——行动路径的条件之一
+    relations: {lin: 需要提防的勇者血脉, pip: 最好的顾客}
+    tools:
+      - id: haggle
+        name: 做买卖
+        at: [shop, square]
+        when: "energy >= 10"
+        cost: {energy: -8}
+        effects: {coin: 5, world.stability: 1}
+      - id: smuggle
+        name: 夜间走私
+        at: [forest_edge, graveyard]
+        when: "phase == 'night' and health >= 50"
+        cost: {energy: -14, social: -5}
+        effects: {world.threat: 4, world.seal: -3, secret_progress: 1}
+      - id: spread_rumor
+        name: 散布流言
+        at: [tavern, square]
+        when: "energy >= 10"
+        cost: {energy: -6}
+        effects: {world.stability: -3}
+      - id: attack
+        name: 攻击
+        when: "health >= 40"
+        cost: {energy: -12}
+    triggers:
+      - when: "day >= 3"
+        headline: 行动的时候到了
+        body: 封印在松动，但还不够。今晚去墓园送信物。
+      - when: "seal <= 40"
+        headline: 力量在回归
+        body: 你能感到魔力在肢体里奔涌。离完全体不远了。
+    schedule:
+      dawn: {at: shop, doing: 开店准备}
+      morning: {at: shop, doing: 招揽生意}
+      afternoon: {at: square, doing: 收集镇上情报}
+      dusk: {at: tavern, doing: 请客套近乎}
+      night: {at: shop, doing: 休息}
+    path:
+      - {when: "day >= 2", intent: 夜探墓园，送出第一件信物}
+      - {when: "secret_progress >= 1", intent: 在酒馆散布流言，动摇人心}
+      - {when: "threat >= 40", intent: 加紧走私魔物血肉}
+      - {when: "threat >= 70", intent: 现出真身，血洗小镇}
+
+  - id: kai
+    name: 凯尔
+    role: 铁匠
+    home: forge
+    public_story: |
+      镇上唯一的铁匠，话少手稳。父亲当年给勇者团打过剑。
+      最近总觉得炉火颜色不对。
+    combat: {atk: 4, def: 6}
+    relations: {lin: 看着她长大}
+    tools:
+      - id: smith
+        name: 打铁
+        at: [forge]
+        when: "energy >= 25"
+        cost: {energy: -14, satiety: -4}
+        effects: {def: 1, world.stability: 1}
+    triggers:
+      - when: "threat >= 40"
+        headline: 炉火发绿
+        body: 老辈人说，炉火发绿是魔气重的征兆。得给镇里备点家伙。
+    schedule:
+      dawn: {at: forge, doing: 生炉子}
+      morning: {at: forge, doing: 打铁}
+      afternoon: {at: forge, doing: 打铁}
+      dusk: {at: tavern, doing: 喝酒}
+      night: {at: forge, doing: 休息}
+
+  - id: mira
+    name: 米拉
+    role: 旅店老板娘
+    home: inn
+    public_story: |
+      晚枫旅店的老板娘，热心肠，镇里的大事小事都瞒不过她。
+      对新来的客人格外上心。
+    combat: {atk: 2, def: 3}
+    relations: {lin: 当女儿看待}
+    tools:
+      - id: serve
+        name: 照应客人
+        at: [inn, tavern]
+        when: "energy >= 10"
+        cost: {energy: -8}
+        effects: {coin: 4, world.stability: 1}
+    triggers:
+      - when: "stability <= 30"
+        headline: 客人都在退房
+        body: 镇上人心惶惶，旅店快空了。得有人站出来稳住大家。
+    schedule:
+      dawn: {at: inn, doing: 生火备饭}
+      morning: {at: inn, doing: 张罗早餐}
+      afternoon: {at: inn, doing: 收拾房间}
+      dusk: {at: tavern, doing: 串门}
+      night: {at: inn, doing: 休息}
+
+  - id: saul
+    name: 索尔
+    role: 神官
+    home: chapel
+    public_story: |
+      曦光神殿的老神官，封印的守望者。镇里婚丧嫁娶都找他。
+      近来祷告的时间越来越长。
+    combat: {atk: 3, def: 4}
+    relations: {lin: 勉强的传人}
+    tools:
+      - id: pray
+        name: 祷告稳固封印
+        at: [chapel, graveyard]
+        when: "energy >= 25"
+        cost: {energy: -12, satiety: -4}
+        effects: {world.seal: 3}
+      - id: bless
+        name: 为居民赐福
+        at: [chapel, square]
+        when: "energy >= 15"
+        cost: {energy: -8}
+        effects: {world.stability: 2}
+    triggers:
+      - when: "seal <= 50"
+        headline: 封印在崩解
+        body: 神殿的石碑夜里渗出黑气。需要告诉林语真相了。
+    schedule:
+      dawn: {at: chapel, doing: 晨祷}
+      morning: {at: chapel, doing: 祷告稳固封印}
+      afternoon: {at: square, doing: 布施问诊}
+      dusk: {at: chapel, doing: 晚祷}
+      night: {at: chapel, doing: 休息}
+
+  - id: fay
+    name: 菲
+    role: 吟游诗人
+    home: tavern
+    public_story: |
+      流浪到镇上的吟游诗人，一把琴走天涯。谁的的故事都编成歌。
+    combat: {atk: 2, def: 2}
+    relations: {mira: 常住的房客}
+    tools:
+      - id: perform
+        name: 弹唱
+        at: [tavern, square]
+        when: "energy >= 10"
+        cost: {energy: -6}
+        effects: {coin: 3, world.stability: 1, social: 5}
+    triggers:
+      - when: "threat >= 40"
+        headline: 歌里的不祥之兆
+        body: 你的即兴小调不知怎么总往挽歌上跑。直觉很少骗你。
+    schedule:
+      dawn: {at: tavern, doing: 睡懒觉}
+      morning: {at: square, doing: 找素材}
+      afternoon: {at: tavern, doing: 写歌}
+      dusk: {at: tavern, doing: 弹唱}
+      night: {at: tavern, doing: 休息}
+
+  - id: roan
+    name: 罗安
+    role: 猎人
+    home: forest_edge
+    public_story: |
+      独来独往的猎人，常年在黑森林边缘讨生活。镇里肉食都靠他。
+      最近猎物越来越少。
+    combat: {atk: 5, def: 3}
+    relations: {lin: 猎场上的点头之交}
+    tools:
+      - id: hunt
+        name: 打猎
+        at: [forest_edge]
+        when: "energy >= 20"
+        cost: {energy: -12, satiety: -5}
+        effects: {coin: 6, satiety: 10}
+      - id: track
+        name: 追踪足迹
+        at: [forest_edge, graveyard]
+        when: "energy >= 15"
+        cost: {energy: -8}
+        effects: {world.threat: -1}
+    triggers:
+      - when: "threat >= 40"
+        headline: 猎物在逃跑
+        body: 森林里的动物都在往外迁。它们怕的东西，你也该怕。
+    schedule:
+      dawn: {at: forest_edge, doing: 查陷阱}
+      morning: {at: forest_edge, doing: 打猎}
+      afternoon: {at: forest_edge, doing: 剥皮晾肉}
+      dusk: {at: tavern, doing: 卖猎物}
+      night: {at: forest_edge, doing: 休息}
+
+  - id: pip
+    name: 皮普
+    role: 杂货铺学徒
+    home: shop
+    public_story: |
+      十四岁的学徒，在瓦尔杂货铺帮工。机灵，爱跑腿，全镇的门都熟。
+    combat: {atk: 1, def: 1}
+    relations: {val: 老板, mira: 给他做点心的米拉姨}
+    tools:
+      - id: errand
+        name: 跑腿送货
+        at: [shop, square, inn, tavern]
+        when: "energy >= 10"
+        cost: {energy: -8}
+        effects: {coin: 2, social: 6}
+    triggers:
+      - when: "stage == 'reveal'"
+        headline: 老板不对劲
+        body: 你半夜看见老板往墓园去。他不是说过他怕鬼吗？
+    schedule:
+      dawn: {at: shop, doing: 扫店}
+      morning: {at: shop, doing: 理货}
+      afternoon: {at: square, doing: 跑腿送货}
+      dusk: {at: inn, doing: 找米拉姨蹭饭}
+      night: {at: shop, doing: 休息}
+
+world_events:
+  opening:
+    headline: 你在曦望镇醒来的第一天
+    body: |
+      二十年前勇者团封印魔王的小镇，如今日子平静。井水最近有点苦，
+      墓园的土翻动过——但小镇还是那个小镇：酒馆里有歌，铁匠铺有火星，
+      广场的告示牌下总站着人。你是镇上的一员，今天从你自己的作息开始。

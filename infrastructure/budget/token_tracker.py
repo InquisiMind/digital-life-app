@@ -4,11 +4,10 @@
   - 历史问题：`infrastructure/ai/agent.py:_chat()` 直接丢弃了 API response
     里的 usage 字段；sessions.input_tokens / messages.token_count /
     WakeContext.end(input_tokens, output_tokens) 三个 schema 就绪但没人
-    填。token 用量在生产里完全不可见——精力 0.2/call 是"摆设"，超配额
-    的 wake 一路推进没人拦。
+    填。token 用量在生产里完全不可见，超配额的 wake 一路推进没人拦。
   - 解：这里建一个**持久化累加器**。每次 LLM call 后从 `_chat()` 解出
     usage，调 `tracker.record(...)` 一行。预算闸门
-    （`cron_lifecycle.py`）和精力-token 耦合（agent.py）从这里取数。
+    （`cron_lifecycle.py`）从这里取数。
 
 聚合窗口：
   - 本小时（按整点切）：usage_last_hour()

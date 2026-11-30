@@ -124,7 +124,9 @@ def _apply(stub, payload):
 
 
 def _stub(model="glm-5.3-flash", prompt="💬 新消息\n发言：zhp：看这张图 [附件·图片] a.png"):
-    return SimpleNamespace(_wake_prompt_text=prompt, model=model, instance_id="i1")
+    return SimpleNamespace(_wake_prompt_text=prompt, model=model, instance_id="i1",
+                         VISION_KEEP_TOOL_ROUNDS=3,
+                         _vision_over_cap=lambda payload: False)
 
 
 def test_apply_inline_images_converts_wake_message(monkeypatch, tmp_path):
@@ -147,6 +149,40 @@ def test_apply_inline_images_converts_wake_message(monkeypatch, tmp_path):
     assert content[1]["type"] == "image_url"
     # 其他消息不受影响
     assert payload["messages"][1]["content"] == "早前轮次"
+
+
+def test_apply_inline_images_over_cap_swaps_images_for_placeholder(monkeypatch, tmp_path):
+    """3 轮保留：超轮次后 wake prompt 里的真图换成占位提示。
+
+    此前这个分支先用后赋 hint_text——带图对话一过 3 个工具轮，第 4 轮请求必抛
+    UnboundLocalError，整次唤醒失败（2026-11-19 / 11-27 线上各一次）。既有用例都把
+    _vision_over_cap 短路成 False，这个分支从没被跑到。
+    """
+    p = tmp_path / "a.png"
+    p.write_bytes(_png_bytes())
+    import domain.lifecycle.runtime_context as rc
+    from infrastructure.ai import vision_inline as vi
+
+    monkeypatch.setattr(rc, "get_current_event_images",
+                        lambda: ({"path": str(p), "name": "a.png", "kind": "image"},),
+                        raising=False)
+    monkeypatch.setattr(vi, "vision_id_for", lambda a: "vid-1")
+    prompt = "💬 新消息\n发言：zhp：看这张图 [附件·图片] a.png"
+    stub = _stub(prompt=prompt)
+    stub._vision_over_cap = lambda payload: True
+    payload = {"messages": [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "（已跑 3 个工具轮）"},
+    ]}
+    _apply(stub, payload)
+
+    content = payload["messages"][1]["content"]
+    assert isinstance(content, list) and len(content) == 1, "超轮次不再重发真图"
+    assert content[0]["type"] == "text"
+    assert content[0]["text"].startswith(prompt)
+    assert "vision_id=vid-1" in content[0]["text"] and "sense_image" in content[0]["text"]
+    assert payload["messages"][2]["content"] == "（已跑 3 个工具轮）"
 
 
 def test_apply_inline_images_noop_cases(monkeypatch):
@@ -346,6 +382,9 @@ def test_build_follow_frame_message_states(monkeypatch, tmp_path):
     from infrastructure.ai import vision_inline as vi
 
     cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    # 11-18 加了「后台唤醒（无 chat_id）不注入」闸——单测钉一个会话 chat_id
+    monkeypatch.setattr("domain.lifecycle.runtime_context.get_current_event_chat_id",
+                        lambda: "chat-unit")
     frame = tmp_path / "f.png"
     frame.write_bytes(_png_bytes())
     vi.register_follow_source("unit_src", lambda iid: {"path": str(frame),
@@ -372,6 +411,9 @@ def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
     from infrastructure.ai.agent import AIAgent
 
     cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    # 11-18 加了「后台唤醒（无 chat_id）不注入」闸——单测钉一个会话 chat_id
+    monkeypatch.setattr("domain.lifecycle.runtime_context.get_current_event_chat_id",
+                        lambda: "chat-unit")
     frame = tmp_path / "f.png"
     frame.write_bytes(_png_bytes())
     vi.register_follow_source("unit_src", lambda iid: {"path": str(frame),
@@ -381,7 +423,9 @@ def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
     cfg.write_text(_yaml.safe_dump({"vision": {"follow": True,
                                                "follow_source": "unit_src"}}),
                    encoding="utf-8")
-    stub = SimpleNamespace(instance_id="i1", model="glm-5.3-flash")
+    stub = SimpleNamespace(instance_id="i1", model="glm-5.3-flash",
+                       VISION_KEEP_TOOL_ROUNDS=3,
+                       _vision_over_cap=lambda payload: False)
     payload = {"messages": [{"role": "user", "content": "早前轮次"}]}
     AIAgent._apply_follow_frame(stub, payload)
     tail = payload["messages"][-1]

@@ -2,9 +2,9 @@
 """记忆召回评测集 + 基线评测脚本。
 
 用法：
-    python3 scripts/eval_memory_recall.py [instance_id]
+    python3 scripts/eval_memory_recall.py <instance_id>
 
-不传 instance_id 默认 zero (c2a5c8e8)。
+instance_id 必填（apps/<uuid> 目录名）。
 
 评测流程：
   1. 从 entity_index.json 自动构造评测 case——每个 case = (query_text, expected_entities)
@@ -258,7 +258,10 @@ def eval_unified_route(query_text: str, expected_entities: list[str],
 
 
 def main() -> int:
-    instance_id = sys.argv[1] if len(sys.argv) > 1 else "c2a5c8e8-e4f5-4c69-be3e-aac49903081d"
+    if len(sys.argv) < 2:
+        print("用法: python3 scripts/eval_memory_recall.py <instance_id>")
+        return 2
+    instance_id = sys.argv[1]
     instance_dir = ROOT / "apps" / instance_id
     entity_index_path = instance_dir / "data" / "memories" / "entity_index.json"
 

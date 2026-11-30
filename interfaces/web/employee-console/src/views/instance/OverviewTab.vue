@@ -6,21 +6,6 @@
         <p class="page-subtitle">{{ instanceTagline }}</p>
       </div>
       <div style="display: flex; gap: 16px;">
-        <div class="neon-card" style="padding: 8px 16px; min-width: 120px;">
-          <div class="brand-sub">Energy</div>
-          <div style="font-family: var(--font-display); font-size: 24px; color: var(--neon-cyan);">
-            {{ Math.round(Number(energy) || 0) }}%
-          </div>
-          <!-- 加鸡腿 / 投喂能量按钮：nurture_energy 事件 -->
-          <div style="display: flex; gap: 4px; margin-top: 6px;">
-            <button class="nurture-btn" :disabled="nurturing" @click="nurture(30, '加了鸡腿🍗')" title="加鸡腿 +30">🍗</button>
-            <button class="nurture-btn" :disabled="nurturing" @click="nurture(60, '投喂能量包⚡')" title="能量包 +60">⚡</button>
-            <button class="nurture-btn" :disabled="nurturing" @click="nurture(100, '满血复活💯')" title="满血 +100">💯</button>
-          </div>
-          <div v-if="nurtureHint" class="brand-sub" style="font-size: 11px; margin-top: 4px; color: var(--neon-cyan);">
-            {{ nurtureHint }}
-          </div>
-        </div>
         <div class="neon-card" style="padding: 8px 16px; min-width: 100px;">
           <div class="brand-sub">status</div>
           <div style="display: flex; align-items: center; gap: 6px; margin-top: 4px;">
@@ -96,16 +81,6 @@
         </span>
       </div>
     </div>
-    <div class="neon-card" style="margin-bottom: var(--space-5);">
-      <h3 style="font-family: var(--font-display); color: var(--text-secondary); margin: 0 0 var(--space-4);">
-        精力值波动
-      </h3>
-      <p class="brand-sub" style="color: var(--text-muted); margin-bottom: var(--space-3);">
-        ⚡ 当前精力 {{ Math.round(Number(energy) || 0) }}% —— 折线为精力值变化（上涨=自然恢复，下跌=消耗）。
-      </p>
-      <div ref="energyChartEl" style="height: 240px;"></div>
-    </div>
-
     <!-- 通道连接状态 -->
     <div class="neon-card" style="margin-bottom: var(--space-5);">
       <h3 style="font-family: var(--font-display); color: var(--text-secondary); margin: 0 0 var(--space-4);">
@@ -220,11 +195,7 @@
             {{ formatTokens(Number(budgetDay?.used) || 0) }} / {{ formatTokens(Number(budgetDay?.limit) || 0) }}
           </span>
         </div>
-        <div v-if="budgetEnergy" class="entity-row">
-          <span>energy segment</span>
-          <span class="mono">{{ String(budgetEnergy?.segment || '—') }}</span>
-        </div>
-        <div v-if="!budgetHour && !budgetDay && !budgetEnergy"
+        <div v-if="!budgetHour && !budgetDay"
              class="brand-sub" style="color: var(--text-muted);">
           budget 数据未就绪
         </div>
@@ -250,7 +221,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { instanceApi, systemApi, safeFetch } from '@/api/client'
+import { instanceApi, systemApi } from '@/api/client'
 import { fmtTs } from '@/composables/useFormat'
 import { createChart, disposeChart, NEON_PALETTE } from '@/composables/useEcharts'
 
@@ -259,13 +230,8 @@ const router = useRouter()
 const iid = computed(() => String(route.params.iid || ''))
 
 const meta = ref({})
-const energy = ref(0)
-// 全页 loading: 加载完成前不渲染主结构, 避免出现 "0% energy / 无待办" 等假空状态闪烁
+// 全页 loading: 加载完成前不渲染主结构, 避免出现 "无待办" 等假空状态闪烁
 const loading = ref(true)
-// nurture_energy（加鸡腿）按钮状态
-const nurturing = ref(false)
-const nurtureHint = ref('')
-let nurtureHintTimer = null
 const status = ref('idle')
 const mode = ref('')
 const modeLabel = ref('')
@@ -277,17 +243,14 @@ const wakes = ref([])
 const todos = ref([])
 const budget = ref({})
 
-// 图表：token 消耗趋势 + 精力值波动
+// 图表：token 消耗趋势
 const tokenChartEl = ref(null)
-const energyChartEl = ref(null)
 let tokenChartHandle = null
-let energyChartHandle = null
 // token 走势图模式：今日 24h(按小时聚合) / 近 30 天(按天聚合)
 const tokenMode = ref('hour')
 // 缓存两种 bucket 的数据, 切换时不重发请求
 const tokenBucketCache = { hour: null, day: null }
 const tokenSeries = ref({})
-const vitalsSeries = ref({ samples: [], events: [] })
 // 近 30 天 buckets 缓存的派生统计 (切到 day mode 时 loadCharts 写入 tokenBucketCache.day)
 // 由 day mode buckets 计算 30天总量 / 近7天日均 / 有数据天数
 const tokenMonthTotal = computed(() => {
@@ -329,7 +292,6 @@ const recentTodos = computed(() => (Array.isArray(todos.value) ? todos.value : [
 
 const budgetHour = computed(() => (budget.value && budget.value.hour) || null)
 const budgetDay = computed(() => (budget.value && budget.value.day) || null)
-const budgetEnergy = computed(() => (budget.value && budget.value.energy) || null)
 
 const statusLabel = computed(() => {
   // 与后端 5 复合状态对齐：offline / error / resting / working / idle
@@ -342,7 +304,6 @@ const statusLabel = computed(() => {
     idle: '待命',
     // 向后兼容老字段
     blocked: '休息中',
-    low_energy: '休息中',
     live: '工作中',
     down: '离线',
   }
@@ -409,7 +370,6 @@ async function loadMeta() {
     if (d && !d.error) {
       const list = Array.isArray(d.instances) ? d.instances : []
       meta.value = (list.find(i => i && String(i.id) === String(iid.value)) || {})
-      energy.value = Number(meta.value?.energy) || 0
       status.value = String(meta.value?.status || 'idle')
       healthReason.value = String(meta.value?.health_reason || '')
       // 同步通道状态：后端 instance.channels 是权威来源
@@ -474,8 +434,6 @@ async function loadStatus() {
   try {
     const d = await instanceApi(iid.value).status()
     if (!d || d.error) return
-    const e = (d.runtime && d.runtime.energy) ?? (d.vitals && d.vitals.energy)
-    if (e != null) energy.value = Math.round(Number(e) || 0)
     const rt = d.runtime || {}
     mode.value = String(rt.mode || '')
     modeLabel.value = String(rt.mode_label || rt.mode || '')
@@ -524,24 +482,17 @@ async function loadAll() {
   }
 }
 
-// ── 图表：拉 token 序列 + 精力序列，渲染两张图 ──
+// ── 图表：拉 token 序列 ──
 // 60s 拉一次（比 15s poller 慢，降低开销；曲线粒度本身是分钟/小时级）
 async function loadCharts() {
   try {
     const tkHours = tokenMode.value === 'day' ? 720 : 24
     const tkBucket = tokenMode.value
-    const [ts, vs] = await Promise.all([
-      instanceApi(iid.value).budgetSeries(tkHours, tkBucket),
-      instanceApi(iid.value).vitalsSeries(24),
-    ])
+    const ts = await instanceApi(iid.value).budgetSeries(tkHours, tkBucket)
     if (ts && !ts.error) {
       tokenSeries.value = ts
       tokenBucketCache[tokenMode.value] = ts.buckets || []
       renderTokenChart(ts.buckets || [])
-    }
-    if (vs && !vs.error) {
-      vitalsSeries.value = vs
-      renderEnergyChart(vs.samples || [])
     }
   } catch {}
 }
@@ -603,25 +554,6 @@ function renderTokenChart(buckets) {
   tokenChartHandle = createChart(tokenChartEl.value, option)
 }
 
-function renderEnergyChart(samples) {
-  if (!energyChartEl.value) return
-  // 单一精力值折线：涨=自然恢复，跌=消耗。
-  const lineData = samples.map(s => [Number(s.at_unix) * 1000, Number(s.energy).toFixed(1)]).filter(p => p[0])
-  const option = {
-    backgroundColor: 'transparent',
-    color: [NEON_PALETTE[0]],
-    grid: { top: 20, left: 40, right: 20, bottom: 30, containLabel: true },
-    tooltip: { trigger: 'axis', backgroundColor: 'rgba(10,14,36,0.95)', borderColor: 'rgba(0,240,255,0.32)', textStyle: { color: '#e8ecff' }, valueFormatter: v => `${v}%` },
-    xAxis: { type: 'time', axisLabel: { color: '#7a85ad' }, axisLine: { lineStyle: { color: '#2a3358' } } },
-    yAxis: { type: 'value', name: '精力%', min: 0, max: 100, axisLabel: { color: '#7a85ad' }, splitLine: { lineStyle: { color: 'rgba(42,51,88,0.4)' } } },
-    series: [
-      { name: '精力值', type: 'line', smooth: true, showSymbol: false, data: lineData, areaStyle: { opacity: 0.12 } },
-    ],
-  }
-  if (energyChartHandle) disposeChart(energyChartHandle)
-  energyChartHandle = createChart(energyChartEl.value, option)
-}
-
 onMounted(() => {
   loadAll()
   loadCharts()  // 首次拉曲线
@@ -629,40 +561,10 @@ onMounted(() => {
   chartTimer = setInterval(loadCharts, 60000)  // 曲线 60s 刷新一次
 })
 
-// 加鸡腿 / 能量包：调 /api/employee/<iid>/nurture-energy，注入 energize 事件。
-// 后端返 {added, energy}（见 employee_console_routes.py:_handle_console_nurture_energy）
-async function nurture(amount, label) {
-  if (nurturing.value) return
-  nurturing.value = true
-  try {
-    const d = await safeFetch(`/api/employee/${iid.value}/nurture-energy`, {
-      method: 'POST',
-      body: JSON.stringify({ amount, label }),
-    })
-    if (d.error) {
-      ElMessage.error(d.error)
-      return
-    }
-    nurtureHint.value = `${label} +${d.added} → ${d.energy}%`
-    energy.value = Number(d.energy) || energy.value
-    // 4s 后清提示
-    if (nurtureHintTimer) clearTimeout(nurtureHintTimer)
-    nurtureHintTimer = setTimeout(() => { nurtureHint.value = '' }, 4000)
-    // 立即也强制 reload 一次 status，确保精力数值真同步（防止 nurture 后状态机 reset 改回去）
-    loadStatus()
-  } catch (e) {
-    ElMessage.error(String(e?.message || e))
-  } finally {
-    nurturing.value = false
-  }
-}
-
 onUnmounted(() => {
   if (poller) { clearInterval(poller); poller = null }
   if (chartTimer) { clearInterval(chartTimer); chartTimer = null }
   if (tokenChartHandle) { disposeChart(tokenChartHandle); tokenChartHandle = null }
-  if (energyChartHandle) { disposeChart(energyChartHandle); energyChartHandle = null }
-  if (nurtureHintTimer) { clearTimeout(nurtureHintTimer); nurtureHintTimer = null }
 })
 watch(iid, loadAll)
 </script>
@@ -755,25 +657,6 @@ h3 { margin: 0 0 var(--space-3); font-size: 14px; }
   flex-wrap: wrap;
 }
 
-/* 加鸡腿 / 能量包按钮（Energy 卡） */
-.nurture-btn {
-  background: color-mix(in oklab, var(--neon-cyan) 8%, var(--bg-elevated));
-  border: 1px solid color-mix(in oklab, var(--neon-cyan) 35%, transparent);
-  border-radius: var(--radius-sm);
-  padding: 2px 8px;
-  font-size: 16px;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-.nurture-btn:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--neon-cyan) 18%, var(--bg-elevated));
-  box-shadow: 0 0 8px color-mix(in oklab, var(--neon-cyan) 30%, transparent);
-}
-.nurture-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
 /* token 走势图切换 tab */
 .chart-tab {
   background: var(--bg-elevated);

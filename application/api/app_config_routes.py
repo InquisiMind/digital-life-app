@@ -333,15 +333,6 @@ def _write_model_cfg(instance_id: str, cfg: dict) -> None:
     p.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
-def _profile_key_name(pid: str) -> str:
-    return "LLM_KEY__" + re.sub(r"[^A-Za-z0-9]", "_", pid).upper()
-
-
-def _profiles_of(cfg: dict) -> list[dict]:
-    p = (cfg.get("model") or {}).get("profiles") or []
-    return p if isinstance(p, list) else []
-
-
 # ══ 供应商系统级档案（2026-11-09 zhp：key 全局一份，实例只选用）══════════
 # 单一来源 = config/local.yaml 的 custom_providers 段（引擎 resolve_runtime_provider
 # 的既有解析口径：model.provider: custom:<name>）。实例 app.yaml model 段只存
@@ -2375,7 +2366,7 @@ async def get_metrics(request: web.Request) -> web.Response:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 工具白名单（2026-11-05 · 参考 ai战略咨询平台 agent 配置范式）
+# 工具白名单（2026-11-05）
 # 语义与 get_tool_whitelist 对齐：非空列表=只放行清单内（条目可为 toolset 名
 # 或工具名）；null/空=全量。白名单只收紧不越过 reason 层。
 # ════════════════════════════════════════════════════════════════════════════
@@ -2909,7 +2900,7 @@ async def delete_instance_skill(request: web.Request) -> web.Response:
 async def upload_instance_skill(request: web.Request) -> web.Response:
     """POST /api/app/instances/{id}/skills/upload —— 上传 zip（内含 SKILL.md）。
 
-    与咨询平台同语义：zip ≤2MB，名字从 SKILL.md frontmatter 解析。
+    与业务侧上传同语义：zip ≤2MB，名字从 SKILL.md frontmatter 解析。
     校验逻辑单一来源 _parse_skill_zip（system_routes，与系统层上传共用）。
     """
     iid = request.match_info["instance_id"]

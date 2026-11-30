@@ -118,7 +118,7 @@ def test_overview_aggregates_instances_and_projects(isolated_project, app_with_o
     assert data["instances"][0]["avatar"] == "assets/avatar.png"
     assert data["instances"][0]["tagline"] == "测试实例"
     assert data["project_count"] == 1
-    # active=True 但没有 state.db / vitals → energy=0 → runtime=resting（精力<20 自动归类），
+    # active=True 但没有 state.db → 无 affair 状态 → runtime=resting，
     # process=online → visual=resting（三维度复合）
     assert data["instances"][0]["status"] in ("resting", "idle")
 
@@ -442,7 +442,7 @@ def test_instance_asset_404_when_missing(isolated_project, app_with_one_instance
 
 def _bootstrap_runtime_dbs(project_root, iid):
     """构造一个 fake instance 的 state.db + runtime_log.db，足以驱动
-    _read_instance_runtime_state：affair RUNNING + vitals energy + wake/turn 表。
+    _read_instance_runtime_state：affair RUNNING + wake/turn 表。
     返回 (state_db_path, runtime_db_path)。
     """
     import sqlite3
@@ -453,11 +453,9 @@ def _bootstrap_runtime_dbs(project_root, iid):
     state_db = data_dir / "state.db"
     runtime_db = data_dir / "runtime_log.db"
 
-    # state.db: vitals(energy=80) + affairs(RUNNING)
+    # state.db: affairs(RUNNING)
     conn = sqlite3.connect(str(state_db))
     try:
-        conn.execute("CREATE TABLE vitals (energy REAL)")
-        conn.execute("INSERT INTO vitals (energy) VALUES (80)")
         conn.execute(
             "CREATE TABLE affairs (affair_id TEXT PRIMARY KEY, goal TEXT, "
             "status TEXT, priority INTEGER, deadline TEXT, session_id TEXT, "
@@ -537,7 +535,7 @@ def test_runtime_state_idle_when_latest_wake_ended(isolated_project):
 
     from application.api.system_routes import _read_instance_runtime_state
 
-    _energy, runtime_state, _process, _health, _reason = _read_instance_runtime_state(
+    runtime_state, _process, _health, _reason = _read_instance_runtime_state(
         iid, active=True
     )
     assert runtime_state == "idle", "最新 wake 已结束但有孤儿 NULL，应为 idle"
@@ -568,7 +566,7 @@ def test_runtime_state_working_when_latest_wake_running(isolated_project):
 
     from application.api.system_routes import _read_instance_runtime_state
 
-    _energy, runtime_state, _process, _health, _reason = _read_instance_runtime_state(
+    runtime_state, _process, _health, _reason = _read_instance_runtime_state(
         iid, active=True
     )
     assert runtime_state == "working", "最新 wake 仍在跑，应为 working"

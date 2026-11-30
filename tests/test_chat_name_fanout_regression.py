@@ -40,7 +40,7 @@ def test_publish_chat_message_writes_complete_chat_id(tmp_path, monkeypatch, req
     M = _setup(tmp_path, monkeypatch, request)
     from domain.conversations import publish_chat_message
 
-    full_chat_id = "oc_5ff7967bf54926410a315cb8ce9e4079"
+    full_chat_id = "oc_0123456789abcdef0123456789abcdef"
     publish_chat_message(
         chat_id=full_chat_id,
         sender_id="self-iid",

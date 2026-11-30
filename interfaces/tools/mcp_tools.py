@@ -60,7 +60,16 @@ def _make_handler(server: str, tool: str):
     async def _handler(args: dict, **_) -> str:
         from infrastructure import mcp_client
 
-        return await mcp_client.call_server_tool(server, tool, args or {})
+        # 调用者身份随调用转发（FR-046，006 小镇沙盒）——与发言工具的发送者
+        # 标注同模式：引擎从实例上下文取，模型不填写。无上下文则不带头。
+        try:
+            from infrastructure.config import current_instance_id
+
+            caller = current_instance_id()
+        except Exception:  # noqa: BLE001 — 身份缺失不拦工具，server 侧自行兜底
+            caller = ""
+        return await mcp_client.call_server_tool(
+            server, tool, args or {}, caller=caller)
     return _handler
 
 
@@ -74,7 +83,7 @@ def register_server(server: str, exclude: frozenset[str] = frozenset(),
     业务工具结果自带 authorizationUrl，自愈不需要它， agent 面上不出现）。
     instance_hidden：服务型专属 server——实例默认面排除（工具可见性引擎旗标）。
     service_only：岗位授予制 server——从一切默认面排除，显式授予才可见
-    （服务侧发放走岗位面清单，见 business/consulting/tool_face）。
+    （服务侧发放走岗位面清单，见业务层 tool_face）。
     description_notes：裸工具名 → [使用注意] 补注，附加到描述末尾且保证可见
     （local.yaml mcp.servers 段 description_notes 键）。
     """

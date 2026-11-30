@@ -36,13 +36,11 @@ TOOLSETS = {
         "description": "Digital Life sense tools for time, state, events, and memory",
         "tools": [
             "sense_wake_reason",
-            "sense_vitals",
             "sense_time",
             "sense_event_queue",
             "sense_event_detail",
             "sense_self",
             "sense_memory",
-            "sense_nurture_log",
             "sense_scratchpad",
             "sense_todos",
             "sense_contacts",

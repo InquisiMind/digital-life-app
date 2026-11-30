@@ -227,13 +227,6 @@ def _handle_execute_code(args: dict, **kw: Any) -> str:
         timeout=args.get("timeout"),
         cwd=task_ws,
     )
-    # Consume energy
-    try:
-        from domain.vital.simulation import ENERGY_COST_PER_CALL
-        from domain.vital import consume_energy
-        consume_energy(ENERGY_COST_PER_CALL, reason="execute_code")
-    except Exception:
-        pass
     return result
 
 

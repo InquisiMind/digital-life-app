@@ -83,16 +83,6 @@ class Attachment:
             return "video"
         return "file"
 
-    def to_summary(self) -> dict:
-        """给 events payload / chat_stream 用的轻量摘要——不含本地路径。"""
-        return {
-            "attachment_id": self.attachment_id,
-            "source": self.source,
-            "mime": self.mime,
-            "kind": self.kind,
-            "size_bytes": self.size_bytes,
-        }
-
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS attachments (

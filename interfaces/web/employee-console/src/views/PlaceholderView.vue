@@ -51,7 +51,6 @@
           {{ inst.tagline }}
         </p>
         <div class="mono" style="font-size: 12px; color: var(--text-muted);">
-          <div>energy: <span style="color: var(--neon-cyan)">{{ Math.round(inst.energy) }}%</span></div>
           <div>active: {{ inst.active }}</div>
           <div>id: {{ inst.id.slice(0, 8) }}…</div>
         </div>

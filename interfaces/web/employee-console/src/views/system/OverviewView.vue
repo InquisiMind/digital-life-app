@@ -101,11 +101,6 @@
               <span class="status-dot" :class="inst.status"></span>
             </div>
 
-            <div class="energy-bar">
-              <div class="energy-fill" :style="{ width: inst.energy + '%', background: inst.accent_color || 'var(--neon-cyan)' }"></div>
-              <span class="energy-label">{{ Math.round(inst.energy) }}% energy</span>
-            </div>
-
             <div class="mono id-line">{{ safeSlice(inst.id, 0, 8) }}…</div>
 
             <!-- 离线/上线开关：stop 阻止冒泡到卡片本身的 enter 跳转 -->
@@ -351,30 +346,6 @@ onUnmounted(() => {
   letter-spacing: 0.06em;
   font-weight: 700;
 }
-
-.energy-bar {
-  position: relative;
-  height: 6px;
-  background: var(--bg-elevated);
-  border-radius: 3px;
-  margin: var(--space-3) 0;
-  overflow: hidden;
-}
-.energy-fill {
-  height: 100%;
-  border-radius: 3px;
-  box-shadow: 0 0 8px currentColor;
-  transition: width 800ms ease;
-}
-.energy-label {
-  position: absolute;
-  right: 0;
-  top: -16px;
-  font-size: 11px;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-}
-
 .id-line {
   font-size: 11px;
   color: var(--text-muted);

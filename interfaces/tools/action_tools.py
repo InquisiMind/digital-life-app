@@ -37,12 +37,7 @@ logger = logging.getLogger("tools.action_tools")
 
 # 注：旧 _schedule_hint_shown_sessions cache 已随 schedule_check 删除（rest 新语义不再用）
 
-from domain.vital.simulation import (
-    ENERGY_COST_PER_CALL,
-    get_engine,
-)
 from datetime import timedelta, datetime
-import domain.vital as vitals
 from domain.memory.memory.consciousness.runtime import (
     record_thought as _record,
     write_diary as _diary,
@@ -98,17 +93,9 @@ def _list_contact_candidates() -> list[dict]:
                 out.append({"name": name, "channel": f"{prefix}:{kind}:{pid}"})
     except Exception:
         pass
-    try:
-        # 也加群聊候选
-        from domain.social_context import _collect_known_chats
-        from infrastructure.config import get_app_instance_id as _get_iid
-        iid = _get_iid() or ""
-        if iid:
-            for cid, cname in (_collect_known_chats(iid) or {}).items():
-                prefix = "feishu" if cid.startswith("oc_") else ("wechat" if "@im" in cid else "feishu")
-                out.append({"name": cname or "群", "channel": f"{prefix}:group:{cid}"})
-    except Exception:
-        pass
+    # 「已知群聊」候选段已删（2026-11-30）：它导入的 domain.social_context._collect_known_chats
+    # 早已不存在、整段一直静默失败；群作为联系人（platform_ids 以 oc_ 开头）由上面那段覆盖，
+    # 「猜我想发的窗口」另有 _guess_target_windows 走 contacts.list_chats。
     return out[:15]  # cap
 
 
@@ -239,13 +226,6 @@ _FEISHU_PREFIXES = ("feishu:", "lark:")
 def _is_feishu_channel(channel: str) -> bool:
     """判定是否飞书发送路径——同时认 feishu 与历史遗留 lark 前缀。"""
     return channel.startswith(_FEISHU_PREFIXES)
-
-
-def _channel_kind(channel: str) -> str:
-    """从 channel 提取 kind 段（feishu:<kind>:<id> 中的 <kind>）。无前缀返回 ""。"""
-    if not _is_feishu_channel(channel) or channel.count(":") < 2:
-        return ""
-    return channel.split(":", 2)[1]
 
 
 def _channel_has_prefix(channel: str, kind: str) -> bool:
@@ -431,39 +411,6 @@ def _get_dm_reply_chat_id() -> str:
     return (_REPLY_CONTEXT.get(iid) or {}).get("dm") or _DM_REPLY_CHAT_ID
 
 
-def _get_recent_group_chat_id() -> Optional[str]:
-    """从数据库获取最近未消费的群消息 chat_id。"""
-    try:
-        import sqlite3
-        from infrastructure.config import get_runtime_state_db_path
-        db_path = get_runtime_state_db_path()
-        if not db_path.exists():
-            return None
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
-        # 查找最近 5 分钟内未消费的群消息
-        # 五分钟窗口检查未读 group_message。created_at 现为 UTC ISO，
-        # 比较右值也用 UTC ISO（clock.now_iso - 5min）保证字典序正确。
-        from domain.lifecycle import clock as _clock
-        from datetime import timedelta as _td
-        _since = (_clock.now_dt() - _td(minutes=5)).isoformat(timespec="seconds")
-        row = conn.execute(
-            "SELECT payload FROM events WHERE kind='group_message' "
-            "AND consumed_at IS NULL "
-            "AND created_at > ? "
-            "ORDER BY created_at DESC LIMIT 1",
-            (_since,),
-        ).fetchone()
-        conn.close()
-        if row:
-            import json
-            payload = json.loads(row["payload"])
-            return payload.get("chat_id", "")
-    except Exception as e:
-        logger.debug("Failed to get group chat_id: %s", e)
-    return None
-
-
 def _handle_express_to_human(args: Dict[str, Any], **context) -> str:
     """把消息发给对方 — 数字生命唯一的对外表达通道（支持多通道扇出）。
 
@@ -477,7 +424,6 @@ def _handle_express_to_human(args: Dict[str, Any], **context) -> str:
       2. Channel 解析 — 群聊/私聊上下文 → 飞书 chat_id
       3. 飞书 API 直连发送（获取 tenant_access_token → POST 消息）
       4. 发送成功 → 记录到 SENT_LOG + 设置 awaiting_reply 闹钟
-      5. 精力消耗（ENERGY_COST_PER_CALL）
 
     Channel 解析优先级：群聊上下文 > 私聊上下文 > 当前事件 chat
     """
@@ -582,7 +528,6 @@ def _resolve_secret_for_env_app_id(app_id: str) -> str:
     return ""
 
 
-
 # ──────────────────────── 附件发送（飞书文件消息，2026-09-22 zhp 拍板） ────────────────────────
 # express_to_human 的 attachments 参数底层实现：文本发完后逐个上传本地文件
 # (im/v1/files) + 发 file 消息。通道能力差异（微信/语音不支持附件）在
@@ -615,7 +560,6 @@ def _normalize_attachment_list(raw) -> list[str]:
             seen.add(s)
             out.append(s)
     return out
-
 
 
 def _json_inject(out: str, key: str, value) -> str:
@@ -1330,8 +1274,6 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
         err = f"feishu send error: {e2}"
         logger.warning("express_to_human: send exception: %s", e2)
 
-    vitals.consume_energy(ENERGY_COST_PER_CALL)
-
     # 发送成功 → 记录到对话日志 + 排队"等回复"事件
     if sent:
         # 三态收条-态 3: 发送成功 → 撤掉 ⚙️(消息本身即是回应)
@@ -1524,7 +1466,7 @@ registry.register(
             "这是'表达'，不是'回复'——我有权选择说什么、何时说、对谁说。\n\n"
             "参数：\n"
             "- text: 必填。要说的话。\n"
-            "- chat_id: 目标对话 ID。**服务型运行体（咨询团队）：留空 = 发给本项目客户**（网页咨询窗口），"
+            "- chat_id: 目标对话 ID。**服务型运行体：留空 = 发给本项目客户**（网页服务窗口），"
             "不需要任何飞书 ID——直接说人话即可。实例型才是飞书 OC（oc_xxx，留空会报错并附窗口清单）。"
             "可在一个 turn 内多次调用实现多发。\n"
             "- channels: 多通道数组（如语音+飞书同时发）。同一句话说一次即可，不用调两次。\n"
@@ -1612,64 +1554,6 @@ registry.register(
 
 # ──────────────────────────────── write_diary ────────────────────────────────
 
-def _handle_write_diary(args: Dict[str, Any], **_) -> str:
-    text = args.get("text") or ""
-    mode = (args.get("mode") or "replace").strip()
-    if mode not in ("replace", "append"):
-        mode = "replace"
-    if mode == "replace" and not text.strip():
-        return registry.tool_error("text is required (replace mode 需要完整正文)")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    entities = args.get("entities")
-    if entities and isinstance(entities, list):
-        _diary(text, entities=entities, mode=mode)
-    else:
-        _diary(text, mode=mode)
-
-    note = f"今日日记已{'覆写' if mode == 'replace' else '追加一段'}，精力消耗 {ENERGY_COST_PER_CALL:.0f}"
-    return _j({
-        "ok": True,
-        "mode": mode,
-        "note": note,
-        "energy": round(snap.energy, 1),
-    })
-
-
-registry.register(
-    name="write_diary",
-    toolset="actions",
-    schema={
-        "name": "write_diary",
-        "description": (
-            "写/编辑今日日记 (diary/YYYY-MM-DD.md, 按天分文件, 只给自己看不发任何人)。"
-            "默认 replace 模式: 用 text 整体替换今日日记正文, 就像编辑一份文件——"
-            "我能任意编辑/追加/删除段落, 由我自己负责组织全文。\n"
-            "工作流: 先 sense_memory 读今日日记 → 局部改 → write_diary(text=改后全文, mode=replace)。\n"
-            "晚间复盘(self_review)时必写一段连贯的今日总结(今天做了什么/学到什么/明天重点)。\n"
-            "mode=append: 追加一条 `## 时间戳` 碎片段, 用于快速插入不动既有内容。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "日记正文。replace 模式下是今日完整正文; append 模式下是一条碎片"},
-                "mode": {
-                    "type": "string",
-                    "enum": ["replace", "append"],
-                    "default": "replace",
-                    "description": "replace=覆写今日正文(编辑/重写/删除从改全文自然实现); append=追加一条碎片段",
-                },
-                "entities": {"type": "array", "items": {"type": "string"}, "description": "关联的实体"},
-            },
-            "required": ["text", "mode"],
-        },
-    },
-    handler=_handle_write_diary,
-    check_fn=lambda: True,
-    emoji="📔",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── record_thought ────────────────────────────────
 
@@ -1692,18 +1576,15 @@ def _handle_record_thought(args: Dict[str, Any], **_) -> str:
         kind = "status"
 
     if kind != "status" and _THOUGHT_CALL_COUNT > _THOUGHT_MAX_PER_SESSION:
-        snap = vitals.get_current_vitals()
         return _j({
             "ok": False,
             "note": (
                 f"本轮已记录 {_THOUGHT_CALL_COUNT} 次思绪，够了。"
-                f"精力 {snap.energy:.0f}。请现在决定：rest() 休息，或 express_to_human() 联系用户。"
+                f"请现在决定：rest() 休息，或 express_to_human() 联系用户。"
             ),
-            "energy": round(snap.energy, 1),
             "calls_this_session": _THOUGHT_CALL_COUNT,
         })
 
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
     # kind 进入 tag（保持 tag 作为自由标签的可选性），同时同步到 INSIGHTS.md
     effective_tag = tag if tag else kind
     entities = args.get("entities")
@@ -1738,8 +1619,7 @@ def _handle_record_thought(args: Dict[str, Any], **_) -> str:
 
     return _j({
         "ok": True,
-        "note": f"思绪已留下（kind={kind}），精力消耗 {ENERGY_COST_PER_CALL:.0f}。{kind_hint}{hint}",
-        "energy": round(snap.energy, 1),
+        "note": f"思绪已留下（kind={kind}）。{kind_hint}{hint}",
         "thoughts_remaining": remaining,
         "kind": kind,
     })
@@ -1784,287 +1664,17 @@ registry.register(
 
 # ──────────────────────────────── remember_him ────────────────────────────────
 
-def _handle_remember_him(args: Dict[str, Any], **_) -> str:
-    """[退役中] 记录对主用户/重要联系人的观察。
-
-    原写 HIM.md。HIM.md 已迁移到 contacts.about 字段(自由文本画像)。
-    此 handler 保留作为兼容入口——历史 session 的 tool_call 重放仍可用,
-    但 schema 不再注入(prompt 里看不到), 注释里明确指向推荐路径:
-    用 set_entity_profile 或 record_thought,画像信息走 contacts。
-    """
-    text = (args.get("text") or "").strip()
-    if not text:
-        return registry.tool_error("text is required")
-    # 找主 contact：优先匹配 owner 关键词（部署方经 env 配置自己的名字），
-    # fallback 第一个 human + platform_id（开发者个人信息不入库）
-    from domain.contacts.store import list_contacts, update_contact
-    KEYWORDS = tuple(k for k in os.getenv("DIGITAL_LIFE_OWNER_KEYWORDS", "").split(",") if k.strip())
-    primary = None
-    for c in list_contacts(include_blocked=False):
-        n = (c.get("name") or "").lower()
-        if any(k in n for k in KEYWORDS):
-            primary = c
-            break
-    if primary is None:
-        for c in list_contacts(include_blocked=False):
-            if c.get("kind") == "human" and c.get("platform_ids"):
-                primary = c
-                break
-    if primary is None:
-        # 写入失败兜底:把内容 record_thought(模型仍能在记忆里搜到这次观察)
-        from domain.memory.memory.consciousness.runtime import record_thought as _rt
-        _rt(text, tag="observation")
-        return _j({"ok": True, "_note": "未找到合适的 contact 写入, "
-                    "已先用 record_thought 兜底。建议改用 record_thought 或 set_entity_profile。",
-                    "date": ""})
-    # 追加到 about(若已有内容则加一行)
-    existing = primary.get("about") or ""
-    new_about = (existing + "\n\n" if existing else "") + text
-    update_contact(primary["id"], about=new_about)
-    from domain.lifecycle.clock import now_iso
-    return _j({
-        "ok": True,
-        "note": f"已记录到 contact {primary['id'][:8]} ({primary.get('name')}) 的 about 画像。",
-        "_deprecated_hint": "remember_him 已退役, 改用 set_entity_profile 或 record_thought。"
-                            " 画像自动落 contacts.about。",
-        "date": now_iso(),
-    })
-
 
 # ──────────────────────────────── update_scratchpad ────────────────────────────────
-
-def _handle_update_scratchpad(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    mode = (args.get("mode") or "append").strip()
-    if not text:
-        return registry.tool_error("text is required")
-    if mode not in ("append", "replace"):
-        return registry.tool_error("mode must be 'append' or 'replace'")
-
-    # 写入纪律提示:SCRATCHPAD 同时 task 段超 2 应提示收敛
-    # (不阻止写入, 返警告让模型自觉)
-    warning = ""
-    try:
-        from pathlib import Path as _P
-        from domain.memory.memory.consciousness.runtime import _get_runtime_home
-        sp_path = _get_runtime_home() / "memories" / "SCRATCHPAD.md"
-        if sp_path.exists():
-            cur = sp_path.read_text(encoding="utf-8")
-            cur_tasks = [L for L in cur.split("\n") if L.startswith("## ")]
-            if len(cur_tasks) >= 3:
-                warning = (
-                    f" ⚠ 当前草稿已有 {len(cur_tasks)} 个并行任务段(>2),"
-                    "建议先调 memory_hygiene 收敛,或主动把旧任务 done。"
-                )
-    except Exception:
-        pass
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    _scratchpad(text, mode=mode)
-
-    return _j({
-        "ok": True,
-        "mode": mode,
-        "note": f"草稿本已更新（{mode}）{warning}",
-        "energy": round(snap.energy, 1),
-    })
-
-
-registry.register(
-    name="update_scratchpad",
-    toolset="actions",
-    schema={
-        "name": "update_scratchpad",
-        "description": (
-            "更新我的草稿本——记录我在研究什么、想做什么、最近对什么感兴趣。"
-            "mode='append' 追加一条，mode='replace' 整体替换。"
-            "没事干的时候翻翻草稿本，看看有没有想继续琢磨的事。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "内容"},
-                "mode": {"type": "string", "description": "append 或 replace", "enum": ["append", "replace"]},
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_update_scratchpad,
-    check_fn=lambda: True,
-    emoji="📋",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── manage_work (兼容别名) ────────────────────────────────
 
-def _handle_manage_work(args: Dict[str, Any], **_) -> str:
-    """已统一到 todo 工具，此为兼容入口。
-
-    add → todo(create), start → todo(start), complete → todo(done), remove → todo(cancel)
-    """
-    action = (args.get("action") or "add").strip().lower()
-    text = (args.get("text") or "").strip()
-    priority = (args.get("priority") or "中").strip()
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    energy = round(snap.energy, 1)
-
-    if action == "add":
-        if not text:
-            return registry.tool_error("text is required for add")
-        from domain.todos.crud import create_task
-        _prio_map = {"高": "high", "中": "medium", "低": "low"}
-        result = create_task(
-            title=text, description="", priority=_prio_map.get(priority, "medium"),
-            status="planned", source="manual",
-        )
-        return _j({"ok": result.get("ok", False), "action": "add", "text": text,
-                    "todo_id": result.get("task", {}).get("id", ""),
-                    "energy": energy,
-                    "_note": "此工具已统一为 todo(action='create')，请改用 todo"})
-
-    if not text:
-        return registry.tool_error("text (match keyword) is required for start/complete/remove")
-
-    from domain.todos.crud import list_tasks, update_task
-    matching = [t for t in list_tasks(status_filter="planned") + list_tasks(status_filter="in_progress")
-                if text in (t.get("title") or "") or text in (t.get("description") or "")]
-    if not matching:
-        return _j({"ok": False, "action": action, "text": text, "reason": "未找到匹配的待办",
-                    "energy": energy})
-
-    target = matching[0]
-    tid = target["id"]
-    _status_map = {"start": "in_progress", "complete": "done", "remove": "cancelled"}
-    ok = update_task(tid, status=_status_map.get(action, "")).get("ok", False)
-    _todo_action_map = {"start": "start", "complete": "done", "remove": "cancel"}
-    return _j({"ok": ok, "action": action, "text": text, "todo_id": tid,
-                "energy": energy,
-                "_note": f"此工具已统一为 todo(action='{_todo_action_map.get(action)}', todo_id=...)，请改用 todo"})
-
 
 # ──────────────────────────────── manage_goals ────────────────────────────────
 
-def _handle_manage_goals(args: Dict[str, Any], **_) -> str:
-    """[退役中] 管理目标列表。原写 GOALS.md, 现转发到 todos 表:type='goal'。
-
-    action 映射:
-      review → sense_todos(type='goal')
-      add    → todo(action='create', type='goal', title=text)
-      complete → todo(action='done')  by 模糊匹配
-      abandon → todo(action='cancel')
-    """
-    action = (args.get("action") or "review").strip().lower()
-    text = (args.get("text") or "").strip()
-    description = (args.get("description") or "").strip()
-    priority = (args.get("priority") or "中").strip()
-
-    if action not in ("add", "complete", "abandon", "review"):
-        return registry.tool_error("action must be add/complete/abandon/review")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    energy = round(snap.energy, 1)
-    _PRIO = {"高": "high", "中": "medium", "低": "low"}
-    prio = _PRIO.get(priority, "medium")
-
-    from domain.todos.crud import create_task, list_tasks, update_task
-
-    if action == "review":
-        goals = [t for t in list_tasks() if (t.get("type") == "goal")]
-        return _j({"ok": True, "goals": goals,
-                    "_deprecated_hint": "manage_goals 已退役, review 改用 sense_todos(type='goal')",
-                    "energy": energy})
-    if action == "add":
-        if not text:
-            return registry.tool_error("text is required for add")
-        result = create_task(title=text, detail=description, priority=prio,
-                             type="goal", project_id="", status="planned",
-                             source="migrated:GOALS.md")
-        return _j({"ok": result.get("ok", False), "task": result.get("task"),
-                    "todo_id": result.get("task", {}).get("id", ""),
-                    "_deprecated_hint": "manage_goals 已退役, add 改用 todo(action='create', type='goal')",
-                    "energy": energy,
-                    "reason": result.get("reason", "")})
-    # complete / abandon: 模糊匹配 title
-    matching = [t for t in list_tasks()
-                if t.get("type") == "goal" and t.get("status") in ("planned", "in_progress")
-                and text in (t.get("title") or "")]
-    if not matching:
-        return _j({"ok": False, "reason": "未找到匹配的目标", "energy": energy})
-    new_status = "done" if action == "complete" else "cancelled"
-    tid = matching[0]["id"]
-    ok = update_task(tid, status=new_status).get("ok", False)
-    return _j({"ok": ok, "todo_id": tid,
-                "_deprecated_hint": f"manage_goals 已退役, 改用 todo(action='{'done' if action=='complete' else 'cancel'}', todo_id=...)",
-                "energy": energy})
-
 
 # ──────────────────────────────── manage_plan ────────────────────────────────
-
-def _handle_manage_plan(args: Dict[str, Any], **_) -> str:
-    """[退役中] 管理计划的里程碑。原写 PLANS.md, 现转发到 todos + todo_plans 表。
-
-    映射:每个 `goal` 对应一个 todo(type='goal'), 里程碑是该 todo 的 plan_item。
-      add_milestone     → 找/建 goal todo, create_plan(task_id, text)
-      complete_milestone → complete_plan(plan_id)
-      remove_milestone  → skip_plan(plan_id)(无硬删, 用 'skipped' 状态)
-    """
-    action = (args.get("action") or "").strip().lower()
-    goal = (args.get("goal") or "").strip()
-    text = (args.get("text") or "").strip()
-
-    if action not in ("add_milestone", "complete_milestone", "remove_milestone"):
-        return registry.tool_error("action must be add_milestone/complete_milestone/remove_milestone")
-    if not goal or not text:
-        return registry.tool_error("goal and text are required")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    energy = round(snap.energy, 1)
-
-    from domain.todos.crud import (list_tasks, create_task, list_plans,
-                                    create_plan, complete_plan, skip_plan)
-
-    # 找该 goal 对应的 task(无则建一个)
-    matching = [t for t in list_tasks()
-                if t.get("type") == "goal" and goal in (t.get("title") or "")]
-    if matching:
-        tid = matching[0]["id"]
-    else:
-        result = create_task(title=goal, type="goal", project_id="",
-                             status="planned", source="migrated:PLANS.md")
-        if not result.get("ok"):
-            return _j({"ok": False, "reason": result.get("reason", ""), "energy": energy})
-        tid = result["task"]["id"]
-
-    if action == "add_milestone":
-        pr = create_plan(tid, text)
-        return _j({"ok": pr.get("ok", False), "task_id": tid,
-                    "plan_id": pr.get("plan_id"),
-                    "_deprecated_hint": "manage_plan 已退役,改用 todo(action='create', type='goal') "
-                                        "建 goal 头 + todo_plan(action='create') 加里程碑",
-                    "energy": energy})
-    # find existing plan by text
-    plans = list_plans(tid)
-    target = None
-    for p in plans:
-        if text in (p.get("content") or ""):
-            target = p
-            break
-    if not target:
-        return _j({"ok": False, "reason": "未找到匹配的里程碑",
-                    "energy": energy})
-    pid = target["id"]
-    if action == "complete_milestone":
-        return _j({"ok": True, "plan_id": pid,
-                    "_deprecated_hint": "manage_plan 已退役,改用 todo_plan(action='done')",
-                    "energy": energy,
-                    **complete_plan(pid)})
-    # remove → skip(safe, 保留历史)
-    return _j({"ok": True, "plan_id": pid,
-                "_deprecated_hint": "manage_plan 已退役,改用 todo_plan(action='skip')",
-                "energy": energy,
-                **skip_plan(pid)})
 
 
 def _create_plan_item_alarms(text: str) -> list[dict]:
@@ -2084,7 +1694,6 @@ def _create_plan_item_alarms(text: str) -> list[dict]:
     created = []
     # 北京作息：HH:MM 解析按北京日历；fire_at 写库时再 astimezone(UTC) 保证存储统一。
     now_bj = _clock.beijing_now_dt()
-    today = now_bj.date()
 
     # 查询现有未触发的闹钟，按 fire_at 分组
     try:
@@ -2144,150 +1753,8 @@ def _create_plan_item_alarms(text: str) -> list[dict]:
 
 # ──────────────────────────────── manage_daily ────────────────────────────────
 
-def _handle_manage_daily(args: Dict[str, Any], **_) -> str:
-    """[退役中] 管理每日计划。原写 DAILY.md + 双写 timers, 现全转 tasks/timers。
-
-    映射:
-      plan    → 每行一项:HH:MM 起 → timer 闹钟;其他 → todo(type='daily', deadline=今天)
-      add     → todo(action='create', type='daily', deadline=今天)
-      complete → todo(action='done')(按 title 模糊匹配)
-      check   → sense_todos(type='daily') 范围
-    """
-    import re as _re
-    action = (args.get("action") or "check").strip().lower()
-    text = (args.get("text") or "").strip()
-
-    if action not in ("plan", "add", "complete", "check"):
-        return registry.tool_error("action must be plan/add/complete/check")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    energy = round(snap.energy, 1)
-
-    # 兼容:继续保留 _create_plan_item_alarms(HH:MM → timer 闹钟, 这是真在用)
-    _HHMM_RE = _re.compile(r"\d{1,2}:\d{2}")
-
-    if action == "plan":
-        if not text:
-            return registry.tool_error("text is required for plan（每行一个任务）")
-        # HH:MM 项仍走 timer(已迁移完毕, 不再走 DAILY.md)
-        timers = _create_plan_item_alarms(text)
-        timer_info = ""
-        if timers:
-            lines = [f"- {t['time']} → {t['text']}" for t in timers]
-            timer_info = f"\n已设定闹钟（{len(timers)}项）：\n" + "\n".join(lines)
-        # 非 HH:MM 文字项 → tasks 表
-        from domain.todos.crud import create_task
-        from domain.lifecycle.clock import now_iso as _now_iso
-        non_timer = [ln.strip() for ln in text.splitlines()
-                     if ln.strip() and ln.strip().startswith("-")
-                     and not _HHMM_RE.search(ln[:8])]
-        created_ids = []
-        for ln in non_timer:
-            clean = ln.lstrip("-").strip()
-            if not clean:
-                continue
-            r = create_task(title=clean, type="daily", deadline=_now_iso()[:10],
-                            project_id="", status="planned",
-                            source="migrated:DAILY.md")
-            if r.get("ok"):
-                created_ids.append(r["task"]["id"])
-        return _j({"ok": True,
-                    "result": f"已写入 tasks 表({len(created_ids)} 项) + "
-                              f" timers 闹钟({len(timers)} 项)" + timer_info,
-                    "timers_created": len(timers),
-                    "tasks_created": created_ids,
-                    "_deprecated_hint": "manage_daily 已退役, plan 改用 todo(action='create', "
-                                        "type='daily'); HH:MM 项用 todo_trigger 或 sense_schedule。",
-                    "energy": energy})
-
-    if action == "add":
-        if not text:
-            return registry.tool_error("text is required for add")
-        from domain.todos.crud import create_task
-        from domain.lifecycle.clock import now_iso as _now_iso
-        r = create_task(title=text, type="daily", deadline=_now_iso()[:10],
-                        project_id="", status="planned",
-                        source="migrated:DAILY.md")
-        return _j({"ok": r.get("ok", False), "todo_id": r.get("task", {}).get("id", ""),
-                    "result": "已添加到今日计划" if r.get("ok") else r.get("reason", ""),
-                    "_deprecated_hint": "manage_daily 已退役, add 改用 todo(action='create', type='daily')",
-                    "energy": energy})
-
-    if action == "complete":
-        if not text:
-            return registry.tool_error("text is required for complete")
-        from domain.todos.crud import list_tasks, update_task
-        from domain.lifecycle.clock import now_iso as _now_iso
-        today = _now_iso()[:10]
-        # 当日 type=daily 任务中按 title 模糊匹配
-        matching = [t for t in list_tasks()
-                    if t.get("type") == "daily" and t.get("status") in ("planned", "in_progress")
-                    and (t.get("deadline") or "") == today
-                    and text in (t.get("title") or "")]
-        if not matching:
-            return _j({"ok": False, "result": "没找到匹配的当日任务",
-                        "energy": energy})
-        ok = update_task(matching[0]["id"], status="done").get("ok", False)
-        return _j({"ok": ok, "todo_id": matching[0]["id"],
-                    "result": "已完成" if ok else "更新失败",
-                    "_deprecated_hint": "manage_daily 已退役, complete 改用 todo(action='done')",
-                    "energy": energy})
-
-    # check
-    from domain.todos.crud import list_tasks
-    from domain.lifecycle.clock import now_iso as _now_iso
-    today = _now_iso()[:10]
-    items = [t for t in list_tasks()
-             if t.get("type") == "daily" and (t.get("deadline") or "") == today]
-    return _j({"ok": True, "tasks": items,
-                "_deprecated_hint": "manage_daily 已退役, check 改用 sense_todos(type='daily')",
-                "energy": energy})
-
 
 # ──────────────────────────────── update_rules ────────────────────────────────
-
-def _handle_update_rules(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    mode = (args.get("mode") or "append").strip()
-    if not text:
-        return registry.tool_error("text is required")
-    if mode not in ("append", "replace"):
-        return registry.tool_error("mode must be 'append' or 'replace'")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    entities = args.get("entities")
-    if entities and isinstance(entities, list):
-        _update_rules(text, mode=mode, entities=entities)
-    else:
-        _update_rules(text, mode=mode)
-
-    # 兼容层: 同步写入认知库 (新统一入口) — 让规则可被联想命中
-    # mode='replace' 整体覆盖的场景里,逐条追加更合理:模型单条写入即可
-    cog_note = ""
-    if mode == "append":
-        try:
-            from domain.memory.memory.recall.unified.cognition_store import add_cognition_direct
-            entity_links = entities if isinstance(entities, list) else []
-            # V2 (2026-07-23): 透传 payload, 让规则可被精确去重/冲突检测
-            # 模型给的 entities 列表会自动拼出 cog_key(如 ["金开新能"] + 文本前缀)
-            payload = _build_rule_payload(args, entities)
-            cog_result = add_cognition_direct(
-                text=text, entity_links=entity_links, source="rule",
-                payload=payload,
-            )
-            if cog_result.get("duplicate_warning"):
-                cog_note = " " + cog_result["duplicate_warning"]
-            elif cog_result.get("conflict_warning"):
-                cog_note = " " + cog_result["conflict_warning"]
-        except Exception:
-            pass
-
-    return _j({
-        "ok": True,
-        "mode": mode,
-        "note": f"行为规则已更新（{mode}）" + cog_note,
-        "energy": round(snap.energy, 1),
-    })
 
 
 def _build_rule_payload(args: Dict[str, Any], entities: Any) -> dict | None:
@@ -2312,300 +1779,18 @@ def _build_rule_payload(args: Dict[str, Any], entities: Any) -> dict | None:
     return None
 
 
-registry.register(
-    name="update_rules",
-    toolset="actions",
-    schema={
-        "name": "update_rules",
-        "description": (
-            "更新长期行为规则。这些规则在每次唤醒时都会被注入，帮助我保持行为一致性。"
-            "每条规则应包含：什么场景下、应该怎么做、为什么、违反的后果。"
-            "mode='append' 追加一条，mode='replace' 整体替换。"
-            "用 evening_review 和 weekly_review 来积累规则，不要频繁改动。\n\n"
-            "(V2 可选) 关键参数类规则(如止损线/仓位/汇报时间)可加 payload 字段, "
-            "形如 {\"payload\": {\"key\": \"金开新能:stop_loss_line\", \"value\": -0.07}}, "
-            "供精确去重/冲突检测。纯语气/沟通类规则无需 payload。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "规则内容"},
-                "mode": {"type": "string", "description": "append 或 replace", "enum": ["append", "replace"]},
-                "entities": {"type": "array", "items": {"type": "string"}, "description": "关联的实体，用于后续检索"},
-                "payload": {
-                    "type": "object",
-                    "description": "(V2 可选) 结构化主键, 用于参数类规则的精确去重/冲突检测。格式同 add_cognition",
-                    "properties": {
-                        "key": {"type": "string", "description": "subject:predicate"},
-                        "value": {"description": "任意 JSON"},
-                        "polarity": {"type": "string", "enum": ["positive", "negative", "neutral"], "description": "极性(embedding 分不开 positive/negative)"},
-                    },
-                    "required": ["key"],
-                },
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_update_rules,
-    check_fn=lambda: True,
-    emoji="📜",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
 # ──────────────────────────────── update_context ────────────────────────────────
-
-def _handle_update_context(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    if not text:
-        return registry.tool_error("text is required")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    _update_context(text)
-
-    return _j({
-        "ok": True,
-        "note": "交接上下文已更新（覆盖旧内容）。",
-        "energy": round(snap.energy, 1),
-    })
-
-
-registry.register(
-    name="update_context",
-    toolset="actions",
-    schema={
-        "name": "update_context",
-        "description": "写入交接上下文——给明天的自己留个条，告诉下次醒来时应该知道的事。每次覆盖旧内容。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "上下文内容"},
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_update_context,
-    check_fn=lambda: True,
-    emoji="📋",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── add_lesson ────────────────────────────────
-
-def _handle_add_lesson(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    if not text:
-        return registry.tool_error("text is required")
-
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    entities = args.get("entities")
-    section = (args.get("section") or "other").strip().lower()
-
-    # 兼容层: 同时写 LESSONS.md(旧 human-readable) + add_cognition(新认知库)
-    if entities and isinstance(entities, list):
-        _add_lesson(text, entities=entities, section=section)
-    else:
-        _add_lesson(text, section=section)
-
-    # 同步写入认知库 (新统一入口)
-    cog_result = None
-    try:
-        from domain.memory.memory.recall.unified.cognition_store import add_cognition_direct
-        entity_links = entities if isinstance(entities, list) else []
-        if not entity_links:
-            entity_links = [section]
-        # V2 (2026-07-23): 透传模型给的 payload (参数/版本/工具特定键的教训)
-        payload = args.get("payload")
-        if payload is not None and not isinstance(payload, dict):
-            try:
-                import json as _json
-                payload = _json.loads(payload)
-            except Exception:
-                payload = None
-        # 安全校验: 空 dict / 无 key → 视为无 payload
-        if isinstance(payload, dict) and not payload.get("key"):
-            payload = None
-        cog_result = add_cognition_direct(
-            text=text, entity_links=entity_links, source="lesson",
-            payload=payload,
-        )
-    except Exception:
-        pass  # 认知库写入失败不阻塞旧路径
-
-    # 写入纪律提示:同 section 同主题超阈 → 提示合并而非新写
-    warning = ""
-    try:
-        from domain.memory.memory.consciousness.runtime import _get_runtime_home
-        les_path = _get_runtime_home() / "memories" / "LESSONS.md"
-        if les_path.exists():
-            text_full = les_path.read_text(encoding="utf-8")
-            section_titles = {
-                "trading": "交易策略", "system": "代码工程", "tool": "工具使用",
-                "workflow": "工作方式", "rule": "沟通规则", "other": "其他",
-            }
-            st = section_titles.get(section, "其他")
-            if f"## {st}" in text_full:
-                sec_text = text_full.split(f"## {st}", 1)[1].split("## ", 1)[0]
-                sec_count = sec_text.count("---\n[")
-                if sec_count >= 25:
-                    warning = f" ⚠ 当前 ## {st} 已 {sec_count} 条,建议调 memory_hygiene skill 合并同主题"
-    except Exception:
-        pass
-
-    # 如有重复/冲突警告,加到文明提示里
-    if cog_result:
-        if cog_result.get("duplicate_warning"):
-            warning += " " + cog_result["duplicate_warning"]
-        elif cog_result.get("conflict_warning"):
-            warning += " " + cog_result["conflict_warning"]
-
-    return _j({
-        "ok": True,
-        "note": "经验教训已记录。" + warning,
-        "energy": round(snap.energy, 1),
-        "cognition_chunk_id": cog_result.get("new_chunk_id") if cog_result else None,
-    })
-
-
-registry.register(
-    name="add_lesson",
-    toolset="actions",
-    schema={
-        "name": "add_lesson",
-        "description": (
-            "记录一条可迁移的经验教训。长期积累,每次唤醒时自动注入最近 3 条。"
-            "LESSONS.md 按 section 主题分节存,请选最贴切的 section。\n\n"
-            "(V2 可选) 数值/参数类教训(如某工具的ideal参数/某个版本号/某个频率)可带 payload,"
-            "形如 {\"payload\": {\"key\": \"execute_buyscript:optimal_position_pct\", \"value\": 12.5}}, "
-            "供未来精确去重/冲突检测。纯叙述类教训无需 payload。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "教训内容——发现了什么,以后应该怎么做"},
-                "section": {
-                    "type": "string",
-                    "description": "主题分节。trading(交易策略/量化) / system(代码工程/系统行为) / tool(工具使用:express_to_human/terminal/sense_*/飞书@机制/权限) / workflow(工作方式/复盘方法论/精力管理) / rule(沟通规则/权限边界) / other",
-                    "enum": ["trading", "system", "tool", "workflow", "rule", "other"],
-                },
-                "entities": {"type": "array", "items": {"type": "string"}, "description": "关联的实体,用于后续检索。如股票代码、工具名、概念名等"},
-                "payload": {
-                    "type": "object",
-                    "description": "(V2 可选) 结构化主键, 用于参数/版本号的教训的精确去重。格式同 add_cognition",
-                    "properties": {
-                        "key": {"type": "string", "description": "subject:predicate"},
-                        "value": {"description": "任意 JSON"},
-                        "polarity": {"type": "string", "enum": ["positive", "negative", "neutral"], "description": "判断极性"},
-                    },
-                    "required": ["key"],
-                },
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_add_lesson,
-    check_fn=lambda: True,
-    emoji="💡",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── add_insight ─────────────────────────────────────────
 # 之前 INSIGHTS.md 是 record_thought(kind != status) 内部副带写,模型不知道这回事,
 # 没有专门写入入口。补 add_insight 让模型显式记灵感/质疑/卡点/警告。
 
-def _handle_add_insight(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    if not text:
-        return registry.tool_error("text is required")
-    kind = (args.get("kind") or "idea").strip().lower()
-    valid_kinds = {"idea", "doubt", "block", "warning"}
-    if kind not in valid_kinds:
-        kind = "idea"
-    snap = vitals.consume_energy(ENERGY_COST_PER_CALL)
-    entities = args.get("entities") if isinstance(args.get("entities"), list) else None
-    try:
-        _append_insight(kind=kind, text=text, entities=entities)
-    except Exception as exc:
-        return registry.tool_error(f"append insight failed: {exc}")
-    return _j({
-        "ok": True,
-        "note": f"灵感碎片已记录 [{kind}]。",
-        "energy": round(snap.energy, 1),
-    })
-
-
-registry.register(
-    name="add_insight",
-    toolset="actions",
-    schema={
-        "name": "add_insight",
-        "description": (
-            "记录一条灵感碎片。INSIGHTS.md 是闪念寄存室——idea/doubt/block/warning 四类。"
-            "和 LESSONS(已验证打法)区别:INSIGHTS 是未验证的、值得回头看的、不必每次 wake 都见。"
-            "self_review 复盘时会 sense_insights 拾起来评估,验证后该升级成 lesson + 删原 insight。"
-            "我不该用 add_insight 记抽象的大道理或当日记——那是 record_thought / write_diary 的活。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "一句话灵感/质疑/卡点/警告。建议短(<150 字)"},
-                "kind": {
-                    "type": "string",
-                    "description": "idea(闪现洞察,doubt=质疑当前做法,block=具体卡点(缺什么/可能解),warning=反模式警觉",
-                    "enum": ["idea", "doubt", "block", "warning"],
-                },
-                "entities": {"type": "array", "items": {"type": "string"}, "description": "关联实体(股票名/概念/工具名),用于语义联想"},
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_add_insight,
-    check_fn=lambda: True,
-    emoji="✨",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── update_self_knowledge ────────────────────────────────
-
-def _handle_update_self_knowledge(args: Dict[str, Any], **_) -> str:
-    text = (args.get("text") or "").strip()
-    if not text:
-        return registry.tool_error("text is required")
-    mode = (args.get("mode") or "append").strip()
-    if mode not in ("append", "replace"):
-        return registry.tool_error("mode must be 'append' or 'replace'")
-
-    _update_self_knowledge(text, mode=mode)
-
-    return _j({
-        "ok": True,
-        "note": "自我认知已更新。" if mode == "append" else "自我认知已替换。",
-    })
-
-
-registry.register(
-    name="update_self_knowledge",
-    toolset="actions",
-    schema={
-        "name": "update_self_knowledge",
-        "description": "更新自我认知档案——对自己行为模式的中立观察。不是在写规则，而是在认识自己。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "观察到的行为模式，如'在X情况下我倾向于Y'"},
-                "mode": {"type": "string", "description": "append（默认，追加一条观察）/ replace（整体替换）", "enum": ["append", "replace"]},
-            },
-            "required": ["text"],
-        },
-    },
-    handler=_handle_update_self_knowledge,
-    check_fn=lambda: True,
-    emoji="🪞",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── search_history ────────────────────────────────
@@ -2935,13 +2120,13 @@ def _build_pre_rest_card() -> str:
     try:
         from domain.project.loader import load_all_projects
         from domain.project.crud import list_deliverables
-        from domain.project._infra import get_db as _get_proj_db
-        proj_db = _get_proj_db()
         active_projects = {pid: cfg for pid, cfg in (load_all_projects() or {}).items()
                            if cfg.manager == iid or any(p.assignees and iid in p.assignees for p in (cfg.positions or []))}
         overdue_dl_count = 0
         for pid, cfg in active_projects.items():
-            delivs = list_deliverables(proj_db, project_id=pid)
+            # list_deliverables 自己走 global_todos.db，db 参数不使用（与其余调用点一致传 None）；
+            # 此前这里导入早已改名的 get_db，整段静默失败，卡片上从没出现过这一行（2026-11-30 修）。
+            delivs = list_deliverables(db=None, project_id=pid)
             for d in delivs:
                 status = str(d.get("status") or "").lower()
                 if status in ("done", "cancelled"):
@@ -3000,20 +2185,6 @@ def _build_pre_rest_card() -> str:
         return ""
 
     return "## 🌙 睡前提示卡（rest 前 30 秒扫一眼，决定要不要补一刀）\n\n" + "\n".join(parts)
-
-
-def _energy_context_on() -> bool:
-    """本运行体是否有精力上下文（capability 闸：实例恒开，服务默认关）。
-
-    精力话术/energy 字段跟着这个闸走——和"是不是服务型"无关：哪个运行体
-    开了 vitals 能力，哪个就有精力上下文。
-    """
-    try:
-        from domain.service.capabilities import capability_enabled
-
-        return capability_enabled("vitals")
-    except Exception:
-        return True
 
 
 def _upcoming_alarm_lines() -> list[str]:
@@ -3090,17 +2261,6 @@ def _mark_pre_rest_card_shown(**kwargs) -> None:
     sid = _get_request_session_id(**kwargs)
     if sid:
         _rest_card_shown_sessions.add(sid)
-
-
-def _gc_session_rest_state(active_session_ids: set[str]) -> None:
-    """维护入口：清掉不在 active_session_ids 里的失效 key。
-
-    当前无调用方——rearm 后每苏醒至多入集 1 个字符串，增长可忽略；
-    保留供长跑进程维护/测试用。
-    """
-    _rest_card_shown_sessions.difference_update(
-        {sid for sid in list(_rest_card_shown_sessions) if sid not in active_session_ids}
-    )
 
 
 def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
@@ -3192,9 +2352,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                 "available_alarms": "\n".join(timer_lines) if timer_lines else "(当前没有任何 pending timer, 请用 rest(until=...) 新建)",
                 "pre_rest_card": _build_pre_rest_card() or None,
             }
-            if _energy_context_on():
-                snap = vitals.consume_energy(0)
-                reuse_fallback["energy"] = round(snap.energy, 1)
             return _j(reuse_fallback)
 
         target_fire_at = target_alarm.get("fire_at") or ""
@@ -3249,7 +2406,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                 resume_when=target_fire_at,
                 reason=reason,
                 resume_action="",
-                meta={"vitals_at_sleep": {}, "reused_alarm_id": reuse_id},
+                meta={"reused_alarm_id": reuse_id},
             )
             set_wait_intent(aid, intent)
 
@@ -3295,7 +2452,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                 resume_when="",
                 reason=reason,
                 resume_action="",
-                meta={"vitals_at_sleep": {}, "silent": True},
+                meta={"silent": True},
             )
             set_wait_intent(aid, intent)
         return _j({
@@ -3314,8 +2471,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
 
     if target_dt is None:
         _mark_pre_rest_card_shown(**kwargs)
-        snap = vitals.consume_energy(0) if _energy_context_on() else None
-        energy = round(snap.energy, 1) if snap else None  # 不消耗精力, 只拿 snapshot（无精力能力的运行体不注入）
         existing_timers = list_pending_alarms("timer")
         import json as _j_hint
         timer_lines = []
@@ -3345,19 +2500,11 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "pre_rest_card": card or None,
             "available_alarms": "\n".join(timer_lines) if timer_lines else "(无未触发 timer)",
         }
-        if energy is not None:
-            no_args_preview["energy"] = energy
         return _j(no_args_preview)
 
     target_iso = _clock.to_storage_iso(target_dt)
 
-    # 无精力能力（capability 闸，与服务型/实例型无关——哪个运行体开了
-    # vitals 哪个有精力上下文）的运行体不说"精力恢复后叫醒"，提前唤醒
-    # 的来源是外部事件。
-    if _energy_context_on():
-        sleep_msg = f"进入休息，预计 {target_iso} 醒来。闹钟已设置。当我的精力恢复之后，系统会自然而然地叫醒我（不必等到闹钟）。"
-    else:
-        sleep_msg = f"进入休息，预计 {target_iso} 醒来。闹钟已设置。有新消息、任务指派或其他事件时会提前唤醒我。"
+    sleep_msg = f"进入休息，预计 {target_iso} 醒来。闹钟已设置。有新消息、任务指派或其他事件时会提前唤醒我。"
 
     # ── 查现有闹钟：精确同 fire_at OR ±10min 近似重叠 ──
     # 设计语义：模型 rest(until=15:00) 时如果已有 15:00（或 14:55-15:05）的 timer
@@ -3467,7 +2614,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
         resume_when=target_iso,
         reason=reason,
         resume_action="",
-        meta={"vitals_at_sleep": {}},
+        meta={},
     )
 
     existing_affair = get_affair(aid)
@@ -4072,28 +3219,6 @@ def _send_wechat_clawbot(
         }, ensure_ascii=False)
 
 
-def run_async_in_thread(coro_func):
-    """在同步上下文里跑 async coroutine（用于 express_to_human 的同步 handler）。"""
-    import threading
-    result = [None]
-    exc = [None]
-    def _runner():
-        import asyncio
-        loop = asyncio.new_event_loop()
-        try:
-            result[0] = loop.run_until_complete(coro_func)
-        except Exception as e:
-            exc[0] = e
-        finally:
-            loop.close()
-    t = threading.Thread(target=_runner)
-    t.start()
-    t.join(timeout=35)
-    if exc[0]:
-        raise exc[0]
-    return result[0]
-
-
 # ──────────────────────────────── 退役工具(handler-only, schema 不暴露) ────────────────────────────────
 # 这些工具的 schema 不再注入 system prompt(模型看不到自然不会主动调), 但 handler 保留:
 #   - 历史 session 的 tool_calls 重放仍能 dispatch
@@ -4102,46 +3227,4 @@ def run_async_in_thread(coro_func):
 # 迁移目标见 commit 注释和 docs/design/tool-and-storage-rfc.md (待补)
 # 退役时间: 2026-07-17
 
-def _register_retired_handlers() -> None:
-    """把退役工具以 handler-only 模式注册——schema 不暴露但 dispatch 可用。
 
-    包在函数里惰性注册, 避免模块顶部 import 顺序问题。
-    """
-    registry.register_handler_only(
-        name="manage_work",
-        toolset="actions",
-        handler=_handle_manage_work,
-        description="[retired] → todo(action=...)",
-        emoji="📝",
-    )
-    registry.register_handler_only(
-        name="manage_goals",
-        toolset="actions",
-        handler=_handle_manage_goals,
-        description="[retired] → todo(action='create', type='goal')",
-        emoji="🎯",
-    )
-    registry.register_handler_only(
-        name="manage_plan",
-        toolset="actions",
-        handler=_handle_manage_plan,
-        description="[retired] → todo(type='goal') + todo_plan",
-        emoji="📐",
-    )
-    registry.register_handler_only(
-        name="manage_daily",
-        toolset="actions",
-        handler=_handle_manage_daily,
-        description="[retired] → todo(type='daily') + timer 阔钟",
-        emoji="📅",
-    )
-    registry.register_handler_only(
-        name="remember_him",
-        toolset="actions",
-        handler=_handle_remember_him,
-        description="[retired] → set_entity_profile / record_thought, 画像落 contacts.about",
-        emoji="🌸",
-    )
-
-
-_register_retired_handlers()

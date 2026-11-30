@@ -21,7 +21,6 @@ from typing import Any
 from infrastructure.config import get_app_instance_id
 from infrastructure.persistence.instance.memory import MemoryDB
 from infrastructure.persistence.instance.runtime_log import RuntimeLogDB
-from infrastructure.persistence.instance.vitals import VitalsDB
 from infrastructure.persistence.instance.workflow import WorkflowDB
 
 
@@ -29,7 +28,6 @@ from infrastructure.persistence.instance.workflow import WorkflowDB
 class InstanceBundle:
     audit: RuntimeLogDB
     memory: MemoryDB
-    vitals: VitalsDB
     workflow: WorkflowDB
 
     @property
@@ -42,7 +40,7 @@ _CACHE_LOCK = RLock()
 
 
 def get_instance_bundle(instance_id: str | None = None) -> InstanceBundle:
-    """Return the 4-port bundle for ``instance_id`` (memoized per instance).
+    """Return the 3-port bundle for ``instance_id`` (memoized per instance).
 
     Falls back to the current infra ContextVar instance id when None.
     """
@@ -54,7 +52,6 @@ def get_instance_bundle(instance_id: str | None = None) -> InstanceBundle:
         bundle = InstanceBundle(
             audit=RuntimeLogDB(instance_id=iid),
             memory=MemoryDB(instance_id=iid),
-            vitals=VitalsDB(instance_id=iid),
             workflow=WorkflowDB(instance_id=iid),
         )
         _BUNDLE_CACHE[iid] = bundle
@@ -70,10 +67,6 @@ def get_memory(instance_id: str | None = None) -> MemoryDB:
     return get_instance_bundle(instance_id).memory
 
 
-def get_vitals(instance_id: str | None = None) -> VitalsDB:
-    return get_instance_bundle(instance_id).vitals
-
-
 def get_workflow(instance_id: str | None = None) -> WorkflowDB:
     return get_instance_bundle(instance_id).workflow
 
@@ -82,7 +75,7 @@ def reset_cache() -> None:
     """Drop all cached bundles (mostly for tests)."""
     with _CACHE_LOCK:
         for bundle in _BUNDLE_CACHE.values():
-            for db in (bundle.audit, bundle.memory, bundle.vitals, bundle.workflow):
+            for db in (bundle.audit, bundle.memory, bundle.workflow):
                 try:
                     db.close()
                 except Exception:
@@ -95,7 +88,6 @@ __all__: list[str] = [
     "get_instance_bundle",
     "get_audit",
     "get_memory",
-    "get_vitals",
     "get_workflow",
     "reset_cache",
 ]

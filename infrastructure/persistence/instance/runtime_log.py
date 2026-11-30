@@ -498,12 +498,6 @@ class RuntimeLogDB(InstanceDB):
                     pass
         return rows
 
-    def list_wakes_by_session(self, session_id: str) -> list[dict[str, Any]]:
-        """按 session_id 拉所有 wake。"""
-        return self.fetchall(
-            "SELECT * FROM wake WHERE session_id = ? ORDER BY started_at",
-            (session_id,),
-        )
 
     # ---- input reconstruction --------------------------------------------
 

@@ -4,7 +4,7 @@ Covers:
 - Alarm CRUD (set, cancel by id/kind/filter, fire, list)
 - Event queue (emit, pop, consume, debounce)
 - Alarm → event integration (fire_due_alarms → emit_event → pop_due_events)
-- Deprecated paths (cancel_pending_events still works, schedule_vital_threshold_events)
+- Deprecated paths (cancel_pending_events still works)
 """
 
 from __future__ import annotations
@@ -333,11 +333,6 @@ class TestDeprecatedPaths:
         # The exact count depends on implementation
         assert isinstance(n, int)
 
-    def test_schedule_vital_threshold_events_exists(self):
-        from domain.lifecycle.events import schedule_vital_threshold_events
-        # Deprecated but should not raise ImportError
-        assert callable(schedule_vital_threshold_events)
-
     def test_emit_event_fire_at_kwarg_accepted(self, test_db):
         from domain.lifecycle.events import emit_event
         future = (_clock_now_dt() + timedelta(days=1)).isoformat(timespec="seconds")
@@ -362,7 +357,7 @@ class TestDebounce:
     def test_debounce_enabled_for_group_message(self, test_db):
         # 2026-10-08 决策反转:group_message 事件层防抖重开(窗口=45s accumulate)。
         # 原窗口=0 是因为合并移到 ingress adapter(interfaces/ingress/group_buffer.py,
-        # 人工飞书群上游已预合批);但服务群路径(business/consulting/social.py 的
+        # 人工飞书群上游已预合批);但服务群路径(业务层 social 的
         # svcgroup 投递)逐条 emit、无任何一层合批,吴总项目实测 26 事件 16 次唤醒
         # 并把全队拖进 GLM 429。人工路径的预合批事件 45s 内相继到达时合并,语义一致。
         from domain.lifecycle.events import emit_event

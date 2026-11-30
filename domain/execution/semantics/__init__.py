@@ -18,11 +18,6 @@ from .events import (
 from .runtime_ports import ExecutionEngineEventAdapter, RuntimeEnginePort, RuntimeExecutionResult
 
 
-def get_vitals_engine():
-    """Return the vitals simulation engine without creating import cycles."""
-    from domain.vital.simulation import get_engine
-    return get_engine()
-
 __all__ = [
     "ExecutionRequest",
     "ExecutionState",
@@ -41,7 +36,6 @@ __all__ = [
     "StateUpdateEvent",
     "RuntimeEnginePort",
     "RuntimeExecutionResult",
-    "get_vitals_engine",
     "sanitize_display_payload",
     "validate_event_sequence",
     "validate_execution_event",

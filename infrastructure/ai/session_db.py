@@ -471,58 +471,6 @@ class SessionDB:
             ).fetchone()
         self._current_segment[session_id] = max(row["max_seg"] or 0, 0)
 
-    def get_messages_by_chat(
-        self, chat_id: str, limit: int = 20, exclude_session_id: str = ""
-    ) -> list[dict[str, Any]]:
-        """跨 session 拉某 chat 的近 N 条 messages（含 user/assistant/tool）。
-
-        用于群聊/私聊 wake 时，让模型看到该 chat 在所有历史 session 中的对话
-        （中的最近一段），而不限于当前 session_id。
-
-        Args:
-            chat_id: 目标 chat (oc_xxx)
-            limit: 拉多少条（按时间倒序，最后逆序返回时间正序）
-            exclude_session_id: 排除某 session（避免与 prev_history already-loaded 重复）
-        """
-        if not chat_id:
-            return []
-        sql = (
-            "SELECT * FROM messages WHERE chat_id = ? "
-            "AND role IN ('user', 'assistant')"
-        )
-        params: list = [chat_id]
-        if exclude_session_id:
-            sql += " AND session_id != ?"
-            params.append(exclude_session_id)
-        sql += " ORDER BY timestamp DESC, id DESC LIMIT ?"
-        params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-        rows = [dict(r) for r in rows]
-        for m in rows:
-            if m.get("tool_calls"):
-                try:
-                    m["tool_calls"] = json.loads(m["tool_calls"])
-                except Exception:
-                    m["tool_calls"] = []
-        # 时间正序（最早到最近）
-        return list(reversed(rows))
-
-    def get_messages_in_segment(self, session_id: str, segment_index: int) -> list[dict[str, Any]]:
-        """获取指定段的 messages。"""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM messages WHERE session_id=? AND segment_index=? ORDER BY timestamp, id",
-                (session_id, segment_index),
-            ).fetchall()
-        messages = [dict(row) for row in rows]
-        for message in messages:
-            if message.get("tool_calls"):
-                try:
-                    message["tool_calls"] = json.loads(message["tool_calls"])
-                except Exception:
-                    message["tool_calls"] = []
-        return messages
 
     def get_segment_count(self, session_id: str) -> int:
         """获取 session 的段数量。"""
@@ -533,33 +481,6 @@ class SessionDB:
             ).fetchone()
         return (row["max_seg"] or 0) + 1
 
-    def get_all_segments(self, session_id: str) -> list[list[dict[str, Any]]]:
-        """获取 session 的所有段，每段一个列表。"""
-        messages = self.get_messages(session_id)
-        segments: list[list[dict[str, Any]]] = []
-        current: list[dict[str, Any]] = []
-        current_index = -1
-        for msg in messages:
-            seg_idx = msg.get("segment_index", 0)
-            if seg_idx != current_index:
-                if current:
-                    segments.append(current)
-                current = [msg]
-                current_index = seg_idx
-            else:
-                current.append(msg)
-        if current:
-            segments.append(current)
-        return segments
-
-    def get_message_count(self, session_id: str) -> int:
-        """获取 session 的消息数量。"""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) as cnt FROM messages WHERE session_id=?",
-                (session_id,),
-            ).fetchone()
-        return row["cnt"] or 0
 
     def get_tool_call_count(self, session_id: str) -> int:
         """获取 session 的工具调用次数。"""

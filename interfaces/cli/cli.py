@@ -597,9 +597,9 @@ def _logs(args: argparse.Namespace) -> int:
 
 
 def _init(args: argparse.Namespace) -> int:
-    """Bootstrap new Digital Life instances.
+    """Bootstrap a new Digital Life instance.
 
-    无 --display-name → bootstrap 默认 zero + alpha（experience pack,体验用）
+    无 --display-name → 只打印指引（首启 start 自动预置出厂实例）
     有 --display-name <name> → 建 1 个自定义实例
     """
     if args.display_name:
@@ -608,14 +608,11 @@ def _init(args: argparse.Namespace) -> int:
         print(f"✓ Instance '{args.display_name}' bootstrapped.")
         print("  下一步: digital-life start")
     else:
-        # 默认 bootstrap zero + alpha
-        from infrastructure.http.server import ensure_default_instances
-        created = ensure_default_instances()
-        if created:
-            print(f"✓ 已 bootstrap {len(created)} 个实例: {', '.join(n for n, _ in created)}")
-            print("  下一步: digital-life start")
-        else:
-            print("✓ 实例已存在,无需重新 bootstrap。要建新实例用 --display-name <name>")
+        # 全新装机首启 `digital-life start` 会自动预置小满+小力+内部群（出厂预设），
+        # init 不再隐式创建任何实例；要建自定义实例用 --display-name。
+        print("未指定 --display-name。")
+        print("  全新装机直接 `digital-life start`：首启自动预置 小满+小力+内部群。")
+        print("  要建自定义实例: digital-life init --display-name <name>")
     return 0
 
 
@@ -656,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
 
     init_cmd = subparsers.add_parser("init", help="Bootstrap new Digital Life instances")
     init_cmd.add_argument("--display-name", default=None,
-                         help="Custom instance name. 不传则 bootstrap 默认 zero + alpha")
+                         help="Custom instance name. 不传则只打印指引（首启 start 会自动预置出厂实例）")
     init_cmd.set_defaults(func=_init)
 
     args = parser.parse_args(argv)

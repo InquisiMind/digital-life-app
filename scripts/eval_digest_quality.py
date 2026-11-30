@@ -35,10 +35,13 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-INSTANCES = {
-    "zero": "c2a5c8e8-e4f5-4c69-be3e-aac49903081d",
-    "alpha": "5052c33a-e700-44dd-aea3-00e04a661ab1",
-}
+def _discover_instances() -> dict[str, str]:
+    """自动发现全部 active 实例（短 id → uuid）。"""
+    from infrastructure.config import discover_active_instances
+    return {iid[:8]: iid for iid in discover_active_instances()}
+
+
+INSTANCES = _discover_instances()
 
 # 高价值产出模式(信息密度高)
 HIGH_VALUE_PATTERNS = [

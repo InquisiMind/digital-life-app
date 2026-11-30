@@ -20,8 +20,7 @@ import pytest
 
 
 def _redirect_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """把 infrastructure.config.get_instance_dir 重定向到 tmp_path/apps/<id>,
-    并重置 vector / consolidation 的 _mem_dir_cache。"""
+    """把 infrastructure.config.get_instance_dir 重定向到 tmp_path/apps/<id>。"""
     instance_id = "test-seg-idx"
     apps_root = tmp_path / "apps"
     apps_root.mkdir(parents=True, exist_ok=True)
@@ -36,11 +35,6 @@ def _redirect_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         "get_instance_dir",
         lambda iid=None: expected_dir,
     )
-    import domain.memory.memory.recall.vector as vec_mod
-    import domain.memory.memory.summaries.consolidation_runtime as cons_mod
-
-    vec_mod._mem_dir_cache = None
-    cons_mod._mem_dir_cache = None
     return expected_dir / "data" / "memories"
 
 
@@ -50,12 +44,15 @@ def test_digest_segment_in_dynamic_sources() -> None:
     from domain.memory.memory.recall.vector import _DYNAMIC_SOURCES, _ALL_SOURCES
 
     assert "digest_segment" in _DYNAMIC_SOURCES, (
-        "MUST entry `digest_segment` with weight/threshold/decay; "
+        "MUST entry `digest_segment` with threshold/decay; "
         "spec §User Story 1 — segment narrative must be retrievable"
     )
     assert "digest_segment" in _ALL_SOURCES
     cfg = _DYNAMIC_SOURCES["digest_segment"]
-    assert {"weight", "threshold", "decay_hours"} <= set(cfg.keys())
+    assert {"threshold", "decay_hours"} <= set(cfg.keys())
+    # 来源权重已于 2026-11-30 整体移除（它把几条巨型合并规则抬到每次检索的最前面）；
+    # 配置里不该再冒出 weight 键——见 tests/test_memory_recall_ranking.py
+    assert "weight" not in cfg
 
 
 def test_segment_narrative_is_indexed_after_consolidate(

@@ -130,7 +130,6 @@ def _clear_wake_health_failure(instance_id: str) -> None:
     _consecutive_wake_failures.pop(instance_id or "_global", None)
 
 
-
 def _get_instance_lock(instance_id: str) -> threading.Lock:
     if instance_id not in _wake_locks:
         _wake_locks[instance_id] = threading.Lock()
@@ -266,6 +265,12 @@ def _load_prior_messages(session_db, session_id: str) -> list:
     out: list[dict] = []
     for m in session_db.get_messages(session_id):
         role = m["role"]
+        if role == "system":
+            # 身份不进历史（2026-11-21 评测慢根修）：每 wake 的 system（L4+
+            # persona+skill ≈5k 字）由调度器当轮注入新鲜一份，DB 里留档只为
+            # 回放。历史回灌若带上旧 system，N 个 wake = N 倍 prefill——
+            # 实证 10 轮通话 prompt 5.7k→57k、轮耗时 6s→34s 全由此来。
+            continue
         if role == "tool":
             out.append({"role": "tool", "tool_call_id": m.get("tool_call_id"),
                         "name": m.get("tool_name"), "content": m.get("content") or ""})
@@ -602,6 +607,9 @@ def _load_prior_messages_segment(segment: list[dict]) -> list[dict]:
     out: list[dict] = []
     for m in segment:
         role = m.get("role")
+        if role == "system":
+            # 同 _load_prior_messages：身份不进历史，每 wake 注入新鲜 system。
+            continue
         if role == "tool":
             out.append({"role": "tool", "tool_call_id": m.get("tool_call_id"),
                         "name": m.get("tool_name"), "content": m.get("content") or ""})
@@ -923,8 +931,6 @@ def _parse_digest_header(digest: str) -> str:
             "task_reminder": "任务提醒",
             "task_momentum": "任务惯性",
             "birth": "初次醒来",
-            "vital_threshold": "精力预警",
-            "nurture_energy": "加鸡腿",
             "self_iteration": "自我迭代",
         }.get(kind, kind)
         # Humanize duration
@@ -983,6 +989,46 @@ def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
         logger.debug("wake failure redrive/backoff scan failed: %s", exc)
 
 
+def _load_preempt_kinds(instance_id: str) -> list[str]:
+    """读 agent 定义/实例 app.yaml 的 ``response_policy.preempt_kinds``。
+
+    LLM 节点抢占清单（zhp 2026-11-16 定模型）：kind 在清单内的新事件到达且
+    agent 在 LLM 调用中 → 取消在飞调用重拼重请求；不在清单 → 软注入。
+    配置归属 agent 定义层（服务走 def 目录，普通实例走实例目录）；缺省空 =
+    纯软注入，行为与旧版等价。
+    """
+    try:
+        import yaml as _yaml
+
+        from infrastructure.config import get_project_root
+        from infrastructure.persistence.services_registry import resolve_service_def
+
+        candidates = []
+        try:
+            def_id = resolve_service_def(instance_id or "")
+            if def_id:
+                candidates.append(
+                    get_project_root() / "apps" / def_id / "config" / "app.yaml"
+                )
+        except Exception:
+            pass
+        if instance_id:
+            candidates.append(
+                get_project_root() / "apps" / instance_id / "config" / "app.yaml"
+            )
+        for path in candidates:
+            if not path.exists():
+                continue
+            data = _yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            pol = data.get("response_policy")
+            kinds = pol.get("preempt_kinds") if isinstance(pol, dict) else None
+            if isinstance(kinds, list):
+                return [str(k).strip() for k in kinds if str(k).strip()]
+    except Exception:
+        pass
+    return []
+
+
 def wake_digital_life(
     affair_id: str,
     reason: str,
@@ -993,7 +1039,7 @@ def wake_digital_life(
 
     Args:
         affair_id: 生命 affair ID
-        reason: 唤醒原因 (timer/natural/message/vital_threshold/boredom)
+        reason: 唤醒原因 (timer/routine/message/initiative/boredom)
         extra: 额外提示信息
         pending_events: 当前所有待处理事件列表
     """
@@ -1437,21 +1483,8 @@ def _wake_digital_life_inner_safe(
         # 重新确认进度，截断本身成了最大的时间浪费）。
         max_iterations = int(_cfg.get("agent", {}).get("max_turns") or 200)
 
-        # 醒来即标记 last_activity_at（vital-refactor 后的字段拆分）。
-        #
-        # 旧版这里是一坨 hack：UPDATE vitals.updated_at + sync engine 内存。原因
-        # 是 updated_at 一个字段身兼两职（recovery 锚 + initiative idle 锚）。重构
-        # 后两者分开：updated_at 只由 tick/consume_energy/apply_nurture 推进
-        # （真实事件）；last_activity_at 才是 wake-time 主动标记"刚活动"的锚。
-        # engine 单例内存的 _last_activity_at 必须显式 sync 才能跟 DB 一致。
-        try:
-            from domain.vital import touch_activity
-            touch_activity()
-            from domain.vital.simulation import get_engine
-            get_engine().sync_last_activity_at()
-        except Exception:
-            pass
-
+        # 主动探索的空闲锚 = 事务最近一次状态变化（下面的 update_affair 会刷新
+        # updated_at），不再另有"醒来即标记活动"一步（2026-11-27 精力系统拆除）。
         clear_wait_intent(affair_id)
         update_affair(affair_id, status=AffairStatus.RUNNING)
         logger.info(
@@ -1607,6 +1640,13 @@ def _wake_digital_life_inner_safe(
             tool_whitelist=get_tool_whitelist(instance_id),
             skip_memory=True,
             instance_id=instance_id,
+            # LLM 节点抢占仅单事件链路启用（zhp：多事件批量唤醒的合批/风暴
+            # 延后本就是其调度语义，不抢占）；清单来自 response_policy 配置。
+            preempt_kinds=(
+                _load_preempt_kinds(instance_id)
+                if pending_events and len(pending_events) == 1
+                else []
+            ),
         )
         try:
             agent.session_log_file = agent.logs_dir / make_wake_session_log_filename(session_id)
@@ -1716,7 +1756,7 @@ def _wake_digital_life_inner_safe(
         except Exception as exc:
             logger.debug("social_context inject failed: %s", exc)
 
-        # schedule: 近期日程 + 每日作息 + 精力恢复说明，让模型无需主动调 sense_schedule
+        # schedule: 近期日程 + 每日作息，让模型无需主动调 sense_schedule
         # 就能预判后续安排（每条闹钟带 id，方便 rest 时 reuse）。
         try:
             from domain.lifecycle.alarms import get_schedule_overview, format_schedule_for_human
@@ -1745,7 +1785,7 @@ def _wake_digital_life_inner_safe(
         except Exception as exc:
             logger.debug("task_skill inject failed: %s", exc)
 
-        # 扩展唤醒上下文：业务层注册的 provider（如咨询的项目待办看板）。
+        # 扩展唤醒上下文：业务层注册的 provider（如业务的项目待办看板）。
         # 语义不变——仍是"本次唤醒的快照"，按 wake_seq 记账，查看器按事件回放。
         try:
             from infrastructure import extension as _extension
@@ -2187,18 +2227,6 @@ def _exit_sweep_kick(event_id: int) -> None:
     _EXIT_SWEEP_COUNTS[event_id] = n + 1
     from domain.lifecycle.events import _wake_or_inject
     _wake_or_inject(event_id)
-
-
-def run_heartbeat_cycle() -> dict:
-    """旧的 CLI heartbeat 命令兼容入口。"""
-    try:
-        from cron.scheduler import tick
-
-        processed = tick(verbose=False)
-        return {"ok": True, "processed": processed}
-    except Exception as exc:
-        logger.exception("Heartbeat cycle failed: %s", exc)
-        return {"ok": False, "error": str(exc)}
 
 
 def main():

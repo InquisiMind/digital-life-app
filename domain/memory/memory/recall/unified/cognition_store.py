@@ -87,7 +87,7 @@ def _cog_audit(action: str, chunk_id: int | None, **fields) -> None:
 #   2. 相似 → 提醒但继续写 (保持原 warning 行为)
 #      判据: cosine ≥ 0.85 但 jaccard < 0.92。语义相关但非完全重复。
 #
-# 实测验证 (c2a5c8e8 实例):
+# 实测验证 (实测实例):
 #   组1 真重复 (#12584 vs #13062): jaccard=0.959 → 拦截 ✓
 #   组2 演进 (#19076 vs #19077): jaccard=0.886 → 放行 ✓
 #
@@ -120,6 +120,52 @@ _EXACT_DUP_JACCARD = 0.92
 _SIMILAR_COS = 0.85
 
 
+def _embed_text_best_effort(text: str) -> list[float] | None:
+    """写入路径的嵌入：接口可用给向量，不可用给 None。
+
+    调用方拿到 None 时**照常落库**（embedding 留空，词法路仍可召回），由
+    recall.vector.embed_pending_embeddings 事后补齐——写入不依赖网络。
+    """
+    try:
+        from domain.memory.memory.recall.vector import _EMBED_TEXT_MAX_CHARS, _embed_single
+
+        return _embed_single((text or "")[:_EMBED_TEXT_MAX_CHARS])
+    except Exception as e:
+        logger.debug("embedding unavailable (row will be written without vector): %s", e)
+        return None
+
+
+def _duplicate_candidates(summary: str, q_emb, limit: int) -> list[dict]:
+    """完全一致检测的候选集。判据始终是 token jaccard，这里只负责取候选：
+    有向量走 embedding 召回；没有向量（嵌入接口不可用）直接扫存活认知算 jaccard
+    ——不依赖任何索引，接口离线时同一条认知也不会写两遍。
+    """
+    if q_emb:
+        from domain.memory.memory.recall.vector import lookup_cognition_similarities
+
+        return lookup_cognition_similarities(q_emb, limit=limit)
+
+    db = _get_db()
+    try:
+        rows = db.execute(
+            "SELECT id, text FROM chunks "
+            "WHERE phase='cognition' "
+            "AND (cognition_state IS NULL OR cognition_state NOT IN ('replaced','archived')) "
+            "AND text IS NOT NULL ORDER BY id DESC LIMIT 2000",
+        ).fetchall()
+    finally:
+        db.close()
+
+    out: list[dict] = []
+    for row in rows:
+        text = row["text"] or ""
+        if _text_jaccard(summary, text) >= _EXACT_DUP_JACCARD:
+            out.append({"chunk_id": int(row["id"]), "text": text, "raw_cos": 0.0})
+            if len(out) >= limit:
+                break
+    return out
+
+
 def find_exact_duplicate(
     summary: str,
     q_emb,
@@ -129,18 +175,17 @@ def find_exact_duplicate(
 ) -> dict | None:
     """检测 summary 是否与已存在 cognition 完全一致 (jaccard ≥ 阈值)。
 
-    先用 embedding 召回 top-N 候选 (cosine 高的更可能是重复),
-    再逐个算 jaccard。返回第一个完全一致的, 或 None。
+    先取 top-N 候选 (embedding 召回; 无向量时 FTS 召回——cosine 高/词面重的更可能
+    是重复), 再逐个算 jaccard。返回第一个完全一致的, 或 None。
 
     返回: {"chunk_id", "text", "jaccard", "cos"} 或 None。
     exclude_ids: 排除的 chunk id (如 derived_from 自身)。
     """
-    if not summary or not q_emb:
+    if not summary:
         return None
     exclude_ids = exclude_ids or set()
     try:
-        from domain.memory.memory.recall.vector import lookup_cognition_similarities
-        cands = lookup_cognition_similarities(q_emb, limit=limit)
+        cands = _duplicate_candidates(summary, q_emb, limit)
     except Exception as e:
         logger.debug("find_exact_duplicate lookup failed: %s", e)
         return None
@@ -606,6 +651,11 @@ def supersede_one(
         # P4: 时序感知 — 新认知从 now 生效
         valid_at=time.time(),
     )
+    # 接班认知的向量：_persist_slice 不写 embedding，必须在事务里补上——
+    # 活库实证 33 条接班认知全部无向量（占存活认知 17/56），语义召回看不见
+    # 任何规则的最新版本。接口不可用时留空待补嵌（embed_pending_embeddings）。
+    # 先算向量再开事务：不在持写锁期间等网络。
+    new_emb = _embed_text_best_effort(new_body)
     try:
         db = _get_db()
         try:
@@ -614,6 +664,13 @@ def supersede_one(
             supersede(old, new)
             _persist_slice(db, old)
             _persist_slice(db, new)  # 再写一次带双向链的 new
+            if new_emb:
+                from domain.memory.memory.recall.vector import _embedding_to_blob
+
+                db.execute(
+                    "UPDATE chunks SET embedding=? WHERE id=?",
+                    (_embedding_to_blob(new_emb), new_id),
+                )
             db.commit()
             # V3 #2: supersede 触发 profile derived field 同步 (用新 chunk_id + 沿用 cog_key/payload)
             # Zero 反馈核心修复: profile 与 cognition 联动同步
@@ -674,11 +731,20 @@ def revise_one(
     slice = load_slice_by_id(chunk_id)
     if slice is None:
         return {"ok": False, "error": "chunk not found"}
+    # 正文改了向量必须跟着重算——否则按旧向量召回会答非所问。
+    new_emb = _embed_text_best_effort(new_body)
     revise(slice, new_body=new_body, version_log=version_log)
     try:
         db = _get_db()
         try:
             _persist_slice(db, slice)
+            if new_emb:
+                from domain.memory.memory.recall.vector import _embedding_to_blob
+
+                db.execute(
+                    "UPDATE chunks SET embedding=? WHERE id=?",
+                    (_embedding_to_blob(new_emb), chunk_id),
+                )
             db.commit()
         finally:
             db.close()
@@ -782,7 +848,7 @@ def add_cognition_direct(
     from domain.memory.memory.recall.unified.slice import Slice
     from domain.memory.memory.recall.vector import (
         _get_db, _blob_to_embedding, _embedding_to_blob,
-        _embed_single, _cosine_sim,
+        _cosine_sim,
     )
 
     entity_links = entity_links or []
@@ -856,18 +922,15 @@ def add_cognition_direct(
             "entity_links": entity_links,
         }
 
-    # 生成 embedding
-    try:
-        from domain.memory.memory.recall.vector import _embed_single
-        emb = _embed_single(text[:512])
-    except Exception:
-        emb = None
-    if not emb:
-        return {"ok": False, "reason": "无法生成 embedding(文本太短或 API 失败)"}
+    # 生成 embedding——best-effort。写入耐久 (2026-11-26): 接口不可用时**照常落库**
+    # (embedding 留空, 词法路仍可召回), 由 embed_pending_embeddings 事后补齐。
+    # 此前嵌入失败即拒绝写入: 活库 206 次写入里 38 次 (18%) 在接口 401 / 离线期间丢失。
+    emb = _embed_text_best_effort(text)
 
     # ── 完全一致拦截 (2026-08-03): jaccard ≥ 阈值 → 不写入, 报错返回 ──
     # 与 promote_one 共用 find_exact_duplicate。无论有无 cog_key 都检测,
     # 防止"改了 key 名/没填 key 但文本完全一致"的重复写入。
+    # 无向量时候选直接扫存活认知 (判据不变), 接口离线时同一条认知也不会写两遍。
     exact_dup = find_exact_duplicate(text, emb)
     if exact_dup:
         _cog_audit("add.blocked_exact_dup", None,
@@ -925,7 +988,7 @@ def add_cognition_direct(
         created_at=now,
         session_id="",
         segment_index=0,
-        derived_from="[]",
+        derived_from=[],
         derive_kind="direct",
         authority=0.7,
         permanence=0.5,
@@ -956,29 +1019,34 @@ def add_cognition_direct(
         raise
     db.close()
 
-    # 写入 embedding (单独 UPDATE, 因为 _persist_slice 不写 embedding)
+    # 写入 embedding (单独 UPDATE, 因为 _persist_slice 不写 embedding)。
+    # 接口离线时本条已入库、向量留空 (embedding_pending), 由补嵌收尾。
     db = _get_db()
-    try:
-        db.execute(
-            "UPDATE chunks SET embedding=? WHERE id=?",
-            (_embedding_to_blob(emb), new_id),
-        )
-        db.commit()
-    except Exception:
-        db.close()
-        raise
+    if emb:
+        try:
+            db.execute(
+                "UPDATE chunks SET embedding=? WHERE id=?",
+                (_embedding_to_blob(emb), new_id),
+            )
+            db.commit()
+        except Exception:
+            db.close()
+            raise
 
-    # 自动关联: 搜索已存在 cognition
+    # 自动关联: 搜索已存在 cognition (要算余弦, 没向量就跳过)。
+    # 最新优先的有界扫描: 此前是无序 LIMIT 200, 只看得见库里最早的那批认知。
     similar = []
     duplicate_warning = None
     try:
-        rows = db.execute(
-            "SELECT id, text, entity_links, authority, cognition_state, embedding FROM chunks "
-            "WHERE phase='cognition' AND id != ? "
-            "AND (cognition_state IS NULL OR cognition_state NOT IN ('replaced','archived')) "
-            "AND embedding IS NOT NULL LIMIT 200",
-            (new_id,),
-        ).fetchall()
+        rows = []
+        if emb:
+            rows = db.execute(
+                "SELECT id, text, entity_links, authority, cognition_state, embedding FROM chunks "
+                "WHERE phase='cognition' AND id != ? "
+                "AND (cognition_state IS NULL OR cognition_state NOT IN ('replaced','archived')) "
+                "AND embedding IS NOT NULL ORDER BY id DESC LIMIT 2000",
+                (new_id,),
+            ).fetchall()
 
         derived_ids = []
         narrative_overlap_candidates: list[dict] = []  # V3 #4: 叙述类冲突候选
@@ -1046,6 +1114,8 @@ def add_cognition_direct(
         "new_chunk_id": new_id,  # 兼容旧调用方
         "entity_links": entity_links,
         "similar_cognitions": similar[:5],
+        # True=嵌入接口当时不可用, 本条向量留空待补 (词法路已可召回)
+        "embedding_pending": emb is None,
     }
     _cog_audit("add", new_id,
         source=source,
@@ -1095,6 +1165,14 @@ def add_cognition_direct(
             f"  · 是补充/特例/不同方面 → 忽略此提醒, 自由保留"
             f"  · 拿不准 → 让两条都留着, Dream 阶段会做精确的冲突检测"
         )
+    # 接口在线: 顺手补齐历史欠账 (接口离线期间写入的切片)。失败不影响本次写入。
+    if emb:
+        try:
+            from domain.memory.memory.recall.vector import embed_pending_embeddings
+
+            embed_pending_embeddings(limit=16)
+        except Exception as e:
+            logger.debug("pending embedding backfill skipped: %s", e)
     return result
 
 

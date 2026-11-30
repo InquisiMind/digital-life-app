@@ -13,19 +13,6 @@ from application.runtime_provider import console_runtime_adapter
 from infrastructure.config import get_runtime_config_path, get_runtime_memories_dir, get_runtime_state_db_path
 
 
-def _unused_legacy_wake_worker_removed() -> None:
-    """Placeholder.
-
-    The old ``_try_wake_for_nurture`` helper was removed in
-    ``refactor/emit-driven-wake``: emit_event now also triggers wake decision
-    (or mid-session injection for RUNNING affairs). The webhook-style emit
-    architecture collapses all caller-side wake decisions into a single
-    canonical path.If you need instance context to be set (e.g. inside a
-    request handler thread), set it via ``set_instance_context`` /
-    ``set_current_instance_id`` before calling emit_event.
-    """
-
-
 class MonitorConsoleWorkflow:
     """Coordinate monitor reads/actions without owning HTTP details."""
 
@@ -40,9 +27,9 @@ class MonitorConsoleWorkflow:
 
     def status(self) -> UseCaseResult:
         try:
-            from domain.execution.semantics import get_vitals_engine
+            from domain.lifecycle import clock as _clock
 
-            state = get_vitals_engine().get_state()
+            state = {"now": _clock.now_iso()}
             affair_data = None
             db = self._db()
             if db:
@@ -66,138 +53,35 @@ class MonitorConsoleWorkflow:
             return UseCaseResult({"error": str(exc)}, 500)
 
     def _build_runtime_status(self, state: dict[str, Any], affair: dict[str, Any] | None) -> dict[str, Any]:
-        energy = self._number(state.get("energy"), 0.0)
-        mode = self._runtime_mode(energy, affair)
-        recovery_rate = self._recovery_rate(state)
+        """运行态只由事务状态决定（工作中 / 阻塞 / 待命）。
+
+        2026-11-27 精力系统拆除：此前这里还有精力数值、段位、恢复速率、预计回满
+        时间、负载建议与近 72 小时精力事件，全部随之删除。
+        """
+        mode = self._runtime_mode(affair)
         return {
-            "energy": round(energy),
-            "energy_segment": state.get("segment") or self._energy_segment(energy),
             "mode": mode,
-            "mode_label": self._runtime_mode_label(mode),
+            "mode_label": self._RUNTIME_MODE_LABELS.get(mode, mode),
             "last_rest_at": self._last_rest_at(state),
-            "recovery_rate": recovery_rate,
-            "estimated_full_at": self._estimate_full_at(energy, recovery_rate),
-            "recommendation": self._runtime_recommendation(energy, mode),
-            "policy": self._runtime_policy(energy),
-            "workload": self._workload_budget(energy),
-            "recent_energy_events": self._recent_energy_events(),
             "event_queue": self._event_queue_summary(),
         }
 
     @staticmethod
-    def _number(value: Any, default: float = 0.0) -> float:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return default
-
-    def _runtime_mode(self, energy: float, affair: dict[str, Any] | None) -> str:
+    def _runtime_mode(affair: dict[str, Any] | None) -> str:
         status = str((affair or {}).get("status") or "").lower()
         if status == "running":
             return "working"
-        if energy < 20:
-            return "resting"
         if status == "blocked":
             return "blocked"
-        if energy < 35:
-            return "conserving"
         return "idle"
 
-    @staticmethod
-    def _runtime_mode_label(mode: str) -> str:
-        return {
-            "working": "工作中",
-            "resting": "恢复中",
-            "blocked": "阻塞",
-            "conserving": "节能",
-            "idle": "待命",
-        }.get(mode, mode)
-
-    @staticmethod
-    def _energy_segment(energy: float) -> str:
-        from domain.vital.simulation.engine import ENERGY_SEGMENTS
-        for name, lo, hi, _ in ENERGY_SEGMENTS:
-            if lo <= energy <= hi:
-                return name
-        return "未知"
-
-    def _recovery_rate(self, state: dict[str, Any]) -> float:
-        from domain.vital.simulation.engine import ENERGY_RECOVERY_PER_HOUR
-        return ENERGY_RECOVERY_PER_HOUR
+    _RUNTIME_MODE_LABELS = {"working": "工作中", "blocked": "阻塞", "idle": "待命"}
 
     @staticmethod
     def _last_rest_at(state: dict[str, Any]) -> Any:
         wait_intent = state.get("wait_intent") or {}
         heartbeat = state.get("last_heartbeat") or {}
         return wait_intent.get("resume_when") or heartbeat.get("fired_at")
-
-    def _estimate_full_at(self, energy: float, recovery_rate: float) -> str | None:
-        if energy >= 100 or recovery_rate <= 0:
-            return None
-        hours = max(0.0, (100 - energy) / recovery_rate)
-        from domain.lifecycle import clock as _clock
-        eta = _clock.now_dt() + timedelta(hours=hours)
-        return eta.isoformat(timespec="seconds")
-
-    @staticmethod
-    def _runtime_recommendation(energy: float, mode: str) -> str:
-        if energy < 20:
-            return "精力已进入耗尽区，建议优先休息，不启动新的长任务。"
-        if energy < 35:
-            return "精力偏低，只适合轻量检查、短回复和状态整理。"
-        if energy < 55:
-            return "精力有限，适合推进明确的小任务，避免连续工具调用。"
-        if mode == "blocked":
-            return "当前阻塞，建议先处理等待条件或向用户简短同步状态。"
-        if energy >= 80:
-            return "精力充足，可以处理深度任务或主动推进计划。"
-        return "精力稳定，适合处理中等负载任务并保持节奏。"
-
-    @staticmethod
-    def _runtime_policy(energy: float) -> dict[str, Any]:
-        return {
-            "auto_rest_below": 20,
-            "light_work_below": 35,
-            "deep_work_above": 70,
-            "current_band": "deep" if energy >= 70 else "normal" if energy >= 35 else "light" if energy >= 20 else "rest",
-        }
-
-    @staticmethod
-    def _workload_budget(energy: float) -> dict[str, Any]:
-        return {
-            "light": energy >= 20,
-            "medium": energy >= 45,
-            "deep": energy >= 70,
-        }
-
-    def _recent_energy_events(self) -> list[dict[str, Any]]:
-        try:
-            rows = console_runtime_adapter().recent_nurture_log(hours=72)
-        except Exception:
-            return []
-        events = []
-        for row in rows:
-            deltas = row.get("deltas") or {}
-            if "energy" not in deltas:
-                continue
-            events.append({
-                "at": row.get("at"),
-                "source": row.get("source") or row.get("kind") or "runtime",
-                "delta": deltas.get("energy"),
-                "summary": row.get("raw_text") or self._energy_delta_summary(deltas.get("energy")),
-            })
-            if len(events) >= 8:
-                break
-        return events
-
-    @staticmethod
-    def _energy_delta_summary(delta: Any) -> str:
-        value = MonitorConsoleWorkflow._number(delta, 0.0)
-        if value > 0:
-            return f"恢复精力 +{value:g}"
-        if value < 0:
-            return f"消耗精力 {value:g}"
-        return "精力无变化"
 
     def _event_queue_summary(self) -> dict[str, Any]:
         """未消费事件摘要，特别标注会阻塞 express_to_human 的人类/群聊消息。"""
@@ -533,9 +417,7 @@ class MonitorConsoleWorkflow:
         for event in events:
             payload = event.get("payload") or {}
             text = payload.get("text", "") or payload.get("item", "") or ""
-            if not text and event.get("kind") == "vital_threshold":
-                text = "{} → {} ({})".format(payload.get("from_seg", ""), payload.get("to_seg", ""), payload.get("dimension", ""))
-            elif not text and event.get("kind") == "task_reminder":
+            if not text and event.get("kind") == "task_reminder":
                 text = payload.get("content", "")
             elif not text and event.get("kind") == "timer":
                 text = f"⏰ {payload.get('reason') or '休息'} → 醒来"
@@ -544,7 +426,7 @@ class MonitorConsoleWorkflow:
             event["text"] = text
             fire = event.get("fire_at")
             event["due"] = fire is None or fire <= now_iso
-            event["recurring"] = event.get("kind") in {"vital_threshold", "task_reminder", "routine"}
+            event["recurring"] = event.get("kind") in {"task_reminder", "routine"}
             if fire:
                 try:
                     fire_time = datetime.fromisoformat(fire)
@@ -670,10 +552,8 @@ class MonitorConsoleWorkflow:
                 "timer": "定时唤醒",
                 "awaiting_reply": "等待回复",
                 "routine": "作息节奏",
-                "vital_threshold": "精力阈值",
                 "l4_wake": "L4 唤醒",
                 "self_iteration": "自我审查",
-                "nurture_energy": "鸡腿投喂",
                 "task_momentum": "任务惯性",
                 "task_reminder": "任务提醒",
                 "birth": "出生事件",
@@ -999,32 +879,6 @@ class MonitorConsoleWorkflow:
         day_names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
         return day_names[wd] in days_list
 
-    @staticmethod
-    def _event_display_name(event: dict) -> str:
-        kind = event.get("kind", "")
-        payload = event.get("payload", {}) or {}
-        if not isinstance(payload, dict):
-            payload = {}
-        if kind == "routine":
-            return payload.get("name", "") or payload.get("description", "") or "作息"
-        if kind == "vital_threshold":
-            dim = payload.get("dimension", "")
-            to_seg = payload.get("to_seg", "")
-            return f"{dim}→{to_seg}" if dim and to_seg else "阈值预警"
-        if kind == "task_reminder" or kind == "task_momentum":
-            return payload.get("task_title", "") or payload.get("content", "") or kind
-        if kind == "timer":
-            return payload.get("reason", "") or "定时唤醒"
-        if kind == "initiative":
-            return f"空闲 {payload.get('elapsed_hours', '?')}h 探索"
-        if kind == "nurture_energy":
-            return f"{payload.get('action_label', '加鸡腿')} +{payload.get('energy_added', 0)}"
-        if kind == "message":
-            text = payload.get("text", "") or ""
-            return text[:30] if text else "消息"
-        if kind == "awaiting_reply":
-            return "等待回复"
-        return payload.get("text", "") or payload.get("description", "") or kind
 
     @staticmethod
     def _timer_display_name(timer: dict) -> str:
@@ -1041,34 +895,15 @@ class MonitorConsoleWorkflow:
             return payload.get("name", "") or "作息"
         if kind == "task_reminder":
             return payload.get("task_title", "") or payload.get("content", "") or kind
-        if kind == "vital_threshold":
-            dim = payload.get("dimension", "")
-            to_seg = payload.get("to_seg", "")
-            return f"{dim}→{to_seg}" if dim and to_seg else "阈值预警"
-        if kind == "nurture_energy":
-            return f"{payload.get('action_label', '加鸡腿')} +{payload.get('energy_added', 0)}"
         if kind == "initiative":
-            return f"空闲 {payload.get('elapsed_hours', '?')}h 探索"
+            return f"空闲 {payload.get('hours_idle', '?')}h 探索"
         return payload.get("reason", "") or payload.get("text", "") or kind
 
     def config(self) -> UseCaseResult:
         try:
-            from domain.vital.simulation.engine import (
-                ENERGY_MAX, ENERGY_RECOVERY_PER_HOUR, ENERGY_COST_PER_CALL,
-                INITIATIVE_ENERGY_THRESHOLD, INITIATIVE_IDLE_HOURS,
-            )
-            cfg = {
-                "energy": {
-                    "max": ENERGY_MAX,
-                    "recovery_per_hour": ENERGY_RECOVERY_PER_HOUR,
-                    "cost_per_call": ENERGY_COST_PER_CALL,
-                },
-                "defaults": {"energy": ENERGY_MAX * 0.7},
-                "initiative": {
-                    "energy_threshold": INITIATIVE_ENERGY_THRESHOLD,
-                    "idle_hours": INITIATIVE_IDLE_HOURS,
-                },
-            }
+            from domain.lifecycle.initiative import INITIATIVE_IDLE_HOURS
+
+            cfg = {"initiative": {"idle_hours": INITIATIVE_IDLE_HOURS}}
             return UseCaseResult({"config": cfg})
         except Exception as exc:
             return UseCaseResult({"error": str(exc)}, 500)
@@ -1188,76 +1023,6 @@ class MonitorConsoleWorkflow:
         db.execute("PRAGMA query_only = ON")
         return db
 
-    def nurture(self, action: str) -> UseCaseResult:
-        try:
-            console_runtime_adapter().apply_nurture(kind=f"monitor:{action}", deltas={"energy": 0}, source="monitor")
-            return UseCaseResult({"ok": True, "action": action})
-        except Exception as exc:
-            return UseCaseResult({"error": str(exc)}, 500)
-
-    def deltas(self, body: dict[str, Any]) -> UseCaseResult:
-        try:
-            from domain.vital.simulation import get_engine
-
-            valid_dims = {"energy"}
-            deltas = {key: value for key, value in body.items() if key in valid_dims and isinstance(value, (int, float))}
-            if not deltas:
-                return UseCaseResult({"error": "no valid deltas"}, 400)
-            engine = get_engine()
-            engine.apply_deltas(deltas)
-            console_runtime_adapter().apply_nurture(kind="monitor:deltas", deltas=deltas, source="monitor")
-            return UseCaseResult({"ok": True, "deltas": deltas, "vitals": engine.get_state()["vitals"]})
-        except Exception as exc:
-            return UseCaseResult({"error": str(exc)}, 500)
-
-    def nurture_energy(self, body: dict[str, Any]) -> UseCaseResult:
-        """前端 "加鸡腿" 按钮触发：恢复精力 + 发射事件 + 唤醒。"""
-        try:
-            from domain.vital import apply_nurture
-            from domain.vital.simulation import get_engine, reset_engine
-            from domain.lifecycle.events import emit_event
-
-            amount = float(body.get("amount", 30))
-            label = str(body.get("label", "加了鸡腿"))
-
-            if amount <= 0:
-                return UseCaseResult({"error": "amount must be positive"}, 400)
-
-            # 通过 state.py 统一写入（持久化 + nurture_log + 更新 updated_at）
-            new_snapshot = apply_nurture(
-                kind=f"monitor:nurture_energy",
-                deltas={"energy": amount},
-                raw_text=label,
-                source="monitor",
-            )
-            current_energy = round(new_snapshot.energy)
-
-            # 重载 engine 缓存，使 engine 读到最新的 vitals
-            reset_engine()
-
-            # 发射 nurture_energy 事件（让 Agent 知道谁加了鸡腿）。
-            # emit_event 内部会自动尝试叫醒(BLOCKED→wake / RUNNING→mid-session inject),
-            # 不再需要 _try_wake_for_nurture 手动决策(refactor/emit-driven-wake)。
-            # nurture_energy 事件已取消注册（2026-11-10 zhp：精力系统保留供
-            # initiative 判断，加鸡腿播报事件退役）——apply_deltas 照常生效。
-            event_id = None
-
-            return UseCaseResult({"ok": True, "energy": current_energy, "added": int(amount)})
-        except Exception as exc:
-            import traceback, logging
-            _logger = logging.getLogger("monitor.nurture_energy")
-            _logger.exception("nurture_energy failed: %s", exc)
-            return UseCaseResult({"error": str(exc), "trace": traceback.format_exc()[-500:]}, 500)
-
-    def wallet(self) -> UseCaseResult:
-        return UseCaseResult({"balance": 0, "positions": {}, "note": "wallet removed"})
-
-    def nurture_log(self, hours: int = 24) -> UseCaseResult:
-        try:
-            return UseCaseResult({"logs": console_runtime_adapter().recent_nurture_log(hours=min(int(hours), 168))})
-        except Exception as exc:
-            return UseCaseResult({"error": str(exc)}, 500)
-
     def collect_metrics(self) -> dict[str, Any]:
         """收集所有监控指标供Prometheus导出"""
         try:
@@ -1306,21 +1071,9 @@ class MonitorConsoleWorkflow:
     def health_check(self) -> dict[str, Any]:
         """简化的健康检查"""
         try:
-            from domain.execution.semantics import get_vitals_engine
-
-            state = get_vitals_engine().get_state()
-            vitals = state.get('vitals', {})
-            energy = vitals.get('energy', 0) if isinstance(vitals, dict) else 0
-
-            checks = {
-                'energy': energy,
-                'healthy': energy >= 0,
-            }
-            return {'status': 'ok', 'checks': checks}
+            return {'status': 'ok', 'checks': {'healthy': True}}
         except Exception as e:
             return {'status': 'error', 'message': str(e)}
-
-
 
 
     def check_alerts(self) -> dict[str, Any]:

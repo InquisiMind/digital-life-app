@@ -105,19 +105,6 @@ CREATE TABLE IF NOT EXISTS contact_ids (
 CREATE INDEX IF NOT EXISTS idx_contact_ids_lookup ON contact_ids(platform, platform_id);
 """
 
-SCHEMA_NURTURE_LOG = """
-CREATE TABLE IF NOT EXISTS nurture_log (
-    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    instance_id TEXT NOT NULL,
-    at TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    deltas_json TEXT NOT NULL DEFAULT '{}',
-    raw_text TEXT,
-    source TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_nurture_at ON nurture_log(at DESC);
-"""
-
 
 class MemoryDB(InstanceDB):
     SCHEMA_SQL = (
@@ -126,7 +113,6 @@ class MemoryDB(InstanceDB):
         SCHEMA_CHAT_FACT,
         SCHEMA_CONTACT,
         SCHEMA_CONTACT_IDS,
-        SCHEMA_NURTURE_LOG,
     )
 
     def __init__(self, db_path: Path | None = None, instance_id: str | None = None) -> None:
@@ -384,43 +370,3 @@ class MemoryDB(InstanceDB):
             "SELECT * FROM contact WHERE instance_id = ? ORDER BY updated_at DESC",
             (self.instance_id,),
         )
-
-    # ---- nurture_log ------------------------------------------------------
-
-    def log_nurture(
-        self,
-        *,
-        kind: str,
-        deltas: dict[str, float] | None = None,
-        raw_text: str | None = None,
-        source: str | None = None,
-        at: str | None = None,
-    ) -> int:
-        cur = self.execute(
-            """INSERT INTO nurture_log
-            (instance_id, at, kind, deltas_json, raw_text, source)
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                self.instance_id,
-                at or time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
-                kind,
-                json.dumps(deltas or {}, ensure_ascii=False),
-                raw_text,
-                source,
-            ),
-        )
-        self.commit()
-        return int(cur.lastrowid)
-
-    def list_nurture(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self.fetchall(
-            "SELECT * FROM nurture_log WHERE instance_id = ? "
-            "ORDER BY log_id DESC LIMIT ?",
-            (self.instance_id, limit),
-        )
-        for r in rows:
-            try:
-                r["deltas_json"] = json.loads(r["deltas_json"] or "{}")
-            except Exception:
-                r["deltas_json"] = {}
-        return rows

@@ -21,11 +21,6 @@ def _j(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-def _burn(amount: float = 0.3):
-    from domain.vital import consume_energy
-    consume_energy(amount, reason="sense")
-
-
 def _load_frontmatter(skill_file: Path) -> dict[str, Any]:
     from interfaces.skills import parse_frontmatter
     content = skill_file.read_text(encoding="utf-8")
@@ -68,7 +63,6 @@ def _handle_skills_list(args: dict[str, Any], **kwargs) -> str:
     返回结构：
       {"skills": [{"name": "...", "description": "...", "version": "...", "source": "system"|"instance"}, ...]}
     """
-    _burn()
 
     from interfaces.skills import (
         get_instance_skills_dir,
@@ -133,7 +127,6 @@ def _handle_skill_view(args: dict[str, Any], **kwargs) -> str:
 
     可选加载 references/ 下的关联文件（tier 3）。
     """
-    _burn()
 
     name = args.get("name") or ""
     ref = args.get("reference") or ""

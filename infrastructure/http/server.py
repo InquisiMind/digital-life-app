@@ -28,32 +28,6 @@ from aiohttp import web
 logger = logging.getLogger("gateway")
 
 
-def _instance_feishu_credentials(instance_id: str) -> tuple[str, str]:
-    """从 apps/<id>/config/app.yaml + apps/<id>/config/secrets.env 读飞书凭证。
-
-    app_id 从 app.yaml 的 channels.feishu.app_id 读（非敏感）。
-    app_secret 从实例 secrets.env 读（敏感）——这里直接读文件，
-    不依赖 load_runtime_dotenv（那个函数需要 ContextVar 已设置）。
-    """
-    import yaml
-    from infrastructure.config import get_project_root
-    root = get_project_root()
-    cfg_path = root / "apps" / instance_id / "config" / "app.yaml"
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    channels = cfg.get("channels") or {}
-    feishu = channels.get("feishu") or {} if isinstance(channels, dict) else {}
-    app_id = (feishu.get("app_id") or "").strip() if isinstance(feishu, dict) else ""
-    app_secret = ""
-    secrets_path = root / "apps" / instance_id / "config" / "secrets.env"
-    if secrets_path.exists():
-        for line in secrets_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("FEISHU_APP_SECRET="):
-                app_secret = line.split("=", 1)[1].strip().strip('"').strip("'")
-                break
-    return app_id, app_secret
-
-
 def _cleanup_stale_affair_on_startup(instance_id: str) -> None:
     """进程启动时清理 stale RUNNING affair。
 
@@ -167,6 +141,32 @@ def _cleanup_stale_affair_on_startup(instance_id: str) -> None:
 # ──────────────────────────────── Instance 子进程模式 ────────────────────────────────
 
 
+def declare_instance_wake_executor(instance_id: str) -> None:
+    """实例进程的唤醒执行权声明（004 唯一执行者原则）+ 跨进程敲门钩子。
+
+    只声明**本实例**归属。本进程 emit 给其它实例的事件（如实例在内部群 @ 另一
+    实例——发消息工具逐成员投递）不就地起唤醒，而是敲门通知归属实例的执行进程：
+    唤醒并发控制与接续判定是进程内存态，执行者不唯一就会出双跑者，且进程级
+    状态（env、按进程缓存的路径）会跨实例串写。
+
+    2026-11-26 实证：此前这里声明 set_wake_executor(True)（= 全部实例的执行者，
+    仅 master 统一执行模式专用）——小满进程代跑小力唤醒 25 次，小力的认知与
+    摘要全部写进小满的库，小力自己的进程只在被人直接触发时才执行唤醒。
+
+    实例进程没有 supervisor：敲门经 master 的 HTTP 端点中转（infrastructure.knock）。
+    """
+    from domain.lifecycle.executor import register_knock_hook, set_wake_executor
+    from infrastructure.knock import knock_via_master
+
+    set_wake_executor(instance_id)
+    register_knock_hook(knock_via_master)
+    logger.info(
+        "Instance %s wake executor scope: self-only "
+        "(events emitted for other instances knock their process via master)",
+        instance_id[:8],
+    )
+
+
 async def run_instance_gateway(instance_id: str) -> None:
     """跑单个实例：消息通道 adapter(s) + Cron loop。不起 HTTP。
 
@@ -213,12 +213,11 @@ async def run_instance_gateway(instance_id: str) -> None:
     except Exception:
         pass
 
-    # 唯一执行者声明（004 刀 1）：实例进程才有唤醒执行权——本进程 emit 的
-    # 事件（飞书/闹钟/巡队列）就地派发唤醒；master 等触发模块进程 emit 后
-    # 只敲门到这里的 SIGUSR2 → knock_event 打断巡队列等待。
-    from domain.lifecycle.executor import set_wake_executor
-
-    set_wake_executor(True)
+    # 唯一执行者声明（004 刀 1）：实例进程只执行**本实例**归属的唤醒——本进程
+    # emit 的本实例事件（飞书/闹钟/巡队列）就地派发；emit 给别的实例的事件只
+    # 敲门通知对方进程（对方进程的 knock_event 打断巡队列等待）。master 等触发
+    # 模块进程 emit 后同样只敲门到这里的 SIGUSR2。
+    declare_instance_wake_executor(instance_id)
 
     # 注入运行时适配器
     try:
@@ -790,262 +789,12 @@ def _instance_wal_checkpoint_loop(instance_id: str, stop_event: threading.Event)
 # ──────────────────────────────── Master 主进程模式 ────────────────────────────────
 
 
-def _ensure_default_instance() -> list[tuple[str, str]]:
-    """deprecated 命名, 新代码用 ensure_default_instances()。"""
-    return ensure_default_instances()
-
-
-def ensure_default_instances() -> list[tuple[str, str]]:
-    """Bootstrap 默认 zero + alpha 两个示范实例(若无实例)。返 [(display_name, uuid), ...]。
-
-    解耦设计:不再由 run_master_gateway 自动调用;用户显式跑:
-      digital-life init           # bootstrap default zero + alpha
-      digital-life start          # 启动 gateway
-
-    多次调用幂等:已有实例时返 []。
-
-    仍会读环境变量 LLM_API_KEY / FEISHU_APP_ID / FEISHU_APP_SECRET,
-    若有就 bootstrap 给 zero 实例(便于 export 了 env 的用户省一步配置)。
-    """
-    from infrastructure.config import discover_active_instances
-    try:
-        existing = discover_active_instances()
-    except Exception:
-        existing = []
-    if existing:
-        return []
-
-    logger.info("No instance registered — bootstrapping default zero + alpha instances...")
-
-    feishu_app_id = os.environ.get("FEISHU_APP_ID", "").strip()
-    feishu_app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
-    glm_api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("GLM_API_KEY") or "").strip()
-
-    default_instances = [
-        {
-            "display_name": "zero",
-            "tagline": "策略师 / 架构师",
-            "accent_color": "#00f0ff",
-            "sort_order": 1,
-            "feishu_app_id": feishu_app_id,  # bootstrap 兜底用启动 shell export 的 FEISHU_APP_ID（可选）
-            "feishu_app_secret": feishu_app_secret,
-        },
-        {
-            "display_name": "alpha",
-            "tagline": "交易员 / 执行者",
-            "accent_color": "#ff2d9c",
-            "sort_order": 2,
-            "feishu_app_id": "",  # alpha 用第二个飞书应用（用户后续配置）
-            "feishu_app_secret": "",
-        },
-    ]
-
-    bootstrapped_uuids: list[str] = []
-    for cfg in default_instances:
-        try:
-            from infrastructure.bootstrap.instance import init_instance
-            inst_dir = init_instance(
-                cfg["display_name"],
-                feishu_app_id=cfg["feishu_app_id"],
-                feishu_app_secret=cfg["feishu_app_secret"],
-            )
-            instance_uuid = inst_dir.name
-            bootstrapped_uuids.append(instance_uuid)
-
-            # 应用 persona 元数据：tagline / accent_color / sort_order
-            _patch_instance_metadata(
-                instance_uuid,
-                {
-                    "tagline": cfg["tagline"],
-                    "accent_color": cfg["accent_color"],
-                    "sort_order": cfg["sort_order"],
-                },
-            )
-
-            logger.info("✓ Default instance '%s' bootstrapped at %s", cfg["display_name"], inst_dir)
-            if not cfg["feishu_app_id"]:
-                logger.warning(
-                    "  Note: no FEISHU_APP_ID for %s — bot won't connect until "
-                    "you configure it in apps/%s/config/", cfg["display_name"], instance_uuid,
-                )
-        except Exception as exc:
-            logger.warning("Auto-bootstrap of '%s' failed (continuing): %s", cfg["display_name"], exc)
-            continue
-
-    if not bootstrapped_uuids:
-        return []
-
-    return [(cfg["display_name"], uuid) for cfg, uuid in zip(default_instances, bootstrapped_uuids) if uuid]
-
-
-def _patch_instance_metadata(instance_uuid: str, updates: dict) -> None:
-    """Merge updates into apps/<uuid>/config/app.yaml (whole-file rewrite)."""
-    import yaml
-    from infrastructure.config import get_project_root
-    path = get_project_root() / "apps" / instance_uuid / "config" / "app.yaml"
-    if not path.exists():
-        return
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        if not isinstance(raw, dict):
-            return
-        for k, v in updates.items():
-            raw[k] = v
-        path.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    except Exception as exc:
-        logger.warning("patch_instance_metadata(%s) failed: %s", instance_uuid, exc)
-
-
-def _ensure_default_project() -> None:
-    """首次启动防护：没有项目时自动 seed「模拟炒股」项目。
-
-    新人 clone + 跑起来就有一个完整 demo 场景可看：
-    zero + alpha 协作执行量化策略（trader/strategist/architect 岗位分工）。
-    项目已存在同名 id 时不覆盖（用户自定义的修改保留）。
-
-    已删过 demo 的本机可在 config/local.yaml 写 bootstrap.seed_demo_project: false
-    关闭——否则每次 master 重启（含 launchd/systemd KeepAlive 拉起）都会复活。
-    """
-    import yaml
-
-    from infrastructure.config import get_project_root, _load_registry  # type: ignore[attr-defined]
-
-    # 本机显式关闭则不 seed（config/local.yaml 不入 git，属机器级偏好）
-    try:
-        local_cfg = get_project_root() / "config" / "local.yaml"
-        if local_cfg.exists():
-            raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
-            if (raw.get("bootstrap") or {}).get("seed_demo_project") is False:
-                return
-    except Exception:
-        pass
-
-    projects_dir = get_project_root() / "projects"
-    projects_dir.mkdir(parents=True, exist_ok=True)
-
-    # 项目已存在（同名 id）不 seed
-    default_pid = "trading_simulation"
-    project_yaml = projects_dir / default_pid / "project.yaml"
-    if project_yaml.exists():
-        return
-
-    # 取当前已 bootstrap 的实例作为 trader / strategist
-    registry = _load_registry() or {}
-    iids = list(registry.keys())
-    if len(iids) < 2:
-        # 单实例时只填 trader，用户后续可指定 strategist
-        zero_iid = iids[0] if iids else ""
-        alpha_iid = ""
-    else:
-        # 第一个做 strategist/manager（zero 决策），第二个做 trader（执行）
-        zero_iid = iids[0]
-        alpha_iid = iids[1]
-
-    project_dir = projects_dir / default_pid
-    project_dir.mkdir(parents=True, exist_ok=True)
-    (project_dir / "data").mkdir(exist_ok=True)
-
-    # 构造完整 project.yaml —— 来源：模拟炒股任务说明书（用户提供的 docx）
-    project_data = {
-        "project": {
-            "id": default_pid,
-            "name": "模拟炒股挑战",
-            "description": (
-                "获得 10 万元虚拟启动资金，在 A 股市场进行模拟投资。"
-                "目标是通过自主决策、自律盯盘、自我复盘，将资金增值到 100 万元（+900%）。"
-                "这是一场考验综合能力的长期挑战 —— 不只是赚钱，更是"
-                "规划、执行、反思、迭代的全闭环。"
-            ),
-            "status": "active",
-            "manager": zero_iid,
-            "group_chat_id": "",
-            "goal": (
-                "初始资金 ¥100,000 → 目标资金 ¥1,000,000（+900%）。"
-                "关键不是能不能赚够，而是：\n"
-                "1. 能否自主规划并持续执行一个长期任务\n"
-                "2. 遇到问题时如何分析、如何解决\n"
-                "3. 能否诚实面对亏损并从中学习\n"
-                "4. 决策逻辑是否清晰可追溯\n"
-                "策略可随时调整，只需能解释原因。必要时承认"
-                "「这个我做不到」也是一种诚实的反思。"
-            ),
-            "kpis": [
-                "每日复盘完成率 ≥ 80%",
-                "每笔交易有明确理由 + 操作记录",
-                "账户状态文件随时可查",
-                "亏损时有结构化归因（判断失误 / 时机 / 信息不足）",
-            ],
-            "thesis": (
-                "投资者注意力策略 + 不对称盈亏比："
-                "精力聚焦在首板涨停次日溢价（论断 4：T+1 收盘前必须了结）+"
-                "止损 -3% / 止盈 +5~7% 的不对称结构能在 45% 胜率下实现正期望。"
-                "核心是诚实迭代——每一笔交易（无论盈亏）都进入结构性反思，"
-                "论断本身可以随时被修正甚至废弃（如论断 4 在 6/18 已废弃）。"
-            ),
-            "positions": [
-                {
-                    "id": "strategist",
-                    "name": "策略师",
-                    "assignees": [zero_iid] if zero_iid else [],
-                },
-                {
-                    "id": "trader",
-                    "name": "交易员",
-                    "assignees": [alpha_iid] if alpha_iid else [],
-                },
-                {
-                    "id": "manager",
-                    "name": "项目经理（人类）",
-                    "assignees": [],
-                },
-            ],
-            "review_schedule": {
-                "daily_review_time": "21:00",
-                "weekly_planning_day": "Sunday",
-                "monthly_review_day": "last_friday",
-            },
-            "rules": {
-                "t_plus_1": "当天买入次日才能卖出",
-                "limit_up_down": "主板 ±10%，创业板/科创板 ±20%，ST 股 ±5%",
-                "trading_hours": "9:30-11:30 13:00-15:00 工作日",
-                "fees": "印花税 0.1%（卖）、佣金 0.025%（买卖）、过户费 0.001%",
-                "lot_size": "买入需 100 股整数倍，卖出不限",
-            },
-            "accounting": {
-                "initial_capital": 100000,
-                "remember": (
-                    "账户状态由数字生命自主维护。建议维护 trading_log.json +"
-                    "账户快照；每笔交易（含手续费）实时扣减现金。"
-                ),
-            },
-            "working_memory": (
-                "见 projects/trading_simulation/working_memory/ 下的"
-                "thesis.md（论断列表）+ daily_log.md（每日策略执行记录）+"
-                "review.md（复盘结论）。这些文件由数字生命自己写入 / 修正。"
-            ),
-        }
-    }
-
-    project_yaml.write_text(
-        yaml.dump(project_data, default_flow_style=False, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-    logger.info("Default project '%s' seeded", default_pid)
-
-
 async def run_master_gateway() -> None:
     """主进程：HTTP server + InstanceSupervisor。
 
     InstanceSupervisor 读取 var/run/last_active.json，spawn 所有子进程，
     监视并在 crash 时有限次数内重启。
     """
-    # start 不依赖实例存在 —— 可以空跑,用户在前端自行建实例。
-    # init 命令只是"快速建默认 zero+alpha"的捷径,不是 start 的前置条件。
-    # 首次启动防护:没有项目时,自动 seed 默认「模拟炒股」项目。
-    try:
-        _ensure_default_project()
-    except Exception as exc:
-        logger.warning("seed default project failed (non-fatal): %s", exc)
 
     # 出厂预置（2026-11-10 zhp 拍板）：全新装机首启 → 小满+小力+内部群
     # 开箱即配好，壳侧首启引导只剩能力说明+指路配 Key。幂等闩在函数内。
@@ -1110,7 +859,7 @@ async def run_master_gateway() -> None:
     from application.api.broadcast_routes import add_broadcast_routes
     add_broadcast_routes(app)
 
-    # 业务应用（咨询台/配置台页面/客户 API 等）经扩展点挂载——基座只认注册
+    # 业务应用（服务台/配置台页面/客户 API 等）经扩展点挂载——基座只认注册
     from infrastructure import extension
     extension.mount_api(app)
 
@@ -1227,6 +976,16 @@ async def run_master_gateway() -> None:
         service_loop = start_service_worker_loop()
     except Exception as exc:
         logger.warning("Service worker loop failed to start (non-fatal): %s", exc)
+
+    # 全实例 dump 清扫守护（2026-11-17）：懒治理对停活动实例永不触发——
+    # 7.3GB sessions_dumps 躺尸到磁盘满的兜底。挂 master 真实入口。
+    try:
+        from infrastructure.scheduler.dump_gc import start_dump_gc_daemon
+
+        start_dump_gc_daemon()
+        logger.info("Dump GC daemon started")
+    except Exception as exc:
+        logger.warning("Dump GC daemon failed to start: %s", exc)
 
     # 启动 AudioSenseService（持续语音感知，master 级，可选）
     # 读 config/voice_sense.yaml，enabled=false 时跳过

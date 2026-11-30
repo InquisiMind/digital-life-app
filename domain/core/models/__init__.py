@@ -4,7 +4,7 @@
 
 EventTypeDefinition — 事件类型定义（注册在 event_registry 中）
   字段说明：
-    type_id:              事件标识（如 message、timer、vital_threshold）
+    type_id:              事件标识（如 message、timer、initiative）
     display_name:         中文显示名称
     trigger_type:         触发类型（time/condition/message/manual/system/external）
     payload_schema:       事件携带数据的 schema 定义
@@ -50,7 +50,7 @@ class EventStatus(str, Enum):
 class EventTriggerType(str, Enum):
     """事件触发类型 — 决定事件由哪个子系统生成和维护。"""
     TIME = "time"          # 定时触发（timer、routine）
-    CONDITION = "condition"  # 条件触发（vital_threshold、initiative）
+    CONDITION = "condition"  # 条件触发（initiative）
     MESSAGE = "message"     # 消息触发
     MANUAL = "manual"       # 手动触发（前端按钮、API 调用）
     SYSTEM = "system"       # 系统自动生成（birth、task_reminder）
@@ -76,9 +76,9 @@ class EventTypeDefinition:
     实例级 prompt 覆写从 apps/{uuid}/data/config.yaml 热加载。
 
     关键设计决策：
-      - priority 决定唤醒顺序：message(10) > birth(9) > vital_threshold(8) > group_message(7) > ...
+      - priority 决定唤醒顺序：message(10) > birth(9) > group_message(7) > ...
       - debounce_window_s + merge_policy 避免事件风暴：
-        群消息 60s 窗口内 accumulate，vital_threshold 不防抖（每次都要提醒）
+        群消息 60s 窗口内 accumulate
       - consumption_policy 决定何时标记已消费：
         on_detail: 调用 sense_event_detail 时消费（默认）
         on_trigger: 事件触发时立即消费（initiative 等无内容事件）
@@ -169,7 +169,6 @@ class PromptBundle:
     event_context: str
     memory_context: str = ""
     workspace_context: str = ""
-    vitals_context: str = ""
     execution_context: str = ""
 
 

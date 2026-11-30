@@ -8,7 +8,6 @@ from .. import (
     feedback_from_runtime_failure,
     feedback_from_runtime_result,
     feedback_from_session_summary,
-    feedback_from_vital_signal,
     make_feedback_signal,
 )
 
@@ -20,6 +19,5 @@ __all__ = [
     "feedback_from_runtime_failure",
     "feedback_from_runtime_result",
     "feedback_from_session_summary",
-    "feedback_from_vital_signal",
     "make_feedback_signal",
 ]

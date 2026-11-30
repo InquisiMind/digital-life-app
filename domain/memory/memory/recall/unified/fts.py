@@ -4,10 +4,15 @@
 
 要点:
 - FTS5 虚拟表挂到既有 `chunks` 表(content='chunks')，触发器同步
-- 中文分词用 bigram + Latin 词(research R-04)
-- `tokenize_for_fts` 在写入和查询时共用，保证一致
+- 索引用 FTS5 内置 `trigram` 分词器，查询侧发同样的三字片段 + 拉丁词
+  (2026-11-26 修正；见 tokenize_for_fts)
 - 编译时若未 ENABLE_FTS5，模块降级为 no-op，但保留接口
 - 永远不抛——失败由 unified_recall facade 捕获降级(检索非阻断点 FR-001)
+
+2026-11-26 活库实测——此前索引用默认 `unicode61`（整段中文一个词），查询侧
+却发双字 bigram：一条切片用自己的中文双字词去找自己，只有 0.3% 找得到。
+即词法路对中文从未真正工作过，两路召回实际只有向量一路。换 trigram 后同一
+实验为 99.5%，现有 BM25≥3 门槛对相关/其他命中的区分度不变（92% vs 48% 过线）。
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import threading
 from typing import Any
 
 from domain.memory.memory.recall.vector import _get_db, _get_db_path
@@ -44,57 +50,112 @@ def _detect_fts5() -> bool:
 
 # ───────────────────── 分词 ─────────────────────
 
-_CJK_RANGE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+# 索引侧：FTS5 内置 trigram 分词器——每个连续的 3 个 unicode 字符一个 token，
+# 天然支持中文子串匹配（unicode61 把整段中文当一个词，双字/三字查询永远命不中）。
+_FTS_TOKENIZE = "trigram"
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 _LATIN_WORD = re.compile(r"[A-Za-z0-9_]+")
+_TRIGRAM = 3
 
 
 def tokenize_for_fts(text: str) -> str:
-    """把 text 转成 FTS5 MATCH query 字符串。
+    """把 text 转成 FTS5 MATCH query 字符串（与索引侧 trigram 分词器对齐）。
 
-    策略(research R-04):
-    - 拉丁词按边界切(保留 ASCII identifier)
-    - CJK 字符两两 bigram(适合 2+ 字中文词)
-    - 全部转小写,以 OR 连接(MATCH 查询里多 token 默认 AND;我们要"任一命中"语义)
+    - 连续 CJK 段切成三字片段——片段必须在原文里连续，索引里的 token 才对得上
+    - 拉丁/数字词整词下发（trigram 下即子串命中）
+    - 片段/词之间以 OR 连接（MATCH 多 token 默认 AND；这里要"任一命中"语义）
 
-    单字 token 不入 bigram(过度噪声),但 1-字查询会走 latin/CJK 单字边界;
-    FTS5 `unicode61` 行为对 CJK 默认按整段一个 token,所以我们必须预 token。
+    已知边界（trigram 分词器固有）：纯双字中文词（如"交付"）和不足 3 个字符的
+    英文词不成片段，词法路不出结果，由向量路负责。
     """
     if not text:
         return ""
     tokens: list[str] = []
 
-    # 提 ASCII 词
-    for m in _LATIN_WORD.findall(text):
-        if len(m) >= 2:
-            tokens.append(m.lower())
-        elif m:
-            tokens.append(m.lower())
+    for run in _CJK_RUN.findall(text):
+        for i in range(len(run) - _TRIGRAM + 1):
+            tokens.append(run[i:i + _TRIGRAM])
 
-    # 提 CJK 段并做 bigram
-    # 先把所有 CJK 字符抽出来按出现顺序连成段
-    cjk_chars = _CJK_RANGE.findall(text)
-    # bigram 连续两次
-    for i in range(len(cjk_chars) - 1):
-        tokens.append(cjk_chars[i] + cjk_chars[i + 1])
-    # 单字收尾(如果一个文本只有 1 个 CJK 字符也允许命中)
-    if len(cjk_chars) == 1:
-        tokens.append(cjk_chars[0])
+    tokens.extend(m.lower() for m in _LATIN_WORD.findall(text))
 
-    # FTS5 MATCH 语法：tokens 之间用 OR 连接。"任一命中"语义。
     if not tokens:
         return ""
-    # 引号转义防止破坏 MATCH 语法
-    safe = [t.replace('"', "") for t in tokens if t]
+    # 去重保序：长查询里同一片段反复出现只会白白放大 MATCH 表达式
+    seen: set[str] = set()
+    safe: list[str] = []
+    for t in tokens:
+        if t and t not in seen:
+            seen.add(t)
+            safe.append(t)
     return " OR ".join(safe)
 
 
 # ───────────────────── Schema 与触发器 ─────────────────────
 
+_FTS_TABLE_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts\n"
+    "    USING fts5(text, source UNINDEXED, content='chunks', content_rowid='id',\n"
+    f"              tokenize='{_FTS_TOKENIZE}');"
+)
+_FTS_TRIGGERS_SQL = """
+-- 保持 FTS 与 chunks 行同步
+CREATE TRIGGER IF NOT EXISTS chunks_fts_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text, source)
+    VALUES (new.id, new.text, new.source);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_fts_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text, source)
+    VALUES ('delete', old.id, old.text, old.source);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_fts_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text, source)
+    VALUES ('delete', old.id, old.text, old.source);
+    INSERT INTO chunks_fts(rowid, text, source)
+    VALUES (new.id, new.text, new.source);
+END;
+"""
+# 建表/迁移串行化：_get_db() 每条连接都会过这里，不能两条连接同时重建索引。
+_SCHEMA_LOCK = threading.Lock()
+# 本进程是否已确认 trigram 不可用（老 SQLite）：是则不再反复尝试迁移。
+_TRIGRAM_UNSUPPORTED = False
+
+
+def _index_tokenizer(db: Any) -> str | None:
+    """已建索引声明的分词器；索引表不存在返回 None。"""
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
+    ).fetchone()
+    if not row or not row[0]:
+        return None
+    m = re.search(r"tokenize\s*=\s*'([^']+)'", str(row[0]), re.IGNORECASE)
+    return m.group(1) if m else "unicode61"
+
+
+def _table_sql() -> str:
+    """建表语句：trigram 不可用的老 SQLite 退回默认分词器（中文召回差，但不至于没有词法路）。"""
+    if _TRIGRAM_UNSUPPORTED:
+        return (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts\n"
+            "    USING fts5(text, source UNINDEXED, content='chunks', content_rowid='id');"
+        )
+    return _FTS_TABLE_SQL
+
+
+def _has_rows(db: Any, table: str) -> bool:
+    try:
+        row = db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()  # table 名是本模块常量
+        return row is not None
+    except Exception:
+        return False
+
+
 def ensure_fts5_schema(db: Any | None = None) -> bool:
-    """幂等建 chunks_fts 虚拟表 + 同步触发器。
+    """幂等建 chunks_fts 虚拟表 + 同步触发器；发现旧分词器的索引则一次性迁移重建。
+
     幂等:多次调用安全。SQLite IF NOT EXISTS + DROP TRIGGER IF EXISTS。
     返回 True 表示建好/已存在;False 表示 FTS5 不可用,facade 会跳过这一路。
     """
+    global _TRIGRAM_UNSUPPORTED
     if not _detect_fts5():
         return False
 
@@ -102,32 +163,40 @@ def ensure_fts5_schema(db: Any | None = None) -> bool:
     if own_conn:
         db = _get_db()
     try:
-        db.executescript(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
-                USING fts5(text, source UNINDEXED, content='chunks', content_rowid='id');
-
-            -- 保持 FTS 与 chunks 行同步
-            CREATE TRIGGER IF NOT EXISTS chunks_fts_ai AFTER INSERT ON chunks BEGIN
-                INSERT INTO chunks_fts(rowid, text, source)
-                VALUES (new.id, new.text, new.source);
-            END;
-            CREATE TRIGGER IF NOT EXISTS chunks_fts_ad AFTER DELETE ON chunks BEGIN
-                INSERT INTO chunks_fts(chunks_fts, rowid, text, source)
-                VALUES ('delete', old.id, old.text, old.source);
-            END;
-            CREATE TRIGGER IF NOT EXISTS chunks_fts_au AFTER UPDATE ON chunks BEGIN
-                INSERT INTO chunks_fts(chunks_fts, rowid, text, source)
-                VALUES ('delete', old.id, old.text, old.source);
-                INSERT INTO chunks_fts(rowid, text, source)
-                VALUES (new.id, new.text, new.source);
-            END;
-            """
-        )
-        db.commit()
-        return True
+        with _SCHEMA_LOCK:
+            tokenizer = _index_tokenizer(db)
+            if tokenizer is not None and tokenizer != _FTS_TOKENIZE and not _TRIGRAM_UNSUPPORTED:
+                # 旧索引（默认 unicode61，中文不可检索）→ trigram：删表重建 + 全量回填。
+                db.executescript(
+                    "DROP TRIGGER IF EXISTS chunks_fts_ai;\n"
+                    "DROP TRIGGER IF EXISTS chunks_fts_ad;\n"
+                    "DROP TRIGGER IF EXISTS chunks_fts_au;\n"
+                    "DROP TABLE IF EXISTS chunks_fts;\n"
+                    + _FTS_TABLE_SQL + _FTS_TRIGGERS_SQL
+                )
+                # 'rebuild' 令 FTS5 按新分词器重读 content 表
+                db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+                db.commit()
+                logger.info(
+                    "chunks_fts migrated: tokenize %s → %s, index rebuilt", tokenizer, _FTS_TOKENIZE
+                )
+            else:
+                db.executescript(_table_sql() + _FTS_TRIGGERS_SQL)
+                # 触发器只管之后的新行：首次建表时库里已有切片 → 回填一次
+                if tokenizer is None and _has_rows(db, "chunks") and not _has_rows(db, "chunks_fts"):
+                    db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+                db.commit()
+            return True
     except Exception as e:
-        logger.warning("ensure_fts5_schema failed (will degrade lexical route): %s", e)
+        if "no such tokenizer" in str(e).lower():
+            _TRIGRAM_UNSUPPORTED = True
+            logger.warning(
+                "trigram tokenizer unavailable in this SQLite build; "
+                "lexical route falls back to the default tokenizer (Chinese recall will be poor). cause=%s",
+                e,
+            )
+        else:
+            logger.warning("ensure_fts5_schema failed (will degrade lexical route): %s", e)
         return False
     finally:
         if own_conn:

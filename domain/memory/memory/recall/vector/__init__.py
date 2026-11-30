@@ -21,7 +21,8 @@ import json
 import math
 import os
 import time
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import logging
 
@@ -30,15 +31,17 @@ from infrastructure.persistence import sqlite
 
 logger = logging.getLogger("domain.memory.recall.vector")
 
-# Lazy: resolved on first call (after DIGITAL_LIFE_INSTANCE_ID is set by gateway).
-_mem_dir_cache: Path | None = None
-
 
 def _get_mem_dir() -> Path:
-    global _mem_dir_cache
-    if _mem_dir_cache is None:
-        _mem_dir_cache = get_runtime_memories_dir()
-    return _mem_dir_cache
+    """当前实例的 memories 目录——每次调用按**当前实例上下文**解析，不做进程级缓存。
+
+    一个进程可能先后承载多个实例的唤醒（master 统一执行模式 / 控制台 API 按
+    请求切换实例 / 实例进程代跑他人唤醒）。原先的模块级 ``_mem_dir_cache`` 把
+    首次解析的目录钉死给整个进程：2026-11-26 实证小满进程代跑小力唤醒时，
+    小力的认知与摘要全部写进小满的库。路径解析走注册表指纹缓存，开销可忽略；
+    懒解析保留（import 期实例 env 尚未就绪）。
+    """
+    return get_runtime_memories_dir()
 
 
 def _get_db_path() -> Path:
@@ -78,16 +81,26 @@ def _embed_cfg() -> tuple[str, str]:
 #   应命中 cosine: 0.88-1.09 | 不应命中 cosine: 0.40-0.55
 #   最佳分界线: 0.55-0.56 → 统一阈值用 0.55
 #   cognitions (rules/lessons/knowledge) 略低 0.50 因为体积小且有 supersede 保护
+#   （那套评测的查询是记忆原文片段，与原文相似度天然很高；真实换说法的问题与答案
+#     相似度中位只有 0.55 左右。2026-11-30 在真实题集上试过把门槛降到 0.45 / 0.40：
+#     命中没涨、误报变多，所以门槛维持不动。）
+#
+# 没有来源权重（2026-11-30 移除）。此前 rule ×1.5 / knowledge ×1.4 / lesson ×1.2，
+# 本意是让沉淀过的认知排在经历前面；实际效果是把几条「把几十个话题合在一起」的
+# 巨型规则抬到了每一次检索的最前面——它们的向量落在所有话题的中心附近，和任何
+# 问题的相似度都有 0.75–0.8，乘上权重就压过所有具体的洞察、教训和摘要。真实记忆库
+# 128 题评测（scripts/eval_recall_supervised.py）：去掉权重后按需检索前五命中率
+# 38% → 52%，无答案问题的误报 89% → 54%；每一类金标都变好，没有谁被牺牲。
 _FILE_SOURCES = {
-    "identity": {"path": "CONSCIOUSNESS.md", "max_chars": 600, "weight": 1.5, "threshold": 0.55},
-    "journal": {"path": "DIARY.md", "max_chars": 400, "weight": 1.0, "threshold": 0.55},
-    "notes": {"path": "SCRATCHPAD.md", "max_chars": 500, "weight": 1.2, "threshold": 0.55},
-    "goals": {"path": "GOALS.md", "max_chars": 400, "weight": 1.3, "threshold": 0.55},
-    "plans": {"path": "PLANS.md", "max_chars": 300, "weight": 1.2, "threshold": 0.55},
-    "him": {"path": "HIM.md", "max_chars": 300, "weight": 1.3, "threshold": 0.55},
-    "knowledge": {"path": "MEMORY.md", "max_chars": 800, "weight": 1.4, "threshold": 0.50},
-    "context": {"path": "CONTEXT.md", "max_chars": 400, "weight": 1.3, "threshold": 0.55},
-    "work": {"path": "WORK.md", "max_chars": 500, "weight": 0.8, "threshold": 0.60},
+    "identity": {"path": "CONSCIOUSNESS.md", "max_chars": 600, "threshold": 0.55},
+    "journal": {"path": "DIARY.md", "max_chars": 400, "threshold": 0.55},
+    "notes": {"path": "SCRATCHPAD.md", "max_chars": 500, "threshold": 0.55},
+    "goals": {"path": "GOALS.md", "max_chars": 400, "threshold": 0.55},
+    "plans": {"path": "PLANS.md", "max_chars": 300, "threshold": 0.55},
+    "him": {"path": "HIM.md", "max_chars": 300, "threshold": 0.55},
+    "knowledge": {"path": "MEMORY.md", "max_chars": 800, "threshold": 0.50},
+    "context": {"path": "CONTEXT.md", "max_chars": 400, "threshold": 0.55},
+    "work": {"path": "WORK.md", "max_chars": 500, "threshold": 0.60},
     # V6: rules/lessons 不再从 .md 文件索引 — 认知库是唯一真相源.
     # RULES.md / LESSONS.md 仍由 update_rules / add_lesson 写入(给人类看),
     # 但不参与 reindex → 不产生双路径重复.
@@ -100,22 +113,23 @@ _FILE_SOURCES = {
 # decay_hours: 时间衰减半衰期（小时），越高越持久
 _DYNAMIC_SOURCES = {
     # add_cognition 的 source_category 值 — 需要在 _ALL_SOURCES 里注册才能被 recall_structured 查到
-    "fact": {"weight": 1.0, "threshold": 0.55},
-    "lesson": {"weight": 1.2, "threshold": 0.50},
-    "rule": {"weight": 1.5, "threshold": 0.50},
-    "insight": {"weight": 1.0, "threshold": 0.55},
+    # 只有门槛和时间衰减（decay_hours），没有来源权重——原因见 _FILE_SOURCES 上方说明
+    "fact": {"threshold": 0.55},
+    "lesson": {"threshold": 0.50},
+    "rule": {"threshold": 0.50},
+    "insight": {"threshold": 0.55},
     # conversation 降权: 太多低价值对话碎片噪声淹没高质量认知。
     # weight 1.6→0.5, threshold 0.12→0.28 (只召回高度相似的对话)。
     # decay 72h→48h (老对话更快衰减出候选池)
-    "conversation": {"weight": 0.5, "threshold": 0.55, "decay_hours": 48},
-    # digest 类: 旧 weight=2.0 让所有 digest 都排前面
+    "conversation": {"threshold": 0.55, "decay_hours": 48},
+    # digest 类: 早期 weight=2.0 让所有 digest 都排前面
     # 但 587/1159 条 digest 是 <150 字的骨架摘要(无 LLM 总结干货),
     # 高 weight + 低阈值 = 大量低质 digest 占据召回 top → 召回"有结果但没价值"
-    # 调整: 降 weight + 提高阈值, 让高质量长 digest(有 LLM 总结) 排前面
-    "digest_session": {"weight": 1.0, "threshold": 0.50, "decay_hours": 168},
-    "digest_segment": {"weight": 1.0, "threshold": 0.50, "decay_hours": 168},
-    "digest_day": {"weight": 0.8, "threshold": 0.55, "decay_hours": 336},
-    "digest_week": {"weight": 0.6, "threshold": 0.55, "decay_hours": 720},
+    # 调整: 提高阈值, 让真正相关的 digest 排前面（来源权重已于 2026-11-30 整体移除）
+    "digest_session": {"threshold": 0.50, "decay_hours": 168},
+    "digest_segment": {"threshold": 0.50, "decay_hours": 168},
+    "digest_day": {"threshold": 0.55, "decay_hours": 336},
+    "digest_week": {"threshold": 0.55, "decay_hours": 720},
 }
 
 # 所有源配置合并
@@ -165,13 +179,206 @@ def _get_api_key() -> Optional[str]:
     return None
 
 
+# ──────────────────── 向量索引一致性（一个索引一个向量模型）───────────────────
+# 不同模型产出的向量不可比（哪怕维度凑巧相同）。维度不同时旧实现按 zip 截断到
+# 短的一侧再算余弦——得到的是无意义的数，且不报错。2026-11-27 活库实证：嵌入
+# 接口欠费期间，本地 bge-m3 兜底（1024 维）混进智谱 embedding-3 的 2048 维索引
+# 112 条；唯一"可比"的那条规则靠向量分冲上 6/8 次无关检索的首位，另有 8 条存活
+# 认知自写入起就检索不到。
+# 以「索引维度」为机检代理——配置的向量接口最近一次成功返回的维度：
+#   - 落库 / 查询：维度 ≠ 索引维度的向量按 None 处理（写入照常落文本，向量留空待补）；
+#   - 比较：维度不同的两个向量余弦记 0（_cosine_sim）；
+#   - 补嵌：向量维度 ≠ 索引维度的行视同未嵌入，索引模型可用时自动重嵌。
+# 旧库没有记录时按现存向量推定（进程内缓存，读路径不写库）：配置模型的已知维度
+# 优先，否则取多数派。配置的接口首次成功即落账（_record_index_dim）。因此更换向量
+# 模型不再需要删库重建：新模型首次成功即接管索引维度，旧行逐步重嵌。
+# 「读不出来」≠「空索引」：前者拒绝落向量，只有后者才放行第一批。2026-11-27 线上
+# 实证：文件切片重建时拿着写锁去调嵌入接口，首次推定维度夹带的写入被锁挡住——
+# 当时把"读不出来"当成"空索引"，本地兜底随即写进 17 条 1024 维向量，索引维度被
+# 错记成 1024。已知边界：换成维度相同的另一个模型，机器检不出来。
+
+_META_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS vector_index_meta ("
+    "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+)
+_META_DIM_KEY = "index_dim"
+_FLOAT_BYTES = 8  # struct 'd'
+# 各向量模型的输出维度（厂商文档值）：旧库里混进别的模型时，配置模型的那一维才是索引维度。
+_KNOWN_MODEL_DIMS: Dict[str, int] = {"embedding-3": 2048}
+# 按 db 路径缓存——实例进程 / master 统一执行模式下同进程先后承载多个实例，不能全局单值。
+_INDEX_DIM_CACHE: Dict[Path, int] = {}
+# 哪些库的维度已落账（缓存的值可能只是推定出来的，接口首次成功后还要补写一次）。
+_INDEX_DIM_PERSISTED: set[Path] = set()
+
+
+class _IndexDimUnknown(Exception):
+    """索引维度读不出来（库打不开 / 表损坏）。与「空索引」是两回事。"""
+
+
+def _index_dim() -> Optional[int]:
+    """索引维度；索引里还没有任何向量时为 None；读不出来抛 ``_IndexDimUnknown``。
+
+    纯读（不建表、不写库）：调用方可能正拿着这把库的写锁（如 ``_index_source``），
+    读路径里夹一次写入就会撞锁。
+    """
+    db_path = _get_db_path()
+    cached = _INDEX_DIM_CACHE.get(db_path)
+    if cached:
+        return cached
+    if not db_path.exists():
+        return None
+    try:
+        db = sqlite.connect(str(db_path))
+        try:
+            db.row_factory = sqlite.Row
+            dim: Optional[int] = None
+            has_meta = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_index_meta'"
+            ).fetchone()
+            if has_meta:
+                row = db.execute(
+                    "SELECT value FROM vector_index_meta WHERE key=?", (_META_DIM_KEY,)
+                ).fetchone()
+                if row and row[0]:
+                    dim = int(row[0])
+            if dim is None:
+                dim = _infer_index_dim(db)
+            else:
+                _INDEX_DIM_PERSISTED.add(db_path)
+        finally:
+            db.close()
+    except Exception as e:
+        raise _IndexDimUnknown(str(e)) from e
+    if dim:
+        _INDEX_DIM_CACHE[db_path] = dim
+    return dim
+
+
+def _infer_index_dim(db: sqlite.Connection) -> Optional[int]:
+    """旧库（没有落账）按现存向量推定索引维度：配置模型的已知维度优先，否则取多数派。"""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
+    ).fetchone():
+        return None
+    dist = db.execute(
+        "SELECT length(embedding) AS bytes, COUNT(*) AS n FROM chunks "
+        "WHERE embedding IS NOT NULL GROUP BY length(embedding)"
+    ).fetchall()
+    dims = {int(r["bytes"]) // _FLOAT_BYTES: int(r["n"]) for r in dist}
+    if not dims:
+        return None
+    preferred = _KNOWN_MODEL_DIMS.get(_embed_cfg()[0])
+    if preferred in dims:
+        return preferred
+    # 条数相同（推不出来）时取维度大的——此时接口多半不可用，判定只用来"不放行兜底"，
+    # 接口一恢复就会以它的真实维度重新落账。
+    return max(dims, key=lambda d: (dims[d], d))
+
+
+def _record_index_dim(dim: int) -> None:
+    """配置的向量接口成功返回了一批向量——它的维度就是索引维度，落账。"""
+    db_path = _get_db_path()
+    if _INDEX_DIM_CACHE.get(db_path) == dim and db_path in _INDEX_DIM_PERSISTED:
+        return
+    try:
+        db = sqlite.connect(str(db_path))
+        try:
+            db.execute("PRAGMA busy_timeout = 500")  # 元数据不该等锁
+            db.execute(_META_TABLE_SQL)
+            db.execute(
+                "INSERT OR REPLACE INTO vector_index_meta(key, value) VALUES (?, ?)",
+                (_META_DIM_KEY, str(int(dim))),
+            )
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        # 落账失败只影响下次是否要重新推定，本次判定仍以进程内缓存为准。
+        logger.debug("Embedding index dim record failed: %s", e)
+        _INDEX_DIM_CACHE[db_path] = int(dim)
+        return
+    if _INDEX_DIM_CACHE.get(db_path) != dim or db_path not in _INDEX_DIM_PERSISTED:
+        logger.info("Embedding index dim: %d (model=%s)", dim, _embed_cfg()[0])
+    _INDEX_DIM_PERSISTED.add(db_path)
+    _INDEX_DIM_CACHE[db_path] = int(dim)
+
+
+def _fallback_allowed() -> bool:
+    """别的模型（本地兜底）此刻能否顶上：仅当索引里还没有任何向量。读不出来一律不放行。"""
+    try:
+        return _index_dim() is None
+    except _IndexDimUnknown:
+        return False
+
+
+def _admit_embeddings(
+    vectors: Optional[List[Optional[List[float]]]],
+) -> Optional[List[Optional[List[float]]]]:
+    """索引准入：维度与索引不一致的向量置 None（调用侧本就逐项 `if emb is None` 处理）。"""
+    if not vectors:
+        return vectors
+    try:
+        dim = _index_dim()
+    except _IndexDimUnknown as e:
+        # 读不出索引维度就不能断言这批向量与索引可比——整批不落，宁可待补。
+        logger.warning("Embedding index dim unreadable (%s) — vectors not admitted this call", e)
+        return [None] * len(vectors)
+    if dim is None:
+        return vectors
+    admitted: List[Optional[List[float]]] = []
+    dropped = 0
+    foreign_dim = 0
+    for vec in vectors:
+        if vec is not None and len(vec) != dim:
+            dropped += 1
+            foreign_dim = len(vec)
+            vec = None
+        admitted.append(vec)
+    if dropped:
+        logger.warning(
+            "Embedding index admission: dropped %d/%d vectors (dim %d ≠ index dim %d) — "
+            "another model's vectors are not comparable in this index; "
+            "rows stay pending until the index model answers",
+            dropped, len(vectors), foreign_dim, dim,
+        )
+    return admitted
+
+
+def _describe_embed_error(e: BaseException) -> str:
+    """嵌入接口失败的可读描述——HTTP 错误带上服务端错误码与文案。
+
+    urllib 的 HTTPError 只带状态行：欠费(1113)、限流、鉴权失败(401) 全显示成同一个
+    状态码。2026-11-26 晚起日志里 109 条「429 Too Many Requests」，实际是「余额不足」。
+    """
+    text = str(e)
+    read = getattr(e, "read", None)
+    if not callable(read):
+        return text
+    try:
+        raw = e.read(800)
+        data = json.loads(raw.decode("utf-8", "ignore")) if raw else None
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict) and (err.get("code") or err.get("message")):
+            text += f" | code={err.get('code')} {err.get('message') or ''}".rstrip()
+        elif raw:
+            text += " | " + raw.decode("utf-8", "ignore")[:200]
+    except Exception:
+        pass
+    return text
+
+
 def _embed_texts(texts: List[str]) -> Optional[List[List[float]]]:
-    """批量嵌入。按 spec FR-103 / Clarifications Q3:
+    """批量嵌入 + 索引准入。按 spec FR-103 / Clarifications Q3:
        - 不重试(避免 429 风暴 + 不阻塞召回关键路径)
        - 部分成功时保留成功项(失败项以 None 占位),不再 all-or-nothing
        - 任何失败用 `logger.warning` 暴露(非 debug 静默)
        全部子项失败、且 key 存在时,返回的是 list-of-Nones(消费侧已逐项 `if emb is None: continue`)。
     """
+    return _admit_embeddings(_embed_texts_raw(texts))
+
+
+def _embed_texts_raw(texts: List[str]) -> Optional[List[List[float]]]:
+    """批量嵌入（配置的向量接口）。进程内所有向量都经此产生——查询与写入同源。"""
     if not texts:
         return []
     api_key = _get_api_key()
@@ -210,11 +417,14 @@ def _embed_texts(texts: List[str]) -> Optional[List[List[float]]]:
                 "Embedding partial success: %d/%d returned null; keeping successful entries",
                 missing, len(texts),
             )
+        dims = {len(e) for e in embeddings if e}
+        if len(dims) == 1:
+            _record_index_dim(dims.pop())
         return embeddings
     except Exception as e:
         # 不重试(FR-001/FR-103: 召回不能阻塞)。warning 而非 debug,
         # 让 embedding-API 失败在控制台可见(SC-003)。
-        logger.warning("Embedding API failed (no retry, will degrade): %s", e)
+        logger.warning("Embedding API failed (no retry, will degrade): %s", _describe_embed_error(e))
         return None
 
 
@@ -230,6 +440,67 @@ def _embed_single(text: str) -> Optional[List[float]]:
         return None
     first = result[0]
     return first if first is not None else None
+
+
+# 各写入路径统一按 text[:512] 嵌入（补嵌与之一致，向量空间才可比）。
+_EMBED_TEXT_MAX_CHARS = 512
+
+
+def embed_pending_embeddings(limit: int = 32) -> int:
+    """给 embedding 为空的切片补嵌，返回本次补齐的条数。
+
+    写入耐久（2026-11-26）：写入路径在嵌入接口不可用时照常落库（embedding
+    留空——词法路仍可召回），欠账由本函数补：按先来后到取一批、一次批量请求。
+    接口仍不可用 → 返回 0，原样保留下次再试；不重试、不阻塞调用方。
+
+    活库实证：此前写入被嵌入接口一票否决，206 次 add_cognition 里 38 次
+    （18%）在接口 401 / 离线期间直接丢失；supersede 的接班认知则从不写向量。
+
+    向量维度与索引不一致的行（别的模型 / 本地兜底写进来的）同样算欠账：
+    留着只会被 `_cosine_sim` 记 0 分，不如按索引模型重嵌。
+    """
+    try:
+        dim = _index_dim()
+    except _IndexDimUnknown as e:
+        logger.debug("Embedding backfill skipped (index dim unreadable): %s", e)
+        return 0
+    pending_pred = (
+        "embedding IS NULL" if dim is None
+        else f"(embedding IS NULL OR length(embedding) != {int(dim) * _FLOAT_BYTES})"
+    )
+    db = _get_db()
+    try:
+        rows = db.execute(
+            "SELECT id, text FROM chunks "
+            f"WHERE {pending_pred} AND text IS NOT NULL AND text != '' "
+            "ORDER BY created_at ASC, id ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    finally:
+        db.close()
+    if not rows:
+        return 0
+
+    embeddings = _embed_texts([(r["text"] or "")[:_EMBED_TEXT_MAX_CHARS] for r in rows])
+    if not embeddings:
+        return 0
+
+    embedded = 0
+    db = _get_db()
+    try:
+        for row, emb in zip(rows, embeddings):
+            if emb:
+                db.execute(
+                    "UPDATE chunks SET embedding=? WHERE id=?",
+                    (_embedding_to_blob(emb), row["id"]),
+                )
+                embedded += 1
+        db.commit()
+    finally:
+        db.close()
+    if embedded:
+        logger.info("Embedding backfill: %d/%d pending chunks embedded", embedded, len(rows))
+    return embedded
 
 
 # ──────────────────── SQLite 存储 ────────────────────
@@ -262,6 +533,11 @@ def _get_db() -> sqlite.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_assoc_a ON associations(chunk_a);
         CREATE INDEX IF NOT EXISTS idx_assoc_b ON associations(chunk_b);
+
+        CREATE TABLE IF NOT EXISTS vector_index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
     """)
     # P1 T012: 幂等加 `phase` 列(DEFAULT '')。P3 schema 会继续扩展更多字段。
     # 仿 consolidation_runtime._get_db 的幂等 ALTER 模式(try/except "duplicate column")。
@@ -452,6 +728,9 @@ def _index_source(db: sqlite.Connection, label: str, cfg: dict) -> int:
         "DELETE FROM chunks WHERE source=? AND (phase IS NULL OR phase != 'cognition')",
         (canonical_label,),
     )
+    # 先提交再去调嵌入接口：这把写锁此前跨越整个网络调用（单次最长 8s），同进程的
+    # 其他写入（add_cognition 等）在此期间一律撞锁；2026-11-27 它还挡住了索引维度的判定。
+    db.commit()
 
     fpath = _get_mem_dir() / cfg["path"]
     if not fpath.exists():
@@ -480,10 +759,8 @@ def _index_source(db: sqlite.Connection, label: str, cfg: dict) -> int:
     if not new_chunks:
         return 0
     texts = [c[1] for c in new_chunks]
-    embeddings = _embed_texts(texts)
-    if not embeddings:
-        logger.debug("Embedding failed for %s, skipping index", canonical_label)
-        return 0
+    # 文本先落库（词法路可召回），拿不到向量则留空待补嵌——写入不依赖嵌入接口。
+    embeddings = _embed_texts(texts) or [None] * len(texts)
     count = 0
     # T037: P3 让 _index_source 在写入时填 phase + source_kind(走 baseline 表)。
     # 其它字段(authority/permanence/...)留靠 backfill_slice_fields_if_needed 懒补,
@@ -493,9 +770,7 @@ def _index_source(db: sqlite.Connection, label: str, cfg: dict) -> int:
     insert_phase = baseline["phase"]
     insert_source_kind = baseline["source_kind"]
     for (ch, text, mt), emb in zip(new_chunks, embeddings):
-        if emb is None:
-            continue
-        blob = _embedding_to_blob(emb)
+        blob = _embedding_to_blob(emb) if emb else None
         db.execute(
             "INSERT OR REPLACE INTO chunks "
             "(source, chunk_hash, text, embedding, file_mtime, created_at, phase, source_kind, cognition_state) "
@@ -531,6 +806,9 @@ def ensure_indexed(max_age_hours: float = 1.0) -> None:
 # ──────────────────── 相似度计算 ────────────────────
 
 def _cosine_sim(a: List[float], b: List[float]) -> float:
+    # 维度不同 = 不同模型的向量，不可比：记 0，不截断、不报错（见「向量索引一致性」）。
+    if not a or not b or len(a) != len(b):
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(x * x for x in b))
@@ -811,7 +1089,7 @@ def recall(
                 continue
             chunk_emb = _blob_to_embedding(row["embedding"])
             sim = _cosine_sim(query_emb, chunk_emb)
-            weighted = sim * cfg["weight"]
+            weighted = sim
 
             # 时间衰减（仅动态源）
             decay_hours = cfg.get("decay_hours")
@@ -856,7 +1134,7 @@ def recall(
                     cfg = _ALL_SOURCES.get(source)
                     if cfg:
                         chunk_emb = _blob_to_embedding(row["embedding"])
-                        sim = _cosine_sim(query_emb, chunk_emb) * cfg["weight"]
+                        sim = _cosine_sim(query_emb, chunk_emb)
                         if sim + boost >= cfg.get("threshold", 0.15):
                             # V3 #3: 关联 chunk 也能透传 payload(查不到的 fallback None/experience)
                             chunk_data[cid] = (source, row["text"], chunk_emb, None, "experience")
@@ -1001,7 +1279,7 @@ def recall_structured(
             if not cfg:
                 continue
             chunk_emb = _blob_to_embedding(row["embedding"])
-            sim = _cosine_sim(query_emb, chunk_emb) * cfg["weight"]
+            sim = _cosine_sim(query_emb, chunk_emb)
             decay_hours = cfg.get("decay_hours")
             if decay_hours and row["created_at"]:
                 age_hours = (now - row["created_at"]) / 3600
@@ -1060,6 +1338,42 @@ def recall_structured(
         return out
     finally:
         db.close()
+
+
+def latest_structured(sources: List[str], limit: int = 3) -> List[Dict[str, Any]]:
+    """按写入时间倒序取指定来源的**存活**切片——确定性查询，不走向量/词法检索。
+
+    给「近期教训」这类"按新近度取"的常驻块用。此前那类块拿一句固定查询
+    （"近期教训 经验 反思"）去做语义检索，选出来的是最像这几个词的教训，
+    不是最近的——每次唤醒这一块一字不变（2026-11-26 活库 dump 实证）。
+
+    存活 = 未被取代、未被质疑降级、未归档（与 recall_structured 的 obsolete 口径一致）。
+    返回 [{chunk_id, source, text, created_at}]，全量正文（截断由调用方按预算做）。
+    """
+    if not sources:
+        return []
+    placeholders = ",".join("?" * len(sources))
+    db = _get_db()
+    try:
+        rows = db.execute(
+            f"SELECT id, source, text, created_at FROM chunks "
+            f"WHERE source IN ({placeholders}) "
+            f"AND (cognition_state IS NULL "
+            f"     OR cognition_state NOT IN ('replaced','challenged','archived')) "
+            f"ORDER BY created_at DESC, id DESC LIMIT ?",
+            [*sources, int(limit)],
+        ).fetchall()
+    finally:
+        db.close()
+    return [
+        {
+            "chunk_id": int(r["id"]),
+            "source": r["source"],
+            "text": r["text"] or "",
+            "created_at": float(r["created_at"] or 0),
+        }
+        for r in rows
+    ]
 
 
 __all__ = ["recall", "ensure_indexed"]

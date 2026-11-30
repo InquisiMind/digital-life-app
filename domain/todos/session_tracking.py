@@ -46,14 +46,6 @@ def session_has_execution_attempt(session_id: str | None) -> bool:
     return session_evidence_store().has_execution_attempt(session_id)
 
 
-def _session_has_sent_human_reply(session_id: str | None) -> bool:
-    return session_evidence_store().has_sent_human_reply(session_id)
-
-
-def _session_has_successful_execution_tool(session_id: str | None) -> bool:
-    return session_evidence_store().has_successful_execution_tool(session_id)
-
-
 def completion_ready(
     task_id: str,
     *,
@@ -132,3 +124,7 @@ def on_session_end(session_id: str, digest: str) -> None:
         logging.getLogger("digital_life.domain.todos").debug("on_session_end failed: %s", e)
     finally:
         db.close()
+
+
+def _session_has_successful_execution_tool(session_id: str | None) -> bool:
+    return session_evidence_store().has_successful_execution_tool(session_id)

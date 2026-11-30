@@ -4,7 +4,7 @@
 实例级 prompt 覆写通过热加载在运行时应用到注册表。
 
 事件类型结构（EventTypeDefinition）：
-  type_id: 事件标识（如 message、timer、vital_threshold）
+  type_id: 事件标识（如 message、timer、initiative）
   display_name: 显示名称
   description: 描述
   priority: 优先级（越高越优先唤醒）

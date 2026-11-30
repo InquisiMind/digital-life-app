@@ -490,10 +490,3 @@ class VolcSaucStream:
                         logger.exception("sauc on_partial callback failed")
 
 
-
-def load_pcm(wav_path: str | Path) -> bytes:
-    """读 16k/16bit/mono wav 的 raw PCM（冒烟/测试用）。"""
-    import wave
-
-    with wave.open(str(wav_path), "rb") as wf:
-        return wf.readframes(wf.getnframes())

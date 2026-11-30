@@ -125,8 +125,6 @@ class _UtteranceBuffer:
         """未消费全文（定稿句串联 + live）——页面草稿/守卫判据用。"""
         return "".join(self._done) + self.live
 
-    def pending_stripped(self) -> str:
-        return self._strip(self.pending_preview())
 
     def has_confirmed(self) -> bool:
         """本轮已有定稿句（杂音守卫：无定稿句 + 活动句过短 = 抖动不成段）。"""
@@ -359,7 +357,6 @@ def _reads_passage(text: str) -> bool:
     return len(pb & tb) >= max(2, min(len(tb), 6) // 2)
 
 
-
 def split_silent_entries(entries: list[tuple[float, str]], now_ts: float,
                          gap_s: float = 3.0) -> tuple[list, list]:
     """静默收集分段（2026-11-07 zhp 规格）：从触发时刻往回走，相邻间隔
@@ -442,22 +439,21 @@ class WebVoiceSession:
         "拆着说是延迟杀手，除非内容确实要分批产出。"
     )
     MODE_NOTE_AMBIENT = (
-        # 2026-11-02 zhp 定稿的简化结构（两条）：
-        # 1=回应门槛（判断权在模型）2=未知说话人=看内容不看标注。
-        # 进度状态（还在说/说完了）由 voice_progress_note 作为第 3 条动态
-        # 拼入——get_latest_input 的教学融进该条（终断时"无需再查"），
-        # 原第 2 条（先应一声）在 persona 已有同款、第 4 条（一次 express）
-        # 归 DIALOG 模式，不再重复。
+        # 2026-11-02 zhp 定稿的简化结构：
+        # 1=回应门槛（判断权在模型）2=未知说话人=看内容不看标注
+        # 3=接活先应一声（2026-11-18 zhp：需要干活时先简短回应再做事）。
+        # 进度状态（还在说/说完了）由 voice_progress_note 动态拼入。
+        # 原第 3 条（set_silent_period 静默指引）已删——自动静默守护已接管
+        # （模型开口即切对话/系统级值守），不再教模型自己进静默（zhp 11-18）。
         "提示：\n"
         "1. 只有对方明确要求我回复的时候，我再回复。很多时候对方没说完，"
         "或者自己在讨论的时候，就不要插话。\n"
         "2. 「未知说话人」不一定是旁人——嘈杂环境下声纹识别不稳，判断"
         "要不要回应主要看内容是否在对我说话（问句/点名/延续我们的话题），"
         "别只因为标注就忽略。\n"
-        "3. 只有当我判断环境经常是杂音、长时间没人找我（他去开会/外出了）"
-        "的时候，才调 set_silent_period 进入静默聆听（正常对话节奏绝不静默）："
-        "期间转写照常记录但不唤醒我，他喊唤醒词会汇总叫醒我，他开口说话会"
-        "直接切回对话模式。值守模式是对方的界面动作，与我无关。\n"
+        "3. 接到需要干活的请求（查资料/跑工具/写文件等耗时的事），先用一句"
+        "简短口语应声（如「稍等，我看一下」）让对方知道收到了，再去干活，"
+        "做完再汇报结果——绝不能闷头干活让对方干等。\n"
     )
 
     def __init__(
@@ -477,7 +473,7 @@ class WebVoiceSession:
         # 通道挂载（2026-11-05 zhp：方向是"当前语音挂载/关联到哪个通道"——
         # 通道是联系人体系里的先在实体，会话建立时解析挂载；VAD/ASR/声纹/
         # 终断整条感知链路带着它）
-        # 客户语音（2026-11-16 咨询平台语音）：握手带 customer=<cid> 时语音
+        # 客户语音（2026-11-16 外部业务语音）：握手带 customer=<cid> 时语音
         # 直接挂到客户既有窗口通道 customer:{cid}（不带 _voice 后缀——客户
         # 页轮询只读这个窗口，语音/文字消息同窗合流；服务嘴 send_chat_message
         # 回同一 chat_id，出站落同一账本）。
@@ -2002,8 +1998,6 @@ class WebVoiceSession:
 
     # ── listen_more 工具支撑（2026-10-29：模型"再看一眼手机"原语）──
 
-    def current_utterance_seq(self) -> int:
-        return self._utterance_seq
 
     def latest_input_snapshot(self) -> dict[str, Any]:
         """纯查询快照（2026-11-01 终稿三态）：最新转写 / ASR 进行中 / 说完了。
@@ -2168,17 +2162,6 @@ class WebVoiceSession:
             self._think_last_at = now
             self._push({"type": "thinking_delta", "text": chunk})
 
-    def note_thinking_end(self, text: str = "") -> None:
-        """一轮思考结束：冲掉残留缓冲 + 全文下发（前端收尾折叠卡）。
-
-        ``text`` 是本轮完整 reasoning（agent.py 从 reasoning_content /
-        extract_reasoning 拿）；截 4000 字防极端长思考撑爆前端。
-        """
-        if self._think_buf:
-            self._push({"type": "thinking_delta", "text": self._think_buf})
-            self._think_buf = ""
-        self._think_last_at = time.time()
-        self._push({"type": "thinking_end", "text": (text or "")[:4000]})
 
     def _note_shell_queue_segment(self, dur: float) -> float:
         """壳串播队列推进一段：播完点= max(当前,上段播完点)+本段时长+1s 余量。
@@ -3198,8 +3181,8 @@ class WebVoiceSession:
 
     # ── 静默期（2026-11-02 zhp 设计：ASR/队列/截断照常，事件出口熔断，
     #    关键词哨兵汇总触发；模型主动进入 or 模型没说话自动进入——阈值
-    #    2026-11-10 zhp 拍板 10min→60s）──
-    _SILENT_AUTO_S = 60.0         # 模型多久没说话自动进入静默期
+    #    2026-11-10 zhp 拍板 10min→60s；2026-11-29 zhp 调为 180s）──
+    _SILENT_AUTO_S = 180.0        # 模型多久没说话自动进入静默期（2026-11-29 zhp：60s→180s）
     _SILENT_SUMMARY_MAX = 1000    # 背景正文上限，超出省略前序（省略只作用于背景）
     _SILENT_RECENT_GAP_S = 3.0    # 2026-11-07 zhp：相邻间隔 >3s 的归「背景」，
                                   # ≤3s 连着触发句的归「当前情况」（进唤醒气泡）
@@ -3223,12 +3206,12 @@ class WebVoiceSession:
 
         计时基准=max(_last_agent_spoke_at, _voice_epoch_at, _dialogue_entered_at)
         ——模型开口锚 + 零活动纪元兜底 + 本轮对话起点。看门狗只回答一个问题：
-        「当前这轮对话里，模型是不是已 60s 没出声」。
+        「当前这轮对话里，模型是不是已超阈值没出声」。
 
         与「怎么变为对话」解耦（2026-11-14 zhp 模块化纠偏）：_dialogue_entered_at
         由状态机在唯一转移点 end_silent_period 刷新（开局=纪元），看门狗只
         消费"本轮对话何时开始"——唤醒词/模型开口/手动哪条路进的对都天然
-        获得新的 60s 开口窗（11-11"唤醒即被拉回静默"由此根治），唤醒侧
+        获得新的开口窗（阈值 _SILENT_AUTO_S）（11-11"唤醒即被拉回静默"由此根治），唤醒侧
         代码不需要知道计时器存在。
 
         （2026-11-14 zhp 澄清触发条件：就是"模型 60s 未说话"，本人说话
@@ -3236,8 +3219,8 @@ class WebVoiceSession:
         对话锚被连续刷新令静默永不触发。）
         （2026-11-11 zhp 实锤"之前他没进入"）：原守卫"模型从未说话则不计时"
         让模型没落过账的会话永不自动静默（典型=零凭据黑洞：LLM 调用失败
-        静默无回复），改为纪元兜底=开麦 60s 内必有人开口，否则即静默；
-        阈值 _SILENT_AUTO_S（2026-11-10 zhp 拍板 60s）。
+        静默无回复），改为纪元兜底=开麦后阈值内必有人开口，否则即静默；
+        阈值 _SILENT_AUTO_S（2026-11-10 zhp 拍板 60s；2026-11-29 zhp 调为 180s）。
         由 _flush_tick 周期驱动 + _silent_collect 兜底双路检查。"""
         if (
             self._in_silent()
@@ -3551,8 +3534,8 @@ class WebVoiceSession:
                 _rem = (breakpoint_info.get("remaining_text") or "").strip()
                 if _rem:
                     extra["interrupted_tts_note"] = (
-                        f"🔊 补充上下文：我上一轮的话被用户打断了，下面这段"
-                        f"已生成但**还没播出去**（用户可能只听到前面部分）："
+                        f"🔊 补充上下文：我上一轮的话被对方打断了，下面这段"
+                        f"已生成但**还没播出去**（对方可能只听到前面部分）："
                         f"『{_rem[:600]}』——组织回应时把这段考虑进去"
                         f"（要继续说就自然接上，要改口就直接改）。"
                     )
@@ -3566,7 +3549,7 @@ class WebVoiceSession:
                 # 自己说到哪被打断、前端/审计可查。
                 extra["interrupted_agent_text"] = interrupted_agent_text
                 extra["interrupted_agent_text_note"] = (
-                    f"🔊 补充上下文：用户抢话期间我说了这些（都**没有播出去**，"
+                    f"🔊 补充上下文：对方抢话期间我说了这些（都**没有播出去**，"
                     f"已标记为被打断，不用当说过）：『{interrupted_agent_text[:600]}』"
                     f"——组织回应时把这段考虑进去。"
                 )
@@ -3577,9 +3560,9 @@ class WebVoiceSession:
                 _cut_seq, _cut_text = playback_stopped_at
                 extra["playback_stopped_at"] = {"seq": _cut_seq, "text": _cut_text}
                 extra["playback_stopped_at_note"] = (
-                    f"🔊 补充上下文：我上一轮播报被你打断时，正在说的这一句是"
+                    f"🔊 补充上下文：我上一轮播报被对方打断时，正在说的这一句是"
                     f"『{_cut_text}』（第 {_cut_seq} 段，播到一半被掐断）——"
-                    f"你听到的大概截止到这里，后续回应按这个位置衔接。"
+                    f"对方听到的大概截止到这里，后续回应按这个位置衔接。"
                 )
             # 通道统一入口（2026-11-05 zhp 通道抽象终态：感知层（VAD/ASR/
             # 声纹/终断）在入通道之前完成，成句即交通道——落入通道、由通道
@@ -3777,6 +3760,9 @@ SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
 
 # 音色候选（前端下拉框）：kokoro 神经声 / macOS 系统声。
 # say 系声名仅 darwin 存在（2026-11-16 服务端化：Linux 部署上不露不可用项）
+_SAY_ONLY_VOICES = {"Reed", "Tingting"}
+
+
 _TTS_VOICE_CANDIDATES_FULL = [
     # 豆包（火山）2.0（2026-11-01 接入：doubao: 前缀路由，凭据在「语音对话」段）。
     # 注意资源↔音色同代：seed-tts-2.0 只配 *_uranus_bigtts；实测首包 ~0.4s
@@ -3835,11 +3821,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # 收尾语（用户说完了的显式信号，listen_until_user_done 提前返回）
 _END_PHRASES_SUFFIX = ("好了", "就这样", "说完了", "可以了", "你说吧", "该你了",
                        "轮到你了", "开始吧", "问吧", "就这些")
-
-
-def _is_end_phrase(utterance: str) -> bool:
-    c = (utterance or "").strip().rstrip("。，！？!?,. ")
-    return len(c) >= 2 and c.endswith(_END_PHRASES_SUFFIX)
 
 
 def _text_coverage(partial: str, recent: str) -> float:
@@ -4317,7 +4298,7 @@ class WebVoiceHub:
         不该被 "already active" 卡死。旧连接随后断开时凭 token 对账，不会
         误杀新会话。
 
-        customer（2026-11-16 咨询平台语音）：非空=客户页语音会话——通道挂
+        customer（2026-11-16 外部业务语音）：非空=客户页语音会话——通道挂
         customer:{cid} 既有窗口、声纹/注意力门强制关（匿名客户）。
         """
         with self._lifecycle_lock:   # start/stop 全程串行（可长持；锁序 _lifecycle_lock→_lock 单向）

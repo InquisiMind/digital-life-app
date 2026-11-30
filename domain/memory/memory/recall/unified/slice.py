@@ -268,17 +268,6 @@ def horizon_for_source(source: str) -> str:
     return "long" if (source or "").lower().strip() in _LONG_LIVED_NEVER_DECAY_SOURCES else "short"
 
 
-def _normalize_source(source: str) -> str:
-    """Normalize legacy plural spelling to canonical singular.
-
-    历史 lesson/lesson, rule/rules 数据混存(2026-07-23 standardized)。
-    让系统未来统一用单数, 老行也应规范化以便统一查询/分类。
-    """
-    if source in {"lessons", "rules"}:
-        return source[:-1]  # lessons→lesson, rules→rule
-    return source
-
-
 def effective_horizon(slice: "Slice") -> str:
     """切片的有效存续层: 显式 horizon 优先, 空则按 source 派生。
 

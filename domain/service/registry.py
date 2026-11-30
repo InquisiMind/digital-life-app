@@ -27,7 +27,7 @@ logger = logging.getLogger("digital_life.domain.service")
 
 # 服务级订阅永远放行的事件种类（对齐实例级订阅闸的 _ALWAYS_PASSTHROUGH_KINDS
 # 中与对话相关的子集；birth 是服务自身首次引导的内部事件，不经此闸）。
-# perception_signal（2026-11-16 咨询平台语音）：客户语音对话的载体事件——
+# perception_signal（2026-11-16 外部业务语音）：客户语音对话的载体事件——
 # 客户页语音会话说话即落该事件，服务嘴（send_chat_message）的语音并行回复
 # 依赖它唤醒。事件驱动闸：没有活跃语音会话就没有该事件落库，恒放行不等于
 # 凭空唤醒。

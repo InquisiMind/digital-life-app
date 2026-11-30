@@ -274,3 +274,53 @@ def build_follow_frame_message(instance_id: str, model: str,
         text += "\n" + "\n".join(hints)
     return {"role": "user",
             "content": [{"type": "text", "text": text}, *parts]}
+
+
+# ══ 视觉 3 轮保留（2026-11-18 zhp 拍板）══════════════════════════════════
+# 图片只在 wake 的前 N 个 tool 轮直传；更深的轮次不再重发真图，改占位符+
+# vision id——模型按 id 调 sense_image(attachment_id) 随时重看。"看得见"
+# 与"每轮都重发字节"解耦：开头 3 轮看够，干活后半程零图开销。
+IMAGE_KEEP_TOOL_ROUNDS = 3
+
+_vision_id_cache: dict[str, str] = {}
+
+
+def vision_id_for(att: dict[str, Any] | str) -> str:
+    """图片（附件 dict 或本地路径）→ 可召回的 attachment_id。
+
+    sense_image(attachment_id) 直接 accepts——注册幂等（(source,key) 去重）
+    + 进程内缓存，同一路径只登记一次。注册失败返回 ""（占位符退化为无 id）。"""
+    if isinstance(att, dict):
+        att_id = str(att.get("attachment_id") or att.get("id") or "").strip()
+        if att_id:
+            return att_id
+        path = str(att.get("path") or "").strip()
+        name = str(att.get("name") or "").strip()
+    else:
+        path, name = str(att or "").strip(), ""
+    if not path:
+        return ""
+    hit = _vision_id_cache.get(path)
+    if hit:
+        return hit
+    try:
+        from pathlib import Path as _Path
+
+        import hashlib
+
+        from infrastructure.config import get_app_instance_id
+        from infrastructure.persistence.instance.attachments import register_attachment
+
+        suffix = _Path(path).suffix.lower()
+        mime = _ALLOWED_EXTS.get(suffix) or "image/jpeg"
+        key = hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]
+        inst = get_app_instance_id() or ""
+        att_obj = register_attachment(
+            instance_id=inst, source="local", source_key=key,
+            mime=mime, local_path=path)
+        att_id = att_obj.attachment_id
+    except Exception:
+        logger.debug("vision_id_for register failed: %s", path, exc_info=True)
+        return ""
+    _vision_id_cache[path] = att_id
+    return att_id

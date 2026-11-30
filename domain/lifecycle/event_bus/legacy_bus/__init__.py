@@ -36,7 +36,6 @@ ConnectionFactory = Callable[[], object]
 InitDatabase = Callable[[], None]
 NowIso = Callable[[], str]
 NowDateTime = Callable[[], datetime]
-ThresholdPredictor = Callable[..., List[Dict]]
 
 
 def _channel_clause(prefix: str | None) -> tuple[str, list]:
@@ -423,38 +422,6 @@ class LegacyEventBus:
                     if not matched:
                         connection.execute("UPDATE events SET consumed_at = NULL WHERE event_id = ?", (row["event_id"],))
             return count
-
-    def schedule_vital_threshold_events(
-        self,
-        predictor: ThresholdPredictor,
-        *,
-        clear_previous: bool = True,
-        horizon_hours: float = 72.0,
-        segment_filter: Optional[Set[str]] = None,
-    ) -> List[Dict]:
-        """调度精力阈值穿越为未来事件。
-
-        segment_filter: 可选的要监听的段位名称集合。为 None 时不筛选（调度所有预测穿越）。
-        adapter 层应从 SEGMENTS 推导此集合。
-        """
-        self.ensure_columns()
-        if clear_previous:
-            with self._connection_factory() as connection:
-                connection.execute("DELETE FROM events WHERE kind = 'vital_threshold'")
-
-        crossings = predictor(horizon_hours=horizon_hours)
-        scheduled = []
-        for crossing in crossings:
-            if segment_filter and crossing["to_seg"] not in segment_filter:
-                continue
-            event_id = self.emit_event(
-                kind="vital_threshold",
-                payload=crossing,
-                fire_at=crossing["fire_at"],
-            )
-            crossing["event_id"] = event_id
-            scheduled.append(crossing)
-        return scheduled
 
     @staticmethod
     def row_to_dict(row: sqlite.Row) -> Dict:

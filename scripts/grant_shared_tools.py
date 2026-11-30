@@ -3,16 +3,16 @@
 
 shared 工具（agent 用 register_tool 以 scope=shared 注册的）自 2026-10-16 起
 从所有默认面排除，仅经授予可见——"全实例可选启用"按字面落实。注册者注册时
-自动获授予；存量工具（如 zero/alpha 写的 web_search/web_fetch/stock_quote）
+自动获授予；存量工具（如某实例自注册的 web_search/web_fetch/stock_quote）
 用本脚本补授予给作者。
 
 用法（在仓库根目录）：
   python3 scripts/grant_shared_tools.py --list                    # 看 shared 清单与现有授予
-  python3 scripts/grant_shared_tools.py zero alpha                # 授予全部 shared 工具
-  python3 scripts/grant_shared_tools.py zero --tools web_search web_fetch
+  python3 scripts/grant_shared_tools.py 小满 小力                # 授予全部 shared 工具
+  python3 scripts/grant_shared_tools.py 小满 --tools web_search web_fetch
   python3 scripts/grant_shared_tools.py 小王 --revoke             # 收回全部
 
-实例可用显示名（zero / alpha / 小王…）或 uuid。
+实例可用显示名（小满 / 小力 / 小王…）或 uuid。
 """
 
 from __future__ import annotations

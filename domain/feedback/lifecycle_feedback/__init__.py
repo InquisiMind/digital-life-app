@@ -17,7 +17,6 @@ from .session_feedback import (
     feedback_from_proactive_report,
     feedback_from_session_summary,
 )
-from .vital_signals import feedback_from_vital_signal
 
 
 LIFECYCLE_FEEDBACK_SLICES: tuple[LifecycleSourceSlice, ...] = (
@@ -42,13 +41,6 @@ LIFECYCLE_FEEDBACK_SLICES: tuple[LifecycleSourceSlice, ...] = (
         responsibility="Event consumption acknowledgement, dead-letter decisions, and audit trail.",
         adapter_boundary="Hermes event rows are acknowledged through package event feedback.",
     ),
-    LifecycleSourceSlice(
-        source_module="vitals",
-        layer=LifecycleLayer.FEEDBACK,
-        target_package="domain.feedback.lifecycle_feedback.vital_signals",
-        responsibility="Vital threshold crossings, nurture logs, and body-state feedback signals.",
-        adapter_boundary="Vitals produce feedback signals; orchestration decides whether to wake.",
-    ),
 )
 
 
@@ -60,5 +52,4 @@ __all__ = [
     "feedback_from_runtime_failure",
     "feedback_from_runtime_result",
     "feedback_from_session_summary",
-    "feedback_from_vital_signal",
 ]

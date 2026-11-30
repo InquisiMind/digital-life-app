@@ -312,7 +312,7 @@ def _services_summary_safe() -> dict:
 async def _handle_overview(request: web.Request) -> web.Response:
     """Return aggregated status across all instances.
 
-    轻量实现：扫 registry + 逐个实例 state.db 取 vitals + 全局项目计数。
+    轻量实现：扫 registry + 逐个实例 state.db 取运行态 + 全局项目计数。
     未来可扩展为 master 从子进程收集上报。
     """
     try:
@@ -335,7 +335,7 @@ async def _handle_overview(request: web.Request) -> web.Response:
 
 
 def _instances_summary() -> list[dict[str, Any]]:
-    """聚合每个实例的 display_name/meta + active + 当前活力 + 运行状态。
+    """聚合每个实例的 display_name/meta + active + 运行状态。
 
     三维度独立返回（runtime / process / health）+ 一个 visual 复合字段供前端
     直接识别用。
@@ -347,7 +347,7 @@ def _instances_summary() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for iid, meta in registry.items():
         active = is_instance_active(iid)
-        energy, runtime_state, process_state, health_state, health_reason = (
+        runtime_state, process_state, health_state, health_reason = (
             _read_instance_runtime_state(iid, active)
         )
         visual_state = _visual_state(runtime_state, process_state, health_state)
@@ -359,7 +359,6 @@ def _instances_summary() -> list[dict[str, Any]]:
                 "avatar": meta.get("avatar", ""),
                 "accent_color": meta.get("accent_color", ""),
                 "tagline": meta.get("tagline", ""),
-                "energy": energy,
                 # 三维度独立返回，前端可各自读
                 "runtime_state": runtime_state,   # lifecycle 状态（resting/working/idle）
                 "process_state": process_state,    # 物理进程（offline/online）
@@ -400,14 +399,14 @@ def _parse_iso_to_epoch(iso: str) -> float:
         return float("-inf")
 
 
-def _read_instance_runtime_state(iid: str, active: bool) -> tuple[float, str, str, str, str]:
-    """读实例运行态 → (energy, runtime_state, process_state, health_state, health_reason)。
+def _read_instance_runtime_state(iid: str, active: bool) -> tuple[str, str, str, str]:
+    """读实例运行态 → (runtime_state, process_state, health_state, health_reason)。
 
     **三维度独立观察**，互不干扰，避免动 lifecycle 核心 RUNNING/BLOCKED 状态机：
 
     ── 1. runtime_state (核心 lifecycle，只读不写) ──
       "working"  affair=RUNNING + 当前有 active wake
-      "resting"  affair=BLOCKED/PENDING（数字生命主动等）或 energy<20
+      "resting"  affair=BLOCKED/PENDING（数字生命主动等）
       "idle"     affair=RUNNING 无 active wake
 
     ── 2. process_state (物理进程是否在跑) ──
@@ -430,32 +429,23 @@ def _read_instance_runtime_state(iid: str, active: bool) -> tuple[float, str, st
     """
     # 1. process_state
     if not active:
-        return 0.0, "resting", "offline", "ok", ""
+        return "resting", "offline", "ok", ""
 
     runtime_db = get_project_root() / "apps" / iid / "data" / "runtime_log.db"
     state_db = get_project_root() / "apps" / iid / "data" / "state.db"
 
-    energy: float = 0.0
     affair_status: str = ""
     has_active_wake: bool = False
     health_state: str = "ok"
     health_reason: str = ""
 
-    # 2. 读 state.db: energy + affair
+    # 2. 读 state.db: affair
     if state_db.exists():
         try:
             import sqlite3
 
             conn = sqlite3.connect(str(state_db))
             try:
-                try:
-                    row = conn.execute(
-                        "SELECT energy FROM vitals ORDER BY rowid DESC LIMIT 1"
-                    ).fetchone()
-                    if row:
-                        energy = float(row[0] or 0)
-                except sqlite3.OperationalError:
-                    pass
                 try:
                     a_row = conn.execute(
                         "SELECT status FROM affairs ORDER BY updated_at DESC LIMIT 1"
@@ -567,8 +557,6 @@ def _read_instance_runtime_state(iid: str, active: bool) -> tuple[float, str, st
     # 4. runtime_state（lifecycle 只读）
     if affair_status in ("BLOCKED", "PENDING"):
         runtime_state = "resting"
-    elif energy < 20:
-        runtime_state = "resting"
     elif has_active_wake:
         runtime_state = "working"
     else:
@@ -618,7 +606,7 @@ def _read_instance_runtime_state(iid: str, active: bool) -> tuple[float, str, st
         else:
             health_reason = ""
 
-    return energy, runtime_state, "online", health_state, health_reason
+    return runtime_state, "online", health_state, health_reason
 
 
 def _visual_state(runtime: str, process: str, health: str) -> str:
@@ -633,17 +621,6 @@ def _visual_state(runtime: str, process: str, health: str) -> str:
     if health == "error":
         return "error"
     return runtime
-
-
-def _status_label(visual: str) -> str:
-    """前端展示用中文短名。"""
-    return {
-        "offline": "离线",
-        "error": "异常",
-        "resting": "休息中",
-        "working": "工作中",
-        "idle": "待命",
-    }.get(str(visual or "idle"), str(visual or "—"))
 
 
 def _read_channel_status(iid: str) -> list[dict[str, str]]:
@@ -704,7 +681,7 @@ def _read_channel_status(iid: str) -> list[dict[str, str]]:
 
 
 async def _handle_instances(request: web.Request) -> web.Response:
-    """GET /api/system/instances —— 卡片完整字段（含 avatar/color/tagline/energy/status）。"""
+    """GET /api/system/instances —— 卡片完整字段（含 avatar/color/tagline/status）。"""
     return web.json_response({"instances": _instances_summary()})
 
 
@@ -765,8 +742,6 @@ async def _handle_update_instance(request: web.Request) -> web.Response:
             },
         }
     )
-
-
 
 
 _wechat_login_state: dict[str, Any] = {}
@@ -909,7 +884,6 @@ async def _handle_wechat_qr_page(request: web.Request) -> web.Response:
     buf.seek(0)
 
     return web.Response(body=buf.getvalue(), content_type="image/png")
-
 
 
 def _write_env_secret(iid: str, key: str, value: str) -> None:

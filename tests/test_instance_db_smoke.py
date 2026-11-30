@@ -8,10 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from domain.persistence import AuditPort, MemoryPort, VitalsPort, WorkflowPort
+from domain.persistence import AuditPort, MemoryPort, WorkflowPort
 from infrastructure.persistence.instance.memory import MemoryDB
 from infrastructure.persistence.instance.runtime_log import RuntimeLogDB
-from infrastructure.persistence.instance.vitals import VitalsDB
 from infrastructure.persistence.instance.workflow import WorkflowDB
 
 
@@ -126,23 +125,6 @@ def test_memory_db_contact_upsert_and_lookup(tmp_path: Path) -> None:
     assert found and found["name"] == "张"
 
 
-def test_memory_db_nurture_log(tmp_path: Path) -> None:
-    db = MemoryDB(db_path=tmp_path / "memory.db", instance_id="t1")
-    db.log_nurture(kind="chat", deltas={"mood": 1}, raw_text="嗨", source="lark")
-    rows = db.list_nurture()
-    assert len(rows) == 1
-    assert rows[0]["deltas_json"] == {"mood": 1}
-
-
-def test_vitals_energy_and_log(tmp_path: Path) -> None:
-    db = VitalsDB(db_path=tmp_path / "vitals.db", instance_id="t1")
-    assert db.snapshot()["energy"] == 70.0
-    db.adjust_energy(-15.0, reason="sense")
-    db.adjust_energy(-5.0, reason="tool")
-    assert db.snapshot()["energy"] == 50.0
-    assert len(db.list_log()) == 2
-
-
 def test_workflow_events_timers_affairs(tmp_path: Path) -> None:
     db = WorkflowDB(db_path=tmp_path / "workflow.db", instance_id="t1")
     db.enqueue_event("ch_a", {"x": 1}, kind="k1")
@@ -162,9 +144,9 @@ def test_workflow_events_timers_affairs(tmp_path: Path) -> None:
 
 
 def test_domain_ports_are_protocol_interfaces() -> None:
-    """The 4 ports declared in domain/persistence exist and are Protocols."""
+    """The 3 ports declared in domain/persistence exist and are Protocols."""
     from typing import get_type_hints
-    for port in (AuditPort, MemoryPort, VitalsPort, WorkflowPort):
+    for port in (AuditPort, MemoryPort, WorkflowPort):
         # All protocols descend from typing.Protocol's runtime base.
         bases = [b.__name__ for b in port.__mro__[1:]]
         assert "Protocol" in bases, port

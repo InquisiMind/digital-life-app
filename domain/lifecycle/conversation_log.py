@@ -496,7 +496,10 @@ def log_conversation(
         meta_json: 结构化附加元数据（JSON 字符串，如静默唤醒折叠渲染的
                    silent_meta——回放渲染与实时下行同构，2026-11-07）
     """
-    now = clock.now_iso()
+    # 毫秒精度（2026-11-18 zhp：对话流要毫秒时间戳）——只本表用 ms，不动
+    # 全局 now_iso（事件 ID/去重/比较面仍秒级，避免字符串形态外溢）。
+    # ISO 混精度串跨秒排序不受影响；同秒内 ms 串字典序靠后=时序仍正确。
+    now = clock.now_dt().isoformat(timespec="milliseconds")
     try:
         conn = _ensure_table()
         conn.execute(

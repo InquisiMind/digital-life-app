@@ -315,7 +315,7 @@ async function doWechatLogin() {
   }
 }
 
-// 实例私有：身份 / 飞书凭证 / 模型 / 运行时（token/精力/心跳）/ 任务策略 / 语音对话
+// 实例私有：身份 / 飞书凭证 / 模型 / 运行时（token/心跳）/ 任务策略 / 语音对话
 const INSTANCE_SECTIONS = ['employee', 'model', 'feishu', 'wechat', 'behavior', 'runtime', 'tasks', 'perception', 'voice']
 
 const instanceSections = computed(() =>

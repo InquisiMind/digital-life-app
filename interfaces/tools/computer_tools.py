@@ -60,12 +60,51 @@ def _computer_available() -> bool:
 # 依赖方向=这里向消费侧注册表供给取帧函数。
 
 
+# 跟随帧压缩（2026-11-18 token 暴量实案）：跟随是"看一眼屏幕"不是取证，
+# 1710×1107 PNG 863KB（base64 1.15MB）每轮注入把单 call 烧到 40 万+ token。
+# 1280 宽 JPEG 70 ≈ 100KB（token 降 ~8 倍），"看见什么"语义无损。
+_FOLLOW_FRAME_MAX_WIDTH = 1280
+_FOLLOW_FRAME_JPEG_QUALITY = 70
+_FOLLOW_FRAME_KEEP = 8   # follow_*.{png,jpg} 只留最近 N 张——每轮 LLM call 落一张，不清就吃满盘
+
+
 def _desktop_follow_frame(instance_id: str) -> Dict[str, Any] | None:
     """desktop 源：抓主屏一帧落盘（只服务跟随注入，不登记附件不进账）。"""
     driver = get_driver()
     out = _screenshot_dir() / f"follow_{int(time.time() * 1000)}.png"
     info = driver.screenshot(out, window_id=None, monitor=1)
-    return {"path": info["path"], "name": Path(info["path"]).name, "kind": "image"}
+    final = _compress_follow_frame(Path(info["path"]))
+    return {"path": str(final), "name": final.name, "kind": "image"}
+
+
+def _compress_follow_frame(png: Path) -> Path:
+    """跟随帧降采样+JPEG 压缩；任何失败回原 PNG（压缩是增强不是门槛）。"""
+    try:
+        from PIL import Image
+
+        jpg = png.with_suffix(".jpg")
+        with Image.open(png) as im:
+            img = im.convert("RGB")
+            if img.width > _FOLLOW_FRAME_MAX_WIDTH:
+                h = max(1, round(img.height * _FOLLOW_FRAME_MAX_WIDTH / img.width))
+                img = img.resize((_FOLLOW_FRAME_MAX_WIDTH, h))
+            img.save(str(jpg), format="JPEG", quality=_FOLLOW_FRAME_JPEG_QUALITY)
+        png.unlink(missing_ok=True)
+        _prune_follow_frames(png.parent)
+        return jpg
+    except Exception:
+        logger.debug("follow frame compress failed", exc_info=True)
+        return png
+
+
+def _prune_follow_frames(d: Path) -> None:
+    """时间戳命名 → 名字序即时间序，只留最近 _FOLLOW_FRAME_KEEP 张。"""
+    try:
+        frames = sorted(d.glob("follow_*.png")) + sorted(d.glob("follow_*.jpg"))
+        for old in frames[:-_FOLLOW_FRAME_KEEP]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        logger.debug("follow frame prune failed", exc_info=True)
 
 
 register_follow_source("desktop", _desktop_follow_frame)

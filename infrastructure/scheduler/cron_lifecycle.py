@@ -5,7 +5,7 @@
   2. 检查是否有 wake 正在进行中 → 跳过
   3. 状态守卫：RUNNING 超 5 分钟 → 回退到 BLOCKED
   4. RUNNING 状态 → 注入新事件到运行中会话
-  5. BLOCKED 状态 → 各子系统自行检查（闹钟、精力、例行任务、任务惯性）
+  5. BLOCKED 状态 → 各子系统自行检查（闹钟、主动探索、例行任务、任务惯性）
   6. 拉取事件队列 → 按优先级确定唤醒原因 → 后台线程启动 wake_digital_life()
 
 多实例隔离：
@@ -54,7 +54,7 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
     状态机流转：
       RUNNING 超时（>5min）→ 回退 BLOCKED + 定时重试
       RUNNING 正常 → 注入新事件到会话 + 返回
-      BLOCKED → 各子系统检查（闹钟/精力/例行/惯性）→ 拉取事件 → 后台唤醒
+      BLOCKED → 各子系统检查（闹钟/主动探索/例行/惯性）→ 拉取事件 → 后台唤醒
 
     唤醒原因按事件优先级（priority）确定，取最高优先级事件的 kind。
     wake_digital_life() 在独立线程中执行，避免阻塞 cron 循环。
@@ -116,13 +116,7 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
                 )
                 if alive:
                     # wake 还活着,保留 affair=RUNNING(=midsession 注入的前提),
-                    # vitals tick 照常跑,直接返回本轮。
-                    try:
-                        from domain.vital.simulation import get_engine, reset_engine
-                        reset_engine()
-                        get_engine().tick(state="RUNNING")
-                    except Exception as exc:
-                        log.debug("L4: vitals tick (RUNNING) failed: %s", exc)
+                    # 本轮无事可做,直接返回。
                     return
 
                 # 真死 → 回退 BLOCKED + close session + 写 wait_intent。
@@ -194,8 +188,8 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
 
         # mid-session 注入已经在 emit_event 内 inline 完成（_signal_event_to_running_session），
         # 不再在这里单独 _inject_events——所有事件来源（人/bot/alarm）经过 emit 都会
-        # 立即让 RUNNING 实例的信号队列看到。stale 检测 + vitals tick 已在上方
-        # evaluate_wake_alive 分支内处理完毕(alive → vitals.tick + return；
+        # 立即让 RUNNING 实例的信号队列看到。stale 检测已在上方
+        # evaluate_wake_alive 分支内处理完毕(alive → return；
         # dead → 回退 BLOCKED 后落到下方 BLOCKED 路径)。
 
         if not aff or aff.status != AffairStatus.BLOCKED.value:
@@ -211,12 +205,13 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
         except Exception as exc:
             log.debug("L4: alarm fire failed: %s", exc)
 
+        # 主动探索：空闲超过阈值且不在静默时段 → 推 initiative 事件
+        # （2026-11-27 从精力系统迁出，见 domain.lifecycle.initiative）
         try:
-            from domain.vital.simulation import get_engine, reset_engine
-            reset_engine()
-            get_engine().tick(state="BLOCKED")
+            from domain.lifecycle.initiative import check_initiative
+            check_initiative(aff)
         except Exception as exc:
-            log.debug("L4: vitals tick (BLOCKED) failed: %s", exc)
+            log.debug("L4: initiative check failed: %s", exc)
 
         try:
             from domain.lifecycle.routine_scheduler import ensure_routine_events
@@ -275,7 +270,7 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
         )
 
         # ── Token 预算闸门（基础设施级硬保护）─────────────────────────────
-        # 不管事件优先级高低、精力是否充分，"这个小时/今日还能烧 token 么"
+        # 不管事件优先级高低，"这个小时/今日还能烧 token 么"
         # 由 budget_gate 决定。超阈值时拒绝 wake，把当前事件推到下个窗口
         # （delay_pending_events 复用现有退避路径，不发 retry alarm）。
         # **真人消息（message/group_message）+ 出生事件穿透闸门**，确保用户

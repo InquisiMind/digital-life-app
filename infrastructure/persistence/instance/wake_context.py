@@ -294,16 +294,6 @@ class WakeContext:
     def list_injections(self, *, before_call: int | None = None) -> list[dict[str, Any]]:
         return self.audit.list_injections(self.wake_id, before_call=before_call)
 
-    def to_log_dict(self) -> dict[str, Any]:
-        """Snapshot useful for log lines and console output."""
-        return {
-            "wake_id": self.wake_id,
-            "wake_seq": self.wake_seq,
-            "llm_call_seq": self.llm_call_seq,
-            "ended": self._ended,
-            "meta": self.meta,
-        }
-
 
 def safe_dump_meta(meta: dict[str, Any]) -> str:
     """Stable JSON dump for ``meta`` dicts in logs."""

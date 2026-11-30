@@ -340,16 +340,15 @@ def format_schedule_for_human(overview: Dict[str, Any]) -> str:
     recurring = overview.get("recurring", [])
     next_wake = overview.get("next_wake")
 
-    # 精力恢复说明：定性表达（不精确算时间），让模型知道休息后不只有固定闹钟会叫醒，
-    # 精力恢复到阈值 + 空闲足够也会以 initiative 形式自然苏醒。两条返回路径都带这段。
-    vital_hint = (
-        "🌱 **精力恢复**\n"
-        "  · 休息时精力会慢慢恢复，大致 1-2 小时后会以「主动探索」形式自然苏醒，"
-        "可能比闹钟更早醒来"
+    # 自然苏醒说明：让模型知道休息后不只有固定闹钟会叫醒，空闲足够也会以
+    # initiative（主动探索）形式自然苏醒。两条返回路径都带这段。
+    initiative_hint = (
+        "🌱 **自然苏醒**\n"
+        "  · 休息时空闲超过约 2 小时，会以「主动探索」形式自然醒来，可能比闹钟更早"
     )
 
     if not alarms and not recurring:
-        return f"📅 近期没有任何已注册的闹钟或作息。\n\n{vital_hint}"
+        return f"📅 近期没有任何已注册的闹钟或作息。\n\n{initiative_hint}"
 
     parts = []
 
@@ -421,7 +420,7 @@ def format_schedule_for_human(overview: Dict[str, Any]) -> str:
         except Exception:
             pass
 
-    # 精力恢复说明放在最后（在作息、next_wake 之后），作为通用提示。
-    parts.append(vital_hint)
+    # 自然苏醒说明放在最后（在作息、next_wake 之后），作为通用提示。
+    parts.append(initiative_hint)
 
     return "\n".join(parts)

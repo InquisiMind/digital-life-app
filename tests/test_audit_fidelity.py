@@ -53,7 +53,7 @@ class AuditFidelityTest(unittest.TestCase):
             full_system = (
                 "# 🧬 L4 lifecycle\n你与世界的关系...\n"
                 "# 🎯 技能索引\nsearch_history, write_diary, ...\n"
-                "# 📌 项目岗位\n[模拟炒股/策略师]\n"
+                "# 📌 项目岗位\n[模拟经营/策略师]\n"
                 "# 🪪 意识内核\n当前你的身份是 Zero..."
             )
             ctx.record_system_prompt(full_system)

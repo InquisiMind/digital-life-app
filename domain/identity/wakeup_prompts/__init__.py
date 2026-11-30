@@ -41,11 +41,6 @@ def _render_event_summary(event: Dict[str, Any]) -> str:
     parts = [f"- [#{event_id}] **{display}**{count_suffix}"]
     if description:
         parts.append(f"— {description}")
-    if isinstance(payload, dict) and payload.get("nurture_kinds"):
-        nurture_labels = [_nurture_label(item) for item in payload.get("nurture_kinds", [])]
-        nurture_labels = [item for item in nurture_labels if item]
-        if nurture_labels:
-            parts.append("— " + "、".join(nurture_labels))
     return " ".join(parts)
 
 
@@ -56,16 +51,6 @@ def _display_name(kind: str, type_def: Any | None) -> str:
     }
     return fallback.get(kind) or (type_def.display_name if type_def else kind)
 
-
-def _nurture_label(kind: str) -> str:
-    return {
-        "feed": "投食",
-        "pet": "摸头",
-        "groom": "清洁",
-        "play": "玩耍",
-        "praise": "夸奖",
-        "comfort": "安慰",
-    }.get(str(kind), "")
 
 
 def format_pending_events(events: List[Dict[str, Any]]) -> str:

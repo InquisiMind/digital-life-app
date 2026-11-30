@@ -44,8 +44,25 @@ def _cleanup(tmp: str) -> None:
 
 
 @pytest.fixture()
-def voice_env():
+def voice_env(monkeypatch):
     tmp, db_path = _make_env("test-voice-merge")
+    # 2026-11-18 zhp 拍板：perception_signal 合批退役（0/latest，连续句合并
+    # 交给 mid-session 注入）。防抖合并机制本身仍是通用能力（其他事件仍在
+    # 用，如 perception 45s 档）——本文件锁机制，_apply_debounce 每次经
+    # resolve_event_config 读配置层，这里把该解析钉回 8s/accumulate。
+    import domain.lifecycle.event_registry as ER
+
+    _orig = ER.resolve_event_config
+
+    def _pinned(kind):
+        cfg = _orig(kind)
+        if kind == "perception_signal":
+            cfg = dict(cfg) if isinstance(cfg, dict) else cfg
+            cfg["debounce_window_s"] = (8, 8)
+            cfg["merge_policy"] = "accumulate"
+        return cfg
+
+    monkeypatch.setattr(ER, "resolve_event_config", _pinned)
     yield db_path
     _cleanup(tmp)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Callable, Dict
+from typing import Any, Dict
 
 from .crud import (
     create_task, list_tasks, get_task, update_task, search_tasks,
@@ -15,7 +15,6 @@ from .crud import (
 from .session_tracking import session_has_execution_attempt, completion_ready
 from .scheduler import schedule_task_wakeup
 from .board import render_my_board
-from ._infra import consume_energy as _consume_energy_hook
 
 logger = logging.getLogger("digital_life.domain.todos")
 
@@ -23,13 +22,10 @@ logger = logging.getLogger("digital_life.domain.todos")
 def register_task_tools(
     *,
     registry: Any | None = None,
-    energy_cost_per_thought: float = 0.05,
-    consume_energy: Callable[[float], Any] | None = None,
 ) -> None:
     if registry is None:
         from interfaces.tools.registry import registry as _registry
         registry = _registry
-    consume_energy_fn = consume_energy or _consume_energy_hook
 
     def _j(obj):
         return json.dumps(obj, ensure_ascii=False, default=str)
@@ -50,7 +46,6 @@ def register_task_tools(
         if action == "create":
             if not title:
                 return _j({"ok": False, "reason": "title 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             source = (args.get("source") or "personal").strip() or "personal"
             linked = (args.get("linked_deliverable_id") or "").strip() or None
             task_type = (args.get("type") or "").strip()
@@ -62,11 +57,9 @@ def register_task_tools(
                 acceptance_criteria=acceptance_criteria,
                 detail=detail,
             )
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "list":
-            snap = consume_energy_fn(energy_cost_per_thought)
             tasks = list_tasks()
             # 待办看板可能很长（实测全量 dump 单条可达 69KB）。默认只回最近
             # 30 条即可支撑模型决策；count 保留全部条数，避免误判「没活干」。
@@ -74,7 +67,7 @@ def register_task_tools(
             total = len(tasks)
             sliced = tasks[:limit] if limit > 0 else tasks
             payload = {"ok": True, "count": total, "returned": len(sliced),
-                       "tasks": sliced, "energy": round(snap.energy, 1)}
+                       "tasks": sliced}
             if len(sliced) < total:
                 payload["note"] = f"仅展示最近 {len(sliced)} 条，共 {total} 条；如需更多请提高 limit"
             return _j(payload)
@@ -82,17 +75,14 @@ def register_task_tools(
         if action == "get":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = get_task(task_id)
             if not result:
                 return _j({"ok": False, "reason": f"待办 {task_id} 不存在"})
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "update":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             acceptance_criteria = (args.get("acceptance_criteria") or "").strip() or None
             # detail: 显式传 "detail" key 才覆盖;不传(None) → 不动现有值。
             # 注意 '' 也会覆盖(用户主动清空 → 不该 None 化)
@@ -103,26 +93,21 @@ def register_task_tools(
                                  detail=detail,
                                  priority=priority if priority != "medium" else None,
                                  deadline=deadline, tags=tags if tags else None)
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "start":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = update_task(task_id, status="in_progress")
             if result["ok"]:
                 detail = get_task(task_id)
                 result["task_detail"] = detail
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "pause":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = update_task(task_id, status="paused")
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "done":
@@ -137,31 +122,26 @@ def register_task_tools(
             if not ready:
                 schedule_task_wakeup(task_id, status="in_progress")
                 return _j({"ok": False, "reason": reason})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = update_task(task_id, status="done")
-            result["energy"] = round(snap.energy, 1)
             result["hint"] = "待办完成了。如果过程中有值得记住的经验或踩过的坑，用 add_lesson 记下来。"
             return _j(result)
 
         if action == "cancel":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = update_task(task_id, status="cancelled")
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "search":
             if not query:
                 return _j({"ok": False, "reason": "query 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             results = search_tasks(query)
             # 搜索命中可能很多；默认只回前 20 条，保留 count 告知命中总数。
             limit = int(args.get("limit") or 20)
             total = len(results)
             sliced = results[:limit] if limit > 0 else results
             payload = {"ok": True, "count": total, "returned": len(sliced),
-                       "tasks": sliced, "energy": round(snap.energy, 1)}
+                       "tasks": sliced}
             if len(sliced) < total:
                 payload["note"] = f"仅展示前 {len(sliced)} 条命中，共 {total} 条；如需更多请提高 limit"
             return _j(payload)
@@ -237,7 +217,7 @@ def register_task_tools(
                         "type": "string",
                         "description": (
                             "任务类型——驱动对应 SKILL 方法论注入(task_types.yaml 映射), 模型拿到 todo 后看 type 决定走哪套方法论。"
-                            "常用值: development / research / trading / communication / project_management / assistance(辅助人类类, 来源是 personal_assistant 项目的替真人跟进事项)。留空走默认 todo_execution 通用方法论。"
+                            "常用值: development / research / communication / project_management / assistance(辅助人类类, 来源是 personal_assistant 项目的替真人跟进事项)。留空走默认 todo_execution 通用方法论。"
                         ),
                     },
                     "linked_deliverable_id": {
@@ -272,40 +252,31 @@ def register_task_tools(
         if action == "create":
             if not task_id or not content:
                 return _j({"ok": False, "reason": "task_id 和 content 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = create_plan(task_id, content, deadline)
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "list":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             plans = list_plans(task_id)
-            return _j({"ok": True, "plans": plans, "energy": round(snap.energy, 1)})
+            return _j({"ok": True, "plans": plans})
 
         if action == "complete":
             if not plan_id:
                 return _j({"ok": False, "reason": "plan_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = complete_plan(int(plan_id))
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "skip":
             if not plan_id:
                 return _j({"ok": False, "reason": "plan_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = skip_plan(int(plan_id))
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "update":
             if not plan_id:
                 return _j({"ok": False, "reason": "plan_id 必填"})
-            snap = consume_energy_fn(energy_cost_per_thought)
             result = update_plan(int(plan_id), content=content or None, deadline=deadline)
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         return _j({"ok": False, "reason": f"未知 action: {action}"})
@@ -355,7 +326,6 @@ def register_task_tools(
         if not task_id:
             return _j({"ok": False, "reason": "todo_id 必填"})
 
-        snap = consume_energy_fn(energy_cost_per_thought)
 
         if action == "add":
             if not content:
@@ -367,12 +337,11 @@ def register_task_tools(
                     "reason": "任务执行会话必须先调用 terminal / web_search / web_extract 等真实执行工具，再写入结果笔记",
                 })
             result = add_note(task_id, content)
-            result["energy"] = round(snap.energy, 1)
             return _j(result)
 
         if action == "read":
             notes = read_notes(task_id)
-            return _j({"ok": True, "notes": notes, "energy": round(snap.energy, 1)})
+            return _j({"ok": True, "notes": notes})
 
         return _j({"ok": False, "reason": f"未知 action: {action}"})
 
@@ -407,7 +376,6 @@ def register_task_tools(
 
     # ── sense_todos ──
     def _handle_sense_tasks(args: Dict[str, Any], **_) -> str:
-        snap = consume_energy_fn(0)
         source = (args.get("source") or "").strip().lower()
         project_id = (args.get("project_id") or "").strip()
         status_filter = (args.get("status") or "").strip().lower() or None
@@ -423,8 +391,8 @@ def register_task_tools(
                 iid = ""
             board_text = render_my_board(iid, clock.now_dt()) if iid else ""
             if board_text:
-                return _j({"ok": True, "board": board_text, "energy": round(snap.energy, 1)})
-            return _j({"ok": True, "message": "当前没有待办", "energy": round(snap.energy, 1)})
+                return _j({"ok": True, "board": board_text})
+            return _j({"ok": True, "message": "当前没有待办"})
 
         # 带过滤：返回结构化列表
         active = list_tasks(status_filter=status_filter,
@@ -432,7 +400,7 @@ def register_task_tools(
                             project_id=project_id or None)
         if not active:
             return _j({"ok": True, "message": "当前没有符合条件的待办", "tasks": []})
-        return _j({"ok": True, "tasks": active, "energy": round(snap.energy, 1)})
+        return _j({"ok": True, "tasks": active})
 
     registry.register(
         name="sense_todos",
@@ -467,7 +435,6 @@ def register_task_tools(
         action = (args.get("action") or "").strip().lower()
         if not action:
             return _j({"ok": False, "reason": "缺少必填参数 action（create/list/get/update/delete），请补齐后重试"})
-        snap = consume_energy_fn(0)
 
         if action == "create":
             owner_todo_id = (args.get("owner_todo_id") or args.get("task_id") or "").strip()
@@ -488,7 +455,6 @@ def register_task_tools(
             due_at = (args.get("due_at") or "").strip() or None
             condition = (args.get("condition") or "").strip() or None
             r = create_todo(owner_todo_id, assignee, content, trigger_type, due_at, condition)
-            r["energy"] = round(snap.energy, 1)
             return _j(r)
 
         if action == "list":
@@ -498,7 +464,7 @@ def register_task_tools(
             trigger_type = (args.get("trigger_type") or "").strip() or None
             items = list_todos(assignee=assignee, status=status, task_id=owner_todo_id,
                                 trigger_type=trigger_type)
-            return _j({"ok": True, "todos": items, "energy": round(snap.energy, 1)})
+            return _j({"ok": True, "todos": items})
 
         if action == "get":
             try:
@@ -527,7 +493,6 @@ def register_task_tools(
                     elif k == "status":
                         kw[k] = str(v).strip().lower()
             r = update_todo(todo_id, **kw)
-            r["energy"] = round(snap.energy, 1)
             return _j(r)
 
         if action == "delete":

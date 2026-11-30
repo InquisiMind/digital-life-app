@@ -28,9 +28,6 @@ class EventService:
     def register_type(self, definition: EventTypeDefinition) -> None:
         self._registry.register(definition)
 
-    def register_types(self, definitions: Sequence[EventTypeDefinition]) -> None:
-        for definition in definitions:
-            self.register_type(definition)
 
     def trigger(
         self,

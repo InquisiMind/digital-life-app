@@ -34,11 +34,6 @@ class ProjectConfig:
     thesis: list = field(default_factory=list)      # [{id, statement, confidence, evidence, last_reviewed}]
     review_schedule: dict = field(default_factory=dict)  # {daily, weekly, monthly}
 
-    def get_position(self, position_id: str) -> Position | None:
-        for p in self.positions:
-            if p.id == position_id:
-                return p
-        return None
 
     def get_position_for_instance(self, instance_id: str) -> Position | None:
         for p in self.positions:
@@ -110,23 +105,27 @@ def load_project(project_id: str) -> ProjectConfig | None:
     )
 
 
-# 实例名 → UUID 映射。新增实例时往这里加。
-_INSTANCE_NAME_TO_IID = {
-    "zero": "4b75b663-3f06-4547-9414-9dcbf5dbd943",
-    "alpha": "c8b845cc-9009-4430-94e8-13836cf2f2f8",
-}
+def _instance_name_to_iid() -> dict[str, str]:
+    """实例显示名 → UUID（取自实例注册表，带指纹缓存）。"""
+    try:
+        from infrastructure.config import _load_registry
+        reg = _load_registry() or {}
+        return {str((v or {}).get("display_name") or ""): iid
+                for iid, v in reg.items() if v}
+    except Exception:
+        return {}
 
 
 def _normalize_instance_ref(ref: str) -> str:
-    """把 project.yaml 里的 'zero'/'alpha' 之类的实例名字面值规范化为 UUID。
+    """把 project.yaml 里的实例显示名字面值规范化为 UUID。
 
-    历史问题:早期的 yaml 会用名字(zero/alpha),但 sense_projects 等工具用
+    历史问题:早期的 yaml 会用实例名字面值,但 sense_projects 等工具用
     instance UUID 比对 Occupation.get_position_for_instance。名字和 UUID 不匹配 →
     实例永远看不到自己"参与了"哪个项目。
     """
     if not ref:
         return ""
-    return _INSTANCE_NAME_TO_IID.get(ref, ref)
+    return _instance_name_to_iid().get(ref, ref)
 
 
 def _resolve_chat_id_with_env(project_id: str, default: str) -> str:

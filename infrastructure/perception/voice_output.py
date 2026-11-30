@@ -108,8 +108,6 @@ def _looks_like_kokoro_voice(voice: str) -> bool:
     return voice[2] == "_" and voice[0] in ("z", "b", "a")
 
 
-
-
 def _resolve_say_voice(voice: str) -> str:
     """say 声音名解析：多语言声（Reed/Rocko/Eddy…）必须带语言后缀。
 
@@ -192,15 +190,6 @@ def _is_mostly_cjk(text: str) -> bool:
     cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
     letters = sum(1 for c in text if c.isalpha())
     return letters == 0 or cjk / letters >= 0.5
-
-
-def _stderr_tail(stderr: bytes) -> str:
-    """取 stderr 的最后一个异常行（traceback 头几行没信息量）。"""
-    lines = (stderr or b"").decode(errors="replace").strip().splitlines()
-    for line in reversed(lines):
-        if line.strip() and not line.startswith(" "):
-            return line.strip()[:120]
-    return lines[-1][:120] if lines else "unknown"
 
 
 def _notify_turn_anchor(iid: str, key: str) -> None:
@@ -382,8 +371,6 @@ def _ensure_player() -> None:
                 ).start()
             threading.Thread(target=_send_worker_loop, name="tts-send", daemon=True).start()
             _player_thread = True
-
-
 
 
 # ── 段序号与推送账（2026-11-09 收口版）───────────────────────────────────────
@@ -599,8 +586,6 @@ def _send_worker_loop() -> None:
         _drain_outbox()
 
 
-
-
 # ── Kokoro 本地引擎（离线、无抖动）────────────────────────────────────────────
 _kokoro_server_checked = False
 _kokoro_server_available = False
@@ -813,7 +798,6 @@ def _kokoro_synth(text: str, voice: str, rate: str, timeout: int = 30) -> bytes:
     return merge_wav_bytes(parts)
 
 
-
 def _tail_pad_ms(text: str) -> int:
     """块尾呼吸垫按标点分级（2026-11-01 zhp"句中的停顿都短，节奏赶"）：
     句号级块边界 380ms（人句间停顿 350-500ms）、逗号级 220ms、其他 180。
@@ -860,7 +844,6 @@ def _trim_edge_silence(
         return out.tobytes()
     except Exception:
         return pcm  # 裁剪失败宁可留静音也不能坏音频
-
 
 
 # ── 豆包（火山引擎）TTS 2.0（2026-11-01 zhp 提供凭据接入，doubao: 前缀路由）────
@@ -1649,10 +1632,6 @@ def _register_playback(proc) -> None:
     """（退役占位）本地 afplay 播放进程登记已随本地播放路径退役。"""
 
 
-def _unregister_playback(proc) -> None:
-    """（退役占位）同上。"""
-
-
 # ── 回声闸门标记（2026-10-28 网页语音会话）──────────────────────────────────
 # 播放期间写 var/run/voice/tts_active_<iid>；master 的 web_voice 会话在注入
 # 转写句前查此标记，丢弃"扬声器→麦克风"回声转写出的假句子（详见
@@ -1660,8 +1639,8 @@ def _unregister_playback(proc) -> None:
 
 def _tts_marker_path(instance_id: str | None = None) -> Path | None:
     """回声标记路径。``instance_id`` 显式传入优先——master 进程的全局解析
-    是默认实例，为小满停播时写进 zero 的桶=跨进程纪元断链（2026-11-09
-    打断排查实锤：tts_stop 落 4b75b663 而 6f307170 缺失）。"""
+    是默认实例，为默认人设停播时写进别的实例的桶=跨进程纪元断链（2026-11-09
+    打断排查实锤：tts_stop 标记落 A 实例而 B 实例缺失）。"""
     try:
         from infrastructure.config import get_app_instance_id, get_project_root
         iid = instance_id or get_app_instance_id()
@@ -1683,25 +1662,11 @@ def _write_tts_marker() -> None:
         pass
 
 
-def _clear_tts_marker_if_idle() -> None:
-    """队列空时清回声标记（串播间隙/合成期保持标记；本地播放进程已退役）。"""
-    p = _tts_marker_path()
-    if p is None:
-        return
-    if not _tts_queue.empty():
-        return
-    try:
-        p.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-
 def is_tts_enabled(instance_id: str | None = None) -> bool:
     """检查 TTS 是否启用。
 
     优先读实例 app.yaml 的 perception.tts_enabled，fallback 到环境变量。
-    路径走 get_instance_config_path（2026-11-16 咨询平台语音：服务实例
+    路径走 get_instance_config_path（2026-11-16 外部业务语音：服务实例
     service_id 二跳到 def 层共享配置，硬拼 apps/{sid} 服务读不到）。
     """
     if instance_id:
@@ -1781,7 +1746,7 @@ def _default_voice() -> str:
     if DEFAULT_ENGINE == "edge":
         return DEFAULT_EDGE_VOICE
     if DEFAULT_ENGINE == "doubao":
-        # Linux/Windows 缺省豆包（2026-11-16 咨询平台语音迁移）：完整 voice 值
+        # Linux/Windows 缺省豆包（2026-11-16 外部业务语音迁移）：完整 voice 值
         # 带前缀（_synth_one 按 voice 名分流），speaker 用实测可用 2.0 音色
         return f"doubao:{_DOUBAO_DEFAULT_SPEAKER}"
     return DEFAULT_SAY_VOICE

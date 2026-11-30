@@ -35,7 +35,7 @@ def _state_db_path() -> Path:
 
 # 进程级 schema 记忆：同一库路径全套 DDL/迁移只跑一遍。
 # 社交圈引导一次会连调上百次 store 操作，此前每次操作都全量过 ensure_schema
-# （连接+DDL+PRAGMA+dupes 扫描+commit ≈ 15ms/次），是新建咨询 POST 同步段
+# （连接+DDL+PRAGMA+dupes 扫描+commit ≈ 15ms/次），是新建服务记录 POST 同步段
 # 15s 的大头（2026-10-13 实测定位）。库文件按路径幂等，进程内 schema 不会回退。
 _SCHEMA_READY: set[str] = set()
 
@@ -839,29 +839,6 @@ def update_chat_notes(chat_id: str, notes: str) -> bool:
         return cur.rowcount > 0
     finally:
         conn.close()
-
-
-def get_chat(chat_id: str) -> dict | None:
-    """单窗口档案查询（通道→信箱路由用）。未登记返回 None。"""
-    cid = (chat_id or "").strip()
-    if not cid:
-        return None
-    ensure_schema()
-    try:
-        conn = sqlite3.connect(str(_state_db_path()))
-        try:
-            row = conn.execute(
-                "SELECT chat_id, name, type, notes, updated_at FROM chats WHERE chat_id = ?",
-                (cid,),
-            ).fetchone()
-            if row is None:
-                return None
-            return {"chat_id": row[0], "name": row[1] or "", "type": row[2] or "",
-                    "notes": row[3] or "", "updated_at": row[4] or ""}
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
 
 
 # 通道归属平台（2026-11-07 zhp：壳联系人面板要求标明 飞书/微信/内部）。

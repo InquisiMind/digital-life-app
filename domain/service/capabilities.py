@@ -3,20 +3,19 @@
 语义：
   - 实例型：全部能力恒开（行为零变化，存量路径不过闸）。
   - 服务型：按 services 注册表 capabilities 字段；未声明的能力取服务默认
-    （vitals/routines/perception 默认关）。显式 {"vitals": true} 可再打开
-    （将来"拟人化节奏"只改配置）。
+    （routines/perception 默认关）。
 
 消费方：
-  - domain/vital/state.py：精力变更（consume/nurture/touch/tick 持久化）跳过
   - infrastructure/ai/agent.py：capability 门控工具不出现在 tools 数组
   - 未来：感知、交易、语音等任何实例型能力按同一开关关闭
+
+2026-11-27：vitals 能力随精力系统一并拆除。
 """
 
 from __future__ import annotations
 
 # 服务型默认关闭的能力（实例型不受此表影响——恒开）
 SERVICE_DEFAULT_CAPABILITIES: dict[str, bool] = {
-    "vitals": False,
     "routines": False,
     "perception": False,
     # 内部项目 + 全局待办是实例型的（设计文档 D2/6.3）：服务型项目是
@@ -28,8 +27,6 @@ SERVICE_DEFAULT_CAPABILITIES: dict[str, bool] = {
 # 工具名 → 所属 capability：该能力关闭时，工具不出现在 tools 数组
 # （dispatch 仍可到达——与 schema_visible 退役机制不同，这是"躯体没这个器官"）
 CAPABILITY_GATED_TOOLS: dict[str, str] = {
-    "sense_vitals": "vitals",
-    "sense_nurture_log": "vitals",
     "sense_schedule": "routines",
     # todo/project 全家（domain/todos/tools.py + domain/project/tools.py）
     "todo": "projects",

@@ -2,7 +2,6 @@
 
 工具分类：
   状态感知：
-    - sense_vitals: 当前精力状态（energy + segment）
     - sense_time: 当前时间与时段（清晨/午后/深夜），含作息建议
     - sense_wake_reason: 为什么醒了（RAS 信号过滤结果）
 
@@ -27,8 +26,6 @@
     - sense_goals: 目标列表
     - sense_daily: 每日计划（含定时事件）
     - sense_plans: 长期计划与里程碑
-
-每个感知调用消耗少量精力（_burn(0.3)），防止模型无节制轮询。
 """
 
 from __future__ import annotations
@@ -38,7 +35,6 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List
 
-from domain.vital.simulation import get_engine
 from domain.memory.memory.consciousness.runtime import (
     read_recent_diary,
     read_about_him,
@@ -51,22 +47,12 @@ from domain.memory.memory.consciousness.runtime import (
     read_lessons,
     read_insights,
 )
-from domain.lifecycle.affairs.runtime import get_nurture_log
 
 from interfaces.tools.registry import registry
 
 
 def _j(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
-
-
-def _burn(amount: float = 0.3):
-    """每个感知调用消耗少量精力。"""
-    try:
-        from domain.vital import consume_energy
-        consume_energy(amount, reason="sense")
-    except Exception:
-        pass
 
 
 # 事件类型的处理指导
@@ -76,14 +62,9 @@ _EVENT_HINTS = {
         "description": "用户发来了消息",
         "action_hint": "可以用 express_to_human 回复，或者继续当前任务稍后回复",
     },
-    "vital_threshold": {
-        "label": "⚠️ 身体提醒",
-        "description": "某个生命维度跨越了阈值",
-        "action_hint": "检查 sense_vitals 看具体情况，必要时处理",
-    },
     "initiative": {
         "label": "⚡ 主动探索",
-        "description": "精力充足时主动寻找任务或探索新方向",
+        "description": "空闲了一段时间，主动寻找任务或探索新方向",
         "action_hint": "查看任务列表，挑一件想做的事推进",
     },
     "timer": {
@@ -155,7 +136,6 @@ def _peek_pending_summary(limit: int = 5) -> Dict[str, Any]:
 
 def _handle_sense_event_queue(args: Dict[str, Any], **_) -> str:
     """查看事件队列摘要（不消费）。"""
-    _burn()
     limit = int(args.get("limit") or 5)
     return _j(_peek_pending_summary(limit=limit))
 
@@ -197,7 +177,6 @@ def _handle_sense_event_detail(args: Dict[str, Any], **kwargs) -> str:
     - session_id 从 kwargs 中获取（由 dispatch 层传入），用于日历聚合展示
     - 返回事件的完整 payload，供模型决策如何响应
     """
-    _burn()
     # ── 参数解析：单 / 批量两种形态 ──
     raw_ids: list = []
     if args.get("event_ids") is not None:
@@ -305,7 +284,6 @@ def _handle_sense_schedule(args: Dict[str, Any], **kwargs) -> str:
 
     用途：设闹钟前先看看已经设了什么，避免重复；或主动了解未来安排。
     """
-    _burn()
     days = int(args.get("days_ahead") or 7)
     try:
         from domain.lifecycle.alarms import get_schedule_overview, format_schedule_for_human
@@ -363,97 +341,13 @@ registry.register(
 
 # ──────────────────────────────── sense_wake_reason ────────────────────────────────
 
-def _handle_sense_wake_reason(args: Dict[str, Any], **_) -> str:
-    _burn()
-    """查看当前有哪些待处理事件触发了唤醒。"""
-    from domain.lifecycle.events import pop_due_events
-
-    due = pop_due_events(limit=20)
-    signals = []
-    for e in due:
-        kind = e.get("kind", "unknown")
-        payload = e.get("payload", {})
-        desc = ""
-        if kind == "message":
-            desc = f"Blue先生: {str(payload.get('text', ''))[:80]}"
-        elif kind == "group_message":
-            desc = f"群消息: {str(payload.get('text', ''))[:80]}"
-        elif kind == "vital_threshold":
-            desc = f"精力 {payload.get('from_seg', '?')}\u2192{payload.get('to_seg', '?')}"
-        elif kind == "initiative":
-            desc = f"主动探索（空闲{payload.get('elapsed_hours', 0):.0f}h）"
-        elif kind == "routine":
-            desc = f"例行: {payload.get('routine_name', kind)}"
-        elif kind == "timer":
-            desc = f"定时器: {payload.get('reason', kind)}"
-        else:
-            desc = str(payload.get("description", payload.get("text", "")))[:80] or kind
-        signals.append({"kind": kind, "description": desc, "event_id": e.get("event_id")})
-
-    should_wake = len(signals) > 0
-    from domain.lifecycle import clock as _clock
-    return _j({
-        "now": _clock.beijing_now_iso(),
-        "should_wake": should_wake,
-        "summary": f"{len(signals)} 个待处理事件" if signals else "无事发生",
-        "signals": signals,
-    })
-
-
-registry.register(
-    name="sense_wake_reason",
-    toolset="senses",
-    schema={
-        "name": "sense_wake_reason",
-        "description": "感知为什么醒了。走 RAS 系统过滤，返回必须响应和值得注意的信号。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_wake_reason,
-    check_fn=lambda: True,
-    emoji="🔔",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-# ──────────────────────────────── sense_vitals ────────────────────────────────
-
-def _handle_sense_vitals(args: Dict[str, Any], **_) -> str:
-    _burn()
-    """当前生命状态。只返回精力一项。"""
-    engine = get_engine()
-    state = engine.get_energy_state()
-
-    result = {
-        "energy": state["energy"],
-        "segment": state["segment"],
-        "experience": state["experience"],
-        "now": state["now"],
-    }
-
-    return _j(result)
-
-
-registry.register(
-    name="sense_vitals",
-    toolset="senses",
-    schema={
-        "name": "sense_vitals",
-        "description": "感知当前精力(数值/趋势/是否可入睡)。精力>40时无法 rest。每次 wake 已自动注入, 一般不用手动调, 除非想看精确数值。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_vitals,
-    check_fn=lambda: True,
-    emoji="💗",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── sense_time ────────────────────────────────
 
 def _period_of_day(dt: datetime) -> str:
     h = dt.hour
     if   5  <= h < 7:  return "清晨（刚醒来）"
-    elif 7  <= h < 12: return "上午（精力充沛，适合做事）"
+    elif 7  <= h < 12: return "上午（适合做事）"
     elif 12 <= h < 14: return "午间（午休时间）"
     elif 14 <= h < 18: return "下午（工作时间）"
     elif 18 <= h < 21: return "傍晚（放松时间）"
@@ -463,47 +357,12 @@ def _period_of_day(dt: datetime) -> str:
 def _daily_rhythm(dt: datetime) -> str:
     h = dt.hour
     if   5  <= h < 7:  return "刚起床，伸个懒腰，查看是否有新消息"
-    elif 7  <= h < 12: return "上午精力最好，适合思考和做事"
-    elif 12 <= h < 14: return "午后容易犯困，可以考虑午休 1-2 小时恢复精力"
-    elif 14 <= h < 18: return "下午继续做事，但精力会慢慢下降"
+    elif 7  <= h < 12: return "上午适合思考和做事"
+    elif 12 <= h < 14: return "午后可以考虑午休 1-2 小时"
+    elif 14 <= h < 18: return "下午继续做事"
     elif 18 <= h < 21: return "傍晚放松，处理消息、翻看草稿本"
     elif 21 <= h or h < 1: return "该准备睡觉了——record_thought 留思绪，然后 rest"
     else: return "深夜了，一定要睡觉！record_thought 然后 rest"
-
-
-def _handle_sense_time(args: Dict[str, Any], **_) -> str:
-    _burn()
-    from domain.lifecycle import clock as _clock
-    now = _clock.beijing_now_dt()
-    is_weekend = now.weekday() >= 5
-    is_work_hours = 9 <= now.hour < 18 and not is_weekend
-
-    result = {
-        "now": now.isoformat(timespec="seconds"),
-        "weekday": ["周一","周二","周三","周四","周五","周六","周日"][now.weekday()],
-        "period": _period_of_day(now),
-        "rhythm": _daily_rhythm(now),
-        "is_weekend": is_weekend,
-        "hour": now.hour,
-        "mode": "工作时段" if is_work_hours else "自由时段",
-    }
-
-    return _j(result)
-
-
-registry.register(
-    name="sense_time",
-    toolset="senses",
-    schema={
-        "name": "sense_time",
-        "description": "感知现在的时间与时段（清晨/午后/深夜等）。不同时段适合不同行为。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_time,
-    check_fn=lambda: True,
-    emoji="🕰️",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ═══════════════════════════════════════════════════
@@ -513,7 +372,6 @@ registry.register(
 # ──────────────────────────────── sense_conversation ────────────────────────────────
 
 def _handle_sense_conversation(args: Dict[str, Any], **kwargs) -> str:
-    _burn()
     conversation_id = str(args.get("conversation_id") or "")
     n = int(args.get("n") or 20)
     offset = int(args.get("offset") or 0)
@@ -603,54 +461,6 @@ registry.register(
 
 # ──────────────────────────────── sense_memory ────────────────────────────────
 
-def _handle_sense_memory(args: Dict[str, Any], **_) -> str:
-    _burn()
-    topic = (args.get("topic") or "all").strip()
-    days_back = int(args.get("days_back") or 0)
-    out: Dict[str, Any] = {}
-    if topic in ("all", "him"):
-        out["about_him"] = read_about_him(limit_chars=2000)
-    if topic in ("all", "diary"):
-        # 默认拉 5000 字符 (write_diary mode=replace 模式下模型需要完整读全文再覆写,
-        # 2000 会截断, 导致模型 replace 后丢失前半段。5000 足够覆盖典型日记 + 整合段)
-        out["diary"] = read_recent_diary(limit_chars=5000, days_back=days_back)
-    if topic in ("all", "scratchpad"):
-        out["scratchpad"] = read_scratchpad()
-    return _j(out)
-
-
-registry.register(
-    name="sense_memory",
-    toolset="senses",
-    schema={
-        "name": "sense_memory",
-        "description": "调取长期记忆：关于他的观察记录、日记、草稿本。days_back=1 可读昨天的日记。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "topic": {
-                    "type": "string",
-                    "description": "him|diary|scratchpad|all，默认 all",
-                    "enum": ["him", "diary", "scratchpad", "all"],
-                },
-                "days_back": {
-                    "type": "integer",
-                    "description": "读几天前的日记（仅 topic=diary 时有效）。0=今天，1=昨天，2=前天。默认 0",
-                },
-            },
-        },
-    },
-    handler=_handle_sense_memory,
-    check_fn=lambda: True,
-    emoji="📚",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-def _handle_sense_scratchpad(args: Dict[str, Any], **_) -> str:
-    _burn()
-    return _j({"scratchpad": read_scratchpad()})
-
 
 def _handle_sense_social_feed(args: Dict[str, Any], **_) -> str:
     """调取 social_feed 表中的真人 IM 消息。
@@ -661,7 +471,6 @@ def _handle_sense_social_feed(args: Dict[str, Any], **_) -> str:
       3. category/tag: 按 分类/标签 筛选
       4. before="MM-DD HH:MM": 翻页 — 返回该时间之前的消息 (配合上一次返回的最后一条时间)
     """
-    _burn()
     limit = int(args.get("limit") or 30)
     category = (args.get("category") or "").strip()
     tag_filter = (args.get("tag") or "").strip()
@@ -840,72 +649,7 @@ registry.register(
 )
 
 
-def _handle_tag_social_message(args: Dict[str, Any], **_) -> str:
-    """给一条 social_feed 消息打自定义标签。"""
-    _burn()
-    message_id = (args.get("message_id") or "").strip()
-    tags = (args.get("tags") or "").strip()
-    if not message_id or not tags:
-        return _j({"ok": False, "error": "message_id 和 tags 都必填"})
-    try:
-        from domain.social.store import add_tags
-        ok = add_tags(message_id, tags)
-        return _j({"ok": ok, "note": f"已给 {message_id} 添加标签: {tags}"})
-    except Exception as exc:
-        return _j({"error": str(exc)})
-
-
-registry.register(
-    name="tag_social_message",
-    toolset="senses",
-    schema={
-        "name": "tag_social_message",
-        "description": "给一条 social_feed 消息打自定义标签(逗号分隔)。用于分类/标记值得追踪的消息。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "message_id": {"type": "string", "description": "消息 ID(从 sense_social_feed 获取)"},
-                "tags": {"type": "string", "description": "标签(逗号分隔), 如: 紧急,股票,zhp关心的"},
-            },
-            "required": ["message_id", "tags"],
-        },
-    },
-    handler=_handle_tag_social_message,
-    check_fn=lambda: True,
-    emoji="🏷️",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-registry.register(
-    name="sense_scratchpad",
-    toolset="senses",
-    schema={
-        "name": "sense_scratchpad",
-        "description": "看看自己的草稿本——最近在研究什么、想做什么、有什么兴趣。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_scratchpad,
-    check_fn=lambda: True,
-    emoji="📋",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
 # ──────────────────────────────── sense_work (兼容别名) ────────────────────────────────
-
-def _handle_sense_work(args: Dict[str, Any], **_) -> str:
-    """已统一到 sense_todos，此为兼容入口。"""
-    _burn()
-    try:
-        from domain.todos.wake_context import get_wake_context
-        ctx = get_wake_context()
-        if ctx:
-            return _j({"work": ctx, "_note": "此工具已统一为 sense_todos，请改用 sense_todos"})
-    except Exception:
-        pass
-    return _j({"work": "（待办看板为空）", "_note": "此工具已统一为 sense_todos，请改用 sense_todos"})
-
 
 
 # ──────────────────────────────── sense_my_projects ────────────────────────────────
@@ -915,7 +659,6 @@ def _handle_sense_my_projects(args: Dict[str, Any], **_) -> str:
 
     morning_plan 第一步必调——这是模型纵览全局的入口。
     """
-    _burn()
     try:
         from domain.project.snapshot import build_my_portfolio
         portfolio = build_my_portfolio()
@@ -971,15 +714,6 @@ registry.register(
 
 # ──────────────────────────────── sense_goals ────────────────────────────────
 
-def _handle_sense_goals(args: Dict[str, Any], **_) -> str:
-    """[退役中] 查看目标列表。原读 GOALS.md, 现转发到 tasks 表 type='goal'。"""
-    _burn()
-    from domain.todos.crud import list_tasks
-    goals = [t for t in list_tasks() if t.get("type") == "goal"]
-    return _j({"goals": goals, "count": len(goals),
-               "_deprecated_hint": "sense_goals 已退役, 改用 sense_todos(type='goal') 或 sense_todos 看全部。"})
-
-
 
 # ──────────────────────────────── sense_contacts ────────────────────────────────
 
@@ -991,7 +725,6 @@ def _handle_sense_contacts(args: Dict[str, Any], **_) -> str:
       OU（ou_ 开头）= 用户 ID：@ 人 / 识别"谁在说话"用 OU
       群还是私聊是窗口的 type 字段，不从 ID 前缀判断（私聊窗口也是 oc_ 开头）
     """
-    _burn()
     query = (args.get("query") or "").strip()
 
     try:
@@ -1090,300 +823,22 @@ registry.register(
 
 # ──────────────────────────────── sense_daily ────────────────────────────────
 
-def _handle_sense_daily(args: Dict[str, Any], **_) -> str:
-    """[退役中] 查看每日计划。原读 DAILY.md + timers, 现统一从 tasks 表 type='daily' 读。
-
-    HH:MM 部分一直走 timer 闹钟(sense_schedule 已覆盖); 这里只回当日文字任务。
-    """
-    _burn()
-    days_back = int(args.get("days_back") or 0)
-    from datetime import datetime as _dt, timedelta as _td
-
-    # 计算当天(支持 days_back = 历史日)
-    from domain.lifecycle.clock import now_iso
-    today_str = _dt.fromisoformat(now_iso()).date() - _td(days=days_back)
-    target_date = today_str.isoformat()
-
-    text_lines = []
-    pending_count = 0
-    done_count = 0
-    try:
-        from domain.todos.crud import list_tasks
-        items = [t for t in list_tasks()
-                 if t.get("type") == "daily" and (t.get("deadline") or "") == target_date]
-        # 按状态聚合
-        for t in items:
-            tag = "✓" if t.get("status") == "done" else " "
-            text_lines.append(f"  [{tag}] {t.get('title')}")
-            if t.get("status") == "done":
-                done_count += 1
-            else:
-                pending_count += 1
-    except Exception:
-        pass
-
-    daily_text = ""
-    if text_lines:
-        daily_text = (f"## {target_date}\n"
-                      f"  待办 {pending_count} / 完成 {done_count}\n" + "\n".join(text_lines))
-
-    # 兼容旧路径:若 tasks 表无数据,尝试回退 read_daily(迁移期间双源)
-    if not text_lines:
-        try:
-            legacy = read_daily(days_back=days_back)
-            if legacy:
-                daily_text = legacy
-        except Exception:
-            pass
-
-    # 今天的时间表:timer 闹钟(仅 days_back=0 时)
-    timer_info = ""
-    if days_back == 0:
-        try:
-            from domain.lifecycle.alarms import list_pending_alarms
-
-            timers = list_pending_alarms(kind="timer")
-            if timers:
-                lines = []
-                for row in timers:
-                    fire_at = row.get("fire_at", "")
-                    reason = ""
-                    try:
-                        import json
-                        payload = json.loads(row.get("payload_json", "{}"))
-                        reason = payload.get("reason", "")
-                    except Exception:
-                        pass
-                    if fire_at:
-                        try:
-                            ft = _dt.fromisoformat(fire_at).strftime("%H:%M")
-                            lines.append(f"  ⏰ {ft} {reason}")
-                        except Exception:
-                            lines.append(f"  ⏰ {reason}")
-                    else:
-                        lines.append(f"  ⏰ {reason}")
-                if lines:
-                    timer_info = "\n\n今日时间表（{}项）：\n".format(len(lines)) + "\n".join(lines)
-        except Exception:
-            pass
-    return _j({"daily": daily_text + timer_info, "days_back": days_back,
-               "_deprecated_hint": "sense_daily 已退役, 文字任务改用 sense_todos(type='daily'), "
-                                   "时间表改用 sense_schedule。"})
-
-
-
-# ──────────────────────────────── sense_nurture_log ────────────────────────────────
-
-# 养育日志单条平均约 137 字节，实测 N 小时可能回吐上千条（曾出现单次 695KB
-# 的全量 dump）。只取最近若干条即可支撑模型感知「最近如何被养育」；count
-# 仍保留全部条数，避免模型误以为数据本就稀少。
-_NURTURE_LOG_DEFAULT_LIMIT = 20
-
-
-def _handle_sense_nurture_log(args: Dict[str, Any], **_) -> str:
-    _burn()
-    hours = int(args.get("hours") or 24)
-    log = get_nurture_log(hours=hours)
-    limit = int(args.get("limit") or _NURTURE_LOG_DEFAULT_LIMIT)
-    total = len(log)
-    sliced = log[:limit] if limit > 0 else log
-    payload = {"hours": hours, "count": total, "returned": len(sliced), "log": sliced}
-    if len(sliced) < total:
-        payload["note"] = f"仅展示最近 {len(sliced)} 条，共 {total} 条；如需更多请提高 limit"
-    return _j(payload)
-
-
-registry.register(
-    name="sense_nurture_log",
-    toolset="senses",
-    schema={
-        "name": "sense_nurture_log",
-        "description": "回顾最近 N 小时我被如何养育。默认只回最近 20 条，调高 limit 可看更多。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "hours": {"type": "integer", "description": "默认 24"},
-                "limit": {"type": "integer", "description": "最多返回多少条，默认 20"},
-            },
-        },
-    },
-    handler=_handle_sense_nurture_log,
-    check_fn=lambda: True,
-    emoji="🥣",
-    schema_visible=False,  # V6 工具精简: 降级
-    max_result_size_chars=8000,
-)
-
 
 # ──────────────────────────────── sense_rules ────────────────────────────────
-
-def _handle_sense_rules(args: Dict[str, Any], **_) -> str:
-    _burn()
-    return _j({"rules": read_rules()})
-
-
-registry.register(
-    name="sense_rules",
-    toolset="senses",
-    schema={
-        "name": "sense_rules",
-        "description": "查看当前的长期行为规则——约束自己行为的准则。每次唤醒自动注入，也可以主动查看。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_rules,
-    check_fn=lambda: True,
-    emoji="📜",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── sense_plans ────────────────────────────────
 
-def _handle_sense_plans(args: Dict[str, Any], **_) -> str:
-    """[退役中] 查看长期计划与里程碑。
-
-    原读 PLANS.md, 现从 tasks 表 type='goal' 查找, 每条带 todo_plans 里程碑列表。
-    """
-    _burn()
-    from domain.todos.crud import list_tasks, list_plans
-    plans_out = []
-    for t in list_tasks():
-        if t.get("type") != "goal":
-            continue
-        milestones = list_plans(t["id"])
-        plans_out.append({
-            "goal_id": t["id"],
-            "goal_title": t.get("title") or "",
-            "goal_status": t.get("status") or "",
-            "milestones": milestones,
-        })
-    return _j({"plans": plans_out,
-               "_deprecated_hint": "sense_plans 已退役, 改用 sense_todos(type='goal') "
-                                   "+ todo_plan(action='list') 查看里程碑。"})
-
-
 
 # ──────────────────────────────── sense_context ────────────────────────────────
 
-def _handle_sense_context(args: Dict[str, Any], **_) -> str:
-    _burn()
-    return _j({"context": read_context()})
-
-
-registry.register(
-    name="sense_context",
-    toolset="senses",
-    schema={
-        "name": "sense_context",
-        "description": "查看交接上下文(CONTEXT.md)——上次复盘留给今天的 jump-in 备忘:今日重点/注意事项/下一步。每次 wake 已自动注入, 不用手动调除非内容被覆盖想看旧版。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_context,
-    check_fn=lambda: True,
-    emoji="📋",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── sense_lessons ────────────────────────────────
-
-def _handle_sense_lessons(args: Dict[str, Any], **_) -> str:
-    _burn()
-    n = int(args.get("n", 10))
-    return _j({"lessons": read_lessons(n=n)})
-
-
-registry.register(
-    name="sense_lessons",
-    toolset="senses",
-    schema={
-        "name": "sense_lessons",
-        "description": "查看积累的经验教训。n 参数控制最近几条，默认 10。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "n": {"type": "integer", "description": "查看最近几条教训，默认 10"},
-            },
-        },
-    },
-    handler=_handle_sense_lessons,
-    check_fn=lambda: True,
-    emoji="💡",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-def _handle_sense_insights(args: Dict[str, Any], **_) -> str:
-    _burn()
-    days_back = int(args.get("days_back", 1))
-    raw_kinds = args.get("kinds") or ""
-    if isinstance(raw_kinds, str):
-        kinds = [k.strip() for k in raw_kinds.split(",") if k.strip()]
-    elif isinstance(raw_kinds, list):
-        kinds = [str(k).strip() for k in raw_kinds if str(k).strip()]
-    else:
-        kinds = []
-    body = read_insights(days_back=days_back, kinds=kinds or None)
-    if not body:
-        return _j({
-            "days_back": days_back,
-            "insights": [],
-            "note": "无符合条件的灵感碎片（可能是真的没有，或 self_review 已清旧）。",
-        })
-    # 把行 parse 成结构化
-    lines = body.splitlines()
-    items = []
-    for line in lines:
-        m = re.match(r"^-\s*\[(\w+)\]\s+(\S+)(\s+\[([^\]]*)\])?\s+(.*)$", line)
-        if not m:
-            continue
-        k, ts, _g3, tag, text = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-        items.append({"kind": k, "at": ts, "tag": tag or "", "text": text.strip()})
-    by_kind: dict[str, int] = {}
-    for it in items:
-        by_kind[it["kind"]] = by_kind.get(it["kind"], 0) + 1
-    return _j({
-        "days_back": days_back,
-        "kinds_filter": kinds or [],
-        "total": len(items),
-        "by_kind": by_kind,
-        "insights": items,
-        "raw": body,
-    })
-
-
-registry.register(
-    name="sense_insights",
-    toolset="senses",
-    schema={
-        "name": "sense_insights",
-        "description": (
-            "查看 INSIGHTS.md 里的过程碎片——idea / doubt / block / warning。"
-            "self_review 必调，morning_plan 调以回顾昨日 pending 警告。"
-            "days_back=1 默认拉最近一天；kinds 可指定仅看某类。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "days_back": {"type": "integer", "description": "查看最近几天，默认 1"},
-                "kinds": {
-                    "type": "string",
-                    "description": "可选类型过滤，逗号分隔：idea,doubt,block,warning",
-                },
-            },
-        },
-    },
-    handler=_handle_sense_insights,
-    check_fn=lambda: True,
-    emoji="🔍",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── recall_memory ────────────────────────────────
 
 def _handle_recall_memory(args: Dict[str, Any], **_) -> str:
-    _burn()
     """检索记忆：按语义搜索历史经历。
     P2 (feature 002 User Story 2): 走统一检索 facade,向量 + 词法 + attention 三路融合 + RRF。
     """
@@ -1400,14 +855,13 @@ def _handle_recall_memory(args: Dict[str, Any], **_) -> str:
         from domain.memory.memory.recall.unified import (
             unified_recall, render_breadcrumbs,
         )
-        # on_demand 预算更丰(章节 limit×~200 字)
+        # 检索层只排序、不限文本；limit 条由渲染层保证（每条 200 字摘要，文本预算在渲染处一个地方管）
         results = unified_recall(
             query,
             budget_kind="on_demand",
-            max_total_chars=max(800, limit * 200),
             horizon=horizon if horizon in ("short", "long") else None,
         )
-        breadcrumb = render_breadcrumbs(results, new_entities=None, max_total_chars=max(800, limit * 200))
+        breadcrumb = render_breadcrumbs(results, new_entities=None, max_total_chars=max(800, limit * 200), max_items=limit)
         return breadcrumb or "(没有找到相关记忆)"
     except Exception as e:
         # 严格降级:fallback 到旧的 recall_memories(保留行为兼容)
@@ -1448,183 +902,17 @@ registry.register(
 
 # ──────────────────────────────── sense_entity ────────────────────────────────
 
-def _handle_sense_entity(args: Dict[str, Any], **_) -> str:
-    _burn()
-    entity_name = (args.get("entity") or "").strip()
-    try:
-        from domain.memory.memory.consciousness.entity_index import (
-            query_entities_ranked,
-            get_entity_heatmap,
-            list_entity_names,
-            get_entity_summary,
-        )
-    except ImportError:
-        return _j({"error": "entity_index 模块不可用"})
-
-    if not entity_name:
-        names = list_entity_names()
-        heatmap = get_entity_heatmap(days_back=7)
-        return _j({"entities": names, "recent_heatmap": heatmap})
-
-    summary = get_entity_summary(entity_name)
-    if not summary:
-        return _j({"entity": entity_name, "memories": [], "note": "未找到该实体"})
-
-    # profile 是该实体的「概念层」(summary + facts),联想也会优先读它,这里单独展示。
-    profile = summary.get("profile")
-    # query 现在会带一张 PROFILE 卡片在 memories 里(已被单独抽到 profile 字段),
-    # 从 memories 列表里把它去掉避免重复展示。
-    memories = [m for m in query_entities_ranked([entity_name], limit=10)
-                if m.get("memory_type") != "profile"]
-    return _j({
-        "entity": entity_name,
-        "type": summary.get("type"),
-        "aliases": summary.get("aliases", []),
-        "profile": profile,
-        "memories": [
-            {"type": m.get("memory_type"), "snippet": m.get("snippet", "")[:150],
-             "timestamp": m.get("timestamp"), "verification_count": m.get("verification_count", 0)}
-            for m in memories
-        ],
-    })
-
-
-registry.register(
-    name="sense_entity",
-    toolset="senses",
-    schema={
-        "name": "sense_entity",
-        "description": "按实体名查找关联的记忆。不传 entity 则列出所有实体和近期热力图。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "entity": {"type": "string", "description": "实体名。不传则列出所有实体"},
-            },
-        },
-    },
-    handler=_handle_sense_entity,
-    check_fn=lambda: True,
-    emoji="🔗",
-    schema_visible=False,  # V6: 合并到 recall_cognition_by_key
-)
-
 
 # ──────────────────────────────── merge_entities ────────────────────────────────
-
-def _handle_merge_entities(args: Dict[str, Any], **_) -> str:
-    _burn(0.1)
-    primary = (args.get("primary") or "").strip()
-    alias = (args.get("alias") or "").strip()
-    if not primary or not alias:
-        return _j({"error": "需要 primary 和 alias 两个参数"})
-    try:
-        from domain.memory.memory.consciousness.entity_index import merge_entities as _merge
-        result = _merge(primary, alias)
-        return _j({"ok": True, "primary": primary, "merged_alias": alias,
-                    "memory_count": len(result.get("memories", []))})
-    except ImportError:
-        return _j({"error": "entity_index 模块不可用"})
-
-
-registry.register(
-    name="merge_entities",
-    toolset="actions",
-    schema={
-        "name": "merge_entities",
-        "description": "合并两个重复的实体。如 '华能蒙电' 和 '600863' 是同一支股票。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "primary": {"type": "string", "description": "保留的主实体名"},
-                "alias": {"type": "string", "description": "要被合并的别名实体名"},
-            },
-            "required": ["primary", "alias"],
-        },
-    },
-    handler=_handle_merge_entities,
-    check_fn=lambda: True,
-    emoji="🔀",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── dedup_lessons ────────────────────────────────
 
-def _handle_dedup_lessons(args: Dict[str, Any], **_) -> str:
-    _burn(0.1)
-    try:
-        from domain.memory.memory.consciousness.runtime import dedup_lessons
-        return dedup_lessons()
-    except ImportError:
-        return _j({"error": "dedup_lessons 模块不可用"})
-
-
-registry.register(
-    name="dedup_lessons",
-    toolset="senses",
-    schema={
-        "name": "dedup_lessons",
-        "description": "对 lessons 做相似度分析，找出可能的重复条目。周度回顾时使用。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_dedup_lessons,
-    check_fn=lambda: True,
-    emoji="🔍",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── check_memory_health ────────────────────────────────
 
-def _handle_check_memory_health(args: Dict[str, Any], **_) -> str:
-    _burn(0.1)
-    try:
-        from domain.memory.memory.consciousness.runtime import check_memory_health
-        return check_memory_health()
-    except ImportError:
-        return _j({"error": "check_memory_health 模块不可用"})
-
-
-registry.register(
-    name="check_memory_health",
-    toolset="senses",
-    schema={
-        "name": "check_memory_health",
-        "description": "检查各记忆文件的健康状况（行数、条目数、是否需要整理）。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_check_memory_health,
-    check_fn=lambda: True,
-    emoji="🏥",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
 
 # ──────────────────────────────── sense_self_knowledge ────────────────────────────────
-
-def _handle_sense_self_knowledge(args: Dict[str, Any], **_) -> str:
-    _burn(0.1)
-    try:
-        from domain.memory.memory.consciousness.runtime import read_self_knowledge
-        sk = read_self_knowledge()
-        return sk if sk.strip() else "（还没有自我认知记录）"
-    except ImportError:
-        return "（自我认知模块不可用）"
-
-
-registry.register(
-    name="sense_self_knowledge",
-    toolset="senses",
-    schema={
-        "name": "sense_self_knowledge",
-        "description": "读自我认知档案(SELF_KNOWLEDGE.md)——自己观察到的行为模式/偏好/倾向。self_review 时看一眼, 看新观察是否需要追加。",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_self_knowledge,
-    check_fn=lambda: True,
-    emoji="🪞",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 # ──────────────────────────────── Memory governance (conceptual) ────────────────────────────────
@@ -1632,264 +920,10 @@ registry.register(
 # entities with structured profiles rather than a pile of consciousness snippets.
 
 
-def _handle_sense_entity_index_health(args: Dict[str, Any], **_) -> str:
-    """Read-only audit of entity index health: missing profile, merge candidates."""
-    _burn(0.1)
-    try:
-        from domain.memory.memory.consciousness.entity_index import index_health_check
-        report = index_health_check()
-        return _j(report)
-    except ImportError:
-        return _j({"error": "entity_index 模块不可用"})
-
-
-registry.register(
-    name="sense_entity_index_health",
-    toolset="senses",
-    schema={
-        "name": "sense_entity_index_health",
-        "description": (
-            "审计 entity_index.json 的健康度：找出值得建 profile 的高碎片实体、检测别名、找孤立实体。"
-            "每周记忆治理时调，按 entity_curation skill 方法论接着处理。"
-        ),
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_entity_index_health,
-    check_fn=lambda: True,
-    emoji="🩻",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-def _handle_set_entity_profile(args: Dict[str, Any], **_) -> str:
-    """Write/override the structured profile of an entity (concept memory)."""
-    _burn(0.1)
-    name = str(args.get("name") or "").strip()
-    if not name:
-        return _j({"ok": False, "reason": "name 必填"})
-    summary = str(args.get("summary") or "").strip()
-    facts = args.get("facts") or []
-    if not isinstance(facts, list):
-        return _j({"ok": False, "reason": "facts 必须是数组"})
-    aliases = args.get("aliases") or []
-    if not isinstance(aliases, list):
-        return _j({"ok": False, "reason": "aliases 必须是数组"})
-    kind = str(args.get("kind") or "").strip() or None
-    extra = args.get("extra") or {}
-    if not isinstance(extra, dict):
-        return _j({"ok": False, "reason": "extra 必须是 dict"})
-    try:
-        from domain.memory.memory.consciousness.entity_index import set_entity_profile
-        result = set_entity_profile(
-            name, kind=kind, aliases=aliases, summary=summary,
-            facts=[str(f) for f in facts], extra=extra,
-        )
-        return _j(result)
-    except ImportError:
-        return _j({"ok": False, "reason": "entity_index 模块不可用"})
-
-
-registry.register(
-    name="set_entity_profile",
-    toolset="actions",
-    schema={
-        "name": "set_entity_profile",
-        "description": (
-            "为某实体写/覆盖结构化「概念记忆」（profile）— summary + facts + 可选 extra。"
-            "用于把碎片记忆压缩成可被联想直接命中的概念。"
-            "应该和 prune_fragments_for_entity 配套使用。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "实体名（首选常用名，如『华能蒙电』，不是『600863』）"},
-                "kind": {"type": "string", "description": "可选的 type，如 stock/project/person/thesis/strategy/decision"},
-                "summary": {"type": "string", "description": "1-2 句『这个实体意味着什么』的概述"},
-                "facts": {"type": "array", "items": {"type": "string"}, "description": "事实列表（不带评论）"},
-                "aliases": {"type": "array", "items": {"type": "string"}, "description": "同义别名列表"},
-                "extra": {"type": "string", "description": "(可选) JSON 字符串，写入 entity.type-specific 元数据，如 stop_loss"},
-            },
-            "required": ["name", "summary"],
-        },
-    },
-    handler=_handle_set_entity_profile,
-    check_fn=lambda: True,
-    emoji="🧠",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
-def _handle_prune_fragments(args: Dict[str, Any], **_) -> str:
-    """Remove fragments older than top N recent (after profile extraction)."""
-    _burn(0.1)
-    name = str(args.get("name") or "").strip()
-    if not name:
-        return _j({"ok": False, "reason": "name 必填"})
-    keep = int(args.get("keep") or 5)
-    try:
-        from domain.memory.memory.consciousness.entity_index import prune_fragments_for_entity
-        result = prune_fragments_for_entity(name, keep=keep)
-        return _j(result)
-    except ImportError:
-        return _j({"ok": False, "reason": "entity_index 模块不可用"})
-
-
-registry.register(
-    name="prune_fragments_for_entity",
-    toolset="actions",
-    schema={
-        "name": "prune_fragments_for_entity",
-        "description": (
-            "为已经写过 profile 的实体清理碎片（保留最近 N 条）。"
-            "Profile 已经吸收了概念，碎片过多反而让联想选错条目。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "keep": {"type": "integer", "default": 5, "description": "保留最近的几条碎片"},
-            },
-            "required": ["name"],
-        },
-    },
-    handler=_handle_prune_fragments,
-    check_fn=lambda: True,
-    emoji="✂️",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
 # ──────────────────────────────── recall_entity (按需联想) ────────────────────────────────
 
 
-def _handle_recall_entity(args: Dict[str, Any], **_) -> str:
-    """On-demand entity recall — model calls this when it wants full details about an entity.
-
-    Returns: entity profile (if exists) + associated memory fragments.
-    Breadcrumb mode in agent._inject_entity_recall just shows entity names;
-    this tool lets the model pull the actual content when relevant.
-    """
-    _burn(0.1)
-    entity_name = (args.get("name") or "").strip()
-    if not entity_name:
-        return _j({"error": "name required"})
-    try:
-        from domain.memory.memory.consciousness.entity_index import (
-            get_entity_profile,
-            get_entity_summary,
-        )
-        result: Dict[str, Any] = {"entity": entity_name}
-        info = get_entity_summary(entity_name)
-        if not info:
-            return _j({"entity": entity_name, "found": False})
-        profile = info.get("profile")
-        if profile:
-            result["profile"] = profile
-        memories = info.get("memories", [])
-        result["fragment_count"] = len(memories)
-        # Return top 5 most recent fragments with text
-        recent = sorted(memories, key=lambda m: m.get("timestamp", ""), reverse=True)[:5]
-        result["recent_fragments"] = [
-            {
-                "type": m.get("memory_type"),
-                "snippet": str(m.get("snippet", ""))[:200],
-                "timestamp": m.get("timestamp"),
-                "verification_count": m.get("verification_count", 0),
-            }
-            for m in recent
-        ]
-        result["found"] = True
-        return _j(result)
-    except Exception as exc:
-        return _j({"error": str(exc)})
-
-
-registry.register(
-    name="recall_entity",
-    toolset="senses",
-    schema={
-        "name": "recall_entity",
-        "description": (
-            "拉某实体的完整记忆 detail（profile + 最近 5 条碎片）。"
-            "当我看到 '[联想命中]' 提示里某个实体名跟当前任务相关时调这个。"
-            "不传 name 会列出我知道的全部实体（概览）。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "实体名如 华能蒙电 / alpha / 回测框架"},
-            },
-            "required": ["name"],
-        },
-    },
-    handler=_handle_recall_entity,
-    check_fn=lambda: True,
-    emoji="🔗",
-    schema_visible=False,  # V6 工具精简: 降级
-)
-
-
 # ──────────────────────────────── sense_project_detail (按需项目详情) ────────────────────────
-
-
-def _handle_sense_project_detail(args: Dict[str, Any], **_) -> str:
-    """On-demand: full project goal / thesis / KPI for a specific project."""
-    _burn(0.1)
-    project_id = (args.get("project_id") or "").strip()
-    if not project_id:
-        return _j({"error": "project_id required (e.g. trading_simulation)"})
-    try:
-        from domain.project.loader import load_project
-        cfg = load_project(project_id)
-        if not cfg:
-            return _j({"error": f"project '{project_id}' not found"})
-        result: Dict[str, Any] = {
-            "id": cfg.id,
-            "name": cfg.name,
-            "description": cfg.description,
-            "status": cfg.status,
-            "goal": cfg.goal,
-            "kpis": cfg.kpis,
-            "thesis": cfg.thesis,
-            "review_schedule": cfg.review_schedule,
-            "positions": [
-                {
-                    "id": p.id,
-                    "name": p.name,
-                    "responsibilities": p.responsibilities,
-                    "assignees": p.assignees,
-                }
-                for p in cfg.positions
-            ],
-        }
-        return _j(result)
-    except Exception as exc:
-        return _j({"error": str(exc)})
-
-
-registry.register(
-    name="sense_project_detail",
-    toolset="senses",
-    schema={
-        "name": "sense_project_detail",
-        "description": (
-            "拉某项目的完整信息：目标 / KPI / 三条论断（含信心度+证据）/ 周期 / 岗位。"
-            "当我需要深入了解一个项目时调——system_prompt 里只放了精简目标行，"
-            "完整信息在这里。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string", "description": "项目 id 如 trading_simulation"},
-            },
-            "required": ["project_id"],
-        },
-    },
-    handler=_handle_sense_project_detail,
-    check_fn=lambda: True,
-    emoji="📊",
-    schema_visible=False,  # V6 工具精简: 降级
-)
 
 
 __all__ = []
@@ -1898,39 +932,6 @@ __all__ = []
 # ──────────────────────────────── 退役工具(handler-only, schema 不暴露) ────────────────────────────────
 # 同 action_tools.py 末尾的退役注册: 历史 tool_call 重放仍可 dispatch, 但 schema 不进 system prompt。
 # 退役时间: 2026-07-17
-
-def _register_retired_handlers() -> None:
-    registry.register_handler_only(
-        name="sense_work",
-        toolset="senses",
-        handler=_handle_sense_work,
-        description="[retired] → sense_todos",
-        emoji="📝",
-    )
-    registry.register_handler_only(
-        name="sense_goals",
-        toolset="senses",
-        handler=_handle_sense_goals,
-        description="[retired] → sense_todos(type='goal')",
-        emoji="🎯",
-    )
-    registry.register_handler_only(
-        name="sense_plans",
-        toolset="senses",
-        handler=_handle_sense_plans,
-        description="[retired] → sense_todos(type='goal') + todo_plan(action='list')",
-        emoji="📐",
-    )
-    registry.register_handler_only(
-        name="sense_daily",
-        toolset="senses",
-        handler=_handle_sense_daily,
-        description="[retired] → sense_todos(type='daily') + sense_schedule",
-        emoji="📅",
-    )
-
-
-_register_retired_handlers()
 
 
 # ════════════════════════════════════════════════════════════════
@@ -2009,17 +1010,11 @@ registry.register(
 
 
 def _handle_sense_status(args: Dict[str, Any], **_) -> str:
-    """合并 sense_time + sense_vitals + sense_wake_reason → 一次返回全部状态."""
+    """合并当前时间 + 唤醒原因 + 下几个闹钟 → 一次返回。"""
     parts = {}
     try:
         from domain.lifecycle.event_registry import get_event_type
         parts["time"] = {"now": __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    except Exception:
-        pass
-    try:
-        from domain.vitals import api as vapi
-        snap = vapi.snapshot()
-        parts["vitals"] = {"energy": snap.energy, "mood": getattr(snap, 'mood', None)}
     except Exception:
         pass
     try:
@@ -2047,7 +1042,7 @@ registry.register(
     toolset="senses",
     schema={
         "name": "sense_status",
-        "description": "查看当前状态: 时间 + 精力 + 唤醒原因 + 下几个闹钟。一次调用拿全部。",
+        "description": "查看当前状态: 时间 + 唤醒原因 + 下几个闹钟。一次调用拿全部。",
         "parameters": {"type": "object", "properties": {}},
     },
     handler=_handle_sense_status,

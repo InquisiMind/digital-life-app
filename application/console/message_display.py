@@ -206,7 +206,6 @@ class MessageDisplayViewBuilder:
         suppress_from_current = False
         current: list[str] = []
         system_context: dict[str, Any] = {
-            "nurture_commands": {"description": [], "effects": {}, "response_rules": []},
             "notices": [],
             "follow_up_actions": [],
             "duplicate_rules": [],
@@ -231,12 +230,6 @@ class MessageDisplayViewBuilder:
                 title = line[3:].strip().rstrip("：:")
                 structured = True
                 section, suppress_from_current = self._section_for_heading(title)
-                continue
-            if line.startswith("养育命令："):
-                section = "nurture"
-                suppress_from_current = True
-                structured = True
-                _push(system_context["nurture_commands"]["description"], line.replace("养育命令：", "").strip())
                 continue
             if line.startswith("注意："):
                 section = "notice"
@@ -309,8 +302,6 @@ class MessageDisplayViewBuilder:
             return "current", False
         if title in {"执行要求", "后续动作", "行动流程"}:
             return "workflow", True
-        if title in {"养育命令", "养育规则"}:
-            return "nurture", True
         if title in {"注意", "注意事项"}:
             return "notice", True
         if title in {"当前等待状态", "等待状态"}:
@@ -339,13 +330,6 @@ class MessageDisplayViewBuilder:
         suppress_from_current: bool = False,
     ) -> None:
         line = raw_line.strip()
-        if section == "nurture":
-            if line.startswith("「") and "」→" in line:
-                left, right = line.split("」→", 1)
-                system_context["nurture_commands"]["effects"][left.strip("「")] = right.strip()
-            else:
-                _push(system_context["nurture_commands"]["response_rules"], line)
-            return
         if section == "notice":
             _push(system_context["notices"], line)
             return

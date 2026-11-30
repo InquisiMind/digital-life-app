@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 
@@ -71,31 +70,12 @@ def run_service_worker(service_id: str) -> int:
     # 敲门钩子（2026-11-09 子代理回执快路）：worker 是非 owner 执行体——
     # 它替 owner 落账的事件（report/message）不能就地起 owner 的 wake，但
     # 要能"敲门"通知 owner 实例进程尽快巡队列。本进程没有 supervisor，经
-    # master 的 HTTP knock 端点中转（端口由 supervisor spawn 时注入 env，
-    # 子代理 worker 自 service worker 继承）。通知有损安全：失败静默，
-    # owner 的 cron tick 兜底。
+    # master 的 HTTP knock 端点中转（实现见 infrastructure.knock，实例进程
+    # 给别的实例发事件时同款）。通知有损安全：失败静默，owner 的 cron tick 兜底。
     from domain.lifecycle.executor import register_knock_hook
+    from infrastructure.knock import knock_via_master
 
-    def _knock_via_master(instance_id: str) -> bool:
-        port = (os.environ.get("DIGITAL_LIFE_GATEWAY_PORT") or "").strip()
-        if not port:
-            return False
-        try:
-            import urllib.request
-
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/system/instances/{instance_id}/knock",
-                method="POST",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                return json.loads(resp.read().decode()).get("ok") is True
-        except Exception as exc:  # noqa: BLE001 —— 有损通知，失败走 cron 兜底
-            logger.debug("KNOCK_VIA_MASTER failed for %s: %s", instance_id[:8], exc)
-            return False
-
-    register_knock_hook(_knock_via_master)
+    register_knock_hook(knock_via_master)
     evt_token = None
     try:
         # 业务扩展（事件类型/工具/闸等）必须在本进程激活——master 靠组合根

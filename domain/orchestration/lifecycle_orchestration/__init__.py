@@ -60,13 +60,6 @@ LIFECYCLE_ORCHESTRATION_SLICES: tuple[LifecycleSourceSlice, ...] = (
         adapter_boundary="Hermes tools call orchestration services for task planning decisions.",
     ),
     LifecycleSourceSlice(
-        source_module="vitals",
-        layer=LifecycleLayer.ORCHESTRATION,
-        target_package="domain.orchestration.lifecycle_orchestration.vital_triggers",
-        responsibility="Convert vital threshold predictions into triggerable orchestration events.",
-        adapter_boundary="Vitals feedback is converted to events before Hermes runtime is invoked.",
-    ),
-    LifecycleSourceSlice(
         source_module="nurture",
         layer=LifecycleLayer.ORCHESTRATION,
         target_package="domain.orchestration.lifecycle_orchestration.message_intake",

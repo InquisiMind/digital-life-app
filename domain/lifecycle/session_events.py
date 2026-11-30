@@ -5,7 +5,7 @@
 
 工作流程：
   1. cron_lifecycle._inject_events_to_running_session() → signal_new_events()
-  2. sense_tools（sense_vitals/sense_time/sense_event_queue）→ consume_signalled_events() 读取并清除
+  2. sense_tools（sense_time/sense_event_queue）→ consume_signalled_events() 读取并清除
   3. communication.check_before_send() → peek_signalled_events() 只读不清除，用于发送拦截
 
 多实例隔离：
@@ -77,3 +77,42 @@ def peek_signalled_events(*, instance_id: str | None = None) -> list[dict]:
     _id = _resolve_instance_id(instance_id)
     with _lock:
         return list(_pending_inject.get(_id, []))
+
+
+# ── LLM 节点抢占（响应策略：response_policy.preempt_kinds，2026-11-16） ──
+# 通用响应策略（zhp 定模型）：会话循环两阶段，新事件到达按阶段施策——
+#   tool 节点：拼接等待（软注入现状）；
+#   LLM 节点：抛弃在飞调用、重拼事件、重新请求（业界 Realtime cancel→re-request）。
+# 策略按 agent×事件类型配置（response_policy.preempt_kinds），且仅单事件链路
+# 生效（多事件批量唤醒的合批/风暴延后本就是其调度语义，不抢占）。
+# 注册表同 signal 池惯例：per-instance 分桶 + 锁；跨线程安全性由 Event 语义保证。
+
+_cancel_events: dict[str, "threading.Event"] = {}
+_cancel_lock = threading.Lock()
+
+
+def register_cancel_event(instance_id: str, evt: "threading.Event") -> None:
+    """wake 开始时注册本会话的取消事件（幂等覆盖：同实例新 wake 取代旧值）。"""
+    with _cancel_lock:
+        _cancel_events[instance_id or ""] = evt
+
+
+def unregister_cancel_event(instance_id: str, evt: "threading.Event") -> None:
+    """wake 结束时注销——只移除本人注册的那个，防止覆盖掉新 wake 的注册。"""
+    with _cancel_lock:
+        if _cancel_events.get(instance_id or "") is evt:
+            _cancel_events.pop(instance_id or "", None)
+
+
+def fire_cancel(instance_id: str | None = None) -> bool:
+    """通知运行中会话：preempt_kinds 内的新事件已到达，LLM 节点应取消重拼。
+
+    返回是否有活跃注册（无注册=该实例未启用抢占或无在飞 wake，调用方照旧走软注入）。
+    """
+    _id = _resolve_instance_id(instance_id)
+    with _cancel_lock:
+        evt = _cancel_events.get(_id)
+    if evt is None:
+        return False
+    evt.set()
+    return True

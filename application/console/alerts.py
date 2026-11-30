@@ -18,24 +18,6 @@ class AlertManager:
     
     # 告警规则定义
     ALERT_RULES = {
-        'energy_critical': {
-            'condition': lambda v: v.get('energy', 100) < 20,
-            'message': '精力进入耗尽区（<20%），建议立即休息',
-            'severity': 'critical',
-            'cooldown_minutes': 60,  # 1小时内不重复告警
-        },
-        'energy_low': {
-            'condition': lambda v: v.get('energy', 100) < 35,
-            'message': '精力偏低（<35%），建议减少活动',
-            'severity': 'warning',
-            'cooldown_minutes': 120,  # 2小时内不重复告警
-        },
-        'energy_high': {
-            'condition': lambda v: v.get('energy', 0) > 90,
-            'message': '精力充沛（>90%），适合处理复杂任务',
-            'severity': 'info',
-            'cooldown_minutes': 240,  # 4小时内不重复告警
-        },
         'storage_high': {
             'condition': lambda v: v.get('state_db_size_mb', 0) > 100,
             'message': 'state.db存储较大（>100MB），建议清理',
@@ -108,11 +90,9 @@ class AlertManager:
     
     def _build_context(self, status_data: dict[str, Any]) -> dict[str, Any]:
         """构建告警检查上下文"""
-        vitals = status_data.get('vitals', {})
         runtime = status_data.get('runtime', {})
         
         context = {
-            'energy': vitals.get('energy', 100) if isinstance(vitals, dict) else 100,
             'mode': runtime.get('mode', 'idle') if isinstance(runtime, dict) else 'idle',
             'pending_events': status_data.get('pending_events_count', 0),
             'state_db_size_mb': status_data.get('state_db_size', 0) / (1024 * 1024),

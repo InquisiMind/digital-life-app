@@ -142,10 +142,6 @@ def risk_of(tool_name: str) -> int:
     return RISK_META
 
 
-def risk_label(level: int) -> str:
-    return {0: "只读", 1: "工作区写", 2: "执行", 3: "外发", 4: "元能力"}.get(level, "??")
-
-
 # ── 配置读取 ──────────────────────────────────────────────────────────────
 
 def policy_of(instance_id: str) -> str:
@@ -292,33 +288,6 @@ def uploads_root(instance_id: str) -> Path | None:
         return (Path(get_project_root()).resolve() / "apps" / instance_id / "uploads").resolve()
     except Exception:
         return None
-
-
-def check_path_read(raw_path: str, instance_id: str) -> dict[str, Any]:
-    """读路径守卫（peek_image 等）：白名单=工作区+uploads+授权目录。
-
-    读比写宽（单机个人助手要能看用户给它的东西），但同样不出地盘——
-    引擎代码目录之外的工作区外路径一律 needs_auth。
-    """
-    try:
-        target = Path(str(raw_path)).expanduser().resolve()
-    except Exception as e:
-        return {"ok": False, "level": "deny", "reason": f"路径无法解析：{e}"}
-
-    candidates = [workspace_root(instance_id), uploads_root(instance_id)]
-    candidates += allowed_paths(instance_id)
-    for root in candidates:
-        if root is None:
-            continue
-        try:
-            if target == root or target.is_relative_to(root):
-                return {"ok": True, "level": "ok", "reason": ""}
-        except Exception:
-            continue
-    return {
-        "ok": False, "level": "needs_auth",
-        "reason": "该路径在工作区/上传目录/授权目录之外，未经用户授权不可读取。",
-    }
 
 
 # ── registry 咽喉入口 ─────────────────────────────────────────────────────

@@ -215,14 +215,14 @@ def test_sibling_broadcast_channel_isolated(tmp_path, monkeypatch):
     """Sibling broadcast 通道独立维护，跟群-group 不互相清。"""
     db_path = _setup_isolated_db(tmp_path, monkeypatch)
     _set_awaiting_reply(db_path, "lark:group:oc_AAAA")
-    _set_awaiting_reply(db_path, "broadcast:5052c33a-e700-44dd-aea3-00e04a661ab1")
+    _set_awaiting_reply(db_path, "broadcast:11111111-2222-3333-4444-555555555555")
 
     from domain.lifecycle.alarms import cancel_alarms_by_filter
 
     # Sibling 推过来一条消息 → 取消 broadcast 通道的等待
     n = cancel_alarms_by_filter(
         "awaiting_reply",
-        payload_filter={"channel": "broadcast:5052c33a-e700-44dd-aea3-00e04a661ab1"},
+        payload_filter={"channel": "broadcast:11111111-2222-3333-4444-555555555555"},
     )
     assert n == 1
     assert _count_unfired_by_channel(db_path, "lark:group:oc_AAAA") == 1, "群组等待不能被 sibling 消息清"

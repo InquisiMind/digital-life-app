@@ -29,9 +29,6 @@ class WorkspaceService:
     def __init__(self, repository: WorkspaceRepository) -> None:
         self._repository = repository
 
-    def list_active(self) -> tuple[Workspace, ...]:
-        workspaces = self._repository.list()
-        return tuple(ws for ws in workspaces if ws.status in {"active", "planned", "in_progress"})
 
     def get(self, workspace_id: str) -> WorkspaceDetail | None:
         return self._repository.get(workspace_id)

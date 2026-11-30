@@ -62,26 +62,7 @@ def hot_reload_prompt(name: str, content: str) -> None:
         _registry._definitions[name] = updated
 
 
-def recent_nurture_log(*, hours: int = 24) -> list[dict[str, Any]]:
-    from domain.vital import recent_nurture_log as _recent_nurture_log
-
-    return _recent_nurture_log(hours=hours)
-
-
-def apply_nurture(*, kind: str, deltas: dict[str, float], raw_text: str = "", source: str = "") -> Any:
-    from domain.vital import apply_nurture as _apply_nurture
-
-    return _apply_nurture(kind=kind, deltas=deltas, raw_text=raw_text, source=source)
-
-
-def predict_threshold_crossings() -> list[dict[str, Any]]:
-    return []
-
-
 __all__ = [
-    "apply_nurture",
     "hot_reload_prompt",
     "list_event_prompt_configs",
-    "predict_threshold_crossings",
-    "recent_nurture_log",
 ]

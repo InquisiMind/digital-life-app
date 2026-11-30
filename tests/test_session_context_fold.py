@@ -97,7 +97,11 @@ def test_time_gap_fallback_split():
 
 
 def test_short_session_untouched():
-    """短 session（少量消息）不过虚拟切段/折叠，全量原文返回。"""
+    """短 session（少量消息）不过虚拟切段/折叠，全量原文返回。
+
+    （2026-11-21 起 system 不再回灌——身份每 wake 注入新鲜一份，
+    fixture 里的 sys 行被读侧滤除，见 test_prior_history_no_system_replay。）
+    """
     import time
     now = time.time()
     msgs = [
@@ -108,7 +112,8 @@ def test_short_session_untouched():
         _msg("assistant", "a2", ts=now - 20),
     ]
     out = scheduler._load_prior_messages_with_compression(FakeDB(msgs), "s4", now)
-    assert len(out) == 5
+    assert len(out) == 4
+    assert all(m.get("role") != "system" for m in out)
     assert any(m.get("content") == "q1" for m in out)
 
 

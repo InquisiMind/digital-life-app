@@ -9,7 +9,6 @@ from typing import Any, Dict, List, Optional
 
 IGNORE_TOOLS = frozenset(
     {
-        "sense_vitals",
         "sense_time",
         "sense_self",
         "sense_wake_reason",
@@ -274,16 +273,6 @@ def _short_id(tid: str) -> str:
     return tid if len(tid) <= 12 else tid[:10] + '..'
 
 
-def extract_energy(text: str) -> Optional[float]:
-    match = re.search(r"精力([\d.]+)", text)
-    if match:
-        try:
-            return float(match.group(1))
-        except ValueError:
-            pass
-    return None
-
-
 def dedup_tool_summaries(summaries: List[str]) -> List[str]:
     """Deduplicate adjacent summaries and merge their counts."""
     if not summaries:
@@ -313,9 +302,6 @@ def format_session_digest(digest: Dict[str, Any]) -> str:
     ]
     for summary in digest["tool_summary"]:
         lines.append(f"  · {summary}")
-    if digest["energy_range"]:
-        energy_start, energy_end = digest["energy_range"]
-        lines.append(f"  {energy_start:.0f} → {energy_end:.0f}")
     # Meta-review: 认知沉淀/质疑 信号(零开销, 来自结构化工具调用扫描)
     cog = digest.get("cognition_assessment")
     if cog:
@@ -352,7 +338,6 @@ def extract_topics(text: str) -> List[str]:
 __all__ = [
     "IGNORE_TOOLS",
     "dedup_tool_summaries",
-    "extract_energy",
     "extract_topics",
     "format_session_digest",
     "summarize_tool_call",

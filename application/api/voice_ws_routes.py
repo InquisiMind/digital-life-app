@@ -184,7 +184,7 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
     # 点对话绝不进值守；缺省（旧页面/控制台）→ 引擎侧 11-06 默认值守。
     _mode = (request.query.get("mode") or "").strip().lower()
     _silent_intent = _mode if _mode in ("dialog", "silent", "persist") else None
-    # customer=<cid>（2026-11-16 咨询平台语音）：客户页语音会话——语音挂到
+    # customer=<cid>（2026-11-16 外部业务语音）：客户页语音会话——语音挂到
     # 该客户的既有窗口通道（customer:{cid}），声纹/注意力门强制关。
     _customer = (request.query.get("customer") or "").strip()
     _customer_name = (request.query.get("name") or "").strip()[:40]
@@ -518,8 +518,7 @@ async def _handle_voice_push_event(request: web.Request) -> web.Response:
 async def _handle_voice_message(request: web.Request) -> web.Response:
     """POST /internal/voice/message —— 语音控制台的文字输入（2026-11-01 zhp）。
 
-    完全复用咨询台客户消息的入站逻辑（business/consulting/social.py
-    customer_message_to_pm 的核心两步：record_inbound 落消息库 + 标准
+    复用业务层客户消息的同一入站范式——核心两步：record_inbound 落消息库 + 标准
     ``message`` 事件唤醒），**不新增任何消息通道类型**——通道只是来源之一
     （飞书/微信/网页同理），对模型来说这就是一条普通的「人类消息」；
     payload 带 reply_channel=voice（与语音 utterance 同款标记），回复

@@ -140,35 +140,6 @@ class MemoryPort(Protocol):
     def link_platform(self, contact_id: str, platform: str, platform_id: str) -> None: ...
     def list_contacts(self, *, kind: str | None = None) -> list[dict[str, Any]]: ...
 
-    # nurture_log
-    def log_nurture(
-        self,
-        *,
-        kind: str,
-        deltas: dict[str, float] | None = None,
-        raw_text: str | None = None,
-        source: str | None = None,
-    ) -> int: ...
-    def list_nurture(self, limit: int = 50) -> list[dict[str, Any]]: ...
-
-
-class VitalsPort(Protocol):
-    """Energy state machine; single row per instance."""
-
-    instance_id: str
-
-    def snapshot(self) -> dict[str, Any]: ...
-    def adjust_energy(
-        self,
-        delta: float,
-        *,
-        reason: str | None = None,
-        source_ref: str | None = None,
-    ) -> float: ...
-    def set_energy(self, value: float, *, reason: str | None = None) -> float: ...
-    def set_last_nurture(self, note: str) -> None: ...
-    def list_log(self, limit: int = 50) -> list[dict[str, Any]]: ...
-
 
 class WorkflowPort(Protocol):
     """Engine plumbing: events / timers / affairs / flow logs."""
@@ -200,6 +171,5 @@ class WorkflowPort(Protocol):
 __all__ = [
     "AuditPort",
     "MemoryPort",
-    "VitalsPort",
     "WorkflowPort",
 ]

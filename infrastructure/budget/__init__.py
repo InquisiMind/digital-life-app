@@ -1,10 +1,10 @@
-"""Token 预算和精力-token 耦合的基础设施层。
+"""Token 预算的基础设施层。
 
 公开两个独立的机制（产品语义详见设计文档 15.4 / 二十三）：
 
 1. **TokenUsageTracker**（token_tracker.py）— 每实例 token 用量累加器，
    持久化到 state.db。每次 LLM call 完成后记录一笔，按小时/天窗口聚合。
-   是数据基础：没有它，预算闸门和精力-token 耦合都没法落地。
+   是数据基础：没有它，预算闸门没法落地。
 
 2. **budget_gate**（budget_gate.py）— 每实例每小时/每日 token 上限闸门，
    cron 在决定是否 wake 数字生命之前先问它。超阈值 → 拒绝（高优先级真人
@@ -17,12 +17,11 @@ domain.todos.scheduler.schedule_task_wakeup 在 emit 前先 check 队列里
 
 设计要点（与用户对齐）：
 
-- 这两个机制**不被业务/精力/事件优先级覆盖**。闸门是基础设施级硬保护，
+- 这两个机制**不被业务/事件优先级覆盖**。闸门是基础设施级硬保护，
   不让"任何 bug 或 event 风暴"把 token 配额烧光（历史教训：06-14 一夜
   130MB 日志 + token 配额爆掉死循环、06-13 alpha 完成门禁死循环）。
 
-- 精力-token 耦合（engine.py：consume_energy 接真实 token 数）用 token_tracker
-  算出消耗，按 ENERGY_PER_KTOKEN_INPUT/OUTPUT 折算成精力点。
+- 精力-token 耦合已随精力系统一并拆除（2026-11-27）：token 用量只服务于预算闸门。
 """
 
 from __future__ import annotations

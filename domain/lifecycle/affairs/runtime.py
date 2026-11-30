@@ -8,9 +8,6 @@
   wait_intents — 事务当前等待意图（1:1 于 affair，BLOCKED 时有值）
   events       — 事件总线队列（gateway/webhook 写入，scheduler 消费）
   heartbeats   — 心跳审计记录
-  vitals       — 精力状态（能量值 + 更新时间）
-  wallet       — 钱包余额 + 持仓
-  nurture_log  — 养育动作日志
   timers       — 定时器
 
 关键设计：
@@ -18,7 +15,6 @@
   - _conn() 上下文管理器提供 SQLite 连接（busy_timeout=5000 避免锁竞争）
   - init_db() 幂等建表（CREATE TABLE IF NOT EXISTS）
   - CRUD 函数操作 affairs / wait_intents / events / heartbeats
-  - vitals 读取包含时间衰减计算（elapsed_h × DECAY 系数）
 """
 
 from __future__ import annotations
@@ -153,34 +149,6 @@ CREATE TABLE IF NOT EXISTS heartbeats (
     notes            TEXT
 );
 
--- ═══════════════════════════════════════════════════════════════
--- 生命状态（合并后，不再用 simulation.db）
--- ═══════════════════════════════════════════════════════════════
-
-CREATE TABLE IF NOT EXISTS vitals (
-    id               INTEGER PRIMARY KEY CHECK (id = 1),
-    energy           REAL NOT NULL DEFAULT 70.0,
-    updated_at       TEXT NOT NULL,
-    last_nurture     TEXT
-);
-
-CREATE TABLE IF NOT EXISTS wallet (
-    id               INTEGER PRIMARY KEY CHECK (id = 1),
-    balance          REAL NOT NULL DEFAULT 100.0,
-    positions_json   TEXT NOT NULL DEFAULT '{}'  -- {"AAPL": {"shares": 10, "avg_cost": 150.0}}
-);
-
-CREATE TABLE IF NOT EXISTS nurture_log (
-    log_id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    at               TEXT NOT NULL,
-    kind             TEXT NOT NULL,       -- feed/pet/groom/play/scold/chat/transfer_in
-    deltas_json      TEXT NOT NULL,       -- {"satiety": +15, "mood": +3}
-    raw_text         TEXT,                -- 触发这次养育的人类消息原文
-    source           TEXT                 -- lark/cli/webhook
-);
-
-CREATE INDEX IF NOT EXISTS idx_nurture_at ON nurture_log(at DESC);
-
 CREATE TABLE IF NOT EXISTS timers (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     event_kind       TEXT NOT NULL,
@@ -195,7 +163,11 @@ CREATE INDEX IF NOT EXISTS idx_timers_due ON timers(fired_at, fire_at);
 
 
 def init_db(db_path: Optional[Path] = None) -> Path:
-    """幂等初始化所有 L4 表（建表 + 历史字段清理迁移）。"""
+    """幂等初始化所有 L4 表。
+
+    历史遗留的 vitals / vital_history / nurture_log / wallet 表（2026-11-27 精力系统
+    拆除前由本模块与 domain.vital 创建）不再建、不再读写；存量库里的表原样保留。
+    """
     path = db_path or _get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = _real_sqlite3.connect(str(path))
@@ -204,13 +176,6 @@ def init_db(db_path: Optional[Path] = None) -> Path:
     conn.execute("PRAGMA busy_timeout = 5000;")
     try:
         conn.executescript(SCHEMA)
-        # Migration: drop pre-energy-only dimension columns
-        for col in ("satiety", "mood", "hygiene", "bond"):
-            try:
-                sql = "ALTER TABLE vitals DROP COLUMN " + col
-                conn.execute(sql)
-            except Exception:
-                pass
         conn.commit()
     finally:
         conn.close()
@@ -349,18 +314,6 @@ def enqueue_event(channel: str, payload: Dict[str, Any]) -> int:
         return cur.lastrowid
 
 
-def list_unconsumed_events(channel_like: Optional[str] = None) -> List[sqlite.Row]:
-    """列出未消费事件（按 channel 前缀过滤），按 event_id ASC 排序。"""
-    q = "SELECT * FROM events WHERE consumed_at IS NULL"
-    params: tuple = ()
-    if channel_like:
-        q += " AND channel LIKE ?"
-        params = (channel_like,)
-    q += " ORDER BY event_id ASC"
-    with _conn() as c:
-        return c.execute(q, params).fetchall()
-
-
 def record_heartbeat(woke_affair_id: Optional[str], reflect: bool, notes: str = "") -> int:
     """记录一次心跳到 heartbeats 表，返回 hb_id。"""
     init_db()
@@ -372,96 +325,3 @@ def record_heartbeat(woke_affair_id: Optional[str], reflect: bool, notes: str = 
         return cur.lastrowid
 
 
-def count_recent_heartbeats(since_iso: str) -> int:
-    """统计最近 heartbeat 次数。"""
-    with _conn() as c:
-        row = c.execute(
-            "SELECT COUNT(*) AS n FROM heartbeats WHERE fired_at >= ?", (since_iso,)
-        ).fetchone()
-        return int(row["n"]) if row else 0
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 生命状态（vitals）— 合并后走 state.db
-# ─────────────────────────────────────────────────────────────────────────────
-
-def get_vitals() -> Dict[str, float]:
-    """读取 vitals（含时间衰减计算）。"""
-    init_db()
-    with _conn() as c:
-        row = c.execute("SELECT * FROM vitals WHERE id = 1").fetchone()
-    if not row:
-        return {"energy": 70.0}
-
-    updated_at = _parse_iso_hook(row["updated_at"])
-    elapsed_h = max(0.0, (_now_dt_hook() - updated_at).total_seconds() / 3600.0)
-
-    DECAY = {"energy": -40.0}
-    return {
-        dim: max(0, min(100, row[dim] - DECAY[dim] * elapsed_h))
-        for dim in ("energy",)
-    }
-
-
-def save_vitals(vitals: Dict[str, float]) -> None:
-    """保存 vitals 到 DB（updated_at 设为当前）。"""
-    with _conn() as c:
-        c.execute(
-            "INSERT OR REPLACE INTO vitals (id, energy, updated_at) "
-            "VALUES (1, :energy, :updated_at)",
-            {**vitals, "updated_at": now_iso()},
-        )
-
-
-def log_nurture(kind: str, deltas: Dict[str, float], raw_text: str = "", source: str = "") -> None:
-    """记录一次养育动作。"""
-    init_db()
-    with _conn() as c:
-        c.execute(
-            "INSERT INTO nurture_log (at, kind, deltas_json, raw_text, source) VALUES (?, ?, ?, ?, ?)",
-            (now_iso(), kind, json.dumps(deltas, ensure_ascii=False), raw_text, source),
-        )
-
-
-def get_nurture_log(hours: int = 24) -> List[Dict]:
-    """获取最近 N 小时的养育记录。"""
-    init_db()
-    from datetime import timedelta
-    since = (_now_dt_hook() - timedelta(hours=hours)).isoformat(timespec="seconds")
-    with _conn() as c:
-        rows = c.execute(
-            "SELECT * FROM nurture_log WHERE at >= ? ORDER BY at DESC", (since,)
-        ).fetchall()
-    return [
-        {
-            "at": r["at"], "kind": r["kind"],
-            "deltas": json.loads(r["deltas_json"]),
-            "raw_text": r["raw_text"] or "",
-            "source": r["source"] or "",
-        }
-        for r in rows
-    ]
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 钱包（wallet）— 合并后走 state.db
-# ─────────────────────────────────────────────────────────────────────────────
-
-def get_wallet() -> Dict:
-    """读取钱包（含持仓）。"""
-    init_db()
-    with _conn() as c:
-        row = c.execute("SELECT * FROM wallet WHERE id = 1").fetchone()
-    if not row:
-        return {"balance": 100.0, "positions": {}}
-    positions = json.loads(row["positions_json"] or "{}")
-    return {"balance": row["balance"], "positions": positions}
-
-
-def save_wallet(balance: float, positions: Dict) -> None:
-    """保存钱包到 DB。"""
-    with _conn() as c:
-        c.execute(
-            "INSERT OR REPLACE INTO wallet (id, balance, positions_json) VALUES (1, ?, ?)",
-            (balance, json.dumps(positions, ensure_ascii=False)),
-        )

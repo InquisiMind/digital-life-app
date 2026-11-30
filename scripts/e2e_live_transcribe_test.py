@@ -6,10 +6,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-IID = "c2a5c8e8-e4f5-4c69-be3e-aac49903081d"
-# 默认用 zero 的最近一段真实录音；可传参指定其他 wav
-_DEFAULT = ROOT / f"apps/{IID}/data/perception/audio_1786694750.wav"
-SRC = Path(sys.argv[1]) if len(sys.argv) > 1 else _DEFAULT
+if len(sys.argv) < 3:
+    print("用法: python3 scripts/e2e_live_transcribe_test.py <instance_id> <wav路径>")
+    sys.exit(2)
+IID = sys.argv[1]
+SRC = Path(sys.argv[2])
 
 from infrastructure.perception.config import load_config
 from infrastructure.perception.live_transcribe import LiveTranscriber

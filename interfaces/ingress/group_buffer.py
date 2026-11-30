@@ -61,9 +61,6 @@ class GroupMessageBuffer:
         self._flush_thread: Optional[threading.Thread] = None
         self._started = False
 
-    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        """兼容接口。no-op。"""
-        pass
 
     def add(self, msg: Any) -> None:
         """加一条群消息。同步、线程安全。首条消息启动慢 timer,

@@ -86,7 +86,6 @@ def _mem_dir() -> Path:
 def _consciousness_path() -> Path: return _mem_dir() / "CONSCIOUSNESS.md"
 def _archive_path() -> Path: return _mem_dir() / "CONSCIOUSNESS.archive.md"
 def _daily_archive_path() -> Path: return _mem_dir() / "DAILY.archive.md"
-def _sent_log_path() -> Path: return _mem_dir() / "SENT_LOG.md"
 def _diary_dir_path() -> Path: return _mem_dir() / "diary"
 def _him_path() -> Path: return _mem_dir() / "HIM.md"
 def _scratchpad_path() -> Path: return _mem_dir() / "SCRATCHPAD.md"
@@ -459,22 +458,34 @@ def consolidate_day_diary() -> None:
         if today_entries:
             sections.append("### 意识残留\n\n" + "\n\n".join(today_entries))
 
-    # 3. 今天的 session digest
+    # 3. 今天的 session digest —— 按时间窗取（start_time 落在今天）。
+    #    2026-11-26 修复：此前用 period LIKE '%YYYY-MM-DD%' 匹配，而 period 是会话 id
+    #    （形如 tx_message_1126_1219_xxxxxx，只有月日没有年份），永远命不中——
+    #    日记里的「Session 摘要」一节从来是空的。
     try:
         from infrastructure.persistence import sqlite
         db_path = _mem_dir() / "memory_layers.db"
         if db_path.exists():
+            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            day_end = day_start + timedelta(days=1)
             db = sqlite.connect(str(db_path))
-            rows = db.execute(
-                "SELECT digest FROM memory_layers WHERE layer='session' AND period LIKE ?",
-                (f"%{date_str}%",),
-            ).fetchall()
-            db.close()
+            try:
+                rows = db.execute(
+                    "SELECT digest FROM memory_layers WHERE layer='session' "
+                    "AND start_time >= ? AND start_time < ? ORDER BY start_time",
+                    (day_start.timestamp(), day_end.timestamp()),
+                ).fetchall()
+            finally:
+                db.close()
             digests = [r[0] for r in rows if r[0]]
             if digests:
                 sections.append("### Session 摘要\n\n" + "\n\n".join(digests))
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "day diary: session digest section skipped: %s", exc
+        )
 
     # 4. 今日实体热力图
     try:
@@ -566,11 +577,6 @@ def add_work_item(text: str, priority: str = "中", source: str = "用户") -> N
         add_work_item_to_content(content, text, created_at=now_iso(), priority=priority, source=source),
         encoding="utf-8",
     )
-
-
-def _find_work_line(content: str, text_match: str):
-    """在 content 中找到包含 text_match 的任务行。返回 (start, end, line) 或 None。"""
-    return find_work_line(content, text_match)
 
 
 def start_work_item(text_match: str) -> bool:
@@ -718,8 +724,6 @@ def check_daily() -> str:
     return check_daily_content(content, now)
 
 
-
-
 # ---- 目标 (Goals) ----
 
 
@@ -740,11 +744,6 @@ def read_goals() -> str:
         return "（GOALS.md 已退役；目标管理改在项目 project.yaml 写）"
     text = _goals_path().read_text(encoding="utf-8").strip()
     return text if text else "（GOALS.md 已退役；目标管理改在项目 project.yaml 写）"
-
-
-def _find_goal_section(content: str, text_match: str):
-    """找到匹配 text_match 的目标 section。返回 (start, end, section_text) 或 None。"""
-    return find_goal_section(content, text_match)
 
 
 def manage_goal(action: str, text: str, description: str = "", priority: str = "中") -> str:
@@ -965,37 +964,6 @@ def read_insights(*, days_back: int = 1, kinds: list[str] | None = None) -> str:
     if not out:
         return ""
     return "\n".join(out)
-
-
-def clear_insights_older_than(days: int = 7) -> int:
-    """self_review 收口后清理超期 insight，返回清理条数。"""
-    if not _insights_path().exists():
-        return 0
-    content = _insights_path().read_text(encoding="utf-8")
-    cutoff = _now_dt() - timedelta(days=days)
-    keep: list[str] = []
-    removed = 0
-    in_header = True
-    for line in content.splitlines():
-        if in_header:
-            keep.append(line)
-            if line.startswith("- [") or line.startswith("kind 语义"):
-                in_header = False
-            continue
-        m = re.match(r"^-\s*\[(\w+)\]\s+([^\s]+)", line)
-        if not m:
-            keep.append(line)
-            continue
-        try:
-            dt = datetime.fromisoformat(m.group(2))
-            if dt < cutoff:
-                removed += 1
-                continue
-        except Exception:
-            pass
-        keep.append(line)
-    _insights_path().write_text("\n".join(keep), encoding="utf-8")
-    return removed
 
 
 def add_lesson(text: str, entities: list[str] | None = None, section: str = "other") -> None:

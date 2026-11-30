@@ -4,7 +4,7 @@
 - 基座 = gateway / interfaces / application / domain / infrastructure——
   通用运行时（实例型与服务型两类一等 agent 形态、通用机制），不知道任何
   具体业务的存在。
-- 业务 = business/{app}（如元理 AI 战略咨询平台）——产品面前端、管理台
+- 业务 = business/{app}（外部业务应用）——产品面前端、管理台
   HTTP 面、业务工具/治理/模版，全部住这里。
 - 两层的唯一接缝：activate.py 经 infrastructure.extension 注册（工具模块、
   API 路由、事件类型/闸、调度任务、工具面策略、工作区提供者），以及

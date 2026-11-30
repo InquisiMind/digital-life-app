@@ -404,9 +404,9 @@ function isEditableSource(ev) {
 
 function kindLabel(k) {
   const labels = {
-    routine: '作息', alarm: '闹钟', vital_threshold: '阈值', task_reminder: '任务',
+    routine: '作息', alarm: '闹钟', task_reminder: '任务',
     task_momentum: '惯性', message: '消息', timer: '定时', initiative: '探索',
-    nurture_energy: '鸡腿', awaiting_reply: '等待回复', routine_reminder: '作息提醒',
+    awaiting_reply: '等待回复', routine_reminder: '作息提醒',
   }
   return labels[k] || k
 }
@@ -517,13 +517,11 @@ watch(days, () => {
 
 .kind-routine { border-color: #3b82f6; color: #93c5fd; }
 .kind-alarm { border-color: #f59e0b; color: #fbbf24; }
-.kind-vital_threshold { border-color: var(--neon-red); color: var(--neon-red); }
 .kind-task_reminder { border-color: #10b981; color: #6ee7b7; }
 .kind-task_momentum { border-color: #8b5cf6; color: #c4b5fd; }
 .kind-timer { border-color: #6b7280; color: #d1d5db; }
 .kind-initiative { border-color: var(--neon-cyan); color: var(--neon-cyan); }
 .kind-message { border-color: #ec4899; color: #f9a8d4; }
-.kind-nurture_energy { border-color: #22c55e; color: #86efac; }
 .kind-session { border-color: #6366f1; color: #a5b4fc; background: rgba(99, 102, 241, 0.08); }
 
 .more-card {

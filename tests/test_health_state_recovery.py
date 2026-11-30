@@ -120,7 +120,6 @@ def fake_instance_db(tmp_path, monkeypatch):
         CREATE TABLE flow_event_log_events (
             id INTEGER PRIMARY KEY, timestamp TEXT, severity TEXT, summary TEXT
         );
-        CREATE TABLE vitals (energy REAL);
         CREATE TABLE affairs (status TEXT, updated_at TEXT);
         """
     )
@@ -148,8 +147,8 @@ def fake_instance_db(tmp_path, monkeypatch):
             conn.close()
 
         def read_health(self) -> tuple[str, str]:
-            # _read_instance_runtime_state 返回 (energy, runtime, process, health, reason)
-            _e, _r, _p, health, reason = _read_instance_runtime_state(iid, active=True)
+            # _read_instance_runtime_state 返回 (runtime, process, health, reason)
+            _r, _p, health, reason = _read_instance_runtime_state(iid, active=True)
             return health, reason
 
     return _Helper()

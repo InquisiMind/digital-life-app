@@ -20,8 +20,6 @@ class PromptConsoleWorkflow:
         prompts: list[dict[str, Any]] = []
         overrides = self._load_overrides()
 
-        def get_prompt(name: str, default: str) -> str:
-            return overrides.get(name, default)
 
         try:
             from domain.memory.context.selectors import MISSING_LIFE_PERSONA, load_life_persona

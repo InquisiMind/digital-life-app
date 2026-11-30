@@ -49,7 +49,7 @@ SECTION_META: dict[str, dict[str, str]] = {
     "feishu":    {"label": "飞书通道", "description": "飞书凭证。改动后需重启网关。"},
     "wechat":    {"label": "微信通道", "description": "ClawBot 凭证。仅私聊。点扫码登录自动获取 Token。"},
     "behavior":  {"label": "群聊行为", "description": "注意关键词 / Owner——与通道无关，是数字生命的行为策略。"},
-    "runtime":   {"label": "运行节律 / 精力策略", "description": "心跳、token 上限、精力折算系数。"},
+    "runtime":   {"label": "运行节律", "description": "心跳、token 上限。"},
     "tasks":     {"label": "任务执行策略", "description": "最大轮数、思考深度。"},
     "perception": {"label": "感知系统", "description": "快捷键触发录屏录音，视觉模型理解后注入事件。需授予辅助功能/屏幕录制/麦克风权限。改动后需重启网关。"},
     "voice":     {"label": "语音对话", "description": "网页全双工语音控制台（/voice）的豆包（火山）凭据：流式听写(ASR)与语音合成(TTS)共用同一应用授权。保存后下一次语音会话生效，无需重启。"},
@@ -150,11 +150,6 @@ FIELDS: tuple[ConfigField, ...] = (
     ),
     ConfigField("DIGITAL_LIFE_TOKEN_HOURLY_LIMIT", "Token 小时上限", "runtime", "env", "number", default=50000000),
     ConfigField("DIGITAL_LIFE_TOKEN_DAILY_LIMIT", "Token 日上限", "runtime", "env", "number", default=50000000),
-    ConfigField("DIGITAL_LIFE_ENERGY_PER_KTOKEN_INPUT", "输入 token 精力系数", "runtime", "env", "number", default=0.005),
-    ConfigField("DIGITAL_LIFE_ENERGY_PER_KTOKEN_OUTPUT", "输出 token 精力系数", "runtime", "env", "number",
-        default=0.05, description="一天满跑 2000 万 token 耗尽 100 精力。"),
-    ConfigField("DIGITAL_LIFE_ENERGY_RECOVERY_PER_HOUR", "每小时精力恢复", "runtime", "env", "number",
-        default=25.0, description="默认 25 — 4 小时不动从 0 回满血。"),
 
     # ════════════ LLM 超时 / 重试 ════════════
     ConfigField(
@@ -480,8 +475,8 @@ class ConfigCenterWorkflow:
     @staticmethod
     def _legacy_runtime_policy(env: dict[str, str], yaml_config: dict[str, Any]) -> dict[str, Any]:
         """Snapshot summary used by the status page. Mirrors fields that are
-        actually consumed by the runtime (token gate, energy simulation,
-        tick interval) so the displayed numbers reflect real behavior.
+        actually consumed by the runtime (token gate, tick interval) so the
+        displayed numbers reflect real behavior.
         历史快照里曾包含 VITALS_/DEBUG_ENERGY_RECOVERY_AMOUNT/L4_HEARTBEAT_HOURS
         等环境变量，但代码并不读它们——已于精简中一并删除（避免让用户以为改了会生效）。
         """
@@ -496,10 +491,6 @@ class ConfigCenterWorkflow:
                 "tick_interval": number("L4_TICK_INTERVAL", 60),
                 "token_hourly_limit": number("DIGITAL_LIFE_TOKEN_HOURLY_LIMIT", 50_000_000),
                 "token_daily_limit": number("DIGITAL_LIFE_TOKEN_DAILY_LIMIT", 50_000_000),
-            },
-            "energy": {
-                "per_ktoken_input": number("DIGITAL_LIFE_ENERGY_PER_KTOKEN_INPUT", 0.005),
-                "per_ktoken_output": number("DIGITAL_LIFE_ENERGY_PER_KTOKEN_OUTPUT", 0.05),
             },
             "agent": {
                 "runtime_provider": env.get("DIGITAL_LIFE_RUNTIME_PROVIDER", "l4"),

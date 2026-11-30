@@ -29,17 +29,6 @@ def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
 
-def _safe_command_preview(command: Any, limit: int = 200) -> str:
-    if command is None:
-        return "<None>"
-    if isinstance(command, str):
-        return command[:limit]
-    try:
-        return repr(command)[:limit]
-    except Exception:
-        return f"<{type(command).__name__}>"
-
-
 # ── Background process tracking ──
 
 _bg_processes: dict[str, subprocess.Popen] = {}
@@ -284,13 +273,6 @@ def _handle_terminal(args: dict, **kw: Any) -> str:
         timeout=args.get("timeout"),
         workdir=workdir,
     )
-    # Consume energy
-    try:
-        from domain.vital.simulation import ENERGY_COST_PER_CALL
-        from domain.vital import consume_energy
-        consume_energy(ENERGY_COST_PER_CALL, reason="terminal")
-    except Exception:
-        pass
     return result
 
 

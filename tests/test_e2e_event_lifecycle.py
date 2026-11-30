@@ -849,7 +849,7 @@ class TestRASDebounceRealScenario:
 
         原决策：合并移到 ingress adapter / group_buffer.py，事件层每条
         NormalizedMessage 一个独立事件——那只覆盖了人工飞书群（上游已
-        20-30s 预合批）。服务群路径（business/consulting/social.py 的
+        20-30s 预合批）。服务群路径（业务层 social 的
         svcgroup 投递）逐条 emit、无任何一层合批，吴总项目实测 26 事件
         16 次唤醒并把全队拖进 GLM 429。现在事件层重新开窗：45s accumulate，
         人工路径预合批事件 45s 内相继到达时合并，语义与 group_buffer 一致。

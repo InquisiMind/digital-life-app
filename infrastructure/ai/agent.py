@@ -71,6 +71,91 @@ TOOL_CALLS_COMPACT_WHITELIST: frozenset[str] = frozenset({
 })
 
 
+class ChatCancelled(Exception):
+    """LLM 节点抢占：preempt_kinds 内的新事件到达，在飞调用被放弃重拼。
+
+    通用响应策略（response_policy.preempt_kinds，zhp 2026-11-16 定模型）：
+    会话循环两阶段按新事件到达施策——tool 节点=拼接等待（软注入现状）；
+    LLM 节点=抛弃在飞调用、重拼事件、重新请求（业界 Realtime 的
+    cancel→re-request）。半成品不落库：循环 catch 后 continue，下一轮
+    _chat 的软注入自动拾取新事件。不暴力 kill HTTP——future 线程自然
+    跑完、结果弃用。
+    """
+
+
+def prune_dump_dir(
+    dump_dir: "Path", *, max_age_s: float | None, max_mb: int = 200
+) -> int:
+    """LLM dump 目录双维度清理（时间 + 体量），返回删除文件数。
+
+    时间维度（max_age_s）覆盖「出问题后再回看」的常态窗口；体量维度
+    （max_mb，2026-11-16 实案补）挡「短时间暴量写入」——生产语音会话
+    2671 次循环唤醒当天写 1.5GB+，时间窗未到磁盘先满（30G 盘 100% →
+    SQLite disk I/O error → 生产 500）。体量超限按 mtime 从最旧删起，
+    保住最近的诊断窗口。单一实现两处共用：写入时懒治理（AIAgent 薄壳）
+    + 每日清扫守护（scheduler.dump_gc——懒治理对停活动实例永不触发，
+    需兜底）。GC 失败绝不影响 LLM call（诊断工具，非核心路径）。
+    """
+    import time as _t
+    from pathlib import Path as _P
+
+    removed = 0
+    try:
+        threshold = (_t.time() - max_age_s) if max_age_s is not None else None
+        files: list[tuple[float, int, Path]] = []
+        total = 0
+        for p in _P(dump_dir).glob("*.json"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if threshold is not None and st.st_mtime < threshold:
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            files.append((st.st_mtime, st.st_size, p))
+            total += st.st_size
+        limit = max_mb * 1024 * 1024
+        for _mtime, size, p in sorted(files):
+            if total <= limit:
+                break
+            try:
+                p.unlink()
+                total -= size
+                removed += 1
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return removed
+
+
+def _merge_turn_hits(
+    turn_queries: list[tuple[str, float]], per_turn_hits: list[list[dict]],
+) -> dict[int, dict]:
+    """各轮的命中按权重合成一张表：chunk_id → 最好的一条（带 ``_weighted``）。
+
+    近期轮权重更高（1.0 / 0.7 / 0.5，上一轮的思考 0.8）；同一条记忆被多轮命中时
+    取加权分最高的一轮，分数相同保留先出现的（即更近的那一轮）。
+
+    并发与串行逐条一致（2026-11-30 起检索不改任何状态：此前每次检索会给被召回的
+    条目加激活度、再按激活度乘可见性系数，串行时后一轮受前一轮刚更新的状态影响；
+    真实记忆库快照上实测 3 条、4 条两组查询，id / 分值 / 来源路全部相同）。
+    """
+    merged: dict[int, dict] = {}
+    for (_turn_text, turn_weight), turn_hits in zip(turn_queries, per_turn_hits):
+        for h in turn_hits:
+            cid = h.get("chunk_id", -1)
+            weighted_score = h.get("final_score", 0) * turn_weight
+            if cid not in merged or weighted_score > merged[cid].get("_weighted", 0):
+                h["_weighted"] = weighted_score
+                merged[cid] = h
+    return merged
+
+
 @dataclass
 class AIAgent:
     model: str = ""
@@ -91,15 +176,19 @@ class AIAgent:
     audit_ctx: Any = None  # WakeContext | None — dual-write sink for the new audit DB
     # 实例 ID（账号级熔断 trip 时记录是谁触发的；不参与推理）。
     instance_id: str = ""
-    # 本 session 累计 token 用量（用于精力-token 耦合 + 写回 sessions 表）。
+    # 本 session 累计 token 用量（写回 sessions 表）。
     # 每次 _chat() 返回后由 _record_token_usage() 累加。
     session_input_tokens: int = 0
     session_output_tokens: int = 0
     enabled_toolsets: list[str] | tuple[str, ...] | None = None
     # 实例级工具白名单（apps/<iid>/config/app.yaml → tools.whitelist）。
     # AND 叠加在 enabled_toolsets 之上：只有白名单里的 toolset/工具名才暴露。
+    # LLM 节点抢占清单（response_policy.preempt_kinds）：kind 在清单内的新
+    # 事件到达且本 agent 在 LLM 调用中 → 取消在飞调用重拼重请求。仅单事件
+    # 链路传入非空（scheduler 控制态）；缺省空 = 纯软注入，行为与旧版等价。
     # 条件暴露工具（rest preview 等躯体机制）不受此限——那是机制不是业务能力。
     tool_whitelist: list[str] | tuple[str, ...] | None = None
+    preempt_kinds: list[str] | tuple[str, ...] | None = None
     skip_memory: bool = True
     logs_dir: Path = field(default_factory=lambda: get_runtime_home() / "sessions")
 
@@ -107,6 +196,31 @@ class AIAgent:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         # first_call_depth 的待用标记（_chat 消费一次后清空）
         self._first_call_depth_pending = (self.first_call_depth or "").strip()
+        # LLM 节点抢占（response_policy.preempt_kinds）：配置了清单才注册
+        # 取消事件——fire 方（软注入触发/worker 监听线程）据此通知在飞调用
+        # 取消重拼。weakref.finalize 注销：校验"是本人注册的才移除"，晚于
+        # 新 wake 注册时无害。
+        self._cancel_event = None
+        self._preempt_streak = 0
+        self._preempt_disabled = False
+        _kinds = [k for k in (self.preempt_kinds or []) if str(k).strip()]
+        if _kinds and self.instance_id:
+            try:
+                import threading as _threading
+                import weakref as _weakref
+
+                from domain.lifecycle.session_events import (
+                    register_cancel_event,
+                    unregister_cancel_event,
+                )
+
+                self._cancel_event = _threading.Event()
+                register_cancel_event(self.instance_id, self._cancel_event)
+                _weakref.finalize(
+                    self, unregister_cancel_event, self.instance_id, self._cancel_event
+                )
+            except Exception:
+                self._cancel_event = None
         self.session_log_file = self.logs_dir / f"{self.session_id or 'session'}.json"
         # 字面 LLM input dump 目录：每次调 _chat 之前的 _messages_for_call
         # 必须达 "字面相等"。前端展示 / sessions JSON 都可能跟实际不一致
@@ -290,9 +404,9 @@ class AIAgent:
 
         # 防瞎忙："仅调 instrument 类工具（sense_* / record_thought / sense_schedule 之类）
         # 连续 N 轮没有 action 类工具调用 → 注入提示要求 rest。
-        # 防止 LLM 在没真正工作时反复 sense_time → sense_vitals → record_thought → ...
+        # 防止 LLM 在没真正工作时反复 sense_time → record_thought → ...
         SENSE_ONLY_TOOLS = {
-            "sense_time", "sense_vitals", "sense_event_queue",
+            "sense_time", "sense_event_queue",
             "sense_schedule", "sense_todos", "sense_scratchpad",
             "sense_entity", "sense_memory", "sense_daily",
             "sense_wake_reason", "sense_users", "sense_memory", "sense_conversation",
@@ -327,14 +441,32 @@ class AIAgent:
             # 这一份是模型实际看到的，与前端渲染可能不一致——它是 ground truth。
             self._dump_llm_input(_messages_for_call)
 
-            response = self._chat(_messages_for_call)
-            # 接通 LLM token usage（写 budget_log + 累加 session_*_tokens；预算闸门和
-            # 精力-token 耦合都依赖它）。放在最小解析前，避免后续处理异常时丢这笔账。
+            try:
+                response = self._chat(_messages_for_call)
+            except ChatCancelled:
+                # 抢占重拼（response_policy.preempt_kinds）：下一轮 _chat 的
+                # 软注入自动拾取新事件（write-then-show）→ payload 含新消息
+                # 重新请求。半成品不落库，无悬空。防风暴：连续取消超限则本轮
+                # 禁用抢占改排队（等当轮跑完再消费）；新事件被成功消费时清零。
+                self._preempt_streak += 1
+                if self._preempt_streak > 3:
+                    self._preempt_disabled = True
+                    logger.warning(
+                        "PREEMPT_STREAK_LIMIT streak=%d — 本轮停用抢占改排队",
+                        self._preempt_streak,
+                    )
+                logger.info(
+                    "CHAT_PREEMPTED streak=%d — 取消在飞调用，重拼新事件重新请求",
+                    self._preempt_streak,
+                )
+                continue
+            # 接通 LLM token usage（写 budget_log + 累加 session_*_tokens；预算闸门
+            # 依赖它）。放在最小解析前，避免后续处理异常时丢这笔账。
             self._record_token_usage(response.get("raw"))
             assistant = response.get("message") or {}
             content = assistant.get("content") or ""
             # 入站 tool_calls 过渠道适配器：中转网关漏传 GLM 原生文本协议时恢复
-            #（2026-11-02 咨询5 生产热修回流——曾在生产漂移一个月未进 git）
+            #（2026-11-02 生产热修回流——曾在生产漂移一个月未进 git）
             tool_calls = normalize_inbound_tool_calls(assistant.get("tool_calls") or [])
             reasoning = assistant.get("reasoning") or ""
             # assistant message 自带 reasoning_content（GLM 原生返回），直接放进去——
@@ -373,10 +505,9 @@ class AIAgent:
                 if _event_budget <= 0:
                     try:
                         from domain.lifecycle.events import emit_event
-                        _energy_val = getattr(self, '_last_energy', None) or 50
                         emit_event(
                             "budget_soft_warning",
-                            {"energy": _energy_val},
+                            {},
                             channel="internal:budget",
                         )
                     except Exception:
@@ -539,7 +670,7 @@ class AIAgent:
                     # 连续 N 轮 instrument-only，强制注入"必须 rest"提示
                     warning = (
                         f"⚠️ 我已连续 {MAX_SENSE_ONLY_ROUNDS} 轮只调用了观测/记录类工具，没有任何实质动作。"
-                        "我正在原地打转消耗精力。**现在必须**：(1) 调 rest() 休息；"
+                        "我正在原地打转。**现在必须**：(1) 调 rest() 休息；"
                         "或 (2) 调一个真正有副作用的工具（execute_code / terminal / "
                         "express_to_human / task / todo 等）。"
                         "**不要再调 sense_*/record_thought**。"
@@ -1224,6 +1355,8 @@ class AIAgent:
         except Exception:
             _inflight_marker = None
         while True:
+            _call_done = threading.Event()
+            _preempt_abort = False
             try:
                 with httpx.Client(timeout=http_timeout) as client:
                     # 墙钟预算强制执行看门狗（2026-11-12 61s 卡顿案根修）：
@@ -1243,6 +1376,30 @@ class AIAgent:
                     )
                     _wd.daemon = True
                     _wd.start()
+                    # LLM 节点抢占（response_policy.preempt_kinds，zhp 2026-11-16
+                    # 定模型）与墙钟看门狗共用同一条「强制断流」出口：清单内新
+                    # 事件到达时同样 _force_close_client 掐断在飞读，网络异常
+                    # 分支据 _preempt_abort 抛 ChatCancelled，外层工具循环
+                    # catch 后 continue 重拼重请求。看护线程 0.2s 分片等待，
+                    # 正常完成（_call_done）或预算到点自然退出，不杀线程。
+                    _pc = None
+                    if (self._cancel_event is not None
+                            and not getattr(self, "_preempt_disabled", False)):
+                        if self._cancel_event.is_set():
+                            # fire 落在工具节点间隙：本轮 payload 已由 _chat 开头
+                            # 的软注入携带新事件，消费这次重拼意图即可——不弃本
+                            # 调用（否则已 set 的事件把后续每轮空烧到自禁）。
+                            self._cancel_event.clear()
+                        else:
+                            def _preempt_watch() -> None:
+                                while not self._cancel_event.wait(0.2):
+                                    if _call_done.is_set():
+                                        return
+                                nonlocal _preempt_abort
+                                _preempt_abort = True
+                                _force_close_client(client)
+                            _pc = threading.Thread(target=_preempt_watch, daemon=True)
+                            _pc.start()
                     try:
                         if use_stream:
                             data = self._post_chat_stream(client, url, headers, payload)
@@ -1253,6 +1410,7 @@ class AIAgent:
                             data = self._protocol.parse_response(response.json())
                     finally:
                         _wd.cancel()
+                        _call_done.set()
                     choice = (data.get("choices") or [{}])[0]
                     _msg = choice.get("message") or {}
                     # Layer 1（存）：provider 提取 reasoning 文本，挂回 message dict。
@@ -1363,6 +1521,13 @@ class AIAgent:
                 # 非 429 的 HTTPStatusError（5xx / 4xx）直接抛出，保持原行为。
                 raise
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+                if _preempt_abort:
+                    # 抢占断流（见 _preempt_watch）：在飞调用被弃，外层工具循环
+                    # catch ChatCancelled 后重拼新事件重新请求。
+                    _preempt_abort = False
+                    raise ChatCancelled(
+                        "preempt: preempt_kinds 内新事件到达，放弃在飞调用重拼"
+                    ) from e
                 last_error = e
                 net_attempts += 1
                 if net_attempts < MAX_NET_RETRIES:
@@ -1432,7 +1597,7 @@ class AIAgent:
         - 顺手 record 到 TokenUsageTracker —— 预算闸门和前端展示都依赖它
 
         历史背景：response.usage 一直被 `_chat` 调用方丢弃，导致
-        sessions 表的 token 列长期为 NULL，预算闸门和精力-token 耦合无从
+        sessions 表的 token 列长期为 NULL，预算闸门无从
         落地。这里接线回来，保留兼容性（usage 缺失只 debug 日志，不抛错）。
         """
         if not raw_response:
@@ -1475,20 +1640,6 @@ class AIAgent:
         except Exception as exc:
             logger.debug("record token usage failed: %s", exc)
 
-        # 精力-token 耦合（设计文档 15.4）：LLM call 按真实 token usage 折算消耗，
-        # 不走固定 ENERGY_COST_PER_CALL。1k input = 0.05 精力；1k output = 0.5 精力。
-        # 模型自身的工作成本（terminal / sense / todo 等）独立扣，互不影响。
-        try:
-            from domain.vital.simulation.engine import (
-                ENERGY_PER_KTOKEN_INPUT, ENERGY_PER_KTOKEN_OUTPUT,
-            )
-            amount = (in_t / 1000.0) * ENERGY_PER_KTOKEN_INPUT + \
-                     (out_t / 1000.0) * ENERGY_PER_KTOKEN_OUTPUT
-            if amount > 0:
-                from domain.vital.state import consume_energy
-                consume_energy(amount, reason="llm_call")
-        except Exception as exc:
-            logger.debug("consume_energy for token usage failed: %s", exc)
 
     def _chat_url(self) -> str:
         return self._protocol.chat_url(self.base_url)
@@ -1524,16 +1675,11 @@ class AIAgent:
             tool_name = m.get("_sys_tool")
             content = m.get("content") or ""
             if not tool_name:
-                # 2026-11-01 zhp"避免系统里用 user 的概念（DS 时代格式），只
-                # 保留最初始的一条"：历史回放里的 wake prompt / 事件注入通知
-                # 不再占 user 角色——转成 prior_event 工具结果（fake call 对）。
-                # 当前轮的 action prompt 在本转换之后追加，是唯一保留的 user。
-                c = content.lstrip()
-                if c.startswith("## ── ↓ 当下事件 ↓ ──") or c.startswith("[#"):
-                    assistant_msg, tool_msg = self._sys_tool_call("prior_event", content)
-                    result.append(assistant_msg)
-                    result.append(tool_msg)
-                    continue
+                # 事件行保持 user 原样（2026-11-21 zhp：注入形态全面 user 语义
+                # ——「## ── ↓ 当下事件 ↓ ──」头 / [#N · …] 本身就是事件框架
+                # 说明，不会冒充对方发言。曾按 11-01 规则转成 prior_event 伪
+                # 工具对——假 assistant tool_call 等于教模型"存在该工具"，
+                # 27B/v4-flash 均实测模仿调用被拒后浪费轮次，随收敛一并废除。
                 result.append(m)
                 continue
             assistant_msg, tool_msg = self._sys_tool_call(tool_name, content)
@@ -1699,14 +1845,52 @@ class AIAgent:
                 ctx.next_call()
                 self._audit_assistant_had_calls = False
 
+    # ── 视觉 3 轮保留（2026-11-18 zhp 拍板）────────────────────────────
+    # 图片只在 wake 的前 N 个 tool 轮直传；更深的轮次改占位符+vision id
+    # （sense_image 按 id 重看）。看得见与每轮重发字节解耦。
+    VISION_KEEP_TOOL_ROUNDS = 3
+
+    def _vision_over_cap(self, payload: dict[str, Any]) -> bool:
+        """当前 wake 已跑过 N 个 tool 轮（最后一条 user 之后的带调用 assistant 数）。"""
+        msgs = payload.get("messages") or []
+        last_user = -1
+        for i, m in enumerate(msgs):
+            if m.get("role") == "user":
+                last_user = i
+        rounds = 0
+        for m in msgs[last_user + 1:]:
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                rounds += 1
+        return rounds >= self.VISION_KEEP_TOOL_ROUNDS
+
     def _apply_follow_frame(self, payload: dict[str, Any]) -> None:
         """视觉跟随注入（2026-11-14 zhp）：模式开+具备视觉 → 源当前帧入本轮。
 
         每轮 LLM 请求（含工具循环中间轮）注入一次注入时刻的最新帧——操作
         电脑时每步都"看见"，省逐次截图轮。任何失败静默零注入（跟随是增强，
-        不能破请求）。"""
+        不能破请求）。
+        后台唤醒不注入（2026-11-18 token 暴量实案）：initiative/timer 这类
+        无对话语境的唤醒（事件无 chat_id）看屏幕没有意义，纯烧 token——
+        单 wake 连发 8 call、单 call 40 万 token 的实案即此形态。跟随画面
+        只有"与人交互"才需要看。
+        3 轮保留（2026-11-18 zhp）：超过 N 个 tool 轮不再贴真帧，改一条
+        占位提示（指路 computer_screenshot 随时重看），视觉仍"找得回"。"""
+        try:
+            from domain.lifecycle.runtime_context import get_current_event_chat_id
+            if not (get_current_event_chat_id() or "").strip():
+                return
+        except Exception:
+            pass
         try:
             from infrastructure.ai.vision_inline import build_follow_frame_message
+            if self._vision_over_cap(payload):
+                note = (f"（屏幕画面已收起：wake 已跑 {self.VISION_KEEP_TOOL_ROUNDS} 个工具轮，"
+                        "不再自动贴帧；需要再看屏幕随时调 computer_screenshot）")
+                msgs = payload["messages"]
+                # 只保留一条占位（wire 层临时消息，逐 call 重建，不会累积）
+                msgs[:] = [m for m in msgs if m.get("content") != note]
+                msgs.append({"role": "user", "content": note})
+                return
             msg = build_follow_frame_message(
                 self.instance_id, self.model or "")
             if msg is not None:
@@ -1744,8 +1928,26 @@ class AIAgent:
         parts, hints = load_image_parts(images)
         if not parts:
             return
-        msgs = payload["messages"]
         hint_text = ("\n" + "\n".join(hints)) if hints else ""
+        msgs = payload["messages"]
+        # 3 轮保留（2026-11-18 zhp）：超轮次不重发真图——prompt 原文自带
+        # 附件提示行已够 agent 知道图存在，这里补 vision id 指路 sense_image。
+        if self._vision_over_cap(payload):
+            from infrastructure.ai.vision_inline import vision_id_for
+
+            ids = ",".join(v for v in (vision_id_for(a) for a in images) if v)
+            note = (f"（随消息图片已收起：wake 已跑 {self.VISION_KEEP_TOOL_ROUNDS} 个工具轮；"
+                    + (f"vision_id={ids}，需要重看调 sense_image(attachment_id)"
+                       if ids else "需要重看用 sense_image 按附件查看") + "）")
+            for i in range(len(msgs) - 1, -1, -1):
+                m = msgs[i]
+                if m.get("role") == "user" and m.get("content") == prompt_text:
+                    msgs[i]["content"] = [{"type": "text",
+                                           "text": prompt_text + hint_text + "\n" + note}]
+                    logger.info("inline images: 超 %d 轮改占位符（vision_id=%s）",
+                                self.VISION_KEEP_TOOL_ROUNDS, ids or "-")
+                    return
+            return
         # 从后往前找 wake prompt 所在消息（字面相等；压缩只折叠更早的段，
         # 本 wake 当前段不折叠）。注入形态收敛后 prompt 恒为 user 消息——
         # 原地升级一条路（历史的 wake_signal tool 对分支已随收敛消亡）。
@@ -1802,21 +2004,13 @@ class AIAgent:
         except Exception:
             logger.debug("Failed to dump LLM payload", exc_info=True)
 
-    def _purge_old_payload_dumps(self, dump_dir: "Path", max_hours: int = 12) -> None:
-        """清理 llm_payload_dumps/ 超过 max_hours 小时的 JSON 文件。
-
-        按文件 mtime 清理；保留 12 小时窗口（覆盖常见 debug/调试反馈时间）。
-        """
-        import time as _t
-        from pathlib import Path as _P
+    def _purge_old_payload_dumps(
+        self, dump_dir: "Path", max_hours: int = 12, max_mb: int = 200
+    ) -> None:
+        """清理 llm_payload_dumps/：时间 + 体量双维度（薄壳，逻辑在模块级
+        prune_dump_dir——每日清扫守护与写入时懒治理共用同一实现）。"""
         try:
-            threshold = _t.time() - max_hours * 3600
-            for p in _P(dump_dir).glob("*.json"):
-                try:
-                    if p.stat().st_mtime < threshold:
-                        p.unlink()
-                except OSError:
-                    continue
+            prune_dump_dir(dump_dir, max_age_s=max_hours * 3600, max_mb=max_mb)
         except Exception:
             # GC 失败绝不影响 LLM call（这是诊断工具，不是核心路径）
             pass
@@ -1864,26 +2058,16 @@ class AIAgent:
         except Exception:
             logger.debug("Failed to dump LLM input", exc_info=True)
 
-    def _purge_old_dumps(self, max_days: int = 2) -> None:
-        """删除 sessions_dumps/ 里超过 max_days 天的 JSON 文件。
-
-        语义对齐「保留 2 天内数据」：超过 2 天的（前天及更早）自动删除。
-        机制：检查文件 mtime，差值 > max_days*86400 秒就删。
+    def _purge_old_dumps(self, max_days: int = 2, max_mb: int = 200) -> None:
+        """清理 sessions_dumps/：时间（max_days）+ 体量（max_mb）双维度
+        （薄壳，逻辑在模块级 prune_dump_dir）。
         trigger：每次 _dump_llm_input 写新文件时调用——频率足够，避免外部 cron 依赖。
         """
         try:
-            import time as _time
-            threshold = _time.time() - max_days * 86400
-            count = 0
-            for f in self._dumps_dir.glob("*.json"):
-                try:
-                    if f.stat().st_mtime < threshold:
-                        f.unlink()
-                        count += 1
-                except Exception:
-                    continue
-            if count > 0:
-                logger.debug("Purged %d old dump files (>%d days)", count, max_days)
+            removed = prune_dump_dir(
+                self._dumps_dir, max_age_s=max_days * 86400, max_mb=max_mb)
+            if removed > 0:
+                logger.debug("Purged %d old dump files", removed)
         except Exception:
             pass
 
@@ -2467,38 +2651,6 @@ class AIAgent:
     # 工具输出超过此长度则归档（5000 字符）
     _ARCHIVE_THRESHOLD_CHARS = 5000
 
-    def _archive_tool_output(self, content: str, tool_name: str, session_id: str) -> tuple[str, str]:
-        """归档过大的工具输出，返回 (archive_id, 摘要文本)。"""
-        import hashlib
-        import os
-        from pathlib import Path
-
-        # 生成 archive_id
-        content_hash = hashlib.md5(content.encode()).hexdigest()[:12]
-        archive_id = f"{tool_name}_{content_hash}"
-
-        # 归档路径：var/tool_archives/{instance_id}/{session_id}/{archive_id}.txt
-        instance_id = os.environ.get("APP_INSTANCE_ID", "default")
-        base_dir = Path("var/tool_archives") / instance_id / session_id
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        archive_path = base_dir / f"{archive_id}.txt"
-        archive_path.write_text(content[:100000], encoding="utf-8")  # 最多存 100K
-
-        # 返回摘要
-        summary = content[:200] + "..." if len(content) > 200 else content
-        return archive_id, summary
-
-    def _should_archive_tool_output(self, tool_name: str, content: str) -> bool:
-        """判断工具输出是否应该归档。"""
-        if len(content) < self._ARCHIVE_THRESHOLD_CHARS:
-            return False
-        # 只归档特定类型的工具输出
-        archiveable = {
-            "terminal", "execute_code", "read_file", "read_files",
-            "list_directory", "search_files", "web_fetch",
-        }
-        return tool_name in archiveable
 
     def _peek_signalled(self) -> list[dict]:
         """只读取内存信号池（不清空）。失败返回空 list。"""
@@ -2784,6 +2936,9 @@ class AIAgent:
         }
         manual_ids = {e.get("event_id") for e in manual_events}
         self._injected_signal_event_ids.update(delivered_ids | manual_ids)
+        # 新事件成功消费 = 抢占达成目的，防风暴计数归零（386ccab 同构）
+        if delivered_ids:
+            self._preempt_streak = 0
 
         # 事件内容已展示给模型 → 同步登记 viewed（关卡二账本）。
         # 不登记的话"白看"：模型回复该 chat 时仍被关卡二拦截一轮
@@ -3202,28 +3357,23 @@ class AIAgent:
         entity_breadcrumbs = ""
         try:
             from domain.memory.memory.recall.unified import (
-                unified_recall, render_breadcrumbs,
+                unified_recall_many, render_breadcrumbs,
             )
-            # 三轮分权重联想: 逐轮 recall + 综合评分
-            # 近期 turn 权重更高, 让真正相关的认知优先浮出
-            all_results_map: dict[int, dict] = {}  # chunk_id → best result
             import time as _time
             _now = _time.time()  # P4 时序感知: 启用 valid_at/invalid_at 过滤
-            for turn_text, turn_weight in turn_queries:
-                turn_hits = unified_recall(
-                    turn_text,
-                    attention_tokens=entities,
-                    exclude_chunk_ids=self._injected_memory_ids_as_chunk_ids(),
-                    budget_kind="passive",
-                    cognition_only=True,
-                    center_time=_now,
-                )
-                for h in turn_hits:
-                    cid = h.get("chunk_id", -1)
-                    weighted_score = h.get("final_score", 0) * turn_weight
-                    if cid not in all_results_map or weighted_score > all_results_map[cid].get("_weighted", 0):
-                        h["_weighted"] = weighted_score
-                        all_results_map[cid] = h
+            # 三轮分权重联想: 各轮的话并发检索 + 综合评分。
+            # 此前逐轮串行——每轮都要等一次"把这句话发给向量接口"的往返，
+            # 语音里 2 轮就是 0.74s（2026-11-27 实测）；并发后约等于一次。
+            per_turn_hits = unified_recall_many(
+                [turn_text for turn_text, _ in turn_queries],
+                attention_tokens=entities,
+                exclude_chunk_ids=self._injected_memory_ids_as_chunk_ids(),
+                budget_kind="passive",
+                cognition_only=True,
+                center_time=_now,
+            )
+            # 近期 turn 权重更高, 让真正相关的认知优先浮出
+            all_results_map = _merge_turn_hits(turn_queries, per_turn_hits)
             # 排序取 top
             sorted_results = sorted(all_results_map.values(),
                                     key=lambda x: x.get("_weighted", 0), reverse=True)

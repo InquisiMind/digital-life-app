@@ -283,8 +283,3 @@ def start_service_worker_loop() -> ServiceWorkerLoop:
     return _loop
 
 
-def stop_service_worker_loop() -> None:
-    global _loop
-    if _loop is not None:
-        _loop.stop()
-        _loop = None

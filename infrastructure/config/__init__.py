@@ -62,7 +62,7 @@ def _looks_like_uuid(value: str) -> bool:
 # 返回上次结果。文件系统仍是唯一事实源（新建/删除/改写 app.yaml 都会改变
 # 指纹→重建），但热路径不再每次全量解析 YAML——2026-10-13 实测：社交圈
 # 引导一次连调上百次实例路径解析，每次全量扫 56+ 个 app.yaml ≈ 39ms，
-# 是新建咨询 POST 同步段 15s 的大头；指纹本身只需 56 次 stat（亚毫秒）。
+# 是新建服务记录 POST 同步段 15s 的大头；指纹本身只需 56 次 stat（亚毫秒）。
 _REGISTRY_CACHE: dict[str, dict] | None = None
 _REGISTRY_CACHE_FP: tuple | None = None
 
@@ -382,6 +382,27 @@ def set_current_instance_id(instance_id: str) -> contextvars.Token:
 def reset_current_instance_id(token: contextvars.Token) -> None:
     """Reset the instance ID to the previous value."""
     _instance_id_var.reset(token)
+
+
+def current_instance_id() -> str:
+    """当前实例 ID——仅 ContextVar/env，无默认兜底；没有上下文返回空串。
+
+    与 get_app_instance_id 的差别：后者无上下文时回落到默认实例（对路径
+    解析是对的），而"有没有实例上下文"本身有语义的场景（006：MCP 转发
+    只在确有调用者时附带 X-DL-Instance 头）必须能区分出来。
+    """
+    try:
+        ctx_val = _instance_id_var.get()
+    except LookupError:
+        ctx_val = ""
+    if ctx_val:
+        return ctx_val
+    return (
+        os.environ.get("DIGITAL_LIFE_INSTANCE_ID")
+        or os.environ.get("L4_AGENT_ID")
+        or os.environ.get("DIGITAL_LIFE_EMPLOYEE_ID")
+        or ""
+    ).strip("/")
 
 
 def set_current_session_id(session_id: str) -> contextvars.Token:

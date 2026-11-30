@@ -172,14 +172,23 @@ async def handle_gateway_event(request: web.Request) -> web.Response:
     if instance is None:
         return web.json_response({"ok": False, "error": "no_active_instance"}, status=409)
 
-    # 实例上下文染色后 emit——防抖/订阅/风暴抑制/_wake_or_inject 全走基座既有链
-    from domain.lifecycle.events import emit_event, reset_instance_context, set_instance_context
+    # 实例上下文染色后 emit——防抖/订阅/风暴抑制/_wake_or_inject 全走基座既有链。
+    # 两个上下文都要设（与 broadcast.py 同款）：set_instance_context 定 channel，
+    # set_current_instance_id 定 state.db 落点——master 进程里缺后者时 DB 路径
+    # 退回 os.environ 的 DIGITAL_LIFE_INSTANCE_ID（init_instance 每建一个实例
+    # 都覆写它），多实例投递会全部写进最后一个实例的库（006 小镇沙盒实测踩中）。
+    from domain.lifecycle.events import (
+        emit_event, reset_instance_context, set_instance_context,
+    )
+    from infrastructure.config import reset_current_instance_id, set_current_instance_id
 
     ctx = set_instance_context(instance)
+    iid_token = set_current_instance_id(instance)
     try:
         event_id = emit_event(type_id, payload)
     finally:
         reset_instance_context(ctx)
+        reset_current_instance_id(iid_token)
 
     if not event_id:
         return web.json_response({"ok": False, "error": "rejected_by_pipeline"}, status=409)
@@ -191,12 +200,6 @@ async def handle_gateway_event(request: web.Request) -> web.Response:
 # ────────────────────────────────────────────────────────────────────────────
 # 管理面
 # ────────────────────────────────────────────────────────────────────────────
-
-
-def _public(rec: dict) -> dict:
-    out = dict(rec)
-    out["has_token"] = True  # 撤销后 token_hash=None → has_token 由 store 反映
-    return out
 
 
 async def handle_list_modules(request: web.Request) -> web.Response:

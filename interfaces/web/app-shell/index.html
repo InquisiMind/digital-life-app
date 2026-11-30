@@ -401,7 +401,7 @@ body.tauri .sideTop{padding-left:78px}
 .ch-id{cursor:copy}
 .grp-trace{color:var(--acc);cursor:pointer;font-size:10px;margin-left:6px;opacity:.7}
 .grp-trace:hover{opacity:1;text-decoration:underline}
-/* 深链命中步闪烁（咨询台 wk-flash 同款语义）：高亮渐隐一圈 */
+/* 深链命中步闪烁（服务台 wk-flash 同款语义）：高亮渐隐一圈 */
 .wk-flash{animation:wkf 2.4s ease 1}
 @keyframes wkf{0%,70%{outline:2px solid var(--acc);outline-offset:2px;border-radius:8px}100%{outline:2px solid transparent}}
 .ch-id:hover{text-decoration:underline;color:var(--text)}
@@ -852,7 +852,7 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 #sendBtn:disabled{opacity:.35}
 
 /* 执行过程抽屉 v2（2026-11-05 zhp 定稿：左侧会话清单+右侧时间线，
-   渲染范式移植自咨询台「唤醒轨迹」——唤醒/注入为章、回合制思考/独白/
+   渲染范式移植自服务台「唤醒轨迹」——唤醒/注入为章、回合制思考/独白/
    调用挂左轨、发言升格、rest 轮尾归一、点击展开全量） */
 #drawer{
   position:absolute;top:0;right:0;bottom:0;width:460px;z-index:6;
@@ -876,7 +876,7 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 .ssrow .st{flex:none;font-size:9.5px;opacity:.72;font-family:ui-monospace,Menlo,monospace}
 #turns{flex:1;min-width:0;overflow-y:auto;padding:10px 12px}
 .mutedNote{font-size:11px;color:var(--muted)}
-/* ── 时间线（移植咨询台唤醒轨迹）── */
+/* ── 时间线（移植服务台唤醒轨迹）── */
 .trc{border:1px solid var(--hairline);border-radius:10px;margin-bottom:8px;background:var(--bg);overflow:hidden}
 .trc-h{display:flex;align-items:center;gap:7px;padding:8px 10px;font-size:11.5px;font-weight:600;cursor:pointer;color:var(--muted);flex-wrap:wrap}
 .trc-h:hover{background:color-mix(in srgb,var(--muted) 7%,var(--bg))}
@@ -1290,7 +1290,7 @@ svg.ic{width:14px;height:14px}
 .vrow:last-child{border-bottom:none}
 .vn{flex:1;min-width:0}
 .vbadge{font-size:9.5px;color:var(--muted)}
-/* 配置弹窗 tab（2026-11-05 二版：胶囊分段，参考咨询平台 cfg-tabs） */
+/* 配置弹窗 tab（2026-11-05 二版：胶囊分段，参考服务台 cfg-tabs） */
 .cfgtabs{display:flex;gap:2px;padding:3px;background:var(--bg);border-radius:11px;width:fit-content;margin:10px 12px 0;flex-wrap:wrap;max-width:calc(100% - 24px)}
 .ctab{border:none;background:transparent;padding:7px 14px;border-radius:9px;font-size:12px;font-weight:550;color:var(--muted);cursor:pointer}
 .ctab.sel{background:var(--surface);color:var(--pri);font-weight:650;box-shadow:0 1px 4px rgba(0,0,0,.12)}
@@ -1742,18 +1742,20 @@ const _toDate=(ts)=>{if(!ts)return new Date();if(ts instanceof Date)return ts;
   const d=new Date(ts);return isNaN(d)?new Date():d;};
 const hhmm=(ts)=>{const d=_toDate(ts);return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")};
 const hhmmss=(ts)=>{const d=_toDate(ts);return hhmm(d)+":"+String(d.getSeconds()).padStart(2,"0")};
+const hhmmssms=(ts)=>{const d=_toDate(ts);return hhmmss(d)+"."+String(d.getMilliseconds()).padStart(3,"0")};
 /* 消息时间（2026-11-10 zhp：昨天消息只显时分会误当今天）：
    今天只显 HH:MM；昨天补「昨天」；更早补日期（跨年带年份）。
-   只用于消息 .who 行——抽屉/执行明细等仍用纯 hhmm。 */
+   只用于消息 .who 行——抽屉/执行明细等仍用纯 hhmm。
+   2026-11-18 zhp：对话流升级毫秒（HH:MM:SS.mmm）——回复快慢要能判案。 */
 const _dayKey=(d)=>d.getFullYear()+"-"+d.getMonth()+"-"+d.getDate();
 const when=(ts)=>{
   const d=_toDate(ts),now=new Date();
-  if(_dayKey(d)===_dayKey(now))return hhmm(d);
+  if(_dayKey(d)===_dayKey(now))return hhmmssms(d);
   const yd=new Date(now);yd.setDate(now.getDate()-1);
-  if(_dayKey(d)===_dayKey(yd))return "昨天 "+hhmm(d);
+  if(_dayKey(d)===_dayKey(yd))return "昨天 "+hhmmssms(d);
   return (d.getFullYear()===now.getFullYear()
     ?(d.getMonth()+1)+"月"+d.getDate()+"日"
-    :d.getFullYear()+"/"+(d.getMonth()+1)+"/"+d.getDate())+" "+hhmm(d);
+    :d.getFullYear()+"/"+(d.getMonth()+1)+"/"+d.getDate())+" "+hhmmssms(d);
 };
 const IS_TAURI=!!(window.__TAURI__&&window.__TAURI__.core);
 const TAURI_MODE=IS_TAURI;   // 壳内=云端模式：连接与音频由壳负责，页面只渲染
@@ -1897,7 +1899,7 @@ function _grpMsgEl(r){
   else{el=addAgentMsg(ts);el.querySelector(".bub").textContent=r.text||"";
     attachCards(el,r.text,null);}   // 附件行→附件卡（2026-11-10 群广播带附件后落账文本含附件行）
   /* 执行明细入口（2026-11-09 zhp：点消息跳那次唤醒的单条执行步——
-     双键定位=时间戳定会话+文本前 20 字定单条，参考咨询台深链）——
+     双键定位=时间戳定会话+文本前 20 字定单条，参考服务台深链）——
      只给群成员实例的消息出入口（主人发的没有执行明细） */
   const traceTag=(isMember&&ts>0)
     ?' <span class="grp-trace" data-ts="'+ts+'" data-text="'+esc(String(r.text||"").replace(/\s+/g," ").slice(0,120))+'" data-sender="'+esc(sp)+'" title="查看这条消息的执行明细">⚡执行</span>' : "";
@@ -2079,7 +2081,7 @@ function renderInstances(){
 }
 /* 执行明细跳转（2026-11-09 zhp：点群消息看那次唤醒）——成员名→实例 id→
    locate 端点拿 wake 时间窗→切实例+经历 tab→时间线 data-ts 命中定位+高亮 */
-/* 群消息→执行明细深链（2026-11-09 zhp：参考咨询台 locateDeepLink 同构双键——
+/* 群消息→执行明细深链（2026-11-09 zhp：参考服务台 locateDeepLink 同构双键——
    时间戳定会话（started-60~ended+60 覆盖窗，跨会话自动切），消息文本前 20 字
    定单条执行步（渲染器发言/调用 step 的 data-ct 锚）。全链复用既有抽屉：
    prefixed 会话列表（绕实例改写）→ switchInstance 切成员 → jumpToSession 式
@@ -2782,19 +2784,19 @@ $("evGuide").addEventListener("click",()=>{
       <b>3 · 不想被某类事打扰？</b>在下面的类型清单里把开关关掉就行。消息类永远开着（不然 TA 收不到你说话）。
     </div>`:"点开看：怎么自定义事件类型、怎么让你的其他应用触发 TA";
 });
-const EV_ICON=[[/^message|^perception/,"💬"],[/^group_message/,"👥"],[/^timer|^task_todo_due|^routine/,"⏰"],[/^task|^todo/,"✅"],[/^vital|^nurture|^budget/,"❤️"],[/^initiative/,"💡"],[/^project/,"📋"],[/^birth/,"🌱"],[/^skill/,"🧩"]];
+const EV_ICON=[[/^message|^perception/,"💬"],[/^group_message/,"👥"],[/^timer|^task_todo_due|^routine/,"⏰"],[/^task|^todo/,"✅"],[/^budget/,"❤️"],[/^initiative/,"💡"],[/^project/,"📋"],[/^birth/,"🌱"],[/^skill/,"🧩"]];
 function evIcon(k){for(const [re,i] of EV_ICON)if(re.test(k))return i;return "📌";}
 const EV_TRIGGER={external:"有人发消息时",time:"到点自动叫醒",cron:"到点自动叫醒",condition:"满足条件时叫醒",system:"系统自动触发",manual:"手动触发"};
 let _evTypes=[],_evLogFilter="",_evTab="log";
 /* 已禁用类型的历史记录兜底中文名（注册表里查不到了也要说人话） */
-const EV_ZH_FALLBACK={awaiting_reply:"等待回复",vital_threshold:"精力阈值预警",task_momentum:"任务惯性",nurture_energy:"加鸡腿",social_command:"社交命令"};
+const EV_ZH_FALLBACK={awaiting_reply:"等待回复",task_momentum:"任务惯性",social_command:"社交命令"};
 function evZh(kind){const t=_evTypes.find(x=>x.type_id===kind);return (t&&t.display_name)||EV_ZH_FALLBACK[kind]||kind;}
 /* 人话摘要：按类型定制（小白视角——"发生了什么"一句话），兜底走通用提取 */
 const EV_SUM={
   perception_signal:p=>(p.summary||p.transcript||"").replace(/^未知说话人[:：]\s*/,""),
   message:p=>[p.sender_name,p.text].filter(Boolean).join("："),
   group_message:p=>[p.sender_name||p.sender_id,p.text].filter(Boolean).join("："),
-  initiative:p=>`TA 闲了 ${p.hours_idle!=null?Math.round(p.hours_idle):"?"} 小时（精力 ${p.energy!=null?p.energy:"?"}），主动找事做`,
+  initiative:p=>`TA 闲了 ${p.hours_idle!=null?Math.round(p.hours_idle):"?"} 小时，主动找事做`,
   routine:p=>[p.name,p.description].filter(Boolean).join("："),
   timer:p=>p.text||p.title||p.name||"",
   task_reminder:p=>p.text||p.title||"",
@@ -3323,7 +3325,7 @@ async function loadSessDetail(sid){
   const _sig=sid+":"+msgs.length+":"+String((msgs[msgs.length-1]||{}).content||"").length;
   if(t.dataset.sig===_sig)return;
   t.dataset.sig=_sig;t.dataset.sid=sid;
-  /* ── pass1：回合制组装（范式移植咨询台「唤醒轨迹」）——唤醒/注入为章，
+  /* ── pass1：回合制组装（范式移植服务台「唤醒轨迹」）——唤醒/注入为章，
      一条 assistant 为一轮（思考/独白/调用兼容），rest 轮尾归一 ── */
   const blocks=[];let seenUser=false;const callById={};let curTurn=null;
   for(const m of msgs){
@@ -3391,10 +3393,10 @@ async function loadSessDetail(sid){
       const pv=(hint+(sp?" · "+sp:"")).replace(/\s+/g," ").trim();
       // 空行折叠：注入文本里成段空白在窄栏里就是"一大块空白"（zhp 2026-11-06）
       const txt=raw.replace(/\n\s*\n+/g,"\n").trim();
-      h2+=`<div class="trc evc"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmss(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span></div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
+      h2+=`<div class="trc evc"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span></div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
       return;
     }
-    if(b.k==="orphan"){h2+=`<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmss(b.ts):""}</div></div>`;return;}
+    if(b.k==="orphan"){h2+=`<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmssms(b.ts):""}</div></div>`;return;}
     let inner="";
     if(b.think)inner+=foldStep("st-think","思考",b.think,1500);
     if(b.content)inner+=foldStep("st-input","独白",b.content,1200);
@@ -3434,7 +3436,7 @@ async function loadSessDetail(sid){
     });
     if(b.rested&&!b.restRendered)inner+=`<div class="step st-rest"><div class="k">休息</div><div class="x">${esc("进入休息，等待下次唤醒"+(b.restArgs?" · "+b.restArgs.slice(0,80):""))}</div></div>`;   // 调用项缺失时的兜底（正常已在上方可展开渲染）
     if(inner){
-      const ttx=b.ts?`<div class="trn-ts">${hhmmss(b.ts)}</div>`:"";
+      const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}</div>`:"";
       h2+=`<div class="trn">${inner}${ttx}</div>`;
     }
   });
@@ -3493,7 +3495,7 @@ function drawerAdd(html){
 }
 let curTurn=null;
 function turnInput(text,src){
-  curTurn=drawerAdd(`<div class="tt">${hhmm()} · 事件</div>
+  curTurn=drawerAdd(`<div class="tt">${hhmmssms()} · 事件</div>
     <div class="sec2">输入${src?"（"+esc(src)+"）":""}</div><div class="tq">${esc(text)}</div>
     <div class="sec2">执行</div><div class="tsteps"></div>`);
 }
@@ -3574,7 +3576,7 @@ function _isMetaText(t){t=String(t||"");return t.startsWith("（你刚从静默�
 function addUserMsg(text,ts,src,kind){
   if(_isMetaText(text))return;   // 引擎给模型的上下文注入，不是用户说的话——不进对话流（zhp 2026-11-06）
   clearEmpty();const el=document.createElement("div");el.className="msg me"+(kind==="tx"?" tx":"");
-  el.innerHTML=`<div class="col"><div class="who">我 · ${hhmm(ts)}${src?` <span class="src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>${esc(src)}</span>`:""}</div><div class="bub"></div></div>`;
+  el.innerHTML=`<div class="col"><div class="who">我 · ${hhmmssms(ts)}${src?` <span class="src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>${esc(src)}</span>`:""}</div><div class="bub"></div></div>`;
   el.querySelector(".bub").textContent=text;
   _grpPrep(el,"me",ts);msgsEl.appendChild(el);msgsEl.scrollTop=msgsEl.scrollHeight;return el;
 }
@@ -3633,7 +3635,7 @@ function addAgentMsg(ts){
   const inst=instances.find(i=>i.id===selId)||{};   // 实例名不再硬编码（zero/alpha 窗口原会显示"小满"）
   const nm=inst.name||"TA";
   clearEmpty();const el=document.createElement("div");el.className="msg agent";
-  el.innerHTML=`<div class="col"><div class="who">${esc(nm)} · ${hhmm(ts)}</div><div class="bub"></div></div>`;
+  el.innerHTML=`<div class="col"><div class="who">${esc(nm)} · ${hhmmssms(ts)}</div><div class="bub"></div></div>`;
   _grpPrep(el,"agent",ts);msgsEl.appendChild(el);msgsEl.scrollTop=msgsEl.scrollHeight;return el;
 }
 function addSysLine(text){clearEmpty();_grpWho=null;const el=document.createElement("div");el.className="sys";el.textContent=text;msgsEl.appendChild(el);msgsEl.scrollTop=msgsEl.scrollHeight;}

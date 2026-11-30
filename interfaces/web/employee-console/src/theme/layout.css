@@ -242,16 +242,12 @@
 .status-dot.error   { background: var(--neon-red);  box-shadow: 0 0 8px var(--neon-red);  animation: pulse-dot 1.4s ease-in-out infinite; }
 .status-dot.offline { background: var(--text-muted); }
 .status-dot.resting { background: var(--neon-magenta); box-shadow: 0 0 8px var(--neon-magenta); }
-.status-dot.conerving,
-.status-dot.conserv { background: var(--neon-amber); box-shadow: 0 0 8px var(--neon-amber); }
 .status-dot.idle    { background: var(--text-muted); }
 
-/* 向后兼容老字段（live/down/blocked/low_energy） */
+/* 向后兼容老字段（live/down/blocked） */
 .status-dot.live     { background: var(--neon-lime); box-shadow: 0 0 8px var(--neon-lime); animation: pulse-dot 2s ease-in-out infinite; }
 .status-dot.down     { background: var(--neon-red); box-shadow: 0 0 8px var(--neon-red); }
 .status-dot.blocked  { background: var(--neon-red); box-shadow: 0 0 8px var(--neon-red); animation: pulse-dot 1.4s ease-in-out infinite; }
-.status-dot.low-energy,
-.status-dot.low_energy { background: var(--neon-amber); box-shadow: 0 0 8px var(--neon-amber); }
 
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }

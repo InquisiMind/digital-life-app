@@ -733,7 +733,3 @@ def get_driver() -> ComputerDriver:
     return _driver
 
 
-def reset_driver() -> None:
-    """测试用：清掉驱动单例。"""
-    global _driver
-    _driver = None

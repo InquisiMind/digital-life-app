@@ -1,14 +1,14 @@
-"""schedule 自动注入 + 精力恢复提示 + 闘钟 ID 渲染 测试。
+"""schedule 自动注入 + 自然苏醒提示 + 闘钟 ID 渲染 测试。
 
 覆盖本次三处改动：
 1. format_schedule_for_human 渲染闹钟时带 (#id)
-2. format_schedule_for_human 末尾/空路径都带精力恢复说明
+2. format_schedule_for_human 末尾/空路径都带自然苏醒说明（主动探索）
 3. DEDUP_STRATEGY / slow_ctx_kinds 两处登记到位（防漏改导致注入失效或累积）
 4. 注入源头数据正确（get_schedule_overview 返回结构 + format 输出可被 scheduler 注入）
 
 _scheduler 的注入点本身在 scheduler.build_wake_prompt 内联，跑完整 wake 依赖太重；
-它在注入分支用 `if _sched_body.strip()` 守卫，而 _sched_body 恒含精力提示（非空），
-所以 schedule 注入恒发生——这是设计意图（让模型总能看到精力规律）。
+它在注入分支用 `if _sched_body.strip()` 守卫，而 _sched_body 恒含自然苏醒提示（非空），
+所以 schedule 注入恒发生——这是设计意图（让模型总能看到作息规律）。
 本测试通过验证 format 输出非空 + 含全部关键段，间接锁定注入内容正确。
 """
 from __future__ import annotations
@@ -66,11 +66,11 @@ class TestAlarmIdInRender:
         assert "(#200)" in text
 
 
-class TestVitalHint:
-    """精力恢复说明在两条路径都出现。"""
+class TestWakeHint:
+    """自然苏醒说明在两条路径都出现。"""
 
-    def test_vital_hint_in_normal_path(self) -> None:
-        """有闹钟时，精力提示在末尾。"""
+    def test_wake_hint_in_normal_path(self) -> None:
+        """有闹钟时，自然苏醒提示在末尾。"""
         now = datetime.now()
         ov = _overview(alarms=[{
             "id": 1, "event_kind": "timer",
@@ -78,19 +78,19 @@ class TestVitalHint:
             "reason": "r", "from_routine": False,
         }])
         text = format_schedule_for_human(ov)
-        assert "精力恢复" in text
+        assert "自然苏醒" in text
         assert "主动探索" in text
-        assert "1-2 小时" in text or "1-2小时" in text
+        assert "2 小时" in text
 
-    def test_vital_hint_in_empty_path(self) -> None:
-        """空日程时，精力提示也出现（让模型在没有闹钟时也懂精力规律）。"""
+    def test_wake_hint_in_empty_path(self) -> None:
+        """空日程时，自然苏醒提示也出现（让模型在没有闹钟时也知道会被主动探索叫醒）。"""
         ov = _overview(alarms=[], recurring=[])
         text = format_schedule_for_human(ov)
-        assert "精力恢复" in text
+        assert "自然苏醒" in text
         assert "主动探索" in text
 
     def test_empty_schedule_returns_nonempty(self) -> None:
-        """空日程返回非空字符串（因含精力提示）。
+        """空日程返回非空字符串（因含自然苏醒提示）。
 
         这锁定 scheduler 注入分支 `if _sched_body.strip()` 恒为真——
         即每次 wake schedule 注入恒发生（设计意图）。

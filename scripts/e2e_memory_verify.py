@@ -10,8 +10,7 @@
   6. 取代链(supersede + 双向链完整)
   7. 健康遗忘(visibility_decay)
 
-用法: python3 scripts/e2e_memory_verify.py [instance_id]
-默认 instance_id = c2a5c8e8-e4f5-4c69-be3e-aac49903081d
+用法: python3 scripts/e2e_memory_verify.py <instance_id>（必填）
 """
 from __future__ import annotations
 
@@ -21,7 +20,10 @@ import time
 import json
 from pathlib import Path
 
-INSTANCE_ID = sys.argv[1] if len(sys.argv) > 1 else "c2a5c8e8-e4f5-4c69-be3e-aac49903081d"
+if len(sys.argv) < 2:
+    print("用法: python3 scripts/e2e_memory_verify.py <instance_id>")
+    sys.exit(2)
+INSTANCE_ID = sys.argv[1]
 os.environ["DIGITAL_LIFE_INSTANCE_ID"] = INSTANCE_ID
 
 import logging

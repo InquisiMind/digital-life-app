@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小镇沙盒 · 曦望镇</title>
+<style>
+  :root { --bg:#141a22; --card:#1d2530; --line:#2c3846; --fg:#dfe7f1; --dim:#8a9aae; --gold:#d9a441; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,"PingFang SC",sans-serif; }
+  header { display:flex; align-items:center; gap:14px; padding:14px 20px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; }
+  header .sub { color:var(--dim); font-size:12px; }
+  header .spacer { flex:1; }
+  button { background:#26313f; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button:hover { background:#31404f; }
+  button.warn { border-color:#6b4a2c; color:#e8b06a; }
+  main { display:grid; grid-template-columns: 1fr 380px; gap:14px; padding:14px 20px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  #map { position:relative; height:420px; background:#10151c; border-radius:8px; overflow:hidden; }
+  .loc { position:absolute; transform:translate(-50%,-50%); text-align:center; }
+  .loc .dot { width:14px; height:14px; border-radius:50%; background:#3b4b5e; margin:0 auto; border:1px solid #55677c; }
+  .loc.here .dot { background:var(--gold); box-shadow:0 0 10px var(--gold); }
+  .loc .nm { font-size:11px; color:var(--dim); margin-top:2px; white-space:nowrap; }
+  .loc .who { font-size:10px; color:#9fc0e8; max-width:110px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .chip { display:inline-block; background:#26313f; border-radius:10px; padding:1px 8px; margin:1px; font-size:11px; cursor:pointer; }
+  .chip:hover { background:#31404f; }
+  .stats { display:flex; gap:10px; margin-top:8px; flex-wrap:wrap; font-size:12px; color:var(--dim); }
+  .stats b { color:var(--fg); }
+  #feed { height:420px; overflow-y:auto; font-size:13px; }
+  .msg { margin-bottom:8px; }
+  .msg .who { color:#9fc0e8; }
+  .msg.fuzzy { color:var(--dim); font-style:italic; }
+  .msg .sys { color:var(--gold); }
+  .bar { display:flex; gap:6px; margin-top:8px; }
+  .bar input[type=text] { flex:1; background:#10151c; border:1px solid var(--line); border-radius:6px; color:var(--fg); padding:6px 8px; }
+  select { background:#10151c; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:10px; margin-top:12px; }
+  .rc { background:#10151c; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12px; }
+  .rc h3 { margin:0 0 4px; font-size:13px; }
+  .rc .role { color:var(--gold); font-size:11px; }
+  .rc .meter { height:5px; background:#26313f; border-radius:3px; margin:3px 0; overflow:hidden; }
+  .rc .meter i { display:block; height:100%; background:#5f8fd0; }
+  .rc .secret { color:#e8b06a; margin-top:6px; border-top:1px dashed #3a4a5c; padding-top:6px; }
+  .dial { color:var(--dim); font-size:12px; margin-top:4px; }
+  input[type=range] { vertical-align:middle; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🏘 小镇沙盒</h1>
+  <span class="sub" id="worldline">未加载</span>
+  <span class="spacer"></span>
+  <label class="sub">导演视角 <input type="checkbox" id="director"></label>
+  <button id="btnPause">暂停</button>
+  <button id="btnResume">继续</button>
+  <label class="sub">速度 <input type="range" id="speed" min="0.5" max="20" step="0.5" value="1"><span id="speedv">1×</span></label>
+  <button class="warn" id="btnReset">重置</button>
+  <button class="warn" id="btnRestart">重开</button>
+  <button class="warn" id="btnDissolve">解散</button>
+</header>
+<main>
+  <div>
+    <div class="panel">
+      <div id="map"></div>
+      <div class="stats" id="statsline"></div>
+    </div>
+    <div class="cards" id="cards"></div>
+  </div>
+  <div class="panel">
+    <div id="feed"></div>
+    <div class="bar">
+      <select id="mode">
+        <option value="normal">平常说</option>
+        <option value="whisper">压低声音</option>
+        <option value="shout">喊</option>
+      </select>
+      <input type="text" id="saybox" placeholder="以小白身份发言（Enter）">
+      <button id="btnSay">发言</button>
+    </div>
+    <div class="dial" id="dial"></div>
+  </div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+let lastSeq = 0, me = null;
+
+async function j(url, body) {
+  const r = await fetch(url, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)} : undefined);
+  return r.json();
+}
+
+function drawMap(st) {
+  const map = $('#map'); map.innerHTML = '';
+  const xs = st.locations.map(l=>l.x), ys = st.locations.map(l=>l.y);
+  const minx = Math.min(...xs)-0.5, maxx = Math.max(...xs)+0.5;
+  const miny = Math.min(...ys)-0.5, maxy = Math.max(...ys)+0.5;
+  const W = map.clientWidth || 800, H = 420;
+  const px = (x,y) => [ (x-minx)/(maxx-minx)*(W-60)+30, (y-miny)/(maxy-miny)*(H-50)+25 ];
+  const byLoc = {};
+  for (const r of st.residents) (byLoc[r.loc] ||= []).push(r.name);
+  if (st.user) (byLoc[st.user.loc] ||= []).push('⭐'+st.user.name);
+  for (const l of st.locations) {
+    const [x,y] = px(l.x, l.y);
+    const el = document.createElement('div');
+    el.className = 'loc' + (st.user && st.user.loc===l.id ? ' here':'');
+    el.style.left = x+'px'; el.style.top = y+'px';
+    const who = (byLoc[l.id]||[]).join('、');
+    el.innerHTML = `<div class="dot"></div><div class="nm">${l.name}</div>${who?`<div class="who">${who}</div>`:''}`;
+    el.onclick = () => walkTo(l.id, l.name);
+    map.appendChild(el);
+  }
+}
+
+function drawCards(st) {
+  const director = $('#director').checked;
+  $('#cards').innerHTML = st.residents.map(r => {
+    const bar = (v) => `<div class="meter"><i style="width:${v}%"></i></div>`;
+    const secret = director && r.secret ? `<div class="secret">🔒 ${r.secret}</div>` : '';
+    const path = director && r.path ? `<div class="dial">路径 ${r.path_progress}/${r.path_total}</div>` :
+      (r.path_total ? `<div class="dial">心事进度 ${r.path_progress}/${r.path_total}</div>` : '');
+    const emos = Object.entries(r.emotions||{}).filter(([k,v])=>v>=40).map(([k])=>({joy:'喜',anger:'怒',fear:'惧',sorrow:'哀'}[k])).join('');
+    return `<div class="rc"><h3>${r.name} <span class="role">${r.role}</span></h3>
+      <div class="dial">${r.loc_name} · ${r.doing || ''}${emos? ' · '+emos:''}</div>
+      <div class="dial">饱腹${r.drives.satiety} 精力${r.drives.energy} 生命${r.drives.health} 社交${r.drives.social}</div>
+      ${bar(r.drives.energy)}${secret}${path}</div>`;
+  }).join('');
+}
+
+async function poll() {
+  try {
+    const st = await j('/api/town/state' + ($('#director').checked ? '?director=1' : ''));
+    if (!st.world) return;
+    $('#worldline').textContent = `${st.world.name} · 第${st.world.day}天 ${st.world.phase} · ${st.world.stage||''} · ${st.world.lifecycle}${st.world.ending? ' · 结局：'+st.world.ending : ''}`;
+    $('#statsline').innerHTML = Object.entries(st.world.stats||{}).map(([k,v])=>`<span>${k} <b>${v}</b></span>`).join('')
+      + (st.rules? ` <span style="margin-left:12px">${st.rules.slice(0,2).join('；')}</span>`:'');
+    drawMap(st); drawCards(st);
+    me = st.user;
+  } catch (e) { /* 引擎未起时静默重试 */ }
+}
+
+async function pollFeed() {
+  try {
+    const fd = await j('/api/town/feed?since=' + lastSeq);
+    for (const it of fd.items || []) {
+      lastSeq = Math.max(lastSeq, it.seq);
+      const d = document.createElement('div');
+      const cls = it.clarity === '模糊' ? 'fuzzy' : '';
+      d.className = 'msg ' + cls;
+      d.innerHTML = `<span class="who">${it.who}</span> <span style="color:#5a6b80">第${it.day}天${it.phase}</span><br>${it.text}` +
+        (it.hint ? `<br><span class="sys">${it.hint}</span>` : '');
+      $('#feed').appendChild(d);
+      $('#feed').scrollTop = $('#feed').scrollHeight;
+    }
+  } catch (e) {}
+}
+
+async function say() {
+  const text = $('#saybox').value.trim();
+  if (!text) return;
+  if (!me) { $('#dial').textContent = '先在下面输入名字进入小镇'; return; }
+  const r = await j('/api/town/user/say', {text, mode: $('#mode').value});
+  $('#dial').textContent = r.ok ? ('听到的人：' + (r.heard_by.join('、') || '没人') + (r.note? ' — '+r.note : '')) : ('错误：'+r.error);
+  $('#saybox').value = '';
+  pollFeed();
+}
+
+async function walkTo(placeId, placeName) {
+  const r = await j('/api/town/user/go', {place: placeId});
+  $('#dial').textContent = r.ok ? ('走向' + (placeName||placeId) + (r.note? ' ' + r.note : '')) : ('错误：'+r.error);
+  poll();
+}
+
+async function enterFlow() {
+  const name = prompt('给自己起个名字（默认 小白）：', '小白');
+  if (name === null) return;
+  const r = await j('/api/town/user', {name: name || '小白', identity: '刚到镇上的新人'});
+  $('#dial').textContent = r.ok ? `欢迎，${r.user.name}。点地图上的地点走路，输入框发言。` : ('错误：'+r.error);
+  poll();
+}
+
+$('#btnSay').onclick = say;
+$('#saybox').addEventListener('keydown', e => { if (e.key==='Enter') say(); });
+$('#director').onchange = poll;
+$('#speed').oninput = async e => { $('#speedv').textContent = e.target.value + '×'; const r = await j('/api/town/speed', {speed: parseFloat(e.target.value)}); if(!r.ok) $('#dial').textContent = r.error||''; };
+$('#btnPause').onclick = async () => { const r = await j('/api/town/pause', {}); if(!r.ok) $('#dial').textContent=r.error; poll(); };
+$('#btnResume').onclick = async () => { const r = await j('/api/town/resume', {}); if(!r.ok) $('#dial').textContent=r.error; poll(); };
+$('#btnReset').onclick = async () => { if (confirm('重置世界？世界值与事件回初始，居民保留。')) { const r = await j('/api/town/reset', {}); if(!r.ok) $('#dial').textContent=r.error; poll(); } };
+$('#btnRestart').onclick = async () => { if (confirm('重开一局？居民将全部重建（记忆清零）。')) { const r = await j('/api/town/restart', {}); if(!r.ok) $('#dial').textContent=r.error; poll(); } };
+$('#btnDissolve').onclick = async () => { if (confirm('解散小镇？会先存档全部居民，再批量删除实例。不可逆。')) { const r = await j('/api/town/dissolve', {}); $('#dial').textContent = r.ok ? `已解散（存档${r.archived}，删除${r.removed}）` : ('错误：'+r.error); poll(); } };
+
+setInterval(poll, 3000);
+setInterval(pollFeed, 3000);
+poll(); pollFeed();
+if (!me) {
+  const b = document.createElement('button');
+  b.textContent = '进入小镇（以新人身份）'; b.onclick = enterFlow;
+  $('#dial').appendChild(b);
+}
+</script>
+</body>
+</html>

@@ -79,7 +79,7 @@ class EmployeeConsoleAPIService:
         return self._response(self.monitor.status())
 
     async def _handle_console_budget(self, request: web.Request) -> web.Response:
-        """读 token 预算 + 精力状态（前端.StatusTab 预算面板用）。
+        """读 token 预算（前端.StatusTab 预算面板用）。
 
         每实例独立，request 经 _employee_middleware 已经把 ContextVar 染到
         对应实例。返回结构参 docs/design 二十三章。
@@ -87,26 +87,9 @@ class EmployeeConsoleAPIService:
         try:
             from infrastructure.config import get_app_instance_id
             from infrastructure.budget import get_budget_state
-            from domain.vital import get_current_vitals
 
             iid = get_app_instance_id() or ""
             state = get_budget_state(iid)
-            try:
-                vitals = get_current_vitals()
-                energy = vitals.energy
-                energy_segment = ""
-                # 找段名
-                try:
-                    from domain.vital.simulation.engine import ENERGY_SEGMENTS
-                    for name, lo, hi, _exp in ENERGY_SEGMENTS:
-                        if lo <= energy <= hi:
-                            energy_segment = name
-                            break
-                except Exception:
-                    pass
-            except Exception:
-                energy, energy_segment = None, ""
-
             return web.json_response({
                 "hour": {
                     "used": state.hour_used,
@@ -118,7 +101,6 @@ class EmployeeConsoleAPIService:
                     "limit": state.day_limit,
                     "resets_at": state.day_resets_at,
                 },
-                "energy": {"current": energy, "segment": energy_segment},
                 "is_throttled": state.is_throttled,
             })
         except Exception as exc:
@@ -148,26 +130,6 @@ class EmployeeConsoleAPIService:
                 "hour_used": hour_used,
                 "hours": hours,
                 "bucket": bucket,
-            })
-        except Exception as exc:
-            return web.json_response({"error": str(exc)}, status=500)
-
-    async def _handle_console_vitals_series(self, request: web.Request) -> web.Response:
-        """精力采样序列（连续恢复曲线）+ nurture_log 事件点，给前端图表。
-
-        返回 { samples: [{at_unix, energy, affair_state}],
-               events: [recent_nurture_log entries] }
-        """
-        try:
-            from domain.vital.state import vital_history_series, recent_nurture_log
-            data = await self._input(request)
-            hours = self._int(data.query.get("hours"), 24)
-            samples = vital_history_series(hours=hours)
-            events = recent_nurture_log(hours=hours)
-            return web.json_response({
-                "samples": samples,
-                "events": events,
-                "hours": hours,
             })
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=500)
@@ -329,7 +291,13 @@ class EmployeeConsoleAPIService:
         base_ts = json_path.stat().st_mtime
         for i, m in enumerate(raw_messages):
             entry: dict[str, Any] = {"role": m.get("role", ""), "content": m.get("content")}
-            entry["ts"] = base_ts + i * 0.01
+            # 真实毫秒时间戳（2026-11-18 zhp）：审计写入自带 µs 级 timestamp，
+            # 此前弃用造假 ts（mtime+序号×10ms）——执行明细看不出真实节奏，
+            # 回复快慢无从判案。无 timestamp 的老文件回落旧造值。
+            try:
+                entry["ts"] = float(m.get("timestamp") or 0) or (base_ts + i * 0.01)
+            except (TypeError, ValueError):
+                entry["ts"] = base_ts + i * 0.01
             if m.get("tool_call_id"):
                 entry["tool_call_id"] = m["tool_call_id"]
             if m.get("name"):
@@ -520,18 +488,6 @@ class EmployeeConsoleAPIService:
         data = await self._input(request)
         return self._response(self.tasks.task_notes(data.path_params["id"]))
 
-    async def _handle_console_nurture(self, request: web.Request) -> web.Response:
-        data = await self._input(request)
-        return self._response(self.monitor.nurture(str(data.body.get("action", ""))))
-
-    async def _handle_console_nurture_energy(self, request: web.Request) -> web.Response:
-        data = await self._input(request)
-        return self._response(self.monitor.nurture_energy(dict(data.body)))
-
-    async def _handle_console_deltas(self, request: web.Request) -> web.Response:
-        data = await self._input(request)
-        return self._response(self.monitor.deltas(dict(data.body)))
-
     async def _handle_console_schedules(self, request: web.Request) -> web.Response:
         return self._response(self.monitor.schedules())
 
@@ -546,10 +502,6 @@ class EmployeeConsoleAPIService:
     async def _handle_console_delete_schedule(self, request: web.Request) -> web.Response:
         data = await self._input(request)
         return self._response(self.monitor.delete_schedule(data.path_params["schedule_id"]))
-
-    async def _handle_console_nurture_log(self, request: web.Request) -> web.Response:
-        data = await self._input(request)
-        return self._response(self.monitor.nurture_log(self._int(data.query.get("hours"), 24)))
 
     async def _handle_console_calendar(self, request: web.Request) -> web.Response:
         """GET /calendar?week_start=YYYY-MM-DD —— 周历（缺省 = 本周一）。
@@ -1544,15 +1496,11 @@ def _add_console_api_routes(app: web.Application, api_prefix: str, service: Empl
     app.router.add_post(f"{api_prefix}/tasks/{{id}}/plans", service._handle_console_create_plan)
     app.router.add_patch(f"{api_prefix}/tasks/{{id}}/plans/{{pid}}", service._handle_console_update_plan)
     app.router.add_get(f"{api_prefix}/tasks/{{id}}/notes", service._handle_console_task_notes)
-    app.router.add_post(f"{api_prefix}/nurture", service._handle_console_nurture)
-    app.router.add_post(f"{api_prefix}/nurture-energy", service._handle_console_nurture_energy)
-    app.router.add_post(f"{api_prefix}/deltas", service._handle_console_deltas)
     app.router.add_get(f"{api_prefix}/schedules", service._handle_console_schedules)
     app.router.add_post(f"{api_prefix}/schedules", service._handle_console_create_schedule)
     app.router.add_patch(f"{api_prefix}/schedules/{{schedule_id}}", service._handle_console_update_schedule)
     app.router.add_delete(f"{api_prefix}/schedules/{{schedule_id}}", service._handle_console_delete_schedule)
     app.router.add_get(f"{api_prefix}/calendar", service._handle_console_calendar)
-    app.router.add_get(f"{api_prefix}/nurture-log", service._handle_console_nurture_log)
     app.router.add_get(f"{api_prefix}/config", service._handle_console_config)
     app.router.add_patch(f"{api_prefix}/config", service._handle_console_update_config)
     app.router.add_post(f"{api_prefix}/llm/test", service._handle_llm_test)
@@ -1611,7 +1559,6 @@ def _add_console_api_routes(app: web.Application, api_prefix: str, service: Empl
     app.router.add_patch(f"{api_prefix}/projects/{{project_id}}/tasks/{{task_id}}", service._handle_console_update_project_task)
     app.router.add_get(f"{api_prefix}/budget", service._handle_console_budget)
     app.router.add_get(f"{api_prefix}/budget/series", service._handle_console_budget_series)
-    app.router.add_get(f"{api_prefix}/vitals/series", service._handle_console_vitals_series)
 
     # 社交接管: 授权入口 + 状态查询 + 解除授权
     app.router.add_get(f"{api_prefix}/social/status", service._handle_console_social_status)

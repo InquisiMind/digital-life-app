@@ -1,10 +1,8 @@
-"""Token tracking + 精力-token 耦合的集成测试（设计文档 15.4 / 二十三）。
+"""Token tracking 的集成测试（设计文档 二十三）。
 
 覆盖：
   1. TokenUsageTracker：record 后能正确按小时/天聚合
-  2. 配置系数（ENERGY_PER_KTOKEN_INPUT/OUTPUT）默认值正确、env 可覆盖
-  3. 实际接通端到端：AIAgent._record_token_usage 把 raw usage 转成
-     精力消耗 + 写入预算追踪器
+  2. 实际接通端到端：AIAgent._record_token_usage 把 raw usage 写入预算追踪器
 """
 from __future__ import annotations
 
@@ -80,25 +78,6 @@ def test_token_tracker_zero_records_skipped(isolated_runtime, monkeypatch, tmp_p
              session_id="s")
     assert t.usage_today("test-zero") == 0
     reset_current_instance_id(tok)
-
-
-def test_energy_token_coefficient_defaults_and_env_override(isolated_runtime, monkeypatch):
-    """默认:input=0.005, output=0.05（10× 比，output 贵）；env override 后值变化。"""
-    # 清掉可能的 env 干扰
-    monkeypatch.delenv("DIGITAL_LIFE_ENERGY_PER_KTOKEN_INPUT", raising=False)
-    monkeypatch.delenv("DIGITAL_LIFE_ENERGY_PER_KTOKEN_OUTPUT", raising=False)
-    import importlib
-    import domain.vital.simulation.engine as eng
-    importlib.reload(eng)
-    eng._resolve_energy_token_constants()
-    assert eng.ENERGY_PER_KTOKEN_INPUT == 0.005
-    assert eng.ENERGY_PER_KTOKEN_OUTPUT == 0.05
-
-    monkeypatch.setenv("DIGITAL_LIFE_ENERGY_PER_KTOKEN_INPUT", "0.15")
-    monkeypatch.setenv("DIGITAL_LIFE_ENERGY_PER_KTOKEN_OUTPUT", "0.9")
-    eng._resolve_energy_token_constants()
-    assert eng.ENERGY_PER_KTOKEN_INPUT == 0.15
-    assert eng.ENERGY_PER_KTOKEN_OUTPUT == 0.9
 
 
 def test_agent_records_token_usage_from_raw_response(isolated_runtime, monkeypatch, tmp_path):

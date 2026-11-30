@@ -34,6 +34,13 @@ _SPREAD_BOOST = 0.10  # 圈1 直接邻居/spread boost
 _SPREAD_BOOST_DEPTH2 = 0.05  # 圈2 邻居的邻居(更弱)
 _TEMPORAL_DELTA_TOLERANCE = 1  # 段位差 ≤ 1 的同 session 才算时序邻居
 
+# 扩散候选与两路主召回用同一条「存活」判据：被取代 / 被质疑 / 已归档的切片不进结果。
+# 2026-11-30 评测发现：诞生链上游（fetch_derived_upstream）和同会话邻居
+# （fetch_temporal_neighbors）此前不过滤，而新认知的 derived_from 里正好挂着被它取代的
+# 旧说法——旧说法借着「扩散」回到结果里，和现行说法并排出现在联想命中中；另两个取邻居
+# 的函数过滤了，但名单比主路少一个 'challenged'。四个函数从此共用这一条。
+_LIVE_CHUNK_SQL = "(cognition_state IS NULL OR cognition_state NOT IN ('replaced','challenged','archived'))"
+
 
 def fetch_temporal_neighbors(chunk_id: int) -> list[dict[str, Any]]:
     """取一个 chunk 的时序连续性邻居(同 session_id 距离 ±1 segment_index)。
@@ -56,10 +63,11 @@ def fetch_temporal_neighbors(chunk_id: int) -> list[dict[str, Any]]:
             lower = seg - 1
             upper = seg + 1
             rows = db.execute(
-                """SELECT id as chunk_id, source, text, segment_index
+                f"""SELECT id as chunk_id, source, text, segment_index
                    FROM chunks
                    WHERE session_id=? AND segment_index IS NOT NULL
                      AND id != ? AND segment_index BETWEEN ? AND ?
+                     AND {_LIVE_CHUNK_SQL}
                    ORDER BY segment_index ASC""",
                 (sid, chunk_id, lower, upper)
             ).fetchall()
@@ -94,7 +102,7 @@ def fetch_derived_upstream(chunk_id: int) -> list[dict[str, Any]]:
             # 拉 ids 对应的 chunks
             placeholders = ",".join("?" * len(ids))
             rows = db.execute(
-                f"SELECT id as chunk_id, source, text FROM chunks WHERE id IN ({placeholders})",
+                f"SELECT id as chunk_id, source, text FROM chunks WHERE id IN ({placeholders}) AND {_LIVE_CHUNK_SQL}",
                 tuple(int(i) for i in ids)
             ).fetchall()
             return [dict(r) for r in rows]
@@ -134,7 +142,7 @@ def fetch_entity_neighbors(chunk_id: int, limit: int = 10) -> list[dict]:
             rows = db.execute(
                 "SELECT id, source, text, entity_links FROM chunks "
                 "WHERE phase='cognition' AND id != ? "
-                "AND (cognition_state IS NULL OR cognition_state NOT IN ('replaced','archived')) "
+                f"AND {_LIVE_CHUNK_SQL} "
                 "AND entity_links != '[]' AND entity_links != ''",
                 (chunk_id,),
             ).fetchall()
@@ -248,7 +256,7 @@ def spread_to_candidates(
 
 # ───────── V3 v2 (2026-07-24): 语义圈1扩展 ─────────
 
-# 实测数据 (2026-07-24 c2a5c8e8 实例): 24 active cognition 横截面
+# 实测数据 (2026-07-24 实测实例): 24 active cognition 横截面
 #   <0.3     无关占比 19%
 #   0.30-0.55 **语义 bridge 占比 47%** — 当前所有路径都召不到
 #   >=0.55    已能被直接召回 16%
@@ -298,13 +306,14 @@ def fetch_semantic_neighbors(
             exclude = exclude_ids or set()
             exclude.add(seed_id)
 
-            # 扫所有 active cognition (限 500 行防全表扫)
+            # 扫 active cognition。最新优先的有界扫描 (防全表扫): 此前是无序
+            # LIMIT 500——只看得见库里最早的那批认知, 新写的同话题认知进不了扩散候选。
             rows = db.execute(
                 "SELECT id, source, text, embedding FROM chunks "
                 "WHERE phase='cognition' "
-                "AND (cognition_state IS NULL OR cognition_state NOT IN ('replaced','archived')) "
+                f"AND {_LIVE_CHUNK_SQL} "
                 "AND embedding IS NOT NULL "
-                "LIMIT 500"
+                "ORDER BY id DESC LIMIT 500"
             ).fetchall()
 
             neighbors = []
