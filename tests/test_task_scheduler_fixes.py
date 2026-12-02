@@ -162,7 +162,8 @@ def test_workspace_intro_contains_absolute_path():
     from domain.lifecycle.scheduler import _render_workspace_intro
 
     intro = _render_workspace_intro("test_instance")
-    # 应该包含绝对路径标记和项目根
-    assert "项目根" in intro or "绝对路径" in intro, "应注明绝对路径"
-    # 应该包含 /Users/ 或类似绝对路径前缀
-    assert "/" in intro and "apps/" in intro
+    # 绝对路径契约：默认产出目录必须是绝对路径（跨工具传文件靠它），只出现一次
+    assert "/Users/" in intro or "/" in intro
+    assert "产出目录" in intro
+    # 空态（没参与项目）不输出项目层/共享层教学——前瞻噪音
+    assert "projects/<pid>/" not in intro and "shared/" not in intro

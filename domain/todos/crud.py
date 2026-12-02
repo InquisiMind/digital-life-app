@@ -54,6 +54,7 @@ def create_task(
     acceptance_criteria: str = "",
     detail: str = "",
     assignee_position: str = "",
+    parent_id: Optional[str] = None,
 ) -> dict:
     """创建一条 todo。
 
@@ -109,6 +110,14 @@ def create_task(
             assignee_instance = get_app_instance_id() or ""
         except Exception:
             assignee_instance = ""
+    # 子账：parent 必须存在（2026-12-01 zhp：拆子账=建立多个行动步骤子待办）
+    parent_id = (parent_id or "").strip()
+    if parent_id:
+        prow = get_task(parent_id)
+        if not prow:
+            return {"ok": False, "reason": f"parent_id {parent_id} 不存在"}
+        if isinstance(prow, dict):
+            parent_id = prow.get("id", parent_id)
     # workspace 懒创建：只有项目来源或有明确 type 才建目录
     _needs_workspace = bool(project_id) or bool(type)
     assignee_kind = "instance" if assignee_instance else ""
@@ -124,10 +133,10 @@ def create_task(
             "deadline, tags, project_id, assignee_instance, assignee_kind, assignee_position, parent_id, "
             "linked_deliverable_id, type, has_workspace, source, origin_instance, "
             "created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tid, title, description, acceptance_criteria, (detail or ""), status, priority, deadline,
              json.dumps(tags, ensure_ascii=False),
-             project_id, assignee_instance, assignee_kind, assignee_position,
+             project_id, assignee_instance, assignee_kind, assignee_position, parent_id,
              linked_deliverable_id, type, 1 if _needs_workspace else 0,
              source, assignee_instance, now, now),
         )
@@ -146,7 +155,7 @@ def create_task(
                 priority=priority, status=status, deadline=deadline, tags=tags,
                 source=source, linked_deliverable_id=linked_deliverable_id, type=type,
                 project_id=project_id, assignee_instance=assignee_instance,
-                assignee_kind=assignee_kind,
+                assignee_kind=assignee_kind, parent_id=parent_id or "",
                 created_at=now, updated_at=now)
     if status in ("planned", "in_progress"):
         schedule_task_wakeup(task.id, title=task.title, status=status)

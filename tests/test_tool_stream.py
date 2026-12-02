@@ -337,19 +337,24 @@ def test_pipeline_order_and_speaker_off():
     开时两个 speak 发号单调递增（唯一队列=页面，序号仍是续播账本键）。"""
     from infrastructure.perception import voice_output as vo
 
+    # 显式带音色（2026-12-01「音色为空不发声」契约）：测试环境全链没配音色，
+    # 不给 voice 会被空音色闸吞掉——本测的是发号器，不是音色闸。
+    _VOICE = "doubao:zh_female_vv_uranus_bigtts"
     monkeypatch = __import__("pytest").MonkeyPatch()
     with monkeypatch.context() as mp:
         mp.setattr(vo, "is_tts_enabled", lambda iid=None: False)
         mp.setattr(vo, "_ensure_player", lambda: None)
         assert vo.speak("关着时这句不合成不出声") is True   # 文字链路 sent=True
         assert vo._tts_queue.empty()                          # 不入队不合成
-    mp.setattr(vo, "is_tts_enabled", lambda iid=None: True)
-    mp.setattr(vo, "_ensure_player", lambda: None)
-    before = vo._next_seq
-    vo.speak("第一句")
-    vo.speak("第二句")
-    assert vo._next_seq == before + 2   # 发号单调递增（恢复续播账本键）
-    mp.undo()
+    # 两半都必须在 context 里：此前后半段裸 setattr，断言一失败 undo 不跑，
+    # is_tts_enabled/_ensure_player 的替身泄漏进后续测试（全量套 4 连败实锤）。
+    with monkeypatch.context() as mp:
+        mp.setattr(vo, "is_tts_enabled", lambda iid=None: True)
+        mp.setattr(vo, "_ensure_player", lambda: None)
+        before = vo._next_seq
+        vo.speak("第一句", voice=_VOICE)
+        vo.speak("第二句", voice=_VOICE)
+        assert vo._next_seq == before + 2   # 发号单调递增（恢复续播账本键）
 
 def test_stop_playback_sets_clear_watermark():
     """收口版契约：清空动作设水位（hub.drop_tts_from），在飞合成段在收货点

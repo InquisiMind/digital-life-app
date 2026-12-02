@@ -1631,10 +1631,10 @@ registry.register(
     schema={
         "name": "record_thought",
         "description": (
-            "留思绪给未来——既是穿越睡眠的连续性载体（kind=status），也是过程中随手捕捉的灵感/卡点/质疑（kind=idea/doubt/block/warning）。\n"
-            "退出前至少调一次 kind=status；遇到 insight 立刻调，不要等晚上。\n\n"
+            "随手捕捉过程中的灵感/卡点/质疑（kind=idea/doubt/block/warning），遇到 insight 立刻调，不要等晚上。\n\n"
             "kind 语义：\n"
-            "- status: 退出前留给睡醒的自己的当前状态/上下文/下一步。穿越睡眠。\n"
+            "- status: 状态快照——**要沉淀进记忆**的当前状态/判断（会进意识流被固化；也是"
+            "睡眠被意外打断时的恢复保险）。单纯的接续断点不用它——交给 rest 的 mental_context（醒来第一眼直达）。\n"
             "- idea: 闪现的洞察或猜测（不一定对，记下来晚上自审）。\n"
             "- doubt: 对当前做法/假设的质疑。\n"
             "- block: 卡点——具体卡在哪、缺什么、可能解法。\n"
@@ -2109,6 +2109,16 @@ def _build_pre_rest_card() -> str:
                 f"📋 待办：{len(in_progress)} in_progress · {len(planned)} planned"
                 + (f" · ⚠️ 其中 {len(overdue_in_progress)} 个 in_progress 已过期未关" if overdue_in_progress else "")
             )
+            # 断点续接（2026-12-01 zhp 五点定稿：每次 rest 提示补充进度）。
+            # 休息后是全新上下文，做到哪/下一步只有落盘才带得过夜——追加进度
+            # 日志 + mental_context 留言双保险；每晚复盘（self_review 4.0）会重排。
+            if in_progress:
+                names = "、".join(((t.get("title") or "")[:16]) for t in in_progress[:2])
+                parts.append(
+                    f"  - 🔖 {len(in_progress)} 条干过一半（{names}…）：睡前给它们各追加一条"
+                    "进度 `todo_note`（做到哪/下一步是什么），再在 mental_context 里留给明天的"
+                    "自己——今晚复盘时才接得上"
+                )
             for t in overdue_in_progress[:3]:  # 最多列 3 条
                 tid = t.get("id", "?")
                 title = (t.get("title") or t.get("description") or "")[:40]

@@ -262,6 +262,11 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
         # 2026-11-06 修正：此前空 voice 直落 say 默认声，引擎侧提示语
         # 全变 Siri 系统音（zhp"整段话播放是系统语音"的引擎侧根因）。
         voice = get_tts_voice(iid)
+    if not voice:
+        # 音色全链（调用方/实例/系统）都没配 → 不发声（2026-12-01 zhp
+        # 拍板「音色配置为空不能发」）：不引擎兜底默认声，按只发文字处理。
+        logger.info("TTS skipped (no voice configured), text-only: %s", clean[:30])
+        return True
     # 云端合成：入队时按句切块（2026-10-30 首段延迟实测根因——整句一次合成
     # RTF≈0.2，8s 长句要合成 2s，"文字到了声音姗姗来迟"的大头）。句级块独立
     # seq，3 个合成线程并行出声：首句 ~0.3-0.8s 即起播，浏览器队列无缝续播。
@@ -1665,7 +1670,10 @@ def _write_tts_marker() -> None:
 def is_tts_enabled(instance_id: str | None = None) -> bool:
     """检查 TTS 是否启用。
 
-    优先读实例 app.yaml 的 perception.tts_enabled，fallback 到环境变量。
+    优先读实例 app.yaml 的 perception.tts_enabled；**键缺失=开**（2026-12-01
+    zhp 拍板：产品缺省有声，与右上角开关 GET/配置中心「默认开」同一口径——
+    此前缺省=关 曾造成 UI 显示开、运行时哑巴的两口径打架，小力实锤）。
+    无实例配置文件时 fallback 到环境变量（部署级强制关，如无音频环境）。
     路径走 get_instance_config_path（2026-11-16 外部业务语音：服务实例
     service_id 二跳到 def 层共享配置，硬拼 apps/{sid} 服务读不到）。
     """
@@ -1679,7 +1687,7 @@ def is_tts_enabled(instance_id: str | None = None) -> bool:
             if cfg_path and Path(cfg_path).exists():
                 cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8")) or {}
                 perc = cfg.get("perception") or {}
-                return bool(perc.get("tts_enabled", False))
+                return bool(perc.get("tts_enabled", True))
         except Exception:
             pass
     return DEFAULT_ENABLED
@@ -1690,14 +1698,17 @@ def get_tts_voice(instance_id: str | None = None) -> str:
 
     解析序（2026-11-11 zhp 拍板）：实例 app.yaml perception.tts_voice
     （按 agent 覆盖位，当前无 UI 写入面）→ 系统 config/local.yaml
-    perception.tts_voice（设置语音 tab 写入点=日常配置的家）→ 引擎默认
-    （say → Reed 本地稳定）。音色是「可能是需要按 agent 配」的唯一语音
-    项，其余 ASR/TTS 凭据已系统级唯一归属。
+    perception.tts_voice（设置语音 tab 写入点=日常配置的家）。音色是
+    「可能是需要按 agent 配」的唯一语音项，其余 ASR/TTS 凭据已系统级
+    唯一归属。
+    **全链空=返回空串**（2026-12-01 zhp 拍板「音色配置为空不能发」）：
+    不再引擎兜底默认声——没选过音色的实例保持无声，而不是莫名用
+    Reed/豆包默认音色开口。speak() 对空音色按「只发文字」处理。
     """
     return (
         _get_perc_field(instance_id, "tts_voice")
         or _system_tts_voice()
-        or _default_voice()
+        or ""
     )
 
 
@@ -1741,15 +1752,6 @@ def _get_perc_field(instance_id: str | None, key: str) -> str:
             pass
     return ""
 
-
-def _default_voice() -> str:
-    if DEFAULT_ENGINE == "edge":
-        return DEFAULT_EDGE_VOICE
-    if DEFAULT_ENGINE == "doubao":
-        # Linux/Windows 缺省豆包（2026-11-16 外部业务语音迁移）：完整 voice 值
-        # 带前缀（_synth_one 按 voice 名分流），speaker 用实测可用 2.0 音色
-        return f"doubao:{_DOUBAO_DEFAULT_SPEAKER}"
-    return DEFAULT_SAY_VOICE
 
 
 def _terminal_fallback_synth(text: str) -> bytes | None:

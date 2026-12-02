@@ -42,6 +42,10 @@ from domain.contacts.store import (
     get_chat_policy,
     set_chat_policy,
     enrich_last_inbound,
+    chat_platform,
+    resolve_contact,
+    set_channel_note,
+    merge_contacts,
 )
 
 __all__ = [
@@ -65,6 +69,10 @@ __all__ = [
     "search_chats",
     "list_chats",
     "get_chat_policy",
+    "chat_platform",
+    "resolve_contact",
+    "set_channel_note",
+    "merge_contacts",
     "set_chat_policy",
     "enrich_last_inbound",
 ]

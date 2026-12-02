@@ -37,6 +37,12 @@ T2_MAX_BLOCKS = 4                # 今天已封时段块数上限
 SLOT_BLOCK_MAX_CHARS = 800       # 时段块截断
 DAY_BLOCK_MAX_CHARS = 800        # 日块截断
 SESSION_CONTEXT_HARD_LIMIT = 160  # 原文条数熔断（与延续长度闸同一数字）
+# T0 字符预算（2026-12-01 zhp"一直没处理事情"事故根修）：条数熔断在 token
+# 时代口径失真——167 条 ≈106K tokens（单条巨石 tool 结果可 51K 字）+工具
+# schema ≈20-30K → 越过 DeepSeek 128K，每场 wake 400 全灭。T0 是上下文的
+# 大头，直接按字符封顶：50K 字 ≈33K tokens，加上工具/系统/提示词余量充足。
+# 超预算的最旧原文段降级为紧凑行（与条数熔断同一出口）。
+T0_CHAR_BUDGET = 50000
 
 THOUGHT_MAX_AGE_S = 6 * 3600     # 思绪新鲜度：超过 6 小时视为陈旧
 THOUGHT_EXCLUDED_TAGS = ("first_boot", "trading_wait", "system_wait", "final_status")
@@ -367,12 +373,21 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
         else:
             fold_segments.append(entry)
 
-    # 3. T0 原文（新→旧扫描，超熔断的最旧原文段降级为紧凑行）
+    # 3. T0 原文（新→旧扫描，条数+字符双熔断：超限的最旧原文段降级为紧凑行）
     raw_messages: List[dict] = []
     burst_lines: List[str] = []
+    used_chars = 0
     for sid, idx, seg in reversed(raw_segments):
         api = seg_to_api(seg, strip_directives=True)
-        if len(raw_messages) + len(api) > SESSION_CONTEXT_HARD_LIMIT:
+        seg_chars = sum(
+            len(str(m.get("content") or ""))
+            + len(json.dumps(m.get("tool_calls") or "", ensure_ascii=False))
+            for m in api
+        )
+        if (
+            len(raw_messages) + len(api) > SESSION_CONTEXT_HARD_LIMIT
+            or used_chars + seg_chars > T0_CHAR_BUDGET
+        ):
             st = datetime.fromtimestamp(seg_start_ts(seg) or now_ts)
             et = datetime.fromtimestamp(seg_end_ts(seg) or now_ts)
             burst_lines.append(
@@ -380,6 +395,7 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
             )
             continue
         raw_messages = api + raw_messages  # 保持时间正序
+        used_chars += seg_chars
     burst_lines.reverse()
 
     # 4. 折叠带：T1 个体（最新 ≤6）+ 其余由 slot 行吸收

@@ -118,7 +118,8 @@ def test_a_long_hit_does_not_crowd_out_the_other_results(store: dict[str, Any]) 
     # 预算本来只够 1 条，max_items=3 时仍应渲染 3 条
     text = render_breadcrumbs(results, new_entities=None, max_total_chars=300, max_items=3)
     assert f"#{long_rule}" in text and f"#{near}" in text and f"#{other}" in text
-    assert "召回 3 条" in text
+    # 遥测尾巴已砍（1201 zhp：条数自明），只留 affordance
+    assert "如需更多调 recall_memory" in text and "命中" not in text
 
 
 def test_vector_route_ranks_by_similarity_regardless_of_source(store: dict[str, Any]) -> None:

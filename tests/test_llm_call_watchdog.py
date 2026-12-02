@@ -41,10 +41,22 @@ def _stub_agent(monkeypatch, tmp_path, port: str, budget_s: float):
     # 钉非流式路径（与 11-12 病灶一致：payload stream=None 的挂死）；
     # 桩服务器只回普通 JSON，流式解析会读空。
     monkeypatch.setenv("DIGITAL_LIFE_LLM_STREAM", "0")
+    # 系统代理免疫（2026-12-02 实案）：Clash「系统代理」开着时 httpx trust_env
+    # 经 urllib.getproxies 回落 macOS sysconf——且 httpx 不读系统 ExceptionsList，
+    # 到 127.0.0.1 黑洞的请求改道 Clash 隧道，看门狗 _force_close_client 的私有
+    # 链 shutdown 打不穿代理包装，只能等 60s read timeout（预算 2s 断言 10s 必红）。
+    # env 里只放 no_proxy：getproxies_environment() 非空即整体胜过 sysconf → 全直连。
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     from infrastructure.config import set_current_instance_id
 
     tok = set_current_instance_id("test-watchdog")
-    monkeypatch.setattr("infrastructure.config.get_app_instance_id", lambda: "test-watchdog")
+    # 显式参宽容：get_app_instance_id(explicit) 契约本就支持带参（config 链
+    # get_instance_dir 内部即带参调用），stub 只模拟 0 参会炸 _chat 热路径
+    # 的路径中枢解析（2026-12-01 工具面 usage 落 data dir 后暴露）。
+    monkeypatch.setattr(
+        "infrastructure.config.get_app_instance_id", lambda instance_id=None: "test-watchdog"
+    )
     from infrastructure.ai.agent import AIAgent
 
     ag = AIAgent(

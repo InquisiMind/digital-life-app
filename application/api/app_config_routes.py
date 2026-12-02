@@ -14,6 +14,7 @@ registry 派生不落盘；_save_registry 自 2026-06-18 起 no-op）。
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from pathlib import Path
@@ -1377,6 +1378,8 @@ def add_app_config_routes(app) -> None:
     app.router.add_post(f"/api/app/groups/{{gid}}/members", post_group_member)
     app.router.add_delete(f"/api/app/groups/{{gid}}/members/{{iid}}", delete_group_member)
     app.router.add_get("/api/app/instances/{instance_id}/tools", get_instance_tools)
+    app.router.add_get("/api/app/instances/{instance_id}/llm-dumps", get_instance_llm_dumps)
+    app.router.add_get("/api/app/instances/{instance_id}/llm-dump", get_instance_llm_dump)
     app.router.add_put("/api/app/instances/{instance_id}/tools", put_instance_tools)
     app.router.add_put("/api/app/instances/{instance_id}/skills/{name}", put_instance_skill)
     app.router.add_get("/api/app/instances/{instance_id}/skills/{name}", get_instance_skill_content)
@@ -2781,6 +2784,122 @@ async def get_instance_tools(request: web.Request) -> web.Response:
     wl = get_tool_whitelist(iid)
     return web.json_response({"ok": True, "tools": items, "whitelist": wl})
     # whitelist=null 表示"未配置=全量"（与后端语义逐字一致，前端据此显示开关态）
+
+
+_LLM_DUMP_NAME_RE = re.compile(r"^.+__wake_(\d+)__call_(\d+)\.json$")
+# llm_payload_dumps 命名：末尾多一段 unix_ms（HTTP 完整字节流 dump，见
+# agent._dump_llm_payload——含 tools/reasoning，排查查看器的权威源）
+_LLM_PAYLOAD_NAME_RE = re.compile(r"^.+__wake_(\d+)__call_(\d+)__\d+\.json$")
+
+
+def _llm_dumps_dir(instance_id: str) -> Path:
+    return _inst_dir(instance_id) / "data" / "sessions_dumps"
+
+
+async def get_instance_llm_dumps(request: web.Request) -> web.Response:
+    """GET /api/app/instances/{id}/llm-dumps?session=<sid> —— LLM 调用输入 dump 清单。
+
+    执行明细抽屉「模型输入 JSON」的数据源①：列出本会话的全部 dump 文件
+    （文件名 <session>__wake_<n>__call_<k>.json，全平铺在 sessions_dumps/，
+    按 session 前缀过滤）。清单只回头部元数据（model/call_seq/timestamp，
+    部分读取不碰大 messages），内容按名取（llm-dump）。2026-12-01 zhp 需求4。
+    """
+    try:
+        iid = request.match_info["instance_id"]
+        d = _llm_dumps_dir(iid)
+    except (web.HTTPBadRequest, web.HTTPNotFound) as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=e.status)
+    sid = (request.query.get("session") or "").strip()
+    safe = sid.replace("/", "").replace("\\", "")
+    if not safe or safe != sid or ".." in safe:
+        return web.json_response({"ok": False, "error": "invalid session"}, status=400)
+    prefix = f"{safe}__"
+    # source=full → llm_payload_dumps/（HTTP 发出的完整字节流，含 tools/
+    # reasoning/thinking——「模型真正看到的」唯一权威源）；缺省=会话级轻量
+    # dump（仅 messages）。查看器（执行抽屉「模型输入」）走 full。
+    full = (request.query.get("source") or "").strip() == "full"
+    if full:
+        d = d.parent / "llm_payload_dumps"
+        name_re = _LLM_PAYLOAD_NAME_RE
+    else:
+        name_re = _LLM_DUMP_NAME_RE
+    dumps = []
+    try:
+        for p in sorted(d.glob("*.json")):
+            if not p.name.startswith(prefix):
+                continue
+            m = name_re.match(p.name)
+            if not m:
+                continue
+            # 头部元数据部分读取（messages 可到百 KB 级，清单页不整读）。
+            # dump 是 indent=2 漂亮打印，截断后拼不回合法 JSON——直接对头部
+            # 片段做字段正则抽取（model/timestamp 均为无引号冲突的简单串）。
+            head_blob = p.read_text(encoding="utf-8")[:800]
+            _mv = re.search(r'"model":\s*"([^"]*)"', head_blob)
+            _tv = re.search(r'"timestamp":\s*"([^"]*)"', head_blob)
+            # usage（真实 token 数）由 _record_token_usage 响应后回填到文件尾——
+            # 尾部 800 字节读取即可拿到（usage 是最后一个顶层键、纯平铺整数）。
+            usage = None
+            try:
+                sz = p.stat().st_size
+                with open(p, "rb") as f:
+                    f.seek(max(0, sz - 800))
+                    tail_blob = f.read().decode("utf-8", "ignore")
+                _uv = re.search(r'"usage":\s*\{([^{}]*)\}', tail_blob)
+                if _uv:
+                    def _gi(key: str) -> int:
+                        _x = re.search(rf'"{key}":\s*(\d+)', _uv.group(1))
+                        return int(_x.group(1)) if _x else 0
+                    usage = {
+                        "in": _gi("prompt_tokens"),
+                        "out": _gi("completion_tokens"),
+                        "cached": _gi("cached_tokens"),
+                    }
+            except OSError:
+                pass
+            dumps.append({
+                "file": p.name,
+                "wake": int(m.group(1)),
+                "call": int(m.group(2)),
+                "model": _mv.group(1) if _mv else "",
+                "timestamp": _tv.group(1) if _tv else "",
+                "usage": usage,
+            })
+    except OSError:
+        return web.json_response({"ok": True, "dumps": []})
+    dumps.sort(key=lambda x: (x["wake"], x["call"]))
+    return web.json_response({"ok": True, "dumps": dumps})
+
+
+async def get_instance_llm_dump(request: web.Request) -> web.Response:
+    """GET /api/app/instances/{id}/llm-dump?name=<file> —— 单次调用输入 dump 全文。
+
+    数据源②：按名取一个 dump 的解析后全文（模型看到的字面 messages——
+    ground truth，与前端渲染可能不一致）。文件名白名单正则（无路径分隔）+
+    限定本实例 sessions_dumps 目录内，防穿越。"""
+    try:
+        iid = request.match_info["instance_id"]
+        d = _llm_dumps_dir(iid)
+    except (web.HTTPBadRequest, web.HTTPNotFound) as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=e.status)
+    name = (request.query.get("name") or "").strip()
+    # 两种命名都放行：sessions_dumps 的 <sid>__wake_<n>__call_<k>.json 与
+    # llm_payload_dumps 的 <sid>__wake_<n>__call_<k>__<unix_ms>.json（完整
+    # HTTP 字节流含 tools/reasoning——「原本的内容」唯一权威源）。按名归 dir。
+    if "/" in name or "\\" in name or ".." in name or not (
+        _LLM_DUMP_NAME_RE.match(name) or _LLM_PAYLOAD_NAME_RE.match(name)
+    ):
+        return web.json_response({"ok": False, "error": "invalid name"}, status=400)
+    if _LLM_PAYLOAD_NAME_RE.match(name):
+        d = d.parent / "llm_payload_dumps"
+    p = d / name
+    if not p.is_file():
+        return web.json_response({"ok": False, "error": "dump not found"}, status=404)
+    try:
+        dump = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return web.json_response({"ok": False, "error": "failed to parse dump"}, status=500)
+    return web.json_response({"ok": True, "dump": dump})
 
 
 async def put_instance_tools(request: web.Request) -> web.Response:

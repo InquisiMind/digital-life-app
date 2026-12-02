@@ -407,6 +407,18 @@ def _render_stats(items: list[dict]) -> str:
     return head + "\n" + rule
 
 
+def _render_child_line(item: dict, now_dt: Any) -> list[str]:
+    """子账紧凑行（挂在父账下缩进）——子账=行动步骤，一行一条（2026-12-01 zhp）。"""
+    task = item["task"]
+    st = {"in_progress": "▶", "paused": "⏸", "idea": "💡"}.get(task.status, "")
+    due = ""
+    if task.deadline:
+        rd = _relative_days(task.deadline, now_dt)
+        if rd is not None:
+            due = f" · {'⚠️过期' + str(abs(int(rd))) + '天' if rd < 0 else f'{int(rd)}天后'}"
+    return [f"  └ **{_truncate(task.title, 50)}** (id={task.id}) {st}{due}"]
+
+
 def render_my_board(iid: str, now_dt: Any) -> str:
     """渲染「我的待办」面板。
 
@@ -444,8 +456,23 @@ def render_my_board(iid: str, now_dt: Any) -> str:
         meta_line = _project_meta_line(pid, iid) if pid else ""
         if meta_line:
             lines.append(meta_line)
-        for item in proj_items:
+        ids_in_proj = {i["task"].id for i in proj_items}
+        tops = [i for i in proj_items if not (i["task"].parent_id and i["task"].parent_id in ids_in_proj)]
+        kids: dict[str, list[dict]] = {}
+        for i in proj_items:
+            ppid = i["task"].parent_id
+            if ppid and ppid in ids_in_proj:
+                kids.setdefault(ppid, []).append(i)
+        rendered_ids: set[str] = set()
+        for item in tops:
             lines.extend(_render_todo_lines(item, now_dt))
+            rendered_ids.add(item["task"].id)
+            for c in kids.get(item["task"].id, []):
+                lines.extend(_render_child_line(c, now_dt))
+                rendered_ids.add(c["task"].id)
+        for item in proj_items:   # 孤儿子账（父账不在看板上）：平铺兜底
+            if item["task"].id not in rendered_ids:
+                lines.extend(_render_todo_lines(item, now_dt))
 
     lines.append(_render_stats(items))
     lines.append(_board_guidance())
@@ -468,7 +495,9 @@ def _board_guidance() -> str:
         "> · **执行**：切到 进行中（开始动手）/ **暂停**（权衡后再启）——尤其 ⚡ 高优 且 0/N 待执行的\n"
         "> · **更新**：推进后写 note / 调状态 / 修订验收标准\n"
         "> · **关闭**：完成（验收达标）/ 作废（不再需要）——别让已完成的任务堆着\n"
-        "> 不需要每个都动；本次没动的原样留存待下次。"
+        "> 不需要每个都动；本次没动的原样留存待下次。\n"
+        "> ⚠️ 面板每条内容有省略（描述/详情/笔记均截断）——要继续推动某条，"
+        "先 `todo(action=\"get\", todo_id=…)` 查看完整详情（含历史笔记与会话轨迹）。"
     )
 
 

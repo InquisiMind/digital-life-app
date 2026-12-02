@@ -2016,6 +2016,54 @@ class WebVoiceSession:
         )
         self._push({"type": "tts_resume", "count": len(texts)})
 
+    # ── 断点续播（2026-12-01 zhp 需求3）──
+
+    def resume_tts_playback(self, include_interrupted: bool = False) -> dict:
+        """从打断点续播（模型判误打断后手动调用）。
+
+        与 2.5s 假打断自动恢复（_maybe_recover_interrupted）同一套账本
+        （_interrupted_at_seq → collect_recovery_texts 按 seq 取未播段 →
+        重合成播出 → tts_resume 通知壳撤灰）。差别只在触发方：自动恢复
+        限停播后 2.5s 内无新话；本方法用于打断看起来是真的（对方接着
+        说了话）之后，模型结合上下文判断"那其实是误打断"再续播。
+        include_interrupted=true 把被打断的半截段整段重播（对方只听到
+        一半时用）；默认从下一段起续（collect 按 seq 严格大于过滤，
+        seq-1 即含被打断段）。
+        """
+        seq = self._interrupted_at_seq
+        at = self._interrupted_at
+        if not seq or not at:
+            return {"ok": False, "error": "当前没有被打断的播报记录"}
+        if getattr(self, "_breakpoint_closed", False):
+            return {"ok": False, "error": "打断断点已随对方的新输入带出作废，不再续播"}
+        if time.time() - at > 300:
+            return {"ok": False, "error": "打断已超过 5 分钟，续播时机已过"}
+        after_seq = (seq - 1) if include_interrupted else seq
+        from infrastructure.perception import voice_output
+
+        texts = voice_output.collect_recovery_texts(self.instance_id, after_seq)
+        self._interrupted_at_seq = None
+        self._interrupted_at = 0.0
+        self._recovery_at = 0.0   # 撤自动恢复武装，防双重续播
+        if not texts:
+            return {"ok": False, "error": "断点之后没有未播的段落（可能已播完或已带出）"}
+        try:
+            voice = web_tts_voice(self.instance_id)
+            if not voice:
+                voice = voice_output.get_tts_voice(self.instance_id)
+            rate = web_tts_rate()
+            spoke = sum(1 for t in texts
+                        if voice_output.speak(t, voice=voice, rate=rate,
+                                              instance_id=self.instance_id))
+        except Exception:
+            logger.debug("resume playback speak failed", exc_info=True)
+            return {"ok": False, "error": "续播合成失败（TTS 通道异常）"}
+        logger.info("web-voice resume playback: %d/%d segments from seq>%d: %s",
+                    spoke, len(texts), after_seq, "".join(texts)[:40])
+        self._push({"type": "tts_resume", "count": len(texts)})
+        return {"ok": True, "resumed_segments": spoke, "total": len(texts),
+                "preview": "".join(texts)[:80]}
+
     # ── listen_more 工具支撑（2026-10-29：模型"再看一眼手机"原语）──
 
 
@@ -2970,73 +3018,93 @@ class WebVoiceSession:
         self._maybe_local_finalize()
         self._flush_pending(force=False)
 
-    def _flush_pending(self, *, force: bool) -> None:
-        """转写队列消费（2026-11-06 zhp 终版模型）：
+    def _delivery_decision(self, *, force: bool) -> tuple[bool, str]:
+        """投递判定的唯一决策点（2026-12-01 zhp「判断逻辑收口，不要分开写」）。
 
-        ASR 转写分稳定（定稿）/不稳定（partial）两部分；投递信号 =
-        **所有不稳定转写变成稳定后，且发音停顿累计 ≥1s** → 立即投递
-        （全部出队、清空队列、一次性投递）。稳定转写滞后于发音，双条件
-        与门自然吸收滞后；此模型下不可能重复投递。
-        force（会话停/说话人切换）= 信号强制成立。
+        投不投、哪条触发，全在这一个函数里；_flush_pending 只消费结论。
+        判据一览（按短路顺序）：
+          1. 队列空       → 不投（没东西可投）
+          2. force        → 投（会话停/说话人切换/收尾，信号强制成立）
+          3. 停顿闸（任一证据成立即过）：
+             - VAD 静默 ≥ 档位（声学层说"停嘴了"）
+             - 声学门静默 ≥ 档位（VAD 不可用时的降级证据）
+             - 停嘴静默 ≥ 档位（无声学层时的最后证据）
+             - ASR 停吐新字 ≥ _ASR_IDLE_FLUSH_S=1.75s（声学层被持续杂音
+               钉死时的唯一活口：声音输入的唯一证据=新字流动，字停即话完。
+               锚只在**新字**时刷新，空包/重包不刷——杂音抖动骗不动，
+               2026-10-30 保护；2026-12-01 zhp 从 2.5s 下调）
+          4. 稳定闸：全部定稿；ASR 停吐 ≥1.75s 视为流收敛（definite 长期
+             缺席的唯一兜底，2026-11-05 豆包 36s 事故形态，正常路径不触达）
+          5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
+        档位：全定稿 0.5s（豆包已判句尾停顿，重复等待减半，2026-11-06）；
+        兜底 1.0s（豆包 36s 事故的防线不动）。返回 (是否投递, 触发原因)。
+        """
+        buf = self._buf
+        if not buf.pending_content():
+            return False, "队列空"
+        if force:
+            return True, "force(会话停/说话人切换)"
+        now = time.time()
+        silence = (
+            now - self._last_vad_speech_at
+            if (self._vad.available and self._last_vad_speech_at > 0)
+            else None
+        )
+        _idle = now - self._last_speech_at
+        _gate_silence = (
+            now - self._last_gate_open_at
+            if self._last_gate_open_at > 0
+            else None
+        )
+        _asr_idle = (
+            now - self._last_asr_activity_at
+            if self._last_asr_activity_at > 0
+            else None
+        )
+        pause_s = (
+            _DELIVERY_PAUSE_CONFIRMED_S if buf.is_fully_confirmed()
+            else _DELIVERY_PAUSE_S
+        )
+        quiet_hits = [
+            name for name, hit in (
+                ("VAD静默", silence is not None and silence >= pause_s),
+                ("声学门静默", _gate_silence is not None
+                    and _gate_silence >= pause_s),
+                ("停嘴静默", silence is None and _gate_silence is None
+                    and _idle >= pause_s),
+                ("ASR停吐", _asr_idle is not None
+                    and _asr_idle >= _ASR_IDLE_FLUSH_S),
+            ) if hit
+        ]
+        if not quiet_hits:
+            return False, "停顿闸未满足"
+        if not (buf.is_fully_confirmed()
+                or (_asr_idle is not None
+                    and _asr_idle >= _ASR_IDLE_FLUSH_S)):
+            return False, "稳定闸未满足(有 partial 未定稿)"
+        if (
+            not buf.has_confirmed()
+            and len(buf.live_delta()) < 4
+            and not self._utterance_open
+        ):
+            return False, "短句留队(<4字无定稿)"
+        return True, "触发=" + "+".join(quiet_hits)
+
+    def _flush_pending(self, *, force: bool) -> None:
+        """转写队列消费（2026-11-06 zhp 终版模型；2026-12-01 判据收口）：
+
+        投递判定的唯一决策点在 _delivery_decision（不要分开写——zhp），
+        本函数只消费结论：过闸后全部出队、清空队列、一次性投递。稳定
+        转写滞后于发音，双闸与门自然吸收滞后；此模型下不可能重复投递。
+        触发分支随 utterance final 日志带出，可取证。
         """
         buf = self._buf
         self._log_stuck_if_any()
-        if not buf.pending_content():
+        ok, reason = self._delivery_decision(force=force)
+        if not ok:
             return
-        final = force
-        if not force:
-            now = time.time()
-            silence = (
-                now - self._last_vad_speech_at
-                if (self._vad.available and self._last_vad_speech_at > 0)
-                else None
-            )
-            _idle = now - self._last_speech_at
-            _gate_silence = (
-                now - self._last_gate_open_at
-                if self._last_gate_open_at > 0
-                else None
-            )
-            _asr_idle = (
-                now - self._last_asr_activity_at
-                if self._last_asr_activity_at > 0
-                else None
-            )
-            # ── 投递信号（2026-11-06 zhp 终版公式）──
-            # 全部不稳定转写变成稳定后，且发音停顿累计 ≥1.5s → 立即投递。
-            # 稳定转写滞后于发音：两条件与门，投递时刻=max(稳定时刻, 停顿
-            # 满 1.5s)，滞后被自然吸收。发音停顿的证据：VAD 静默 / 声学门
-            # 静默；ASR 停吐 ≥2.5s 等价（声音输入的唯一证据=partial 流动）。
-            # 打断播报的响应速度不在这（barge-in 走 partial 级判据）。
-            # 停顿闸分档（2026-11-06 zhp"转写到事件提交不该慢"）：definite 全定稿
-            # 时豆包已判定句尾停顿，等 1.0s 是重复等待 → 0.5s；无 definite 的
-            # 兜底路径保持 1.0s（豆包 36s 事故的防线不动）。
-            pause_s = (
-                _DELIVERY_PAUSE_CONFIRMED_S if buf.is_fully_confirmed()
-                else _DELIVERY_PAUSE_S
-            )
-            quiet = (
-                (silence is not None and silence >= pause_s)
-                or (_gate_silence is not None and _gate_silence >= pause_s)
-                or (silence is None and _gate_silence is None
-                    and _idle >= pause_s)
-                or (_asr_idle is not None and _asr_idle >= 2.5)
-            )
-            # 内容稳定：全部定稿；ASR 停吐 2.5s 视为流收敛（definite 长期
-            # 缺席的唯一兜底，2026-11-05 豆包 36s 事故形态，正常路径不触达）。
-            stable = buf.is_fully_confirmed() or (
-                _asr_idle is not None and _asr_idle >= 2.5
-            )
-            if not (stable and quiet):
-                return
-            # 杂音抖动的短活动句（<4 字且无定稿句）不值得成段——留在队列等涨
-            if (
-                not buf.has_confirmed()
-                and len(buf.live_delta()) < 4
-                and not self._utterance_open
-            ):
-                return
-            final = True
+        self._flush_fire_reason = reason
+        final = True
         _flush_speaker = self._pending_speaker  # 组装出队文本前捕获（下面清空）
         _flush_label = self._pending_speaker_label or "未知说话人"
         # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
@@ -3083,8 +3151,9 @@ class WebVoiceSession:
             if getattr(self, "_last_definite_at", 0) > 0 else "N/A"
         )
         logger.info(
-            "web-voice utterance final (停嘴→出队 %s ｜ definite→出队 %s): %s",
-            _since_mouth, _since_def, text[:40],
+            "web-voice utterance final (停嘴→出队 %s ｜ definite→出队 %s ｜ %s): %s",
+            _since_mouth, _since_def,
+            getattr(self, "_flush_fire_reason", "?"), text[:40],
         )
         # ── 链路计时锚点②：事件写入（出队→emit→DB）──
         t_timing = self._turn_timing
@@ -3771,6 +3840,11 @@ def _is_stop_command(partial: str) -> bool:
 # 从 1.5s 下调——响应更快）
 _DELIVERY_PAUSE_S = 1.0            # 投递静默闸（无 definite 兜底档，2026-11-05 定稿）
 _DELIVERY_PAUSE_CONFIRMED_S = 0.5  # 全定稿档（2026-11-06 zhp：definite=豆包已判停顿，重复等待减半）
+# ASR 停吐新字的投递触发线（2026-12-01 zhp 从 2.5s 下调 1.75s）：声学层被
+# 杂音钉死时，字停即话完——这是停顿闸与稳定闸共用的兜底证据。正常 definite
+# 延迟几百 ms，1.75s 仍有 2 倍余量；代价=噪音中句内停顿 1.75s 会提前拆段
+# （分段投递本就支持，可恢复）。
+_ASR_IDLE_FLUSH_S = 1.75
 
 SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
     "low":  dict(min_chars=5, imm_len=8, imm_cov=0.25, echo_cov=0.65, streak=2, hold_s=1.5),

@@ -19,8 +19,12 @@ TOOL_MODULES = [
     "domain.todos.tools",
     "domain.project.tools",
     "interfaces.tools.terminal_tool",
+    "interfaces.tools.tool_more_tools",
+    "interfaces.tools.contact_tools",  # contact_manage：联系人整理（社交块引导 tool_more 召回）
     "interfaces.tools.code_execution_tool",
     "interfaces.tools.mcp_tools",
+    # web_search_tool：2026-12-01 重写为 SearXNG 版（zhp 拍板开源免费本地栈——
+    # 旧博查 API 版与更早爬虫版同日退役；SearXNG 服务 ~/tools/searxng:8888）。
     "interfaces.tools.web_search_tool",
     "interfaces.tools.computer_tools",
     "interfaces.tools.voice_tools",

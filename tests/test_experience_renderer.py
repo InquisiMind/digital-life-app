@@ -332,3 +332,47 @@ def test_thought_fresh_by_age_or_session(layers_db, monkeypatch: pytest.MonkeyPa
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ── T0 字符预算（2026-12-01 400 事故根修）──────────────────────────────
+
+
+def test_t0_char_budget_demotes_giant_segment(layers_db):
+    """条数熔断在 token 时代口径失真：一条 51K 字的巨石 tool 结果照样越线
+    （DeepSeek 128K，400 全灭）。T0 加字符预算——超预算的最旧原文段降级
+    为紧凑行，新段保留。"""
+    huge = "X" * 70000   # 单段 70K 字 > 50K 预算——单独就超限
+    sdb = _FakeSessionDB({
+        "sess-a": [
+            _m("user", huge, _ts(14, 50), seg=0),
+            _m("assistant", "A场回复", _ts(14, 51), seg=0),
+        ],
+        "sess-b": [
+            _m("user", "B场两点五十八的话", _ts(14, 58), seg=0),
+            _m("assistant", "B场回复", _ts(14, 59), seg=0),
+        ],
+    })
+    out = render_experience_stream(sdb, "sess-b", _now())
+    texts = [m.get("content") or "" for m in out["raw_messages"]]
+    joined = " ".join(texts)
+    assert "B场两点五十八的话" in joined, "新场原文必须保留"
+    assert huge not in joined, "超字符预算的巨石段不得整段进 T0"
+    sys_txt = _sys_text(out)
+    assert "14:50" in sys_txt or "突发" in sys_txt or "折叠" in sys_txt or "14:5" in sys_txt, "被降级的段以紧凑行出现"
+
+
+def test_t0_char_budget_normal_sessions_unaffected(layers_db):
+    """正常体量的会话不受字符预算影响（两场全保留）。"""
+    sdb = _FakeSessionDB({
+        "sess-a": [
+            _m("user", "A场原话" * 20, _ts(14, 55), seg=0),
+            _m("assistant", "A场回复", _ts(14, 56), seg=0),
+        ],
+        "sess-b": [
+            _m("user", "B场原话", _ts(14, 58), seg=0),
+            _m("assistant", "B场回复", _ts(14, 59), seg=0),
+        ],
+    })
+    out = render_experience_stream(sdb, "sess-b", _now())
+    joined = " ".join(m.get("content") or "" for m in out["raw_messages"])
+    assert "A场原话" in joined and "B场原话" in joined

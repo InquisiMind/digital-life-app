@@ -1,150 +1,109 @@
-"""web_search — 联网检索工具（博查 Web Search API，provider 可扩展）。
+"""web_search — 联网检索（本机 SearXNG 聚合，开源免费本地优先，2026-12-01 zhp 拍板）。
 
-配置（config/local.yaml，机器级密钥不入 git）：
+前任实现：博查 API（需要 key）→ 退役；更早系统爬虫版历史仅 1 次 → 退役。
+现状：直调本机 SearXNG（~/tools/searxng，端口 8888，JSON API）。
+SearXNG 侧引擎账本：duckduckgo 可用；bing 模板失配 0 条、baidu 接口反爬
+（antiFlag 风控）——修复挂账，聚合基建已就绪。
 
-  web_search:
-    provider: bocha
-    api_key: "<博查 key>"     # 填入后工具自动出现在已配工具面的角色上
+服务起法（源码直跑，无容器）：
+  cd ~/tools/searxng && SEARXNG_SETTINGS_PATH=$PWD/searxng/settings_local.yml \
+    PYTHONPATH=$PWD nohup ./venv/bin/python -c \
+    "from searx.webapp import app; app.run(host='127.0.0.1', port=8888, threaded=True)"
 
-返回：清洗后的结果列表（标题/URL/摘要/站点/日期），供模型直接引用。
-无 key 或调用失败：工具隐藏/返回 error，不影响其他工具。
+服务不可达：返回引导性错误（不炸会话），模型可回落 mcp_ddg_search。
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger("digital_life.web_search")
 
-_API_URL = "https://api.bochaai.com/v1/web-search"
-_FRESHNESS = {None, "", "noLimit", "oneDay", "oneWeek", "oneMonth", "oneYear"}
-
-
-def _ws_cfg() -> dict[str, Any]:
-    try:
-        import yaml
-
-        from infrastructure.config import get_project_root
-
-        path = get_project_root() / "config" / "local.yaml"
-        if not path.exists():
-            return {}
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        ws = data.get("web_search") or {}
-        if not isinstance(ws, dict):
-            return {}
-        provider = str(ws.get("provider") or "bocha")
-        keys = ws.get("keys") if isinstance(ws.get("keys"), dict) else {}
-        api_key = str(ws.get("api_key") or keys.get(provider) or "").strip()
-        return {"provider": provider, "api_key": api_key}
-    except Exception:  # noqa: BLE001 — 配置缺失等同未配置
-        return {}
-
-
-def _configured() -> bool:
-    return bool(_ws_cfg().get("api_key"))
-
-
-def _bocha_search(query: str, count: int, freshness: str) -> list[dict[str, Any]]:
-    import requests
-
-    cfg = _ws_cfg()
-    resp = requests.post(
-        _API_URL,
-        headers={
-            "Authorization": f"Bearer {cfg['api_key']}",
-            "Content-Type": "application/json",
-        },
-        json={"query": query, "count": count, "summary": True,
-              "freshness": freshness or "noLimit"},
-        timeout=20,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("code") not in (200, 0):
-        raise RuntimeError(f"bocha 返回异常: {str(data.get('msg') or data)[:200]}")
-    pages = ((data.get("data") or {}).get("webPages") or {}).get("value") or []
-    out = []
-    for p in pages:
-        out.append({
-            "title": p.get("name") or "",
-            "url": p.get("url") or "",
-            "summary": p.get("summary") or p.get("snippet") or "",
-            "site": p.get("siteName") or "",
-            "date": (p.get("datePublished") or p.get("dateLastCrawled") or "")[:10],
-        })
-    return out
+_SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
 
 
 def _handle_web_search(args: dict[str, Any], **_) -> str:
-    import json
-
     query = str(args.get("query") or "").strip()
     if not query:
         from interfaces.tools.registry import tool_error
 
-        return tool_error("必须传 query")
-    count = max(1, min(int(args.get("count") or 8), 10))
-    freshness = str(args.get("freshness") or "noLimit")
-    if freshness not in _FRESHNESS:
-        freshness = "noLimit"
+        return tool_error("query is required")
     try:
-        results = _bocha_search(query, count, freshness)
-    except Exception as exc:  # noqa: BLE001 — 工具边界：HTTP/配额错误转模型可读的 error
+        num = max(1, min(10, int(args.get("num") or 5)))
+    except (TypeError, ValueError):
+        num = 5
+
+    import httpx
+
+    try:
+        # trust_env=False：目标是本机 SearXNG，macOS 系统代理开着时 httpx 会把
+        # 127.0.0.1 也送进 Clash（httpx 不读系统例外清单）——白绕一圈且多一跳故障点。
+        r = httpx.get(
+            f"{_SEARXNG_URL}/search",
+            params={"q": query, "format": "json", "language": "zh-CN"},
+            timeout=20.0,
+            trust_env=False,
+        )
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:  # noqa: BLE001 — 服务不可达给引导性错误
+        logger.warning("web_search SearXNG unreachable: %s", e)
         from interfaces.tools.registry import tool_error
 
-        return tool_error(f"搜索失败：{exc}（可稍后重试、换检索词，或用 execute_code 直接抓目标站点）")
-    if not results:
-        return json.dumps({"query": query, "results": [],
-                           "note": "无结果——可换检索词/切英文/放宽 freshness 后重试"},
-                          ensure_ascii=False)
-    return json.dumps({"query": query, "count": len(results), "results": results},
-                      ensure_ascii=False)
+        return tool_error(
+            f"本机检索服务（SearXNG）不可达：{type(e).__name__}。可回落 mcp_ddg_search。"
+        )
 
+    results = []
+    for item in (data.get("results") or [])[:num]:
+        results.append(
+            {
+                "title": str(item.get("title") or "")[:120],
+                "url": str(item.get("url") or "")[:300],
+                "snippet": str(item.get("content") or "")[:220],
+                "engine": item.get("engine"),
+            }
+        )
+    out: dict[str, Any] = {"ok": True, "query": query, "count": len(results), "results": results}
+    unresp = data.get("unresponsive_engines") or []
+    if unresp:
+        out["note"] = f"部分引擎异常: {unresp}"
+    from interfaces.tools.registry import tool_result
 
-def _schema() -> dict[str, Any]:
-    return {
-        "name": "web_search",
-        "description": (
-            "联网搜索 — 检索公开网页（中文为主），返回标题/链接/摘要/站点/日期。"
-            "用于：企业现状、行业数据、新闻舆情、政策法规等一切需要最新公开信息的场景。"
-            "要点：①专有名词、公司名建议中英文各搜一次；"
-            "②时效敏感的加 freshness（如 oneYear）；"
-            "③关键数字仍须回原始出处核对（配合 s01 证据分级）。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "检索词（一句话，可含公司名/指标名）"},
-                "count": {"type": "integer", "description": "结果条数，默认 8，最多 10"},
-                "freshness": {"type": "string", "enum": ["noLimit", "oneDay", "oneWeek",
-                                                         "oneMonth", "oneYear"],
-                              "description": "时效范围：限定最近发布时间"},
-            },
-            "required": ["query"],
-        },
-    }
+    # tool_result 自带 json.dumps——传 dict；传已序列化字符串会双重编码
+    return tool_result(out)
 
 
 def register(registry=None) -> None:
-    (registry or _registry()).register(
+    from interfaces.tools.registry import registry as reg
+
+    target = registry or reg
+    target.register(
         name="web_search",
         toolset="research",
-        schema=_schema(),
+        schema={
+            "name": "web_search",
+            "description": (
+                "联网搜索（本机 SearXNG 聚合引擎，开源本地栈）。查事实/新闻/资料，"
+                "返回标题+链接+摘要。中文 query 直接用中文。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "num": {"type": "integer", "description": "返回条数，默认 5，最多 10"},
+                },
+                "required": ["query"],
+            },
+        },
         handler=_handle_web_search,
-        check_fn=_configured,
-        requires_env=(),
-        description="联网搜索（博查）",
-        emoji="🔍",
-        max_result_size_chars=16_000,
+        check_fn=lambda: True,
+        emoji="🔎",
+        description="网页搜索（SearXNG 聚合）",
     )
 
 
-def _registry():
-    from interfaces.tools.registry import registry
-
-    return registry
-
-
-register()  # import 副作用：随模块装载自动注册（与其他工具模块一致）
+register()  # import 副作用：随模块装载自动注册

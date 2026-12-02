@@ -63,8 +63,10 @@ def _computer_available() -> bool:
 # 跟随帧压缩（2026-11-18 token 暴量实案）：跟随是"看一眼屏幕"不是取证，
 # 1710×1107 PNG 863KB（base64 1.15MB）每轮注入把单 call 烧到 40 万+ token。
 # 1280 宽 JPEG 70 ≈ 100KB（token 降 ~8 倍），"看见什么"语义无损。
-_FOLLOW_FRAME_MAX_WIDTH = 1280
-_FOLLOW_FRAME_JPEG_QUALITY = 70
+# 2026-12-01 再收紧：感知会话 46 call 每轮贴帧（cap 被新事件重置，另修），
+# 100KB×46 ≈ 650 万字符纯图。1024/55 ≈ 45KB，屏幕语义仍可辨。
+_FOLLOW_FRAME_MAX_WIDTH = 1024
+_FOLLOW_FRAME_JPEG_QUALITY = 55
 _FOLLOW_FRAME_KEEP = 8   # follow_*.{png,jpg} 只留最近 N 张——每轮 LLM call 落一张，不清就吃满盘
 
 

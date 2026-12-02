@@ -19,6 +19,62 @@ from .board import render_my_board
 logger = logging.getLogger("digital_life.domain.todos")
 
 
+def _discipline_hint(tasks: list[dict] | None = None) -> str:
+    """账本纪律动态提示（挂账纪律的机械提醒位）。
+
+    数据依据（2026-12-01 真库 93 条）：整月 in_progress=0——活全在
+    planned→done 直通，中间态从不上账，唤醒一断在飞的活就丢（11-30
+    事故形态）。业界对齐（Claude Code TodoWrite）：任意时刻恰好一个
+    in_progress——0 个=没人挂账；>1 个=同时挂多账，没有真账；恰好
+    一个=纪律在线，不扰。"""
+    try:
+        if tasks is None:
+            tasks = list_tasks()
+        in_prog = [t for t in tasks if (t.get("status") or "") == "in_progress"]
+        if len(in_prog) > 1:
+            titles = "、".join((t.get("title") or "")[:12] for t in in_prog[:3])
+            return (
+                f"提示：有 {len(in_prog)} 个 in_progress（{titles}…）——同时挂"
+                "多账=没有真账。留一个正在干的，其余改回 planned 或补 paused 卡点。"
+            )
+        if in_prog:
+            return ""
+        planned = [t for t in tasks if (t.get("status") or "") == "planned"]
+        if planned:
+            return (
+                "提示：当前没有任何 in_progress，但有 planned 活。开工前先把要干"
+                "的那条 start 成 in_progress 再动手——挂了账的活，唤醒被打断也不"
+                "丢（看板是「我在干什么」的唯一窗口）。"
+            )
+        return ""
+    except Exception:
+        return ""
+
+
+def _task_session_trail(task_id: str) -> list[dict]:
+    """待办↔session 轨迹（todo_sessions 表，session 收权钩子写入）。
+
+    2026-12-01 zhp 五点定稿⑥：待办维度记忆追踪——每条待办关联哪些
+    wake/session、各自干了什么（digest），就是这条待办的进度信息，
+    详情的一部分。查失败返回空（绝不影响工具主流程）。
+    """
+    try:
+        from ._infra import get_db
+
+        db = get_db()
+        try:
+            rows = db.execute(
+                "SELECT session_id, digest, started_at, ended_at FROM todo_sessions "
+                "WHERE task_id=? ORDER BY started_at DESC LIMIT 20",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            db.close()
+    except Exception:
+        return []
+
+
 def register_task_tools(
     *,
     registry: Any | None = None,
@@ -28,6 +84,13 @@ def register_task_tools(
         registry = _registry
 
     def _j(obj):
+        # 账本纪律提示随工具结果带出（Claude Code TodoWrite 模式：纪律在
+        # 动作的下一拍提醒，不靠提示词祈祷）。只在成功结果上附加，错误
+        # 回复保持干净。
+        if isinstance(obj, dict) and obj.get("ok"):
+            hint = _discipline_hint()
+            if hint:
+                obj.setdefault("hint", hint)
         return json.dumps(obj, ensure_ascii=False, default=str)
 
     # ── task ──
@@ -51,11 +114,13 @@ def register_task_tools(
             task_type = (args.get("type") or "").strip()
             acceptance_criteria = (args.get("acceptance_criteria") or "").strip()
             detail = (args.get("detail") or "").strip()
+            pid = (args.get("parent_id") or "").strip() or None   # 子账=行动步骤（2026-12-01 zhp）
             result = create_task(
                 title, description, priority, deadline, tags,
                 status="planned", source=source, linked_deliverable_id=linked, type=task_type,
                 acceptance_criteria=acceptance_criteria,
                 detail=detail,
+                parent_id=pid,
             )
             return _j(result)
 
@@ -78,6 +143,7 @@ def register_task_tools(
             result = get_task(task_id)
             if not result:
                 return _j({"ok": False, "reason": f"待办 {task_id} 不存在"})
+            result["session_trail"] = _task_session_trail(task_id)
             return _j(result)
 
         if action == "update":
@@ -88,20 +154,40 @@ def register_task_tools(
             # 注意 '' 也会覆盖(用户主动清空 → 不该 None 化)
             detail_raw = args.get("detail")
             detail = detail_raw if detail_raw is not None else None
+            # parent_id: 显式传才动（挂父=拆解；'' 清空解除父子）
+            pid_raw = args.get("parent_id")
             result = update_task(task_id, title=title or None, description=description or None,
                                  acceptance_criteria=acceptance_criteria,
                                  detail=detail,
                                  priority=priority if priority != "medium" else None,
-                                 deadline=deadline, tags=tags if tags else None)
+                                 deadline=deadline, tags=tags if tags else None,
+                                 parent_id=pid_raw if pid_raw is not None else None)
             return _j(result)
 
         if action == "start":
             if not task_id:
                 return _j({"ok": False, "reason": "todo_id 必填"})
+            # 多头预警（2026-12-01 zhp：怕"每条都点开看看"误签到——start 前已有
+            # 别的 in_progress 就在结果里带 warn，先安顿旧的；不拦截，自制优先）
+            try:
+                others = [
+                    t for t in list_tasks()
+                    if (t.get("status") or "") == "in_progress" and t.get("id") != task_id
+                ]
+            except Exception:
+                others = []
             result = update_task(task_id, status="in_progress")
             if result["ok"]:
                 detail = get_task(task_id)
+                if detail is not None:
+                    detail["session_trail"] = _task_session_trail(task_id)
                 result["task_detail"] = detail
+                if others:
+                    titles = "、".join(((t.get("title") or "")[:14]) for t in others[:2])
+                    result["warn"] = (
+                        f"已有 {len(others)} 条 in_progress（{titles}…）。确定切换？"
+                        "旧的先 paused（写卡点）或 done——别多头挂账。"
+                    )
             return _j(result)
 
         if action == "pause":
@@ -156,11 +242,12 @@ def register_task_tools(
             "description": (
                 "待办/任务管理工具——创建、查看、推进、完成我要做的事。"
                 "一切皆待办：小到回一条消息、大到搭建系统，都是这条工具管。"
-                "action='create' 创建（title必填，强烈建议同时填 acceptance_criteria 写明完成标准）；"
+                "action='create' 创建（title必填，title 写成动词开头的行动步骤：一步能推进、做完可验收；description 写清背景与为什么——任务要有认知；强烈建议同时填 acceptance_criteria 写明完成标准；拆解大任务时传 parent_id 建成子账——子账是行动步骤，一个父账拆出多个子账）；"
                 "action='list' 列出；"
-                "action='get' 查看详情含笔记/计划/进度；"
-                "action='update' 改属性（含 parent_id 拆解、has_workspace 挂空间、acceptance_criteria 补完成标准）；"
-                "action='start' 开始执行；"
+                "action='get' 查看完整详情：历史笔记/会话轨迹/计划/进度；"
+                "action='update' 改属性（含 parent_id 拆解/挂父、has_workspace 挂空间、acceptance_criteria 补完成标准）；"
+                "action='pause' 暂停——卡住的账不能躺平：必须写一条 todo_note 说清卡点与恢复条件（等谁/缺什么/几号重启），或决定绕行/降级/求助；"
+                "action='start' 获取任务详情并开工——返回全量详情（描述/完成标准/历史笔记/计划步骤），取详情即签到开始执行（查了=开始）；"
                 "action='done' 完成（需先执行+回复用户）；"
                 "action='cancel' 取消；"
                 "action='search' 搜索。"

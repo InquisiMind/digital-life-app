@@ -335,6 +335,57 @@ def list_messages(chat_id: str, limit: int = 30) -> list[dict]:
         conn.close()
 
 
+def chat_members(chat_id: str, *, limit: int = 12) -> list[dict]:
+    """群成员名册：在该群说话过的身份（platform_sender + 最近显示名 + 最近活跃）。
+
+    用途: social_context 社群段细化（2026-12-01 zhp：群成员 ID/姓名可列，
+    权威维护仍在「我的朋友」段）。按最近活跃倒序，cap limit。
+    """
+    _ensure_schema()
+    conn = _connect(messages_db_path())
+    try:
+        rows = conn.execute(
+            """
+            SELECT platform_sender, MAX(sender_name), COUNT(*), MAX(ts)
+            FROM messages
+            WHERE chat_id=? AND platform_sender!=''
+            GROUP BY platform_sender
+            ORDER BY MAX(ts) DESC LIMIT ?
+            """,
+            (chat_id, limit),
+        ).fetchall()
+    except Exception as exc:
+        logger.warning("chat_members failed (chat=%s): %s", chat_id[:16], exc)
+        return []
+    finally:
+        conn.close()
+    return [
+        {"platform_sender": r[0], "sender_name": r[1] or "", "count": r[2], "last_ts": r[3] or ""}
+        for r in rows
+    ]
+
+
+def activity_by_chat() -> dict[str, dict]:
+    """每个窗口的活跃档案：{chat_id: {"count": 条数, "last_ts": 最后活跃}}。
+
+    用途: social_context 渲染「死口子不展示」——归档里零流量窗口（从未有过
+    一条消息）不注入，免得模型对着没用过的口子回话（1201 实证：两个从未
+    用过的窗口在注入里冒充门牌）。一次 GROUP BY 全量，毫秒级。
+    """
+    _ensure_schema()
+    conn = _connect(messages_db_path())
+    try:
+        rows = conn.execute(
+            "SELECT chat_id, COUNT(*), MAX(ts) FROM messages GROUP BY chat_id"
+        ).fetchall()
+    except Exception as exc:
+        logger.warning("activity_by_chat failed: %s", exc)
+        return {}
+    finally:
+        conn.close()
+    return {r[0]: {"count": r[1], "last_ts": r[2] or ""} for r in rows if r[0]}
+
+
 def last_inbound_per_sender(senders: list[str]) -> dict[str, dict]:
     """批量查询每个 platform_sender 的最后一条入站消息。
 

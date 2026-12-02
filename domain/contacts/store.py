@@ -94,10 +94,16 @@ def ensure_schema() -> None:
                 contact_id TEXT NOT NULL,
                 platform TEXT NOT NULL,
                 platform_id TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (contact_id, platform, platform_id)
             )
             """
         )
+        # 兼容旧库：contact_ids.notes 可能不存在（通道级备注，2026-12-01）
+        try:
+            conn.execute("ALTER TABLE contact_ids ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+        except sqlite3.Error:
+            pass
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_contact_ids_lookup "
             "ON contact_ids(platform, platform_id)"
@@ -292,13 +298,15 @@ def _load_ids_grouped(conn: sqlite3.Connection, contact_ids: list[str]) -> dict[
         return {}
     placeholders = ",".join("?" * len(contact_ids))
     rows = conn.execute(
-        f"SELECT contact_id, platform, platform_id FROM contact_ids "
+        f"SELECT contact_id, platform, platform_id, notes FROM contact_ids "
         f"WHERE contact_id IN ({placeholders}) ORDER BY platform, platform_id",
         contact_ids,
     ).fetchall()
     out: dict[str, list[dict]] = {}
-    for cid, platform, platform_id in rows:
-        out.setdefault(cid, []).append({"platform": platform, "platform_id": platform_id})
+    for cid, platform, platform_id, notes in rows:
+        out.setdefault(cid, []).append(
+            {"platform": platform, "platform_id": platform_id, "notes": notes or ""}
+        )
     return out
 
 
@@ -782,6 +790,48 @@ def upsert_chat(chat_id: str, name: str = "", chat_type: str = "",
         conn.close()
 
 
+def resolve_contact(query: str) -> dict | None:
+    """按 UUID / 精确名 / 唯一子串找联系人。找不到或歧义返回 None。
+
+    contact_manage 等代理工具用：agent 看到的是名字，不是 UUID。
+    """
+    q = (query or "").strip()
+    if not q:
+        return None
+    cs = list_contacts() or []
+    for c in cs:
+        if c.get("id") == q:
+            return c
+    exact = [c for c in cs if (c.get("name") or "").strip() == q]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None  # 同名多条 = 该整理了，别猜
+    hits = [c for c in cs if q in (c.get("name") or "")]
+    return hits[0] if len(hits) == 1 else None
+
+
+def set_channel_note(contact_id: str, platform: str, platform_id: str, note: str) -> bool:
+    """写通道级备注（contact_ids.notes，2026-12-01）。"""
+    if not contact_id or not (platform or "").strip() or not (platform_id or "").strip():
+        return False
+    try:
+        conn = sqlite3.connect(str(_state_db_path()))
+        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            cur = conn.execute(
+                "UPDATE contact_ids SET notes=? WHERE contact_id=? AND platform=? AND platform_id=?",
+                ((note or "").strip(), contact_id, platform.strip(), platform_id.strip()),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("set_channel_note failed: %s", exc)
+        return False
+
+
 def lookup_chat(chat_id: str) -> dict | None:
     """OC → {name, type}。无档案返回 None（调用方中性显示，不猜类型）。"""
     cid = (chat_id or "").strip()
@@ -935,8 +985,9 @@ def set_chat_policy(chat_id: str, policy: str) -> bool:
         conn.close()
 
 
-def get_or_create_stub(platform: str, platform_id: str, *, kind: str = "human") -> dict | None:
-    """Lookup (platform, platform_id) → contact；未命中则原子创建一个 stub (name='')。
+def get_or_create_stub(platform: str, platform_id: str, *, kind: str = "human",
+                       display_name: str = "") -> dict | None:
+    """Lookup (platform, platform_id) → contact；未命中则原子创建一个 stub。
 
     用于入站消息时自动注册未知 sender。并发安全：transaction + UNIQUE PK。
     返回 None 当 platform/platform_id 为空。
@@ -944,6 +995,9 @@ def get_or_create_stub(platform: str, platform_id: str, *, kind: str = "human") 
     kind: 新建联系人时的种类（human/bot/system）。已有记录时，若旧 kind 是
     默认 'human' 且本次传入 bot/system，则升级 kind——飞书 event.sender_type
     是比"第一次见到时 name 为空"更可靠的"这是机器人"判据。
+
+    display_name: 新建时写入平台显示名（2026-12-01：此前群发言人全建成无名档，
+    社关块冒 (待识别)、@名字转不动 @ 标签）。只在新建时生效，已有档的名字不动。
     """
     if not platform or not platform_id:
         return None
@@ -984,15 +1038,17 @@ def get_or_create_stub(platform: str, platform_id: str, *, kind: str = "human") 
                 }
                 return d
             return None
-        # 不存在 → 建 stub
+        # 不存在 → 建 stub（notes 留空：机器文案不进库——'auto-registered stub'
+        # 曾被 social_context 原样注入给模型；名字/备注该由人补）
         _kind = (kind or "human").strip().lower() or "human"
-        if _kind not in ("human", "bot", "system"):
+        if _kind not in ("human", "agent", "bot", "system"):
             _kind = "human"
         cid = str(uuid.uuid4())
+        _dname = (display_name or "").strip()
         conn.execute(
             "INSERT INTO contacts (id, name, notes, kind, updated_at) "
-            "VALUES (?, '', 'auto-registered stub', ?, ?)",
-            (cid, _kind, _now_iso()),
+            "VALUES (?, ?, '', ?, ?)",
+            (cid, _dname, _kind, _now_iso()),
         )
         conn.execute(
             "INSERT INTO contact_ids (contact_id, platform, platform_id) VALUES (?, ?, ?)",
@@ -1004,7 +1060,7 @@ def get_or_create_stub(platform: str, platform_id: str, *, kind: str = "human") 
         return {
             "id": cid,
             "name": "",
-            "notes": "auto-registered stub",
+            "notes": "",
             "kind": _kind,
             "blocked": False,
             "block_reason": "",

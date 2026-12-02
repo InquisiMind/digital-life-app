@@ -940,17 +940,16 @@ __all__ = []
 
 
 def _handle_sense_file(args: Dict[str, Any], **_) -> str:
-    """通用文件读: 读 memories/ 下的 .md 文件 (rules/lessons/context/insights/scratchpad/self_knowledge)."""
+    """通用文件读: 只读 memories/ 下三个有机制闭环的活本（2026-12-01 zhp 治理：
+    rules/scratchpad/self_knowledge 是 cognition 库诞生前的文件形态残留（rules.md
+    三个月没更新、scratchpad 11 字节空、lessons 文件根本不存在——认知/教训的正道
+    是 add_cognition + recall_memory），读口下线；文件本体在 archive。"""
     name = str(args.get("name") or "").strip().lower()
     n = int(args.get("n") or 10)
     # name → file 映射
     FILE_MAP = {
-        "rules": ("RULES.md", "read_rules"),
-        "lessons": ("LESSONS.md", "read_lessons"),
         "context": ("CONTEXT.md", "read_context"),
         "insights": ("INSIGHTS.md", "read_insights"),
-        "scratchpad": ("SCRATCHPAD.md", "read_scratchpad"),
-        "self_knowledge": ("SELF_KNOWLEDGE.md", "read_self_knowledge"),
         "consciousness": ("CONSCIOUSNESS.md", None),
     }
     if name not in FILE_MAP:
@@ -986,18 +985,18 @@ registry.register(
     schema={
         "name": "sense_file",
         "description": (
-            "读取记忆文件内容。可选: rules(规则), lessons(教训), context(交接上下文), "
-            "insights(灵感碎片), scratchpad(草稿), self_knowledge(自我认知), consciousness(意识流)."
+            "翻我的三本活笔记本（整读，不搜索——带问题找历史用 recall_memory）："
+            "context(交接卡全景), insights(近期灵感/卡点/警示, 默认近 7 天), "
+            "consciousness(意识流原文)。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "enum": ["rules", "lessons", "context", "insights", "scratchpad", "self_knowledge", "consciousness"],
-                    "description": "要读的文件名",
+                    "enum": ["context", "insights", "consciousness"],
+                    "description": "要读的笔记本",
                 },
-                "n": {"type": "integer", "description": "返回条数 (lessons 用), 默认 10"},
                 "days_back": {"type": "integer", "description": "insights 回溯天数, 默认 7"},
             },
             "required": ["name"],

@@ -438,7 +438,10 @@ def _assess_session_cognition(rows: Any, session_id: str) -> Optional[Dict[str, 
         keys = m.keys()
         content = m["content"] if "content" in keys else None
         role = m["role"] if "role" in keys else None
-        if role != "tool" or not content or "联想命中" not in content:
+        # 召回行识别：新头「自动联想」（2026-12-01）或旧头「联想命中」（DB 回灌历史库存）
+        if role != "tool" or not content or (
+            "联想命中" not in content and "自动联想" not in content
+        ):
             continue
         # 面包屑行形如: "- 🔍[LESSON·长期] #1234 (1d前) 认知正文…"
         for match in re.finditer(r"#(\d+)(?:\s*\([^)\n]*\))?[ \t]*(.*)", content):
@@ -578,47 +581,29 @@ def _should_generate_segment(session_db: Any, session_id: str) -> bool:
     return True
 
 
-_SEGMENT_NARRATIVE_PROMPT = """回顾你这一段经历，写下结构化记忆。
+_SEGMENT_NARRATIVE_PROMPT = """回顾你这一段经历，写给下一段的自己（"我"恒指我自己）。读者只要行动素材——每写一句自问："下一段的我会因为这句话而做得更好吗？"不会就不写。
 
-## 要求
-- 第一人称"我"
-- 抓主干：使命、决策、转折、产出、线头
-- 不写流水账，要写意图与结果
-- 决策写"为什么这么选"和"放弃了什么"
-- 提到具体工具调用、文件时带 ID 引用
-- 用 YAML 输出（schema 见下）
+人称纪律：写他人必须用具体称呼（名字/备注，如"小明""林语"；声纹未识别写"未知说话人"并带时间），不写裸"他/她"——下一段的我认不出裸指代。
 
-## 输出 schema
-session_id: {session_id}
-segment_index: {segment_index}
-mission: | 这一段的使命是什么（不是"做了什么"，是"为什么"）
-decisions:
-  - choice: "做了什么选择"
-    reason: "为什么这么选"
-    rejected: ["放弃的替代方案"]
-trajectory:
-  - 阶段描述: 做了什么
-outputs:
-  files:
-    - path: "文件路径"
-      tool_call_id: 调用ID
-  memory_writes:
-    - target: "写入目标（LESSONS.md等）"
-      tool_call_id: 调用ID
-surprises:
-  - "意外情况及应对"
-open_threads:
-  - "留给下段的线头"
-entities:
-  - name: "实体名"
-    type: "实体类型"
+五个小节（markdown 标题+条目，第一人称）：
 
-## 核心提问
-- 这一段的使命是什么（不是"做了什么"，是"为什么"）
-- 关键抉择在哪？为什么这么选？拒绝了什么？
-- 有什么意外？怎么应对？
-- 沉淀了什么到永久记忆？
-- 留给下一段的线头是什么？
+## 别人说了什么
+对话里值得记的原话要点，逐条——他人的请求/承诺/点名/有信息量的观点（每条带具体称呼）。这是最高保真层，宁多勿漏。
+
+## 干了什么
+主线与关键结论。数字、版本、路径、文件名、ID 原样保留，别概括到失真。
+
+## 踩坑与修复
+错了什么、怎么发现、怎么修的——留着防止重犯。没有就写"无"。
+
+## 重要新事实
+学到的方法、口径、配置、规律——"三个月后还成立吗"通过的那种。没有就写"无"。
+
+## 没做完
+未完成/欠着的事，每条写清触发条件——谁点名（具体称呼）、几号做、等什么。没有就写"无"。
+
+静默醒（没做任何动作）允许极短：其他节写"无"，但「别人说了什么」照记。
+例行动作（查状态、看时间）与思维过程（怎么权衡、放弃了什么、怎么应对意外）不写。
 
 对话记录：
 {conversation}
@@ -760,6 +745,11 @@ def _generate_segment_digest(session_db: Any, session_id: str, segment_index: in
         "tool_counts": tool_counts,
         "end_reason": end_reason,
         "message_count": len(rows),
+        # 有无助手发言（内容非空）：和 tool_counts 一起构成"零信息段"判据——
+        # 纯框架注入段（视觉跟随帧等）两者皆无，叙事只会是空壳（1201 实证）。
+        "assistant_speech": any(
+            m["role"] == "assistant" and (m["content"] or "").strip() for m in rows
+        ),
         "start_msg_id": rows[0]["id"] if rows else None,
         "end_msg_id": rows[-1]["id"] if rows else None,
     }
@@ -839,19 +829,14 @@ def _generate_segment_narrative_fallback(digest_data: Dict[str, Any]) -> str:
         if k not in _IGNORE_TOOLS
     )
     parts = [
-        f"session_id: {digest_data.get('session_id', '')}",
-        f"segment_index: {digest_data.get('segment_index', 0)}",
-        f"mission: |",
-        f"  持续{digest_data.get('duration_sec', 0)}秒，结束原因：{digest_data.get('end_reason', '')}",
-        "decisions: []",
-        "trajectory: []",
-        "outputs:",
-        f"  tool_summary: {tool_counts_str}",
-        "surprises: []",
-        "open_threads: []",
-        "entities: []",
+        "## 干了什么",
+        f"持续{digest_data.get('duration_sec', 0)}秒，结束原因：{digest_data.get('end_reason', '')}。",
+        f"工具使用：{tool_counts_str}。" if tool_counts_str else "",
+        "（叙事生成失败，此为规则兜底——详情回查原始消息。）",
+        "## 没做完",
+        "无",
     ]
-    return "\n".join(parts)
+    return "\n".join(p for p in parts if p)
 
 
 def _save_segment_narrative(
@@ -910,6 +895,11 @@ def _generate_all_segment_narratives(session_db: Any, session_id: str, db: sqlit
 
         digest_data = _generate_segment_digest(session_db, session_id, seg_idx)
         if not digest_data:
+            continue
+
+        # 零信息段不产叙事：无工具动作且助手没说过话（纯框架注入段，如视觉跟随帧）——
+        # 这种段存进去的只有空骨架，注入回上下文是纯噪音（1201 感知信号会话 25 条空壳实证）。
+        if not digest_data.get("tool_counts") and not digest_data.get("assistant_speech"):
             continue
 
         narrative = _generate_segment_narrative_llm(session_db, session_id, seg_idx, str(_get_db_path()))
@@ -1025,37 +1015,28 @@ _FOLD_REDUCE_PROMPT = """你是数字生命的记忆总结助手。下面是同�
 {chunks}
 """.strip()
 
-_SEGMENT_REDUCE_PROMPT = """你在为一段经历写结构化记忆。下面是这段经历切成若干块后，每块的小结（按时间顺序）。
-请合并成最终的结构化叙事，覆盖全部小结里的动作与交付。
+_SEGMENT_REDUCE_PROMPT = """你在为一段经历写总结，写给下一段的自己（"我"恒指我自己）。下面是这段经历切成若干块后，每块的小结（按时间顺序），请合并成最终版。
 
-要求：
-- 第一人称"我"，不写流水账，写意图与结果
-- 决策写"为什么这么选"和"放弃了什么"
-- 对外交付（发给谁什么文件/消息）必须出现在 outputs 或 trajectory 里
-- 用 YAML 输出（schema 见下）
+人称纪律：写他人必须用具体称呼（名字/备注；声纹未识别写"未知说话人"并带时间），不写裸"他/她"。
 
-## 输出 schema
-session_id: {session_id}
-segment_index: {segment_index}
-mission: | 这一段的使命是什么（不是"做了什么"，是"为什么"）
-decisions:
-  - choice: "做了什么选择"
-    reason: "为什么这么选"
-    rejected: ["放弃的替代方案"]
-trajectory:
-  - 阶段描述: 做了什么
-outputs:
-  files:
-    - path: "文件路径"
-  memory_writes:
-    - target: "写入目标（LESSONS.md等）"
-surprises:
-  - "意外情况及应对"
-open_threads:
-  - "留给下段的线头"
-entities:
-  - name: "实体名"
-    type: "实体类型"
+五个小节（markdown 标题+条目，第一人称）：
+
+## 别人说了什么
+各块里他人请求/承诺/点名/有信息量观点的原话要点，逐条（每条带具体称呼）。
+
+## 干了什么
+主线与关键结论。数字、版本、路径、文件名、ID 原样保留。
+
+## 踩坑与修复
+错了什么、怎么修的。没有就写"无"。
+
+## 重要新事实
+值得沉淀的方法/口径/规律。没有就写"无"。
+
+## 没做完
+全部未完成项，每条写清触发条件——谁点名、几号做、等什么。
+
+写每一句前自问："下一段的我会因为这句话而做得更好吗？"会就写，不会就不写。
 
 各块小结：
 {chunks}

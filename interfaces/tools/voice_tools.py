@@ -69,6 +69,38 @@ def _handle_get_latest_input(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"ok": False, "error": f"get_latest_input failed: {exc}"}, ensure_ascii=False)
 
 
+def _handle_resume_tts_playback(args, **kwargs):
+    """续播被打断的播报（模型判误打断后手动调用，2026-12-01 zhp 需求3）。
+
+    进程内有会话直调；worker 进程内无会话 → HTTP 回环 master 的
+    session_control("resume_tts")（与 get_latest_input 同一兜底架构位）。
+    返回 master 的 res dict 原样（ok/resumed_segments/total/preview）。
+    """
+    try:
+        include = bool(args.get("include_interrupted"))
+        session = _voice_session()
+        if session is not None:
+            res = session.resume_tts_playback(include_interrupted=include)
+        else:
+            res = _remote_session_control("resume_tts",
+                                          {"include_interrupted": include})
+            if res is None:
+                res = {"ok": False, "error": "当前没有活跃的语音会话（用户不在线上）"}
+        if not res.get("ok"):
+            return json.dumps({"ok": False,
+                               "error": str(res.get("error") or "续播失败")},
+                              ensure_ascii=False)
+        return json.dumps({"ok": True,
+                           "resumed_segments": int(res.get("resumed_segments") or 0),
+                           "total": int(res.get("total") or 0),
+                           "preview": str(res.get("preview") or "")},
+                          ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False,
+                           "error": f"resume_tts_playback failed: {exc}"},
+                          ensure_ascii=False)
+
+
 def _voice_session():
     """取当前实例的活跃语音会话（无则 None）。"""
     from infrastructure.config import get_app_instance_id
@@ -297,5 +329,33 @@ registry.register(
     handler=_handle_get_latest_input,
     check_fn=lambda: True,
     emoji="📥",
+    schema_visible=True,
+)
+registry.register(
+    name="resume_tts_playback",
+    toolset="senses",
+    schema={
+        "name": "resume_tts_playback",
+        "description": (
+            "续播被打断的播报。仅当对方打断后我判断是误打断（不是真要插话，"
+            "比如环境嘈杂的误触发、半截无关词），且没播完的内容仍值得讲完"
+            "时调用——从打断点把未播的段落重新合成播出。"
+            "include_interrupted=true 时把被打断的半截句整句重播（对方只听"
+            "到一半时用）；默认从下一段起续。对方打断后已经说了新内容的，"
+            "不要调用——直接顺着新对话走。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_interrupted": {
+                    "type": "boolean",
+                    "description": "（可选）把被打断的半截句整句重播，默认从下一句续",
+                },
+            },
+        },
+    },
+    handler=_handle_resume_tts_playback,
+    check_fn=lambda: True,
+    emoji="▶️",
     schema_visible=True,
 )

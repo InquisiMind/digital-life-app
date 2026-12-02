@@ -572,16 +572,14 @@ def wake_digital_life(
 def _render_workspace_intro(instance_id: str, my_projects: list | None = None) -> str:
     """Render the "your workspace" prompt section.
 
-    精简版：只给根路径 + 三层区分级 + 实际项目列表。详细子目录模型用 terminal
-    ls 自查（实测模型已熟练使用 projects/<pid>/... 路径）。每个项目的代码/文档/
-    记忆子目录结构（code/tools/, docs/, memory/ 等）历史版本给过描述，但模型日常
-    写文件靠 ls，无需每次重打。
+    精简版（2026-12-01，768→~380 字符）：一个用途一行、绝对路径只出现一次
+    （默认产出目录——跨工具传文件需要它，其余全相对）、三层概念一行、
+    项目只在真有项目时展开（空态不输出「还没参与」占位行）。
+    子目录结构模型用 terminal ls 自查（实测已熟练）。
     """
     try:
         from domain.project.loader import load_all_projects
-        from infrastructure.config import get_project_root
         all_projects = load_all_projects()
-        _repo_root = str(get_project_root())
         mine = []
         if not my_projects:
             for pid, cfg in all_projects.items():
@@ -592,33 +590,29 @@ def _render_workspace_intro(instance_id: str, my_projects: list | None = None) -
         else:
             mine = my_projects if my_projects and isinstance(my_projects[0], tuple) else []
 
-        proj_lines = "\n".join(f"- projects/{pid}/（{cfg.name}）" for pid, cfg in mine)
-        if not proj_lines:
-            proj_lines = "（我还没参与任何 active 项目）"
-
         # 只读展示（设计书 v0.2 §8.3）：only_probe=True 只解析不 mkdir，
         # wake 注入不应有文件系统副作用，也不能抢跑 tool 层建目录。
         from infrastructure.config import get_workspace_dir
         _ws = get_workspace_dir(instance_id, only_probe=True)
-        ws_display, ws_parent = str(_ws), str(_ws.parent)
+        ws_display = str(_ws)
 
-        return (
-            "### 我的工作空间\n\n"
-            f"**项目根**：`{_repo_root}`\n"
-            f"**默认工作目录**：`{ws_display}`"
-            "（terminal/execute_code 默认 cwd；写文件、跑脚本请基于此，"
-            "我的产出物应在这里）\n\n"
-            "**三层空间**（动手前想「该放哪一层」）：\n"
-            f"- 个人：`{ws_parent}`（默认工作目录）+ `apps/{instance_id[:8]}…/`（tools/skills/）\n"
-            "- 项目：写到这里对应的 `projects/<pid>/`（拆成 code/docs/memory/skills）\n"
-            "- 共享：`shared/` (capabilities/tools/skills 跨项目通用)\n\n"
-            f"**我参与的项目**：\n{proj_lines}\n\n"
-            f"**约束**：写出每个产出物前先问「它在 `{ws_display}` 里吗？」"
-            "——我的产出物应留在 sandbox 内。"
-            "注册新工具/技能走 `register_tool`/`register_skill`；"
-            "不要新建顶层目录、不要写 domain/infrastructure/config/ 源码。"
-            "只读参考：`docs/architecture/`、`CLAUDE.md`。"
+        lines = [
+            "### 我的工作空间\n",
+            f"产出目录（terminal/execute_code 默认 cwd）：`{ws_display}`"
+            "——产出物都写这里；下方相对路径以根＝本目录上两级为基准",
+        ]
+        if mine:
+            # 项目层规则只在真参与项目时出现（1201 zhp：没项目的实例教项目层=怪）
+            lines.append(
+                "参与的项目：" + "、".join(f"`projects/{pid}/`（{cfg.name}）" for pid, cfg in mine)
+                + "——项目产出进对应 `projects/<pid>/`（code/docs/memory/skills），跨项目通用资产放 `shared/`"
+            )
+        lines.append(
+            "约束：不写 domain/infrastructure/config 源码、不新建顶层目录；"
+            "装工具/技能走 register_tool/register_skill"
         )
+        lines.append("参考（只读）：docs/architecture/、CLAUDE.md")
+        return "\n".join(lines)
     except Exception:
         return ""
 

@@ -1,98 +1,122 @@
-"""web_search 工具契约：配置门控、博查请求、结果格式化、错误兜底。"""
+"""web_search 工具测试（2026-12-02 SearXNG 本机聚合版）。
+
+前任博查 API 版（key 门控 + freshness）随实现退役——本文件整代重写：
+- 注册契约：research 工具面、check_fn 恒真（无 key 门控，服务不可达走引导性错误）
+- 成功路径：SearXNG JSON → 清洗结果（title/url/snippet/engine）+ unresponsive 注记
+- num 钳位 1..10、query 必填
+- 服务不可达 → 引导性错误（不炸会话，提示回落 mcp_ddg_search）
+"""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 
-@pytest.fixture()
-def ws_env(tmp_path, monkeypatch):
-    monkeypatch.setattr("infrastructure.config.get_project_root", lambda: tmp_path)
-    cfg_dir = tmp_path / "config"
-    cfg_dir.mkdir(parents=True)
+class _FakeRegistry:
+    def __init__(self):
+        self.entries = {}
 
-    def patch_cfg(cfg: dict):
-        import yaml
-
-        (cfg_dir / "local.yaml").write_text(
-            yaml.safe_dump({"web_search": cfg}, allow_unicode=True), encoding="utf-8")
-
-    from interfaces.tools import web_search_tool as wst
-
-    wst.register(__import__("interfaces.tools.registry", fromlist=["registry"]).registry)
-    return wst, patch_cfg
+    def register(self, *, name, toolset, schema, handler, check_fn=None, **meta):
+        self.entries[name] = {
+            "toolset": toolset,
+            "schema": schema,
+            "handler": handler,
+            "check_fn": check_fn,
+        }
 
 
-class _FakeResp:
-    def __init__(self, payload, status=200):
-        self._payload = payload
-        self.status_code = status
+def test_register_binds_research_toolset():
+    import interfaces.tools.web_search_tool as wst
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            import requests
-
-            raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    def json(self):
-        return self._payload
+    r = _FakeRegistry()
+    wst.register(r)
+    assert r.entries["web_search"]["toolset"] == "research"
+    assert r.entries["web_search"]["check_fn"]() is True  # 恒可见，无 key 门控
+    assert r.entries["web_search"]["schema"]["parameters"]["required"] == ["query"]
 
 
-def test_hidden_without_key(ws_env, monkeypatch):
-    wst, patch_cfg = ws_env
-    patch_cfg({"provider": "bocha"})  # 无 key
-    assert wst._configured() is False
+def test_query_required():
+    from interfaces.tools.web_search_tool import _handle_web_search
+
+    out = _handle_web_search({})
+    assert "query" in out.lower()
 
 
-def test_search_formats_results(ws_env, monkeypatch):
-    wst, patch_cfg = ws_env
-    patch_cfg({"provider": "bocha", "api_key": "test-key"})
+@pytest.fixture
+def searx_env(monkeypatch):
+    """no_proxy 兜底（与 watchdog 测试同款系统代理免疫）。
+
+    注意 _SEARXNG_URL 是 import 时读 env 的模块常量，不能用 setenv 改——
+    unreachable 用例直接打模块属性。"""
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+
+def test_search_formats_results(monkeypatch, searx_env):
+    import httpx
+
+    from interfaces.tools.web_search_tool import _handle_web_search
+
     captured = {}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["url"] = url
-        captured["headers"] = headers
-        captured["body"] = json
-        return _FakeResp({"code": 200, "data": {"webPages": {"value": [
-            {"name": "若羽臣年报", "url": "https://example.cn/a",
-             "summary": "2026H1 营收 22.86 亿", "siteName": "巨潮",
-             "datePublished": "2026-03-01T00:00:00Z"},
-        ]}}})
+    def fake_get(url, *, params=None, timeout=None, trust_env=None, **kw):
+        captured.update({"url": url, "params": params, "trust_env": trust_env})
 
-    monkeypatch.setattr("requests.post", fake_post)
-    out = json.loads(wst._handle_web_search({"query": "若羽臣 2026 年报", "freshness": "oneYear"}))
-    assert captured["headers"]["Authorization"] == "Bearer test-key"
-    assert captured["body"]["summary"] is True
-    assert captured["body"]["freshness"] == "oneYear"
-    assert out["results"][0]["title"] == "若羽臣年报"
-    assert out["results"][0]["date"] == "2026-03-01"
+        class _R:
+            def raise_for_status(self):
+                pass
 
+            def json(self):
+                return {
+                    "results": [
+                        {"title": "标题" + str(i) * 60, "url": "https://e.io/" + str(i),
+                         "content": "摘要" * 200, "engine": "duckduckgo"}
+                        for i in range(8)
+                    ],
+                    "unresponsive_engines": ["bing"],
+                }
 
-def test_bad_freshness_falls_back(ws_env, monkeypatch):
-    wst, patch_cfg = ws_env
-    patch_cfg({"provider": "bocha", "api_key": "k"})
-    seen = {}
+        return _R()
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        seen["freshness"] = json["freshness"]
-        return _FakeResp({"code": 200, "data": {"webPages": {"value": []}}})
-
-    monkeypatch.setattr("requests.post", fake_post)
-    out = json.loads(wst._handle_web_search({"query": "x", "freshness": "tomorrow"}))
-    assert seen["freshness"] == "noLimit"
-    assert out["results"] == []
+    monkeypatch.setattr(httpx, "get", fake_get)
+    out = json.loads(_handle_web_search({"query": "某公司 2026 年报", "num": "3"}))
+    assert out["ok"] is True and out["count"] == 3
+    assert len(out["results"][0]["title"]) <= 120
+    assert len(out["results"][0]["snippet"]) <= 220
+    assert "bing" in out["note"]
+    assert captured["trust_env"] is False  # 本机服务永不过代理
+    assert captured["params"]["format"] == "json" and "2026 年报" in captured["params"]["q"]
 
 
-def test_http_error_returns_tool_error(ws_env, monkeypatch):
-    wst, patch_cfg = ws_env
-    patch_cfg({"provider": "bocha", "api_key": "k"})
+def test_num_clamped(monkeypatch, searx_env):
+    import httpx
 
-    def fake_post(url, **kw):
-        return _FakeResp({}, status=401)
+    from interfaces.tools.web_search_tool import _handle_web_search
 
-    monkeypatch.setattr("requests.post", fake_post)
-    out = wst._handle_web_search({"query": "x"})
-    assert '"error"' in out
+    def fake_get(url, *, params=None, timeout=None, trust_env=None, **kw):
+        class _R:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"results": [{"title": "t", "url": "u", "content": "c"}] * 99}
+
+        return _R()
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    out = json.loads(_handle_web_search({"query": "x", "num": 99}))
+    assert out["count"] == 10  # 上限钳 10
+    out2 = json.loads(_handle_web_search({"query": "x", "num": "abc"}))
+    assert out2["count"] == 5  # 非法回落 5
+    out3 = json.loads(_handle_web_search({"query": "x"}))
+    assert out3["count"] == 5  # 缺省 5
+
+
+def test_unreachable_returns_guiding_error(monkeypatch, searx_env):
+    import interfaces.tools.web_search_tool as wst
+
+    monkeypatch.setattr(wst, "_SEARXNG_URL", "http://127.0.0.1:1")  # 指向必拒端口
+    out = wst._handle_web_search({"query": "任何词"})
+    assert "SearXNG" in out and "mcp_ddg_search" in out

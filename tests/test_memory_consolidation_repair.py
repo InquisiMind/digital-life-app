@@ -593,9 +593,9 @@ def test_session_cognition_assessment_reads_rows_and_stays_in_scope(
         "tool",
         tool_name="entity_recall",
         content=(
-            "[框架自动注入 · 联想推荐]\n[联想命中 — 统一召回]\n"
+            "[自动联想 · 框架注入]\n"
             f"- 🔍[LESSON·长期] #{rid} (1d前) 交付之前先把文档转成统一格式再发出去\n"
-            f"(命中 1 实体: 测试; 召回 1 条。如需更多调 recall_entity('实体名'))"
+            "(如需更多调 recall_memory('关键词'))"
         ),
     )
     rows = sdb._conn.execute(

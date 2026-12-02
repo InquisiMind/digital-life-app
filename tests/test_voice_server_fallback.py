@@ -46,15 +46,30 @@ def test_is_tts_enabled_reads_two_hop(two_hop_cfg):
     assert vo.is_tts_enabled("svc-demo") is True, "def 层 app.yaml 的开关服务要读得到"
 
 
+def test_is_tts_enabled_missing_key_defaults_on(two_hop_cfg):
+    """键缺失=开（2026-12-01 zhp 拍板）：与右上角开关 GET/配置中心缺省同口径。
+
+    此前运行时缺省=关、UI 缺省=开两口径打架——小力 yaml 没这键，界面显示
+    「语音回复开启中」实际是哑巴，开关一按才活（不稳定 TTS 体感成分之一）。
+    """
+    from infrastructure.perception import voice_output as vo
+
+    _write_cfg(two_hop_cfg, {})   # 文件存在但没写 tts_enabled 键
+    assert vo.is_tts_enabled("svc-demo") is True, "键缺失应缺省为开（与 UI 同口径）"
+
+    _write_cfg(two_hop_cfg, {"tts_enabled": False})
+    assert vo.is_tts_enabled("svc-demo") is False, "显式 false 仍要能关掉"
+
+
 def test_get_tts_voice_two_hop(two_hop_cfg):
     from infrastructure.perception import voice_output as vo
 
     _write_cfg(two_hop_cfg, {"tts_voice": "doubao:zh_male_taocheng_uranus_bigtts"})
     assert vo.get_tts_voice("svc-demo") == "doubao:zh_male_taocheng_uranus_bigtts"
 
-    # 实例位空 → 落系统层/引擎缺省（此处系统层也空 → _default_voice）
+    # 实例位空+系统层空 → 空串（2026-12-01 zhp「音色为空不能发」：不再引擎兜底）
     _write_cfg(two_hop_cfg, {})
-    assert vo.get_tts_voice("svc-demo") == vo._default_voice()
+    assert vo.get_tts_voice("svc-demo") == ""
 
 
 def test_get_tts_rate_two_hop(two_hop_cfg):
@@ -67,15 +82,21 @@ def test_get_tts_rate_two_hop(two_hop_cfg):
 
 # ── Linux 缺省引擎与音色 ─────────────────────────────────────────────
 
-def test_default_voice_doubao_prefixed(monkeypatch: pytest.MonkeyPatch):
+def test_no_voice_configured_is_silent(two_hop_cfg, monkeypatch: pytest.MonkeyPatch):
+    """音色全链空=不发声（2026-12-01 zhp 拍板「音色配置为空不能发」）。
+
+    没选过音色的实例保持无声（按只发文字处理），引擎不再兜底默认声——
+    此前空配置会莫名用 say Reed/豆包默认音色开口。
+    """
     from infrastructure.perception import voice_output as vo
 
-    monkeypatch.setattr(vo, "DEFAULT_ENGINE", "doubao")
-    v = vo._default_voice()
-    assert v.startswith("doubao:"), "缺省音色必须带引擎前缀（_synth_one 按前缀分流）"
+    _write_cfg(two_hop_cfg, {})
+    monkeypatch.setattr(vo, "is_tts_enabled", lambda iid=None: True)
+    assert vo.get_tts_voice("svc-demo") == "", "全链没配音色 → 空串"
 
-    monkeypatch.setattr(vo, "DEFAULT_ENGINE", "say")
-    assert vo._default_voice() == vo.DEFAULT_SAY_VOICE
+    seq0 = vo._next_seq
+    assert vo.speak("你好", instance_id="svc-demo") is True, "只发文字（sent 语义不变）"
+    assert vo._next_seq == seq0, "没有入队任何合成段"
 
 
 def test_platform_default_engine():

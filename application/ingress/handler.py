@@ -112,12 +112,14 @@ async def handle_message(*, adapter: IngressAdapter, msg: NormalizedMessage) -> 
                     msg.sender_id[:16], platform,
                 )
                 return False
-            # 未知 sender 自动注册 stub 联系人（name 空，notes=auto-registered stub）
+            # 未知 sender 自动注册 stub 联系人（带平台显示名，2026-12-01：此前
+            # 群发言人全建成无名档→社关 (待识别) 噪音、@名字转不动；已有档名字不动）
             # 前端可将其与现有联系人合并（编辑时把 platform_id 加到 named contact 上，
             # update_contact 会自动删除该 stub）。
             # 飞书 sender_type=='app' → 这是机器人（兄弟实例或第三方 bot），
             # 标记 kind='bot'，发送侧据此判断"@ 到了机器人→飞书会送达→本侧不再广播"。
-            get_or_create_stub(platform, msg.sender_id, kind="bot" if msg.sender_is_bot else "human")
+            get_or_create_stub(platform, msg.sender_id, kind="bot" if msg.sender_is_bot else "human",
+                               display_name=(msg.sender_name or "").strip())
         except Exception:
             pass
 

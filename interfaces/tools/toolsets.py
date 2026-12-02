@@ -44,6 +44,7 @@ TOOLSETS = {
             "sense_scratchpad",
             "sense_todos",
             "sense_contacts",
+            "contact_manage",  # 联系人整理（merge/rename/note）
             "skills_list",
             "skill_view",
             "recall_tool_result",

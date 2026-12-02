@@ -31,18 +31,47 @@ def check_before_send(
     session_id: str = "",
     target_chat_id: str = "",
 ) -> dict[str, Any] | None:
-    """发送前拦截核心——两道独立关卡，命中任一即拦截。
+    """发送前拦截核心——三道独立关卡，命中任一即拦截。
 
     关卡一（原有）：是否有模型还没看到的人类/群消息？
       有未读 → 拦截，加载当前事件来源 chat 的近期流水让模型重写。
     关卡二（新增）：目标通道 chat_id 是否被本 session 查看过？
       未查看 → 拦截，加载【目标通道】的近期流水让模型先看再发。
       （覆盖 BUG #1：timer/主动 wake 凭 stale reply-context 盲发未看过的通道）
+    关卡三（2026-12-01 zhp）：对方语音**转写中**（partial 流动/人声近因，
+      事件尚未落库）→ 现在发出去就是过时回复，拦截。排在两道未读关之前：
+      此刻无事件可消费，拦截不带走任何东西——TA 说完的投递会自动到达
+      （在飞 LLM 调用被 preempt 重拼 / 已 rest 则新事件起新 wake），无需
+      rest 计时等待。误拦代价=一条回复晚几秒；语音会话不可用即 fail-open。
 
-    两关都过 → return None 放行。
+    三关都过 → return None 放行。
 
     consume_event() 是关卡一事件消费的唯一入口。
     """
+    try:
+        from infrastructure.config import get_app_instance_id
+        from infrastructure.perception.web_voice import get_web_voice_hub
+
+        _iid = get_app_instance_id() or ""
+        _session = get_web_voice_hub()._session
+        if _iid and _session is not None and _session.instance_id == _iid:
+            if _session.latest_input_snapshot().get("asr_active"):
+                logger.info(
+                    "send blocked: voice ASR active (对方转写中), reply withheld"
+                )
+                return {
+                    "sent": False,
+                    "result_summary": (
+                        "消息没有发出：对方正在说话（语音转写进行中），现在发"
+                        "出去就是过时的。不要立刻原样重试，也不要 rest 计时"
+                        "等待——TA 说完后消息会自动送达并唤醒你（在飞调用被"
+                        "抢占重拼，或新事件起一个新的 wake），届时结合 TA 的"
+                        "完整意思重新组织再发。若超过 10 秒仍没被唤醒且确认"
+                        "对方其实已经说完，可把这条消息重发一次。"
+                    ),
+                }
+    except Exception:
+        logger.debug("voice ASR busy gate failed (fail-open)", exc_info=True)
     unread: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
 

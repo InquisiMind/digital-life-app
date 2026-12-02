@@ -365,6 +365,36 @@ def has_kind_been_emitted(kind: str) -> bool:
         return True
 
 
+def mark_kind_emitted(kind: str, note: str = "") -> bool:
+    """静默补账：把某 kind 记为「本实例已发过」，但不入队不叫醒（2026-12-01）。
+
+    出生防重账本的补写出口——存量实例出生远早于账本建账（events 表无 birth
+    行，has_kind_been_emitted 恒 False，闸形同虚设），凭「意识流已有出生
+    思绪」等真凭证判明一生只发生过一次后，用这里补一行**已消费**账本
+    （consumed_at 非空 → cron 永不 pop、_wake_or_inject 永不触）。
+    与 emit_event 相对：emit=真出生（唤醒管线），mark=只认账。
+    """
+    try:
+        init_db()
+        with _conn() as conn:
+            conn.execute(
+                """INSERT INTO events
+                   (channel, payload, created_at, fire_at, kind, consumed_at)
+                   VALUES (?, ?, ?, NULL, ?, ?)""",
+                (
+                    _get_instance_channel(),
+                    json.dumps({"note": note}, ensure_ascii=False),
+                    now_iso(),
+                    kind,
+                    now_iso(),
+                ),
+            )
+            return True
+    except Exception:
+        logger.warning("mark_kind_emitted failed kind=%s", kind, exc_info=True)
+        return False
+
+
 def emit_event(
     kind: str,
     payload: Optional[Dict] = None,

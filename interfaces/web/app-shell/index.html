@@ -420,6 +420,7 @@ body.tauri .sideTop{padding-left:78px}
    会覆盖文字版样式，七个字挤进圆里逐字换行成竖排（截图实锤）。 */
 .mpbtn{display:inline-flex;align-items:center;width:auto;height:auto;border-radius:7px;border:1px solid var(--hairline);background:transparent;color:var(--muted);padding:3px 9px;font-size:10.5px;cursor:pointer;white-space:nowrap;flex:none}
 .mpbtn.danger{color:color-mix(in srgb,var(--danger) 72%,var(--text));border-color:rgba(230,90,90,.35)}
+.mpbtn.danger.arm{background:#c0392b;border-color:#c0392b;color:#fff}   /* 二段武装（同 ctbtn 惯例） */
 .mp-act{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 40%,var(--hairline))}
 .mp-testout{font-size:10.5px;margin-left:8px;white-space:normal;word-break:break-all}
 .mp-testout.ok{color:var(--ok,var(--acc))}
@@ -472,10 +473,18 @@ body.tauri .sideTop{padding-left:78px}
 .cog-st{padding:1px 7px;border-radius:6px;border:1px solid var(--hairline)}
 .cog-st.active{color:var(--ok,--acc);border-color:color-mix(in srgb,var(--acc) 45%,var(--hairline))}
 .cog-st.superseded{opacity:.6;text-decoration:line-through}
-.trow{display:flex;align-items:center;gap:9px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:8px 12px;font-size:12.5px}
+.trow{display:flex;align-items:center;gap:9px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:8px 12px;font-size:12.5px;flex-wrap:wrap;cursor:pointer}
 .trow input{accent-color:var(--acc);width:14px;height:14px}
 .trow .ti{flex:1}
 .trow .td{font-size:10.5px;color:var(--muted)}
+.trow .tind{color:var(--muted);font-size:10px;margin-left:-6px}
+/* 详情展开（2026-12-01 zhp：待办不能只有名字——描述/详情/完成标准展开看） */
+.trow .tarr{font-size:9px;color:var(--muted);transition:transform .12s}
+.trow.exp .tarr{transform:rotate(90deg)}
+.trow .tf{display:none;flex-basis:100%;border-top:1px solid var(--hairline);margin-top:6px;padding-top:7px;font-size:11.5px;line-height:1.6;color:var(--text)}
+.trow.exp .tf{display:block}
+.trow .tf i{display:block;font-style:normal;font-size:10px;color:var(--muted);margin:6px 0 2px}
+.trow .tf .tmeta{font-size:10.5px;color:var(--muted)}
 .trow.done{opacity:.5}
 .srow{display:flex;gap:10px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:9px 12px;font-size:12.5px}
 .srow .tm{font-variant-numeric:tabular-nums;color:var(--acc);font-weight:600;width:46px;flex:0 0 auto}
@@ -893,7 +902,50 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 .trc.open .ctx{display:block}
 .trn{border-left:2px solid color-mix(in srgb,var(--muted) 25%,var(--bg));margin:4px 0 4px 5px;padding-left:9px}
 .trn-ts{font-size:9.5px;color:var(--muted);opacity:.7;text-align:right;padding:2px 4px 0;font-family:ui-monospace,Menlo,monospace}
+/* 「输入」跳转 chip（2026-12-01 zhp：执行流每轮就地看该时机模型上下文） */
+.dumpchip{display:inline-block;margin-left:6px;padding:1px 7px;font-size:9.5px;border:1px solid color-mix(in srgb,var(--acc) 40%,var(--surface));border-radius:8px;color:var(--acc);cursor:pointer;user-select:none;opacity:1;font-family:inherit}
+.dumpchip:hover{background:color-mix(in srgb,var(--acc) 14%,var(--surface))}
 .trn .step{padding:4px 0}
+/* ── 模型输入查看弹窗（2026-12-01 需求4 三定稿）：入口=抽屉头一枚按钮，
+   独立弹窗左清单右渲染；执行流零打扰，只服务于排查。对齐 gcOv 弹窗语言 ── */
+#dumpOv{position:fixed;inset:0;z-index:320;background:rgba(10,10,14,.34);display:none;align-items:center;justify-content:center}
+#dumpOv.open{display:flex}
+#dumpPanel{background:var(--surface);border:1px solid var(--hairline);border-radius:14px;width:min(900px,94vw);height:78vh;display:flex;flex-direction:column;box-shadow:0 18px 60px rgba(0,0,0,.28);overflow:hidden}
+.dump-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--hairline)}
+.dump-title{font-size:13px;font-weight:600}
+.dump-sess{font-size:10.5px;color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dump-body2{flex:1;display:flex;min-height:0}
+.dump-list{width:230px;border-right:1px solid var(--hairline);overflow-y:auto;flex-shrink:0}
+.dump-item{padding:8px 12px;border-bottom:1px solid var(--hairline);cursor:pointer;font-size:11px}
+.dump-item:hover{background:color-mix(in srgb,var(--muted) 10%,var(--surface))}
+.dump-item.sel{background:color-mix(in srgb,var(--acc) 14%,var(--surface))}
+.dump-item .di-t{font-weight:600}
+.dump-item .di-m{color:var(--muted);font-size:10px;margin-top:2px}
+.dump-detail{flex:1;overflow:auto;padding:10px 12px}
+.dump-detail pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+/* JSON 树渲染器（2026-12-01 zhp 三定稿）：原本的 JSON 原样在，树形折叠+
+   语法着色。语法色仅此查看器使用（key=acc/串=绿/数=琥珀/布尔=橙），不进全局语义色 */
+.dump-tg{display:flex;gap:0;border:1px solid var(--hairline);border-radius:7px;overflow:hidden}
+.dump-tg span{padding:3px 9px;font-size:10.5px;color:var(--muted);cursor:pointer;user-select:none}
+.dump-tg span.on{background:color-mix(in srgb,var(--acc) 14%,var(--surface));color:var(--acc)}
+.dump-detail .jt-line{display:block;font-size:11px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 0;white-space:pre-wrap;word-break:break-all}
+.jt-kids{padding-left:16px;border-left:1px dotted color-mix(in srgb,var(--muted) 25%,var(--surface));margin-left:6px}
+.jt.closed>.jt-kids{display:none}
+.jt-close-line{display:none}
+.jt.closed>.jt-close-line{display:none}
+.jt:not(.closed)>.jt-close-line{display:block}
+.jt-arrow{display:inline-block;width:12px;color:var(--muted);cursor:pointer;font-size:9px;transition:transform .12s}
+.jt.closed>.jt-line .jt-arrow{transform:rotate(-90deg)}
+.jt-ell{display:none;color:var(--muted);margin:0 5px}
+.jt.closed>.jt-line .jt-ell{display:inline}
+.jt-key{color:var(--acc)}
+.jt-str{color:#8fd19e}
+.jt-num{color:#e5c07b}
+.jt-bool,.jt-null{color:#d19a66}
+.jt-br{color:var(--muted)}
+.jt-spacer{display:inline-block;width:12px}
+.dheadbtn{font-size:10.5px;color:var(--muted);cursor:pointer;border:1px solid var(--hairline);border-radius:7px;padding:3px 8px;background:transparent;font-family:inherit}
+.dheadbtn:hover{color:var(--text);border-color:color-mix(in srgb,var(--muted) 40%,var(--bg))}
 .step{display:flex;gap:8px;border-bottom:1px dashed color-mix(in srgb,var(--muted) 18%,var(--bg))}
 .step:last-child{border-bottom:none}
 .step .k{flex:none;width:40px;font-size:9.5px;font-weight:650;padding:2px 0;border-radius:5px;text-align:center;height:fit-content;margin-top:2px}
@@ -1274,6 +1326,7 @@ svg.ic{width:14px;height:14px}
       <!-- 执行过程抽屉 v2：左会话清单 + 右时间线 -->
       <aside id="drawer" aria-label="执行过程">
         <div class="dhead"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5a2.5 2.5 0 0 0-4.96-.46 2.5 2.5 0 0 0-1.98 3 2.5 2.5 0 0 0 1.32 4.24 3 3 0 0 0 .34 5.58 2.5 2.5 0 0 0 2.96 3.08A2.5 2.5 0 0 0 12 19.5Z"/><path d="M12 4.5V19.5"/></svg>执行过程
+          <button class="dheadbtn" id="dumpBtn" title="本会话模型输入（排查用）">模型输入</button>
           <button class="dclose" id="drawerClose" title="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
         <div class="dbody">
@@ -1281,6 +1334,20 @@ svg.ic{width:14px;height:14px}
           <div id="turns"><div class="mutedNote">还没有执行记录</div></div>
         </div>
       </aside>
+      <!-- 模型输入查看弹窗（2026-12-01 需求4 三定稿）：独立弹窗，左列调用清单
+         （时间/call/模型）右栏渲染 JSON 本体；只服务于排查 -->
+      <div id="dumpOv">
+        <div id="dumpPanel">
+          <div class="dump-head"><span class="dump-title">模型输入</span><span class="dump-sess" id="dumpSess"></span>
+            <span class="dump-tg" id="dumpFold"><span data-f="exp">全开</span><span data-f="col">全收</span></span>
+            <span class="dump-tg" id="dumpTg"><span data-v="tree" class="on">树</span><span data-v="raw">文本</span></span>
+            <button class="dclose" id="dumpClose" title="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+          <div class="dump-body2">
+            <div id="dumpList" class="dump-list"></div>
+            <div id="dumpDetail" class="dump-detail"><div class="mutedNote" style="padding:10px">左侧选一次调用</div></div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
   <style>
@@ -2395,12 +2462,36 @@ async function loadTodos(){
     if(!items.length){el.innerHTML='<div class="pnote" style="text-align:center;padding:36px 12px;line-height:1.8">这里还空着 ✨<br>跟小满说一句「帮我记个事」就能记下来</div>';return;}
     el.innerHTML="";
     const isFin=(it)=>(it.done||it.status==="done"||it.status==="cancelled");   // 任务库状态机：done/cancelled 都是关闭态
-    const open=items.filter(it=>!isFin(it)),done=items.filter(isFin);
+    // 父子层级（2026-12-01 zhp：拆子账=行动步骤，前端要挂树）
+    const ids=new Set(items.map(x=>String(x.id)));
+    const kids={};
+    const tops=[];
+    for(const it of items){
+      const pid=String(it.parent_id||"");
+      if(pid&&ids.has(pid)){(kids[pid]=kids[pid]||[]).push(it);}
+      else tops.push(it);
+    }
+    const ordered=[];
+    for(const it of tops){ordered.push(it);for(const c of (kids[String(it.id)]||[]))ordered.push({...c,_child:true});}
+    const open=ordered.filter(it=>!isFin(it)),done=ordered.filter(it=>isFin(it));
     const mk=(it)=>{const txt=it.name||it.title||it.content||it.text||"(无标题)";
       const due=it.due||it.due_date||it.deadline||"";
       const dn=isFin(it);
-      const row=document.createElement("div");row.className="trow"+(dn?" done":"");
-      row.innerHTML=`<input type="checkbox"${dn?" checked":""}><span class="ti">${esc(txt)}</span>${due?`<span class="td">${esc(due)}</span>`:""}`;
+      const st=it.status||"";
+      const zh={planned:"待办",in_progress:"进行中",paused:"已暂停",idea:"想法",done:"完成",cancelled:"取消"}[st]||"";
+      // 详情展开（2026-12-01 zhp：UI 不能只有名字——描述/详情/完成标准/元信息都在接口里）
+      const bits=[];
+      if(it.description)bits.push(["描述",it.description]);
+      if(it.detail&&it.detail!==it.description)bits.push(["详情",it.detail]);
+      if(it.acceptance_criteria)bits.push(["完成标准",it.acceptance_criteria]);
+      const meta=[zh,it.priority&&it.priority!=="medium"?it.priority:"",it.created_at?("建于 "+String(it.created_at).slice(0,10)):""].filter(Boolean).join(" · ");
+      const detailHtml=(bits.length||meta)
+        ?`<span class="tf">${meta?`<span class="tmeta">${esc(meta)}</span>`:""}${bits.map(([k,v])=>`<i>${k}</i><div>${_mdLite(String(v).slice(0,1500))}</div>`).join("")}</span>`:"";
+      const row=document.createElement("div");row.className="trow"+(dn?" done":"")+(detailHtml?" fold":"");
+      const ind=it._child?'<span class="tind">└</span>':"";
+      row.innerHTML=`${ind}<input type="checkbox"${dn?" checked":""}><span class="ti">${esc(txt)}</span>${due?`<span class="td">${esc(due)}</span>`:""}${detailHtml?'<span class="tarr">▶</span>':""}${detailHtml}`;
+      if(it._child)row.style.marginLeft="18px";
+      if(detailHtml)row.addEventListener("click",e=>{if(e.target.tagName==="INPUT")return;row.classList.toggle("exp");});
       row.querySelector("input").addEventListener("change",async(ev)=>{   // 勾选完成接真接口（2026-11-06：数据源=任务库，走 /tasks/{id}，/todos/{id} 是旧表数字 id 对不上）
         const cb=ev.target;cb.disabled=true;
         try{
@@ -3317,6 +3408,7 @@ function jumpToSession(sid,b,x,y){
 function _mdLite(s){return esc(String(s||""));}
 async function loadSessDetail(sid){
   const t=$("turns");
+  const idxP=loadDumpIdx(sid);   // 并行拉 dump 时间索引（「输入」chip 用）
   const fr=await fetch("/api/employee/sessions/"+sid+"/full");
   const fd=await fr.json();
   const msgs=(fd.messages||(fd.payload&&fd.payload.messages)||[]);
@@ -3379,6 +3471,11 @@ async function loadSessDetail(sid){
     // system（意识唤醒模板长文）不渲染
   }
   /* ── pass2：渲染 ── */
+  dumpIdx=await idxP.catch(()=>[]);   // 「输入」chip 时间索引
+  const chipHtml=(ts,isEvent)=>{
+    const d=dumpForTs(ts,isEvent);
+    return d?`<span class="dumpchip" title="查看这个时机的模型输入" onclick="event.stopPropagation();openDumpModal('${esc(d.file)}')">输入</span>`:"";
+  };
   const foldStep=(cls,label,txt,cap)=>{
     const one=String(txt||"").replace(/\s+/g," ").trim();
     return `<div class="step ${cls} fold" onclick="this.classList.toggle('exp')"><div class="k">${label}</div><div class="x"><span class="prev">${esc(one.slice(0,80))}${one.length>80?"…":""}</span><span class="full">${_mdLite(String(txt||"").slice(0,cap))}</span></div></div>`;
@@ -3393,7 +3490,7 @@ async function loadSessDetail(sid){
       const pv=(hint+(sp?" · "+sp:"")).replace(/\s+/g," ").trim();
       // 空行折叠：注入文本里成段空白在窄栏里就是"一大块空白"（zhp 2026-11-06）
       const txt=raw.replace(/\n\s*\n+/g,"\n").trim();
-      h2+=`<div class="trc evc"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span></div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
+      h2+=`<div class="trc evc"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span>${chipHtml(b.ts,true)}</div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
       return;
     }
     if(b.k==="orphan"){h2+=`<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmssms(b.ts):""}</div></div>`;return;}
@@ -3436,7 +3533,8 @@ async function loadSessDetail(sid){
     });
     if(b.rested&&!b.restRendered)inner+=`<div class="step st-rest"><div class="k">休息</div><div class="x">${esc("进入休息，等待下次唤醒"+(b.restArgs?" · "+b.restArgs.slice(0,80):""))}</div></div>`;   // 调用项缺失时的兜底（正常已在上方可展开渲染）
     if(inner){
-      const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}</div>`:"";
+      const chip=chipHtml(b.ts,false);
+      const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}${chip}</div>`:(chip?`<div class="trn-ts">${chip}</div>`:"");
       h2+=`<div class="trn">${inner}${ttx}</div>`;
     }
   });
@@ -4980,7 +5078,7 @@ async function openGroupCfg(){
       <div class="gc-row gc-nob"><select id="gcAdd" class="gc-inp">
         ${outside.map(i=>`<option value="${esc(i.id)}">${esc(i.display_name||i.id.slice(0,8))}</option>`).join("")}
       </select><button class="mpbtn" id="gcAddGo">拉进群</button></div>`:""}
-      <div class="gc-foot"><button class="mpbtn gc-close">关闭</button></div>
+      <div class="gc-foot"><button class="mpbtn danger" id="gcDel" title="删除群目录（各成员消息账本保留）">删除群聊</button><span style="flex:1"></span><button class="mpbtn gc-close">关闭</button></div>
     </div>
   </div>`;
   document.body.appendChild(ov);
@@ -5015,8 +5113,159 @@ async function openGroupCfg(){
     const d=await r.json();
     if(d.ok){toast("已移出");refresh();}else toast("失败："+(d.reason||""));
   }));
+  /* 删除群聊（2026-12-01 zhp 补入口）：后端 DELETE /groups/{gid} 一直在，
+     群设置面板缺入口。二段武装（点一下变「确认删除？」）同全站危险惯例；
+     删的是群目录，各成员消息账本保留（后端既定语义）。删完退出群房视图
+     回当前实例单聊，刷新侧栏。 */
+  const delBtn=ov.querySelector("#gcDel");
+  delBtn.addEventListener("click",async()=>{
+    if(!delBtn.classList.contains("arm")){delBtn.classList.add("arm");delBtn.textContent="确认删除？";
+      setTimeout(()=>{delBtn.classList.remove("arm");delBtn.textContent="删除群聊";},2500);return;}
+    const gid=selGroup.id;
+    const r=await fetch("/api/app/groups/"+encodeURIComponent(gid),{method:"DELETE"});
+    const d=await r.json();
+    if(!d.ok){toast("删除失败："+(d.reason||"未知"));return;}
+    ov.remove();
+    selGroup=null;syncSidebarSel();
+    toast("群已删除");
+    const it=instances.find(i=>i.id===selId);
+    if(it)await switchInstance(it);   // 退出群房视图（恢复实例语境：tab/语音/抽屉）
+    loadConversations();
+  });
 }
 $("btnDrawer").addEventListener("click",()=>{showDrawer();});
+
+/* ═══ 模型输入查看弹窗（2026-12-01 需求4 三定稿）：入口=抽屉右上角一枚按钮，
+   独立弹窗左列调用清单右栏渲染 JSON 本体；执行流零打扰，只服务于排查 ═══ */
+let dumpLoadedFile="";
+async function openDumpModal(prefFile){
+  if(!selId||!sessSelId){toast("会话还没就绪，稍候一下");return;}
+  $("dumpSess").textContent=sessSelId;
+  $("dumpOv").classList.add("open");
+  $("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">加载中…</div>';
+  $("dumpDetail").innerHTML='<div class="mutedNote" style="padding:10px">左侧选一次调用</div>';
+  dumpLoadedFile="";dumpCache=null;
+  try{
+    const r=await fetch("/api/app/instances/"+selId+"/llm-dumps?session="+encodeURIComponent(sessSelId)+"&source=full",{cache:"no-store"});
+    const d=await r.json();
+    const list=(d.dumps||[]);
+    if(!list.length){$("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">本会话暂无模型输入<br><span style="font-size:10px">完整请求记录保留 12 小时，更早的已过期</span></div>';return;}
+    $("dumpList").innerHTML=list.map(x=>{
+      const t=Date.parse((x.timestamp||"").replace("+00:00","Z"));
+      const ts=t?hhmmssms(t/1000):"";
+      // 真实 token 数（响应 usage 回填）——2026-12-01 zhp：每条输入上标 token
+      const u=x.usage;
+      const fk=n=>n>=10000?(n/1000).toFixed(1)+"k":String(n||0);
+      const uHtml=u?` · ↑${fk(u.in)} ↓${fk(u.out)}`:"";
+      const uTitle=u?` title="输入 ${u.in} tok${u.cached?`（其中缓存命中 ${u.cached}）`:""} · 输出 ${u.out} tok"`:"";
+      return `<div class="dump-item" data-file="${esc(x.file)}"><div class="di-t">${ts||("call "+x.call)}</div><div class="di-m"${uTitle}>call ${x.call}${x.model?" · "+esc(x.model):""}${uHtml}</div></div>`;
+    }).join("");
+    $("dumpList").querySelectorAll(".dump-item").forEach(it=>{
+      it.addEventListener("click",()=>renderDumpItem(it));
+    });
+    let sel=$("dumpList").lastElementChild;
+    if(prefFile){const hit=[...$("dumpList").querySelectorAll(".dump-item")].find(x=>x.dataset.file===prefFile);if(hit)sel=hit;}
+    if(sel)renderDumpItem(sel);   // 缺省选最新一条；带 pref 则定位到该时机
+  }catch(_){$("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">加载失败</div>';}
+}
+/* 执行流「输入」跳转的时间索引（2026-12-01 zhp：每轮入口就地查看该时机上下文）。
+   与弹窗共用同一 full 清单；dumpForTs 就近配对——
+   user 注入（唤醒/注入行）→ 第一笔 ≥ 消息时刻 = 消费它的那次调用；
+   助手轮（发言/调用行）→ ≤ 消息时刻最近一笔 = 产出这条消息的那次调用。 */
+let dumpIdx=[];
+async function loadDumpIdx(sid){
+  if(!selId||!sid)return[];
+  const r=await fetch("/api/app/instances/"+selId+"/llm-dumps?session="+encodeURIComponent(sid)+"&source=full",{cache:"no-store"});
+  const d=await r.json();
+  return (d.dumps||[]).map(x=>({file:x.file,t:Date.parse((x.timestamp||"").replace("+00:00","Z"))||0}))
+    .filter(x=>x.t).sort((a,b)=>a.t-b.t);
+}
+function dumpForTs(tsSec,isEvent){
+  if(!dumpIdx.length||!tsSec)return null;
+  const t=tsSec*1000;
+  if(isEvent)return dumpIdx.find(d=>d.t>=t-500)||null;
+  let hit=null;
+  for(const d of dumpIdx){if(d.t<=t+2500)hit=d;else break;}
+  return hit;
+}
+let dumpCache=null;   // 当前选中的 dump 本体（树/文本切换复用，不重拉）
+let dumpViewMode="tree";
+/* JSON 树渲染（2026-12-01 zhp 三定稿）：原本的 JSON 原样在——同样的键、同样
+   的值、同样的顺序，只是树形折叠+语法着色。默认全部展开（zhp 12-01：按需收起），
+   头部「全收」一键折叠回顶层。点行首箭头或整行开合。 */
+function jtBuild(val,key,depth,isLast){
+  const kHtml=key!==null?`<span class="jt-key">"${esc(key)}"</span>: `:"";
+  const comma=isLast?"":",";
+  if(val!==null&&typeof val==="object"){
+    const isArr=Array.isArray(val);
+    const open=isArr?"[":"{",close=isArr?"]":"}";
+    /* 数组子项不带下标标号（2026-12-01 zhp：下标是渲染器的画蛇添足，模型
+       收到的纯数组本无键名）——匿名子行，展开看内容即可 */
+    const entries=isArr?val.map((v)=>[null,v]):Object.entries(val);
+    const childHtml=entries.map(([k,v],i)=>jtBuild(v,k,depth+1,i===entries.length-1)).join("");
+    const closed="";   // 默认全展开（zhp 12-01）
+    const ell=entries.length?`<span class="jt-ell">…</span>`:"";
+    return `<div class="jt${closed}"><div class="jt-line"><span class="jt-arrow">▼</span>${kHtml}<span class="jt-br">${open}</span>${ell}</div><div class="jt-kids">${childHtml}</div><div class="jt-line jt-close-line"><span class="jt-spacer"></span><span class="jt-br">${close}${comma}</span></div></div>`;
+  }
+  let vHtml;
+  const t=typeof val;
+  if(t==="string")vHtml=`<span class="jt-str">"${esc(val)}"</span>`;
+  else if(t==="number")vHtml=`<span class="jt-num">${esc(String(val))}</span>`;
+  else if(t==="boolean")vHtml=`<span class="jt-bool">${String(val)}</span>`;
+  else if(val===null)vHtml=`<span class="jt-null">null</span>`;
+  else vHtml=`<span>${esc(String(val))}</span>`;
+  return `<div class="jt-line"><span class="jt-spacer"></span>${kHtml}${vHtml}${comma}</div>`;
+}
+function renderDumpDetail(){
+  const box=$("dumpDetail");
+  if(!dumpCache){box.innerHTML='<div class="mutedNote" style="padding:10px">左侧选一次调用</div>';return;}
+  if(dumpViewMode==="raw"){
+    const txt=JSON.stringify(dumpCache,null,2);
+    box.innerHTML=`<pre>${esc(txt.length>400000?txt.slice(0,400000)+"\n…（过长截断）":txt)}</pre>`;
+    return;
+  }
+  box.innerHTML=`<div class="jt">${jtBuild(dumpCache,null,0,true)}</div>`;
+}
+async function renderDumpItem(it){
+  $("dumpList").querySelectorAll(".dump-item").forEach(x=>x.classList.toggle("sel",x===it));
+  if(dumpLoadedFile===it.dataset.file)return;
+  dumpLoadedFile=it.dataset.file;
+  $("dumpDetail").innerHTML='<div class="mutedNote" style="padding:10px">加载中…</div>';
+  try{
+    const r=await fetch("/api/app/instances/"+selId+"/llm-dump?name="+encodeURIComponent(it.dataset.file));
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||"加载失败");
+    dumpCache=d.dump;
+    renderDumpDetail();
+  }catch(err){$("dumpDetail").innerHTML=`<div class="mutedNote" style="padding:10px">加载失败：${esc(String(err))}</div>`;dumpLoadedFile="";}
+}
+$("dumpBtn").addEventListener("click",openDumpModal);
+$("dumpClose").addEventListener("click",()=>{$("dumpOv").classList.remove("open");dumpLoadedFile="";});
+$("dumpOv").addEventListener("click",e=>{if(e.target.id==="dumpOv")$("dumpOv").classList.remove("open");});   // 点遮罩关
+/* 树节点开合（事件委托注册一次；闭括号行不响应，避免误触） */
+$("dumpDetail").addEventListener("click",e=>{
+  const line=e.target.closest(".jt-line");
+  if(!line||line.classList.contains("jt-close-line"))return;
+  const node=line.parentNode;
+  if(!node||!node.classList.contains("jt"))return;
+  node.classList.toggle("closed");
+});
+/* 树 / 文本 切换（文本=落盘 ground truth 原文，可复制） */
+$("dumpTg").querySelectorAll("span").forEach(s=>{
+  s.addEventListener("click",()=>{
+    dumpViewMode=s.dataset.v;
+    $("dumpTg").querySelectorAll("span").forEach(x=>x.classList.toggle("on",x===s));
+    renderDumpDetail();
+  });
+});
+/* 全开 / 全收（2026-12-01 zhp：默认全展开、按需收起）；树模式下生效 */
+$("dumpFold").querySelectorAll("span").forEach(s=>{
+  s.addEventListener("click",()=>{
+    if(dumpViewMode!=="tree")return;
+    const open=s.dataset.f==="exp";
+    $("dumpDetail").querySelectorAll(".jt").forEach(x=>x.classList.toggle("closed",!open));
+  });
+});
 
 /* ═══ 实例范围收权：只显示本应用初始化过的实例 ═══ */
 function myInstances(){try{return JSON.parse(localStorage.getItem("dl_my")||"[]");}catch(_){return [];}}

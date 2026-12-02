@@ -46,26 +46,19 @@ def test_def_tool_declarations_resolve_in_registry():
         "interfaces/tools/__init__.py 的 TOOL_MODULES）:\n  " + "\n  ".join(unresolved))
 
 
-def test_web_search_gated_by_key():
-    """web_search 是 key 门控工具：未配 key 时不得注册（对模型隐形）。"""
+def test_web_search_searxng_registration():
+    """web_search（2026-12-01 SearXNG 版）无条件注册——本机服务不可达时由
+    handler 返回引导性错误（回落 mcp_ddg_search），不再做 key 门控隐藏
+    （旧博查 API 版的 _configured 门控随实现退役）。"""
     from interfaces.tools import ensure_loaded
 
     ensure_loaded()
     from interfaces.tools.registry import registry
-    from interfaces.tools.web_search_tool import _configured
 
-    if _configured():
-        assert registry.get_schema("web_search") is not None
-    else:
-        # 门控语义=「对模型隐形」（get_definitions 面由 check_fn 保证），不是
-        # 「注册表里不存在」——register() 是 import 副作用无条件发生，check_fn
-        # 只管 is_toolset_available/可见性。（Windows 探底实锤：本机 local.yaml
-        # 有 key 时此分支从未被执行过，断言写错语义首次踩到才暴露。）
-        assert registry.is_toolset_available("research") is False
-        assert all(
-            (t.get("function") or {}).get("name") != "web_search"
-            for t in registry.get_definitions({"web_search"})
-        )
+    assert registry.get_schema("web_search") is not None
+    # 服务不可达路径：dispatch 不炸会话，返回引导性 error 文本
+    result = registry.dispatch("web_search", {"query": "测试"})
+    assert "error" in result or '"ok": true' in result or '"ok":true' in result
 
 
 def test_core_manifest_modules_register_tools():

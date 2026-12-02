@@ -291,6 +291,11 @@ class AIAgent:
             _tv.clear_wake(_gid() or self.instance_id or "")
         except Exception:
             pass
+        # 注意力分层状态（2026-12-01 任务5）：usage 缓存首轮读一次；索引块
+        # 同醒只注入一次（agent 每 wake 新建，旗标天然复位=每醒重算去重）。
+        self._tool_usage_cache: dict[str, list[str]] | None = None
+        self._tool_index_shown: bool = False
+        self._payload_index: set[str] = set()
         # Counter for synthetic tool_call IDs (system context injection)
         self._sys_tool_counter: int = 0
         # 模型在本 session 没 pending 事件仍不调任何工具(空转) 的次数。
@@ -483,7 +488,10 @@ class AIAgent:
                 continue
             # 接通 LLM token usage（写 budget_log + 累加 session_*_tokens；预算闸门
             # 依赖它）。放在最小解析前，避免后续处理异常时丢这笔账。
-            self._record_token_usage(response.get("raw"))
+            # raw or response（2026-12-01 修复）：流式路径装配的响应只有
+            # {choices, usage} 没有 raw——此前流式调用（默认路径）usage 全被
+            # 丢弃，session token 累加/预算闸/payload 回填全部漏记。
+            self._record_token_usage(response.get("raw") or response)
             assistant = response.get("message") or {}
             content = assistant.get("content") or ""
             # 入站 tool_calls 过渠道适配器：中转网关漏传 GLM 原生文本协议时恢复
@@ -753,11 +761,22 @@ class AIAgent:
                 # 返回引导性错误，让模型下一轮改走工具面内的正道。
                 _face = getattr(self, "_payload_face", None)
                 if _face is not None and name and name not in _face:
-                    logger.warning("tool-face gate: refused out-of-face call %r", name)
-                    result = json.dumps(
-                        {"error": f"工具 {name} 当前不可用（不在工具面内），未执行。请从工具清单里选择可用工具完成任务。"},
-                        ensure_ascii=False,
-                    )
+                    if name in getattr(self, "_payload_index", set()):
+                        # 授权面内但本醒未装载定义（低频索引层）——引导先拉定义
+                        logger.info("tool-face gate: index-layer call %r → tool_more", name)
+                        result = json.dumps(
+                            {
+                                "error": f"工具 {name} 是低频工具，本醒未装载完整定义，未执行。",
+                                "hint": f"先调用 tool_more(names=[\"{name}\"]) 获取完整定义（含参数表），拿到后下一轮即可调用。",
+                            },
+                            ensure_ascii=False,
+                        )
+                    else:
+                        logger.warning("tool-face gate: refused out-of-face call %r", name)
+                        result = json.dumps(
+                            {"error": f"工具 {name} 当前不可用（不在工具面内），未执行。请从工具清单里选择可用工具完成任务。"},
+                            ensure_ascii=False,
+                        )
                 else:
                     # 语音提前播报对账：流式阶段已按句 TTS 的前缀长度交给
                     # _send_voice_local（只播剩余尾巴；日志/会话记录仍全文）
@@ -795,6 +814,10 @@ class AIAgent:
                             _tv.revoke(_rid, source=f"preview:{name}")
                 except Exception:
                     pass
+                # 用量记账（2026-12-01 任务5）：面内分派记一笔；索引引导也记
+                # ——模型点名要低频工具=最直接的"近期需要"信号；真面外拒绝不记。
+                if name in getattr(self, "_payload_face", set()) or name in getattr(self, "_payload_index", set()):
+                    self._note_tool_usage(name)
                 tool_calls_seen.append({"name": name, "arguments": arguments, "result": result})
                 messages.append({"role": "tool", "tool_call_id": call.get("id"), "name": name, "content": result})
                 self._append_message(session_id, "tool", result, tool_name=name, tool_call_id=call.get("id"))
@@ -957,6 +980,21 @@ class AIAgent:
         with client.stream(
             "POST", url, headers=headers, json=stream_payload
         ) as response:
+            if response.status_code >= 400:
+                # 4xx 响应体入日志（2026-12-01 排障 400 Bad Request：httpx 默认
+                # 异常只带 URL 不带 body，DeepSeek 的具体拒绝原因——超限/字段
+                # 非法/工具 schema——全在 body 里。读一次即止，流式上下文安全。
+                try:
+                    _err_body = response.read().decode("utf-8", "replace")[:600]
+                except Exception:
+                    _err_body = "(body read failed)"
+                logger.error(
+                    "LLM HTTP %s body: %s | model=%s msgs=%d tools=%d",
+                    response.status_code, _err_body,
+                    stream_payload.get("model"),
+                    len(stream_payload.get("messages") or []),
+                    len(stream_payload.get("tools") or []),
+                )
             response.raise_for_status()
             # 协议层产出统一流事件（text/reasoning/tool/usage），wire 差异
             # （OpenAI data: chunk vs Anthropic content_block_delta）收在
@@ -1208,7 +1246,9 @@ class AIAgent:
             "messages": self._compact_old_tool_messages(
                 self._maybe_compress_messages(messages, system_prompt=None, ref_context=None),
             ),
-            "tools": registry.get_definitions(set(self._enabled_tool_names()), quiet=True),
+            # 注意力分层（2026-12-01 zhp 任务5）：tools 只装 full schema 面
+            # （常驻核心∪通行证∪近期高频），低频授权工具走索引块+tool_more。
+            "tools": registry.get_definitions(self._full_schema_tools(), quiet=True),
         }
         # ── 最终 payload 清洗（必须在压缩之后）────────────────────────────
         # 2026-09-21 zero 案例：清洗曾放在压缩前——两层压缩会删父 assistant
@@ -1228,6 +1268,12 @@ class AIAgent:
         # wire 层临时 user 消息不落库：每轮都是注入时刻抓的当下帧（即时性），
         # 历史零积累（成本恒定每轮一图）。源经注册表取（vision_inline）。
         self._apply_follow_frame(payload)
+        # ── 低频工具索引块（2026-12-01 zhp 任务5）────────────────────────
+        # 注入语义与近期经历一致：每次新唤醒重新计算注入，同醒去重
+        # （agent 每 wake 新建，_tool_index_shown 旗标随实例天然复位）。
+        # 挂唤醒 user 消息而非 system prompt——面每醒会变（用量晋升/授予），
+        # 动态内容进 system 会破坏跨醒共享前缀（见 system_prompts 头注纪律）。
+        self._inject_tool_index(payload)
         # provider 是模型知识的唯一家园 —— reasoning_effort / tools 格式
         # / extra_body 这些"按家族差异"的字段全部由 provider.customize_payload 决定，
         # agent.py 不识别"现在是 GLM 还是 o1 还是 Claude"。
@@ -1661,6 +1707,27 @@ class AIAgent:
             )
         except Exception as exc:
             logger.debug("record token usage failed: %s", exc)
+        # 回填 usage 到 payload dump（2026-12-01 zhp：查看器每条调用显示真实
+        # token 数）。dump 在 POST 前落盘、usage 只有响应才知道——事后写回
+        # 同一文件。诊断路径，绝不影响 LLM 流程。
+        try:
+            _dp = getattr(self, "_last_payload_dump_path", None)
+            if _dp and _dp.exists():
+                _d = json.loads(_dp.read_text(encoding="utf-8"))
+                _d["usage"] = {
+                    "prompt_tokens": in_t,
+                    "completion_tokens": out_t,
+                    "cached_tokens": (
+                        int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                        if isinstance(usage.get("prompt_tokens_details"), dict) else 0
+                    ),
+                }
+                _dp.write_text(
+                    json.dumps(_d, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+        except Exception:
+            logger.debug("payload dump usage backfill failed", exc_info=True)
 
 
     def _chat_url(self) -> str:
@@ -1752,6 +1819,80 @@ class AIAgent:
             whitelist=self.tool_whitelist,
             runtime_id=get_app_instance_id() or self.instance_id or "",
         )
+
+    # ── 注意力分层（2026-12-01 zhp 任务5）─────────────────────────────
+    # 授权面(tool_visibility.assemble)之上切"看得见完整定义吗"：
+    # full schema 面=常驻核心∪通行证池∪近期高频；低频授权工具只进索引块，
+    # 要用先 tool_more 拉定义（授予即装载，本醒只增不减）。
+    def _full_schema_tools(self) -> set[str]:
+        """payload["tools"] 的装载面 + 索引面快照（_payload_index 供分派闸引导）。"""
+        from domain import tool_face_policy as tfp, tool_visibility
+        from infrastructure.config import get_app_instance_id, get_instance_data_dir
+
+        face = set(self._enabled_tool_names())
+        rid = get_app_instance_id() or self.instance_id or ""
+        granted = tool_visibility.grants_for(rid)
+        if self._tool_usage_cache is None:
+            # 0 参调用（与全仓惯例一致）：解析归 config 层，测试 stub 才不炸
+            self._tool_usage_cache = tfp.load_usage(get_instance_data_dir())
+        full, index = tfp.split_attention(face, usage=self._tool_usage_cache, granted=granted)
+        self._payload_index = index
+        return full
+
+    def _tool_index_block(self, index_names: set[str]) -> str:
+        """索引块文本：一行一工具（名字+一句话），低频目录。"""
+        if not index_names:
+            return ""
+        lines = []
+        for n in sorted(index_names):
+            schema = registry.get_schema(n) or {}
+            desc = str(schema.get("description") or "").strip().splitlines()
+            brief = (desc[0] if desc else "").strip()
+            if len(brief) > 42:
+                brief = brief[:40] + "…"
+            lines.append(f"- {n} — {brief}" if brief else f"- {n}")
+        return (
+            "## 我的更多工具（低频，本醒未装载完整定义）\n"
+            "要干这类活，先 `tool_more(names=[\"…\"])` 获取完整定义（含参数表），拿到当轮即可调用：\n"
+            + "\n".join(lines)
+        )
+
+    def _inject_tool_index(self, payload: dict[str, Any]) -> None:
+        """索引块注入唤醒 user 消息；同醒一次（agent 每 wake 新建）。"""
+        index = getattr(self, "_payload_index", None)
+        if not index or getattr(self, "_tool_index_shown", False):
+            return
+        block = self._tool_index_block(index)
+        if not block:
+            return
+        for m in payload.get("messages") or []:
+            if m.get("role") != "user":
+                continue  # system 之后第一条 user = 本醒唤醒消息
+            c = m.get("content")
+            if isinstance(c, str):
+                m["content"] = c + "\n\n" + block
+                self._tool_index_shown = True
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        part["text"] = part.get("text", "") + "\n\n" + block
+                        self._tool_index_shown = True
+                        break
+            break
+
+    def _note_tool_usage(self, name: str) -> None:
+        """分派即记账（best-effort；usage 缓存同步刷新，同醒晋升立即可见）。"""
+        from domain import tool_face_policy as tfp
+        from infrastructure.config import get_app_instance_id, get_instance_data_dir
+
+        try:
+            tfp.note_usage(get_instance_data_dir(), name)
+            if self._tool_usage_cache is not None:
+                from datetime import datetime as _dt
+
+                self._tool_usage_cache.setdefault(name, []).append(_dt.now().isoformat(timespec="seconds"))
+        except Exception:
+            pass
 
     def _ensure_tools_loaded(self) -> None:
         # 工具模块唯一清单在 interfaces/tools/__init__.py（TOOL_MODULES + ensure_loaded），
@@ -1873,17 +2014,13 @@ class AIAgent:
     VISION_KEEP_TOOL_ROUNDS = 3
 
     def _vision_over_cap(self, payload: dict[str, Any]) -> bool:
-        """当前 wake 已跑过 N 个 tool 轮（最后一条 user 之后的带调用 assistant 数）。"""
-        msgs = payload.get("messages") or []
-        last_user = -1
-        for i, m in enumerate(msgs):
-            if m.get("role") == "user":
-                last_user = i
-        rounds = 0
-        for m in msgs[last_user + 1:]:
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                rounds += 1
-        return rounds >= self.VISION_KEEP_TOOL_ROUNDS
+        """当前 wake 已跑过 N 个 tool 轮。
+
+        2026-12-01 修正：旧口径「最后一条 user 之后的 assistant 轮数」在感知
+        会话被击穿——每几秒一个新事件 mid-session 注入，计数不断被新 user
+        重置归零，帧永远贴（实案 call_46 每轮 141k 帧字符 ≈650 万/场）。改
+        wake 级 LLM call 计数（_call_seq），跨 mid-session 注入不重置。"""
+        return (getattr(self, "_call_seq", 0) or 0) >= self.VISION_KEEP_TOOL_ROUNDS
 
     def _apply_follow_frame(self, payload: dict[str, Any]) -> None:
         """视觉跟随注入（2026-11-14 zhp）：模式开+具备视觉 → 源当前帧入本轮。
@@ -2021,6 +2158,8 @@ class AIAgent:
                 json.dumps(dump, ensure_ascii=False, indent=2, default=str),
                 encoding="utf-8",
             )
+            # 记住路径：usage 只有响应才知道，_record_token_usage 事后回填写回
+            self._last_payload_dump_path = file_path
             # 顺手扫过期
             self._purge_old_payload_dumps(dump_dir, max_hours=12)
         except Exception:
@@ -2206,6 +2345,9 @@ class AIAgent:
         current_tokens = sum(len(str(m.get("content") or "")) for m in non_system) - sum(
             len(str(m.get("content") or "")) for m in current_segment
         )
+        # 同文本叙事去重铁闸（2026-12-01 实案：反推段号曾把 19 个段引到同一叙事
+        # ≈38k 纯重复；2026-12-02 反推已退役=根修，本闸保留为防御带）。
+        seen_narratives: set[str] = set()
 
         # 从最旧的段开始逐个替换
         for i, seg in enumerate(historical_segments):
@@ -2221,7 +2363,11 @@ class AIAgent:
 
             # 尝试加载叙事（只跑在真实模型 turns 上）
             narrative = self._load_narrative_for_segment(seg_real)
+            if narrative and narrative in seen_narratives:
+                # 同文本叙事已贴过 → 本段按「无叙事」走收缩降级，防重复贴雪崩
+                narrative = None
             if narrative:
+                seen_narratives.add(narrative)
                 narrative_tokens = int(len(narrative) / 1.8)
                 if current_tokens - seg_tokens + narrative_tokens < threshold:
                     # 替换后满足阈值，追加叙事 + sys_tool 保留 + 剩余段
@@ -2566,24 +2712,16 @@ class AIAgent:
         if not session_id:
             return None
 
-        # segment_index 优先从 message 自带的持久化字段读取（_load_prior_messages
-        # 经 get_messages 的 SELECT * 已带 segment_index 列，语义 = wake 序号，
-        # 见 session_db.append_message）。这比旧的「count - user 数 - 1」反推稳：
-        # 后者在 prev_history 被 slow_ctx 注入的 user 消息污染（_sys_tool）时算错。
+        # segment_index 只信 message 自带的持久化字段（wake 序号，
+        # session_db.append_message 逐行盖章；2026-12-02 验证：库内 0 条 NULL/伪 0）。
+        # 「count - user 数 - 1」反推已退役：它在 prev_history 被 slow_ctx 注入的
+        # user 消息污染时算错，曾把 19 个段引到同一条叙事——错误的叙事比
+        # 没有叙事更糟，字段缺失就老实走无叙事（收缩降级）。
         for m in segment:
             si = m.get("segment_index")
             if isinstance(si, int) and si >= 0:
                 segment_index = si
                 break
-
-        # 字段缺失（旧库 / 非 DB 来源的 segment）→ 回退到 session_db 反推
-        if segment_index is None and self.session_db:
-            try:
-                count = self.session_db.get_segment_count(session_id)
-                user_count = sum(1 for m in segment if m.get("role") == "user")
-                segment_index = max(0, count - user_count - 1)
-            except Exception:
-                pass
 
         if not session_id or segment_index is None:
             return None
@@ -3216,6 +3354,7 @@ class AIAgent:
         # review 2026-07-23 用户反馈"召回内容场景略有偏差"的真根因。
         _BREADCRUMB_MARKERS = (
             "🎯[", "[联想命中", "[命中:", "命中:", "score=", "[统一召回]", "框架自动注入",
+            "[自动联想",  # 2026-12-01 新统一头（旧标记保留：DB 回灌的历史库存仍是旧格式）
             "[Route A", "如需更多调 sense_entity", "如需更多调 recall_memory",
         )
 
@@ -3426,7 +3565,7 @@ class AIAgent:
         # 兜底:fallback 仍保留 Route A entity_index 片段(行为严格不退化)。
         # memories 为空时不注入空壳（"实体触发/0 条"没有信息量，白占上下文）。
         if not entity_breadcrumbs and memories:
-            lines = ["[联想命中 — 实体触发]"]
+            lines = ["[自动联想 · 框架注入]"]
             for mem in memories:
                 mtype = str(mem.get("memory_type", "")).upper()
                 entity = str(mem.get("_matched_entity", ""))
@@ -3438,17 +3577,13 @@ class AIAgent:
                     lines.append(f"🎯 [{entity} · 概念] {snippet}")
                 else:
                     lines.append(f"🎯 [{mtype}]{tag} {snippet}")
-            lines.append(
-                f"(🎯触发: {len(entities)} 实体/{len(memories)} 条"
-                "。如需更多调 recall_memory('实体名'))"
-            )
+            lines.append("(如需更多调 recall_memory('实体名'))")
             entity_breadcrumbs = "\n".join(lines)
         if not entity_breadcrumbs:
             return  # 统一检索与 Route A 都没货 → 静默
 
-        # 归因标识: 明示框架自动注入(联想推荐), 非模型发起的调用 —
-        # 防模型侧误判为自身调用走排查弯路(zhp 2026-10-20 反馈)
-        entity_breadcrumbs = "[框架自动注入 · 联想推荐]\n" + entity_breadcrumbs
+        # 归因已并入首行头「自动联想 · 框架注入」（2026-12-01 合并两行重复头；
+        # 归因语义保留——明示框架注入非模型发起，zhp 2026-10-20）
         breadcrumb_text = entity_breadcrumbs
         assistant_msg, tool_msg = self._sys_tool_call("entity_recall", breadcrumb_text)
         messages.append(assistant_msg)

@@ -52,7 +52,7 @@ def execute_code(code: str, timeout: int | None = None, cwd: str | None = None) 
     Args:
         code: Python source code to execute.
         timeout: Seconds before kill (default 300).
-        cwd: Working directory for the subprocess (default: temp dir).
+        cwd: Working directory override（注册链路恒传当前实例工作空间，模型不可见此参）.
     """
     if not code or not code.strip():
         return json.dumps({"error": "No code provided.", "status": "error"}, ensure_ascii=False)
@@ -240,7 +240,7 @@ registry.register(
     schema={
         "name": "execute_code",
         "description": (
-            "Run a Python script and get its stdout. "
+            "Run a Python script and get its stdout. 在当前实例工作空间运行——文件产出直接落工作空间。"
             "Use this when you need to process data, run calculations, or chain operations. "
             "Print your result to stdout. Available: Python stdlib (json, re, math, csv, "
             "datetime, collections, itertools, pathlib, subprocess, etc.). "

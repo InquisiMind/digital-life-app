@@ -213,8 +213,8 @@ FIELDS: tuple[ConfigField, ...] = (
     ),
     ConfigField(
         "perception.tts_enabled", "语音回复", "perception", "yaml", "boolean",
-        path="perception.tts_enabled", default=False,
-        description="开启后，快捷键呼唤的回复通过本地语音播放（macOS say）。需要 macOS。",
+        path="perception.tts_enabled", default=True,
+        description="语音回复总闸（右上角喇叭同源）。键缺失=开（2026-12-01 zhp 拍板，与运行时 is_tts_enabled 同口径）。",
     ),
     ConfigField(
         "perception.tts_voice", "TTS 语音", "perception", "yaml",

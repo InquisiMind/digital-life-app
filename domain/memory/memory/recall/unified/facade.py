@@ -447,7 +447,9 @@ def render_breadcrumbs(
     if max_items:
         budget = max(budget, max_items * _BREADCRUMB_ENTRY_MAX_CHARS)
 
-    lines = ["[联想命中 — 统一召回]"]
+    # 头一行身兼两职：归因（框架自动注入，非模型发起——2026-10-20 zhp）+ 渠道。
+    # 2026-12-01 合并此前「框架自动注入·联想推荐」+「联想命中—统一召回」两行重复头。
+    lines = ["[自动联想 · 框架注入]"]
     total = 0
     shown = 0
     import json as _j
@@ -515,11 +517,9 @@ def render_breadcrumbs(
     if shown == 0:
         return ""
 
-    tail = f"(命中 {len(new_entities or [])} 实体" \
-           + (f": {', '.join(new_entities[:6])}" if new_entities else "") \
-           + (f" 等{len(new_entities) - 6}个" if new_entities and len(new_entities) > 6 else "") \
-           + "; 召回 " + str(shown) + " 条。如需更多调 recall_memory('关键词'))"
-    lines.append(tail)
+    # 遥测尾巴只留 affordance（1201 zhp：命中哪些实体/召回几条是检索内部信息，
+    # 条数与列表自明——模型只欠一句「想要更多怎么拿」）
+    lines.append("(如需更多调 recall_memory('关键词'))")
     return "\n".join(lines)
 
 

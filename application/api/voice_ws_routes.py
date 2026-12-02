@@ -894,6 +894,12 @@ async def _handle_voice_session_control(request: web.Request) -> web.Response:
                 "ok": True, "snapshot": snapshot,
                 "attending": attending, "attention_note": attention_note,
             })
+        if action == "resume_tts":
+            # 断点续播（2026-12-01 zhp 需求3）：模型判误打断后手动续播——
+            # 真账在会话（_interrupted_at_seq + 段账本），必须回 master 调
+            res = session.resume_tts_playback(
+                include_interrupted=bool(params.get("include_interrupted")))
+            return web.json_response(res)
         return web.json_response({"ok": False, "error": f"unknown action: {action}"}, status=400)
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)[:120]})

@@ -179,7 +179,7 @@ def test_window_context_default_limit_widened_to_10(monkeypatch):
     def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
         seen["limit"] = limit
         return [
-            {"direction": "in", "text": f"第{i}句", "sender_name": "浩普",
+            {"direction": "in", "text": f"第{i}句", "sender_name": "小明",
              "created_at": f"2026-11-30T22:{i:02d}:00"}
             for i in range(20)
         ]
@@ -200,7 +200,7 @@ def test_window_context_line_truncation_200_not_100(monkeypatch):
 
     def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
         return [
-            {"direction": "in", "text": long_text, "sender_name": "浩普",
+            {"direction": "in", "text": long_text, "sender_name": "小明",
              "created_at": "2026-11-30T22:04:00"},
         ]
 
