@@ -1,8 +1,24 @@
-# engine-test @ dc3d1b1 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46458992720
+# engine-test @ 4987ecc (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/46796123434
 
 ## job/step 结论
 ```
+job: windows-build -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run astral-sh/setup-uv@v5 -> success
+  step: Run actions/setup-node@v4 -> success
+  step: Run dtolnay/rust-toolchain@stable -> success
+  step: Run swatinem/rust-cache@v2 -> success
+  step: Package resources (runtime/deps/engine) -> success
+  step: Cargo build (release, limited jobs) -> success
+  step: Build NSIS installer -> in_progress
+  step: Upload installer -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run swatinem/rust-cache@v2 -> pending
+  step: Post Run actions/setup-node@v4 -> pending
+  step: Post Run astral-sh/setup-uv@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: engine-windows-test -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -13,48 +29,32 @@ job: engine-windows-test -> in_progress
   step: Publish report to ci-report branch -> in_progress
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> success
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run astral-sh/setup-uv@v5 -> success
-  step: Run actions/setup-node@v4 -> success
-  step: Run dtolnay/rust-toolchain@stable -> success
-  step: Run swatinem/rust-cache@v2 -> success
-  step: Package resources (runtime/deps/engine) -> success
-  step: Cargo build (release, limited jobs) -> success
-  step: Build NSIS installer -> success
-  step: Upload installer -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run swatinem/rust-cache@v2 -> success
-  step: Post Run actions/setup-node@v4 -> success
-  step: Post Run astral-sh/setup-uv@v5 -> success
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
 ```
 ## 日志尾部（pytest-win.log）
 ```
 s....................................................................... [  4%]
-..........s....................ssssssssssss........................sssss [  9%]
-ss...................................................................... [ 14%]
-.....................................................................s.. [ 18%]
-.........................................F.............................. [ 23%]
-........................................................................ [ 28%]
-........................................................................ [ 32%]
-..............ssssssssssssss......................................FF.... [ 37%]
-...s.................................................................... [ 42%]
-........................................................................ [ 46%]
-......................ssss.............................................s [ 51%]
-s.ss.s...s.............................................................. [ 56%]
-........................................................................ [ 61%]
-........................................................................ [ 65%]
-......................sssss............................................. [ 70%]
-.....................................................................F.. [ 75%]
-........................................................................ [ 79%]
-.......................ss............................................... [ 84%]
-........................................................................ [ 89%]
-........................................................................ [ 93%]
-........................................................................ [ 98%]
-....................                                                     [100%]
+..........s....................ssssssssssss............................s [  9%]
+ssssss.................................................................. [ 13%]
+........................................................................ [ 18%]
+.s...........................................................F.......... [ 22%]
+........................................................................ [ 27%]
+........................................................................ [ 31%]
+....................................ssssssssssssss...................... [ 36%]
+................FF.......s.............................................. [ 40%]
+........................................................................ [ 45%]
+............................................ssss........................ [ 49%]
+.....................ss.ss.s...s........................................ [ 54%]
+........................................................................ [ 58%]
+........................................................................ [ 63%]
+..........................................................sssss......... [ 67%]
+........................................................................ [ 72%]
+...................................................F.................... [ 76%]
+........................................................................ [ 81%]
+.....ss................................................................. [ 85%]
+........................................................................ [ 90%]
+........................................................................ [ 94%]
+........................................................................ [ 99%]
+..........                                                               [100%]
 ================================== FAILURES ===================================
 ___________________ test_synth_one_doubao_falls_back_local ____________________
 tests\test_doubao_tts.py:346: in boom
@@ -65,38 +65,38 @@ During handling of the above exception, another exception occurred:
 tests\test_doubao_tts.py:351: in test_synth_one_doubao_falls_back_local
     data, ext = vo._synth_one("\u4f60\u597d", "doubao:x", "+0%", "iid")
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1299: in _synth_one
+infrastructure\perception\voice_output.py:1304: in _synth_one
     return _terminal_fallback(text)
            ^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1780: in _terminal_fallback
+infrastructure\perception\voice_output.py:1782: in _terminal_fallback
     raise RuntimeError("tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09")
 E   RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
 ------------------------------ Captured log call ------------------------------
-WARNING  infrastructure.perception.voice_output:voice_output.py:1292 doubao synth failed: doubao down (\u4f60\u597d) \u2014 fallback local\nWARNING  infrastructure.perception.voice_output:voice_output.py:210 TTS engine fallback: doubao -> local (iid=iid)
+WARNING  infrastructure.perception.voice_output:voice_output.py:1297 doubao synth failed: doubao down (\u4f60\u597d) \u2014 fallback local\nWARNING  infrastructure.perception.voice_output:voice_output.py:210 TTS engine fallback: doubao -> local (iid=iid)
 _______________ test_synth_one_qwen3_fallback_when_unavailable ________________
 tests\test_local_speech.py:97: in test_synth_one_qwen3_fallback_when_unavailable
     data, ext = vo._synth_one("\u5728\u5462", "qwen3:vivian", "", "iid-x")
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1342: in _synth_one
+infrastructure\perception\voice_output.py:1347: in _synth_one
     return _terminal_fallback(text)
            ^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1780: in _terminal_fallback
+infrastructure\perception\voice_output.py:1782: in _terminal_fallback
     raise RuntimeError("tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09")
 E   RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
 ------------------------------ Captured log call ------------------------------
-WARNING  infrastructure.perception.voice_output:voice_output.py:1329 qwen3-tts \u4e0d\u53ef\u7528\uff08\u7f3a mlx-audio \u6216\u6a21\u578b\uff09\u2014 fallback local
+WARNING  infrastructure.perception.voice_output:voice_output.py:1334 qwen3-tts \u4e0d\u53ef\u7528\uff08\u7f3a mlx-audio \u6216\u6a21\u578b\uff09\u2014 fallback local
 _________________ test_synth_one_qwen3_broken_engine_fallback _________________
 tests\test_local_speech.py:114: in test_synth_one_qwen3_broken_engine_fallback
     data, ext = vo._synth_one("\u5728\u5462", "qwen3:", "", "iid-x")
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1342: in _synth_one
+infrastructure\perception\voice_output.py:1347: in _synth_one
     return _terminal_fallback(text)
            ^^^^^^^^^^^^^^^^^^^^^^^^
-infrastructure\perception\voice_output.py:1780: in _terminal_fallback
+infrastructure\perception\voice_output.py:1782: in _terminal_fallback
     raise RuntimeError("tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09")
 E   RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
 ------------------------------ Captured log call ------------------------------
-WARNING  infrastructure.perception.voice_output:voice_output.py:1335 qwen3 synth failed: model load failed (\u5728\u5462) \u2014 fallback local
+WARNING  infrastructure.perception.voice_output:voice_output.py:1340 qwen3 synth failed: model load failed (\u5728\u5462) \u2014 fallback local
 _____________ test_dangling_import_checker_catches_the_real_case ______________
 tests\test_tool_modules_import.py:181: in test_dangling_import_checker_catches_the_real_case
     assert found == ["domain/capability_tools.py:1 from domain.sense_tools import _burn"], found
@@ -142,5 +142,5 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
   +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
   ?            ^^
     ]
-4 failed, 1474 passed, 55 skipped, 3 warnings in 248.15s (0:04:08)
+4 failed, 1536 passed, 55 skipped, 3 warnings in 164.02s (0:02:44)
 ```
