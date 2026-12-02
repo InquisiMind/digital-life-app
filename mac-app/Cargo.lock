@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "digital-life"
-version = "1.5.29"
+version = "1.5.30"
 dependencies = [
  "chrono",
  "cpal",
