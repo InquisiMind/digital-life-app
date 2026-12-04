@@ -1,0 +1,549 @@
+"""帧采集：把目标窗口截成一张带坐标换算的图，带短缓存，另提供区域差异度。
+
+截图不置前、不激活目标窗口。默认交给"截图助手"——一个独占可执行文件的小程序，截完就把像素经管道交回来、随即退出；
+本进程自己不碰截图接口。原因见 _capture_lease。像素原点在左上角；Frame.to_pixels / to_global 负责像素与全局逻辑点互转。
+需要"录屏与系统录音"权限。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import numpy as np
+
+from wechat_perception.errors import FrameError
+from wechat_perception.types import Box, Point, WindowTarget
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_AGE_MS = 100
+"""截图缓存时长，与识流一致。"""
+
+SENT_IMAGE_MAX_SIDE = 900
+"""发给视觉模型的图，长边不超过这个像素数。与识流一致。"""
+
+CAPTURE_LOCK_NAME = "wechat-perception-capture.lock"
+"""本进程直接截图时的独占锁，放在系统临时目录下的这个文件里。"""
+
+HELPER_LOCK_NAME = "helper.lock"
+"""截图助手按次加的锁，放在助手所在的目录里。"""
+
+CAPTURE_WAIT_S = 5.0
+"""等别的进程放掉截图的锁，最多等这么久。"""
+
+HELPER_TIMEOUT_S = 12.0
+"""截图助手这么久还没退出就按失败处理。"""
+
+HELPER_DIR_ENV = "WX_PERCEPTION_HELPER_DIR"
+"""截图助手编到哪。不设就是 ~/Library/Caches/wechat-perception。"""
+
+HELPER_HEADER = struct.Struct(">4sB3xIII")
+"""截图助手输出的头：魔数、版本、3 个保留字节、宽、高、每行字节数。"""
+
+CAPTURE_MODES = ("auto", "helper", "in-process")
+"""auto：有助手用助手，编不了再本进程直接截；helper：只用助手，编不了就失败（常驻进程用）；in-process：本进程直接截。"""
+
+
+def _rgba_context(width: int, height: int):
+    import Quartz
+
+    space = Quartz.CGColorSpaceCreateDeviceRGB()
+    ctx = Quartz.CGBitmapContextCreate(
+        None, width, height, 8, width * 4, space, Quartz.kCGImageAlphaPremultipliedLast
+    )
+    if ctx is None:
+        raise FrameError("无法创建位图上下文")
+    return ctx
+
+
+def cg_image_to_rgba(image) -> np.ndarray:
+    """把 CGImage 画进自建的上下文再读出，保证字节序固定为 RGBA8，行序为从上到下。"""
+    import Quartz
+
+    width = int(Quartz.CGImageGetWidth(image))
+    height = int(Quartz.CGImageGetHeight(image))
+    if width <= 1 or height <= 1:
+        raise FrameError("图像尺寸无效")
+    ctx = _rgba_context(width, height)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, width, height), image)
+    data = Quartz.CGBitmapContextGetData(ctx)
+    if data is None:
+        raise FrameError("位图上下文没有数据")
+    buf = data.as_buffer(width * height * 4)
+    return np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 4)).copy()
+
+
+def _resized(image, max_side: int):
+    """长边超过 max_side 时等比缩小。返回 (图像, 宽, 高)。"""
+    import Quartz
+
+    width = int(Quartz.CGImageGetWidth(image))
+    height = int(Quartz.CGImageGetHeight(image))
+    factor = min(1.0, max_side / float(max(width, height)))
+    if factor >= 1.0:
+        return image, width, height
+    new_w = max(1, int(round(width * factor)))
+    new_h = max(1, int(round(height * factor)))
+    ctx = _rgba_context(new_w, new_h)
+    Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, new_w, new_h), image)
+    return Quartz.CGBitmapContextCreateImage(ctx), new_w, new_h
+
+
+def cg_image_to_png_base64(image) -> str:
+    import AppKit
+
+    rep = AppKit.NSBitmapImageRep.alloc().initWithCGImage_(image)
+    if rep is None:
+        raise FrameError("无法把图像编码成 PNG")
+    data = rep.representationUsingType_properties_(AppKit.NSBitmapImageFileTypePNG, {})
+    if data is None:
+        raise FrameError("无法把图像编码成 PNG")
+    return str(data.base64EncodedStringWithOptions_(0))
+
+
+def diff_ratio(a: np.ndarray, b: np.ndarray, *, tol: int = 24) -> float:
+    """两张同尺寸 RGBA 图的差异像素占比（0 到 1）。任一颜色通道相差超过 tol 即算差异。"""
+    if a.shape != b.shape:
+        return 1.0
+    d = np.abs(a[..., :3].astype(np.int16) - b[..., :3].astype(np.int16)).max(axis=2)
+    return float((d > tol).mean())
+
+
+def _cg_image_from_rgba(rgba: np.ndarray):
+    """把现成的像素包成一张 CGImage（截图助手给的是像素，本机文字识别要的是图）。"""
+    import Quartz
+
+    height, width = rgba.shape[0], rgba.shape[1]
+    data = Quartz.NSData.dataWithBytes_length_(rgba.tobytes(), width * height * 4)
+    provider = Quartz.CGDataProviderCreateWithCFData(data)
+    image = Quartz.CGImageCreate(
+        width, height, 8, 32, width * 4, Quartz.CGColorSpaceCreateDeviceRGB(),
+        Quartz.kCGImageAlphaPremultipliedLast | Quartz.kCGBitmapByteOrderDefault, provider, None, False, Quartz.kCGRenderingIntentDefault,
+    )
+    if image is None:
+        raise FrameError("无法把截到的像素包装成图像")
+    return image
+
+
+@dataclass
+class Frame:
+    """一帧窗口截图。rgba 是 (高, 宽, 4) 的 uint8：本进程截的图第一次用到时才从 CGImage 转换，助手给的本來就是像素。"""
+
+    frame_id: str
+    captured_at: float
+    target: WindowTarget
+    width: int
+    height: int
+    cg_image: object | None = None
+    rgba: np.ndarray | None = field(default=None, repr=False)
+    how: str = "in-process"
+    """这一帧怎么来的：helper（截图助手）或 in-process（本进程直接调系统接口）。"""
+
+    @property
+    def scale_x(self) -> float:
+        return self.width / max(1e-6, self.target.width)
+
+    @property
+    def scale_y(self) -> float:
+        return self.height / max(1e-6, self.target.height)
+
+    def pixels(self) -> np.ndarray:
+        if self.rgba is None:
+            if self.cg_image is None:
+                raise FrameError("这一帧没有图像数据")
+            self.rgba = cg_image_to_rgba(self.cg_image)
+        return self.rgba
+
+    def as_cg_image(self):
+        """这一帧的 CGImage。本进程截的本来就有；助手给的是像素，第一次要图时才包一张。"""
+        if self.cg_image is None:
+            self.cg_image = _cg_image_from_rgba(self.pixels())
+        return self.cg_image
+
+    def to_pixels(self, box: Box) -> tuple[int, int, int, int]:
+        """全局逻辑点的框 → 像素框 (left, top, right, bottom)，右下为开区间，裁到图内。"""
+        origin_x, origin_y = self.target.bounds[0], self.target.bounds[1]
+        left = int(round((box[0] - origin_x) * self.scale_x))
+        top = int(round((box[1] - origin_y) * self.scale_y))
+        right = int(round((box[2] - origin_x) * self.scale_x))
+        bottom = int(round((box[3] - origin_y) * self.scale_y))
+        left, top = max(0, left), max(0, top)
+        right, bottom = min(self.width, right), min(self.height, bottom)
+        if right <= left or bottom <= top:
+            raise FrameError("区域不在窗口截图内")
+        return (left, top, right, bottom)
+
+    def to_global(self, px: float, py: float) -> Point:
+        """截图像素 → 全局逻辑点。"""
+        return (
+            px / self.scale_x + self.target.bounds[0],
+            py / self.scale_y + self.target.bounds[1],
+        )
+
+    def normalized_to_global(self, box: Box, nx: float, ny: float, *, scale: float = 1000.0) -> Point:
+        """视觉模型给的千分比坐标（相对 box 这个区域）→ 全局逻辑点。缩放比例在换算里自然抵消。"""
+        left, top, right, bottom = self.to_pixels(box)
+        px = left + (nx / scale) * (right - left)
+        py = top + (ny / scale) * (bottom - top)
+        return self.to_global(px, py)
+
+    def crop(self, box: Box) -> np.ndarray:
+        """按全局框裁出一块 (高, 宽, 4) 的像素。"""
+        left, top, right, bottom = self.to_pixels(box)
+        return self.pixels()[top:bottom, left:right]
+
+    def crop_cg(self, box: Box):
+        """按全局框裁出一块 CGImage，供本机文字识别用。"""
+        left, top, right, bottom = self.to_pixels(box)
+        import Quartz
+
+        image = Quartz.CGImageCreateWithImageInRect(
+            self.as_cg_image(), Quartz.CGRectMake(left, top, right - left, bottom - top)
+        )
+        if image is None:
+            raise FrameError("裁剪失败")
+        return image
+
+    def crop_png_base64(self, box: Box, *, max_side: int = SENT_IMAGE_MAX_SIDE) -> tuple[str, int, int]:
+        """按全局框裁剪、缩小、编码，返回 (PNG 的 base64, 宽, 高)。发给视觉模型用。"""
+        image, width, height = _resized(self.crop_cg(box), max_side)
+        return cg_image_to_png_base64(image), width, height
+
+
+_lease_guard = threading.Lock()
+_lease_fh = None
+"""本进程直接截图时的独占租约。拿到后一直持有到进程退出，由系统回收。"""
+
+
+@contextmanager
+def _file_lock(path: str, *, wait_s: float, busy: str) -> Iterator[None]:
+    """按次加的文件锁：进去时拿，出来时放；等不到就带着 busy 这句话失败。没有 fcntl 的平台直接放行。"""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    try:
+        fh = open(path, "a+")
+    except OSError as exc:
+        raise FrameError(f"拿不到截图的锁（{path}）：{exc}") from None
+    deadline = time.monotonic() + wait_s
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise FrameError(busy) from None
+                time.sleep(0.05)
+        yield
+    finally:
+        fh.close()
+
+
+@contextmanager
+def _capture_lease(*, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S) -> Iterator[None]:
+    """本进程直接截图时的进程级独占租约：先拿到的进程一直持有到退出，后来的进程等一小会儿，等不到就带着原因失败。
+
+    实测（macOS 26.4.1）在这台机器上 CGWindowListCreateImage 被转给 replayd 代做，replayd 按**可执行文件的路径**认客户端：
+    同一个可执行文件的两个进程只要都截过图，就会互相把对方的连接踢掉、各自自动重连，直到其中一个退出；后截的那个每次都要
+    卡满 30 秒才返回失败。不同可执行文件的进程之间没事。所以同一个解释器跑出来的进程（比如常驻服务和一次性的命令）
+    不能各截各的，这就是这把锁的用处；想彻底绕开它就用截图助手（见 helper_root）。
+    """
+    global _lease_fh
+    if _lease_fh is not None:
+        yield
+        return
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    with _lease_guard:
+        if _lease_fh is None:
+            fh = open(lock_path or os.path.join(tempfile.gettempdir(), CAPTURE_LOCK_NAME), "a+")
+            deadline = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        fh.close()
+                        raise FrameError(
+                            "本进程不再直接截图：同一个解释器的另一个进程正在截图（比如常驻的监听）。"
+                            "两边都截的话每次都要卡 30 秒；想让两边并存，给常驻的那个用截图助手"
+                        ) from None
+                    time.sleep(0.05)
+            _lease_fh = fh  # 故意不释放
+    yield
+
+
+def _capture_window(window_id: int):
+    """本进程直接调系统的截图接口。常驻的进程不要走这里，见 _capture_lease。"""
+    import Quartz
+
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        raise FrameError("没有录屏权限：在“系统设置 → 隐私与安全性 → 录屏与系统录音”里允许运行本模块的程序")
+    with _capture_lease(), warnings.catch_warnings():
+        # CGWindowListCreateImage 自 macOS 15 的 SDK 起标为废弃（建议改用 ScreenCaptureKit），但 pyobjc 仍可调，26.x 上可用。
+        warnings.simplefilter("ignore", DeprecationWarning)
+        image = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageBestResolution,
+        )
+    if image is None:
+        raise FrameError("窗口截图失败：窗口可能已最小化或隐藏")
+    return image
+
+
+# ---- 截图助手 ---------------------------------------------------------------------------
+#
+# 一个自己独占可执行文件的小程序（native/capture.c）：截一个窗口，把像素写到标准输出，随即退出。它不会和任何
+# python 进程互踢（路径不同），也不在 python 进程里留下截图连接，所以常驻进程用它截图就不再有上面那个 30 秒的问题。
+# 第一次用到时用系统的命令行工具编译，编到用户缓存目录。
+
+
+def helper_root() -> Path:
+    custom = os.environ.get(HELPER_DIR_ENV)
+    if custom:
+        return Path(custom)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "wechat-perception"
+    return Path(tempfile.gettempdir()) / f"wechat-perception-{os.getuid()}"
+
+
+def helper_source() -> Path:
+    return Path(__file__).with_name("native") / "capture.c"
+
+
+def helper_path(source: Path | None = None) -> Path:
+    """助手的可执行文件路径。名字里带源码的指纹：源码一改就是另一个文件，旧的不影响正在用它的进程。"""
+    src = source if source is not None else helper_source()
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    return helper_root() / f"capture-{digest}"
+
+
+def helper_available() -> bool:
+    try:
+        return os.access(helper_path(), os.X_OK)
+    except OSError:
+        return False
+
+
+def build_helper(*, runner=subprocess.run, selector=subprocess.run) -> Path | None:
+    """编译截图助手，返回可执行文件的路径。编不了就返回 None，不抛。
+
+    先问 xcode-select 有没有命令行工具：没有的时候直接调 cc，系统的垫片会弹出"要不要安装"的窗口。
+    """
+    try:
+        source = helper_source()
+        if not source.is_file():
+            return None
+        if selector(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
+            return None
+        target = helper_path(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        command = [
+            "/usr/bin/cc", "-O2", "-std=c11", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
+            "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", str(staging), str(source),
+        ]
+        proc = runner(command, capture_output=True, timeout=120)
+        if proc.returncode != 0 or not staging.is_file():
+            staging.unlink(missing_ok=True)
+            logger.warning("截图助手编译失败（返回 %s）：%s", proc.returncode, proc.stderr.decode("utf-8", "replace")[-400:])
+            return None
+        os.chmod(staging, 0o755)
+        os.replace(staging, target)
+        for old in target.parent.glob("capture-*"):
+            if old != target:
+                old.unlink(missing_ok=True)
+        return target
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("截图助手没编成：%s", exc)
+        return None
+
+
+def ensure_helper() -> Path | None:
+    """助手在就用，不在就编。编不了返回 None。"""
+    if helper_available():
+        return helper_path()
+    return build_helper()
+
+
+def decode_helper_output(data: bytes) -> tuple[np.ndarray, int, int]:
+    """把助手的输出解成 (像素, 宽, 高)。像素是 (高, 宽, 4) 的 uint8，行从上到下。"""
+    if len(data) < HELPER_HEADER.size:
+        raise FrameError("截图助手没有返回数据")
+    magic, version, width, height, stride = HELPER_HEADER.unpack_from(data)
+    if magic != b"WXCG" or version != 1:
+        raise FrameError("截图助手返回的格式不对")
+    if width < 2 or height < 2 or stride < width * 4 or stride % 4:
+        raise FrameError("截图助手返回的尺寸无效")
+    expected = stride * height
+    if len(data) - HELPER_HEADER.size < expected:
+        raise FrameError("截图助手返回的像素不完整")
+    rows = np.frombuffer(data, dtype=np.uint8, count=expected, offset=HELPER_HEADER.size).reshape((height, stride // 4, 4))
+    return np.ascontiguousarray(rows[:, :width]), width, height
+
+
+HELPER_NO_PERMISSION = "没有录屏权限：在“系统设置 → 隐私与安全性 → 录屏与系统录音”里允许运行本模块的程序"
+HELPER_UNAVAILABLE = "截图助手不可用：需要系统的命令行工具来编译它（xcode-select --install），或者改用本进程直接截图"
+_HELPER_ERRORS = {
+    2: "截图助手的调用参数不对",
+    3: HELPER_NO_PERMISSION,
+    4: "窗口截图失败：窗口可能已最小化或隐藏",
+    5: "截图助手内存不够",
+}
+
+
+def _capture_window_via_helper(
+    window_id: int, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
+) -> tuple[np.ndarray, int, int]:
+    """让截图助手截一个窗口，返回 (像素, 宽, 高)。助手是同一个可执行文件，同时跑两个会互踢，所以按次加锁。"""
+    path = helper if helper is not None else ensure_helper()
+    if path is None:
+        raise FrameError(HELPER_UNAVAILABLE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
+        try:
+            proc = runner([str(path), str(window_id)], capture_output=True, timeout=HELPER_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise FrameError(f"截图助手 {HELPER_TIMEOUT_S:.0f} 秒内没有返回") from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise FrameError(f"截图助手跑不起来：{exc}") from None
+    if proc.returncode != 0:
+        message = _HELPER_ERRORS.get(proc.returncode, f"截图助手异常退出（返回 {proc.returncode}）")
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise FrameError(f"{message}：{detail}" if proc.returncode not in _HELPER_ERRORS and detail else message)
+    return decode_helper_output(proc.stdout)
+
+
+def _cg_image_size(image) -> tuple[int, int]:
+    import Quartz
+
+    return int(Quartz.CGImageGetWidth(image)), int(Quartz.CGImageGetHeight(image))
+
+
+class FrameSource:
+    """截帧并做短缓存。同一个窗口、同一个几何、在时限内的帧直接复用。
+
+    capture 是截图的办法：auto（默认，有助手用助手）、helper（只用助手，常驻的进程用这个）、in-process（本进程直接截）。
+    """
+
+    def __init__(self, *, max_age_ms: int = DEFAULT_MAX_AGE_MS, capture: str = "auto") -> None:
+        if capture not in CAPTURE_MODES:
+            raise ValueError(f"不认识的截图办法：{capture}")
+        self._max_age_ms = max_age_ms
+        self._capture = capture
+        self._mode = ""
+        """实际走的路，第一次截图时定下来。"""
+        self._last: Frame | None = None
+        self._seq = 0
+
+    @property
+    def last(self) -> Frame | None:
+        return self._last
+
+    @property
+    def mode(self) -> str:
+        """实际怎么截图：helper 或 in-process。还没截过时说的是打算怎么办。"""
+        if self._mode:
+            return self._mode
+        if self._capture == "in-process":
+            return "in-process"
+        return "helper"
+
+    def describe(self) -> dict[str, object]:
+        """给外部看的样子：配的是哪种、实际走哪条、助手编出来没有。"""
+        return {"capture": self._capture, "mode": self.mode, "helper": str(helper_path()),
+                "helper_built": helper_available()}
+
+    def _grab(self, window_id: int) -> tuple[np.ndarray | None, object | None]:
+        """截一张，返回 (像素, CGImage)，二者必有其一。auto 下编不出助手就退回本进程直接截，之后不再试。"""
+        if self._capture != "in-process" and self._mode != "in-process":
+            helper = ensure_helper()
+            if helper is not None:
+                self._mode = "helper"
+                rgba, _, _ = _capture_window_via_helper(window_id, helper=helper)
+                return rgba, None
+            if self._capture == "helper":
+                raise FrameError(HELPER_UNAVAILABLE)
+        self._mode = "in-process"
+        return None, _capture_window(window_id)
+
+    def capture(self, target: WindowTarget, *, max_age_ms: int | None = None, force: bool = False) -> Frame:
+        limit = self._max_age_ms if max_age_ms is None else max_age_ms
+        last = self._last
+        now = time.monotonic()
+        if (
+            not force
+            and last is not None
+            and last.target.window_id == target.window_id
+            and last.target.geometry == target.geometry
+            and (now - last.captured_at) * 1000.0 <= limit
+        ):
+            return last
+        rgba, image = self._grab(target.window_id)
+        if image is not None:
+            width, height = _cg_image_size(image)
+        else:
+            height, width = rgba.shape[0], rgba.shape[1]  # type: ignore[union-attr]
+        if width <= 1 or height <= 1:
+            raise FrameError("窗口截图尺寸无效：窗口可能已最小化")
+        # 缩放比以实际图像为准
+        actual = replace(target, scale=width / max(1e-6, target.width))
+        self._seq += 1
+        frame = Frame(
+            frame_id=f"{time.time_ns() // 1_000_000:x}-{self._seq:x}",
+            captured_at=now,
+            target=actual,
+            width=width,
+            height=height,
+            cg_image=image,
+            rgba=rgba,
+            how=self._mode,
+        )
+        self._last = frame
+        return frame
+
+    def region_changed(self, target: WindowTarget, region: Box, *, threshold: float = 0.002) -> bool:
+        """强制截一张新帧，和上一帧比这个区域。差异像素占比超过 threshold（默认千分之二）算变了。"""
+        previous = self._last
+        current = self.capture(target, force=True)
+        if previous is None or previous.target.geometry != current.geometry:
+            return True
+        return diff_ratio(previous.crop(region), current.crop(region)) > threshold
+
+    def is_changing(self, target: WindowTarget, region: Box, *, gap_ms: int = 50, threshold: float = 0.002) -> bool:
+        """这块区域此刻是不是正在变（列表在滚动、窗口在动）。连截两帧隔 gap_ms 比一比；截不到按"在变"处理。
+
+        界面在动的时候，无障碍树给的行框和截图里的像素会错开：实测锁屏动画进行到一半时错开约 14 点。
+        """
+        try:
+            before = self.capture(target, force=True).crop(region)
+            time.sleep(gap_ms / 1000.0)
+            after = self.capture(target, force=True).crop(region)
+        except FrameError:
+            return True
+        if before.shape != after.shape:
+            return True
+        return diff_ratio(before, after) > threshold

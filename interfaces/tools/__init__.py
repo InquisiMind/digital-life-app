@@ -80,6 +80,12 @@ _PRUNED_TOOLS = {
     "send_chat_message", "deliver_group_file", "deliver_to_shared",
     # 灵感/教训写口零调用（沉淀走 add_cognition/record_thought；机制注入保留）
     "add_insight", "add_lesson",
+    # ── 电脑操作族下线（2026-12-04 zhp：按坐标点/打字/按键/滚动/截图让位给
+    # 「Mac 电脑操作」模块——走无障碍树、带核对和放行名单，经模块机制接入）。
+    # 实现代码保留在 computer_tools.py；恢复 = 从本清单删名。
+    # set_vision_follow 不在下线之列（视觉跟随是另一回事）。
+    "computer_screenshot", "computer_list_windows", "computer_activate_window",
+    "computer_click", "computer_type", "computer_key", "computer_scroll",
 }
 
 

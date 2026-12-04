@@ -306,18 +306,16 @@ class TestGuardLevels:
 
 
 class TestRegistration:
-    def test_all_seven_tools_registered(self):
+    def test_seven_tools_pruned_but_vision_follow_stays(self):
+        """电脑操作族 7 件已下线（2026-12-04：让位给「Mac 电脑操作」模块），
+        装载后按名注销；set_vision_follow 同模块注册、不在下线之列。"""
         from interfaces.tools import ensure_loaded
         from interfaces.tools.registry import registry
 
         ensure_loaded()
         names = {n for n in registry.get_all_tool_names() if n.startswith("computer_")}
-        assert names == {
-            "computer_screenshot", "computer_list_windows", "computer_activate_window",
-            "computer_click", "computer_type", "computer_key", "computer_scroll",
-        }
-        assert all(registry.get_tool_to_toolset_map()[n] == "computer"
-                   for n in names)
+        assert names == set()
+        assert registry.get_toolset_for_tool("set_vision_follow") is not None
 
     def test_toolset_wired_into_scene_sets(self):
         """漏接场景集=所有唤醒路径不可见（2026-10-19 web_search 事故）。"""

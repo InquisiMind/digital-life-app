@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# deskop 模块入口：命令行、常驻服务、MCP 服务都从这里进。
+#
+# 模块不装进环境：源码在 src/，用仓库自带的 .venv 跑（依赖都在，不另装）。
+# 引擎托管时也是执行这个文件（module.yaml 的 runtime.run: ./deskop serve），
+# 工作目录是模块目录，凭据经环境变量 DL_MODULE_TOKEN / DL_GATEWAY_URL / DL_MODULE_DIR 给。
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="${DESKOP_PYTHON:-$DIR/../../.venv/bin/python}"
+if [[ ! -x "$PY" ]]; then
+  echo "找不到解释器：$PY（仓库的 .venv）。也可以用环境变量 DESKOP_PYTHON 指定。" >&2
+  exit 2
+fi
+export PYTHONPATH="$DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m desktop_operator "$@"

@@ -1,0 +1,280 @@
+"""微信流程：发消息、打开会话、读尾部、恢复原状。重点在每一种"不该发"的情况上。"""
+
+from __future__ import annotations
+
+import pytest
+from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBackend, FakeWrites, World, make_perceiver
+
+from desktop_operator.apps.wechat.driver import WeChatDriver
+from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
+from desktop_operator.errors import (
+    Busy, DraftConflict, NeedsConfirmation, NotAllowed, QuotaExceeded, Stopped, SwitchFailed, VerificationFailed,
+)
+from desktop_operator.safety.policy import ChatPolicy, Quota
+from desktop_operator.safety.state import SendLog, StopToken
+
+
+class Clock:
+    def __init__(self, start: float = 1_000_000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def build(world: World, tmp_path, *, send: SendPolicy | None = None, foreground: ForegroundPolicy | None = None,
+          granted: tuple[str, ...] = (), clock: Clock | None = None) -> tuple[WeChatDriver, StopToken, SendLog, Clock]:
+    clock = clock or Clock()
+    send = send or SendPolicy()
+    policy = ChatPolicy(send=send, events=EventPolicy())
+    for name in granted:
+        policy.grant(name)
+    stop = StopToken(tmp_path / "STOP")
+    send_log = SendLog(tmp_path / "sends.jsonl", clock=clock)
+    driver = WeChatDriver(
+        make_perceiver(world), FakeBackend(world), FakeWrites(world), policy=policy, quota=Quota(send, clock=clock),
+        stop=stop, send_log=send_log, foreground=foreground or ForegroundPolicy(), send_policy=send,
+        sleep=clock.advance, clock=clock,
+    )
+    return driver, stop, send_log, clock
+
+
+# ---- 发消息 --------------------------------------------------------------------------------
+
+
+def test_send_in_the_open_chat_is_silent(tmp_path) -> None:
+    """会话已经开着：不激活、不点击，只写值和回车。"""
+    world = World(current=FTS)
+    driver, _, send_log, _ = build(world, tmp_path)
+    result = driver.send_text(FTS, "你好")
+    assert result.state == "sent" and result.steps == ["open", "write", "return", "verify"]
+    assert world.chats[FTS][-1] == ("right", "你好") and world.input == ""
+    assert world.activations == 0 and world.clicks == [] and world.front == OTHER_PID
+    assert [r["state"] for r in send_log._log.read()] == ["sent"]
+
+
+def test_send_to_a_hidden_chat_goes_through_search_and_gives_the_front_back(tmp_path) -> None:
+    """会话不在可见列表里：等停手 → 提前台 → 点搜索框 → 写名字 → 点结果 → 还前台 → 后台写和发。"""
+    world = World(current=OTHER_CHAT, visible=[OTHER_CHAT], chats={HIDDEN_CHAT: [], OTHER_CHAT: [("left", "在吗")]})
+    driver, _, _, _ = build(world, tmp_path, granted=(HIDDEN_CHAT,))
+    result = driver.send_text(HIDDEN_CHAT, "在的")
+    assert result.state == "sent"
+    roles = [c[2] for c in world.clicks]
+    assert roles[0] == ("AXTextArea", "AXTextField", "AXComboBox", "AXSearchField") and roles[1] is None
+    assert world.front == OTHER_PID and world.give_backs == [OTHER_PID]
+    assert world.chats[HIDDEN_CHAT] == [("right", "在的")] and world.search == ""
+
+
+def test_chat_outside_the_allowlist_needs_a_human(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(NeedsConfirmation):
+        driver.send_text(OTHER_CHAT, "在吗")
+    strict, _, _, _ = build(World(current=OTHER_CHAT), tmp_path, send=SendPolicy(mode="deny"))
+    with pytest.raises(NotAllowed):
+        strict.send_text(OTHER_CHAT, "在吗")
+    assert world.keys == [] and world.chats[OTHER_CHAT] == [("left", "在吗")]
+
+
+def test_stop_token_blocks_every_side_effect(tmp_path) -> None:
+    world = World(current=FTS)
+    driver, stop, _, _ = build(world, tmp_path)
+    stop.request("测试")
+    with pytest.raises(Stopped):
+        driver.send_text(FTS, "你好")
+    assert world.keys == [] and world.chats[FTS] == [("right", "早"), ("left", "晚")]
+
+
+def test_a_draft_in_the_input_is_never_overwritten(tmp_path) -> None:
+    world = World(current=FTS, input_value="没写完的话")
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(DraftConflict):
+        driver.send_text(FTS, "你好")
+    assert world.input == "没写完的话" and world.keys == []
+
+
+def test_no_switch_while_the_user_is_working(tmp_path) -> None:
+    world = World(current=OTHER_CHAT, user_busy=True)
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(Busy):
+        driver.send_text(FTS, "你好")
+    assert world.activations == 0 and world.current == OTHER_CHAT
+
+
+def test_foreground_can_be_forbidden(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path, foreground=ForegroundPolicy(allowed=False))
+    with pytest.raises(SwitchFailed):
+        driver.send_text(FTS, "你好")
+    assert world.activations == 0
+    open_world = World(current=FTS)
+    open_driver, _, _, _ = build(open_world, tmp_path, foreground=ForegroundPolicy(allowed=False))
+    assert open_driver.send_text(FTS, "你好").state == "sent"
+
+
+def test_quota_limits_the_rate_per_chat_and_per_minute(tmp_path) -> None:
+    clock = Clock()
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path, send=SendPolicy(per_minute=2), clock=clock)
+    assert driver.send_text(FTS, "一").state == "sent"
+    with pytest.raises(QuotaExceeded) as too_soon:
+        driver.send_text(FTS, "二")
+    assert too_soon.value.detail["window"] == "per_chat"
+    clock.advance(4)
+    assert driver.send_text(FTS, "二").state == "sent"
+    clock.advance(4)
+    with pytest.raises(QuotaExceeded) as too_many:
+        driver.send_text(FTS, "三")
+    assert too_many.value.detail == {"window": "minute", "limit": 2, "used": 2}
+    assert len(world.chats[FTS]) == 4
+
+
+def test_the_same_client_msg_id_is_sent_once(tmp_path) -> None:
+    world = World(current=FTS)
+    driver, _, _, clock = build(world, tmp_path)
+    first = driver.send_text(FTS, "只发一次", client_msg_id="abc")
+    clock.advance(10)
+    again = driver.send_text(FTS, "只发一次", client_msg_id="abc")
+    assert first.state == again.state == "sent" and again.replayed is True
+    assert [text for _, text in world.chats[FTS]] == ["早", "晚", "只发一次"]
+
+
+def test_a_failed_attempt_does_not_block_the_retry(tmp_path) -> None:
+    """上次明确没发出去的，同一个编号重来要真的再试。"""
+    clock = Clock()
+    world = World(current=FTS, return_sends=False)
+    driver, _, _, _ = build(world, tmp_path, clock=clock)
+    assert driver.send_text(FTS, "再试", client_msg_id="abc").state == "failed"
+    assert world.input == ""
+    clock.advance(10)
+    world.return_sends = True
+    assert driver.send_text(FTS, "再试", client_msg_id="abc").state == "sent"
+
+
+def test_when_return_does_not_send_the_state_is_failed_and_our_text_is_cleared(tmp_path) -> None:
+    world = World(current=FTS, return_sends=False)
+    driver, _, send_log, _ = build(world, tmp_path)
+    result = driver.send_text(FTS, "发不出去")
+    assert result.state == "failed" and "没有清空" in result.reason and result.steps[-1] == "verify"
+    assert world.input == "" and [k for k, _ in world.keys] == ["return", "return"]
+    assert world.keys[1][1] == ("cmd",)
+    assert send_log._log.read()[0]["state"] == "failed"
+
+
+def test_a_cleared_input_without_the_new_bubble_is_unknown(tmp_path) -> None:
+    """输入框清了、但列表末尾不是这条：结果不明，不冒充成功。"""
+    world = World(current=FTS)
+    world.send_now = lambda: setattr(world, "input", "")  # type: ignore[method-assign]
+    driver, _, send_log, _ = build(world, tmp_path)
+    result = driver.send_text(FTS, "会消失的消息")
+    assert result.state == "unknown" and "没看到" in result.reason
+    assert send_log._log.read()[0]["state"] == "unknown"
+
+
+def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
+    """写入和读回之间用户切了会话：读回对不上，不按键，也不动别人会话里的输入框。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    writes = driver.writes
+    original = writes.set_value
+
+    def switch_after_write(element, text) -> None:
+        original(element, text)
+        world.current = OTHER_CHAT
+        world.input = ""
+
+    writes.set_value = switch_after_write  # type: ignore[method-assign]
+    with pytest.raises(VerificationFailed):
+        driver.send_text(FTS, "你好")
+    assert world.keys == [] and world.input == "" and world.current == OTHER_CHAT
+
+
+def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
+    driver, _, _, _ = build(World(current=FTS), tmp_path)
+    from desktop_operator.errors import OperatorError
+
+    with pytest.raises(OperatorError):
+        driver.send_text(FTS, "   ")
+
+
+# ---- 打开、读、恢复 ----------------------------------------------------------------------------
+
+
+def test_open_chat_by_clicking_its_row(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    record = driver.open_chat(FTS)
+    assert record.switched is True and record.how == "row"
+    assert world.current == FTS and world.front == OTHER_PID and len(world.clicks) == 1
+    assert driver.open_chat(FTS).switched is False and len(world.clicks) == 1
+
+
+def test_a_search_without_an_exact_match_does_not_click(tmp_path) -> None:
+    world = World(current=OTHER_CHAT, visible=[OTHER_CHAT], search_results=False)
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(SwitchFailed):
+        driver.open_chat(FTS)
+    assert len(world.clicks) == 1 and world.current == OTHER_CHAT and world.search == "" and world.front == OTHER_PID
+
+
+def test_release_restores_the_chat_the_user_had_open(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    driver.send_text(FTS, "你好", keep_open=False)
+    assert world.current == OTHER_CHAT and world.front == OTHER_PID
+    assert driver.release() == {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
+
+
+def test_release_on_a_chat_that_was_already_open_does_nothing(tmp_path) -> None:
+    """会话本来就开着：不是我们切的，不切回，也不碰前台。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    driver.send_text(FTS, "你好")  # 默认让会话开着
+    assert driver.pinned_chat == FTS
+    assert driver.release() == {"restored": False, "reason": "这个会话本来就开着，不是我们切过去的，不用切回"}
+    assert world.activations == 0 and world.current == FTS and driver.pinned_chat is None
+
+
+def test_send_never_captures(tmp_path) -> None:
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    driver.perceiver.frames.captures = 0
+    assert driver.send_text(FTS, "你好").state == "sent"
+    assert driver.perceiver.frames.captures == 0  # 核实靠的是文字、顺序和输入框清空，不靠像素
+
+
+def test_release_leaves_the_users_own_switch_alone(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    driver.open_chat(FTS)
+    clicks = len(world.clicks)
+    world.current = "王五"
+    assert driver.release()["restored"] is False
+    assert world.current == "王五" and len(world.clicks) == clicks
+
+
+def test_read_tail_and_its_allowlist(tmp_path) -> None:
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    tail = driver.read_tail(FTS, keep_open=False)
+    assert [m["text"] for m in tail["messages"]] == ["早", "晚"] and tail["switched"] is True
+    assert tail["framed"] is False and all(m["role"] is None for m in tail["messages"])  # 截不到图：如实说没截到，左右不编
+    assert world.current == OTHER_CHAT
+    with pytest.raises(NeedsConfirmation):
+        driver.read_tail(HIDDEN_CHAT)
+    strict, _, _, _ = build(World(current=OTHER_CHAT), tmp_path, send=SendPolicy(mode="deny"))
+    with pytest.raises(NotAllowed):
+        strict.read_tail(OTHER_CHAT)
+
+
+def test_sessions_snapshot_counts_unread(tmp_path) -> None:
+    world = World(current=OTHER_CHAT, visible=[FTS, OTHER_CHAT, HIDDEN_CHAT])
+    driver, _, _, _ = build(world, tmp_path)
+    snap = driver.sessions()
+    assert [r["name"] for r in snap.rows] == [FTS, OTHER_CHAT, HIDDEN_CHAT]
+    assert snap.current_chat == OTHER_CHAT and snap.visible == 3
+    limited = driver.sessions(limit=1)
+    assert len(limited.rows) == 1 and limited.visible == 3

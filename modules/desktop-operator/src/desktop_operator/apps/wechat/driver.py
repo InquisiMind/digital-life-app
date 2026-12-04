@@ -1,0 +1,470 @@
+"""微信适配：打开会话、发消息、读尾部、恢复原状。
+
+每一步都是"观测 → 判定 → 动作 → 核实"。两条实测出来的规矩决定了这里的写法：
+
+- 在已经打开的会话里，写值和发消息都能在后台完成（无障碍写值，加定向回车），不抢前台。
+- 切到别的会话没有后台的做法：必须等用户停手，把微信提到前台，带着守卫点一下会话行或搜索结果，再把前台还回去。
+
+所以"是哪个会话"要在每一次写入之前核对标题栏；输入框里有东西就当是用户的草稿，不覆盖。
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from wechat_perception.apps.wechat import snapshot
+from wechat_perception.apps.wechat.selectors import SELECTORS
+from wechat_perception.apps.wechat.snapshot import InputState
+from wechat_perception.ax_provider import AXIndex
+from wechat_perception.fusion import Perceiver
+from wechat_perception.types import Box, Point
+
+from desktop_operator.click import INPUT_ROLES, centre
+from desktop_operator.config import ForegroundPolicy, SendPolicy
+from desktop_operator.errors import Busy, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
+from desktop_operator.safety.policy import ChatPolicy, Quota, mask, same_chat
+from desktop_operator.safety.state import SendLog, StopToken, Tracer
+from desktop_operator.types import SendResult, SessionSnapshot
+
+ROW_PREFIX = "session_item_"
+"""会话行元素的标识是 session_item_ 加显示名。"""
+
+SENT = "sent"
+FAILED = "failed"
+UNKNOWN = "unknown"
+
+
+class Backend(Protocol):
+    """会产生副作用的系统操作。真机实现和测试替身都按这个接口来。"""
+
+    pid: int
+
+    def front_pid(self) -> int | None: ...
+    def activate(self, pid: int) -> float | None: ...
+    def give_back(self, pid: int) -> bool: ...
+    def wait_idle(self, *, timeout_s: float) -> float | None: ...
+    def click(self, point: Point, *, expect_pid: int, expect_roles: tuple[str, ...] | None = None) -> tuple[bool, str]: ...
+    def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None: ...
+
+
+class Writes(Protocol):
+    """无障碍树的写操作，和一次按标题找元素。"""
+
+    def set_value(self, element: Any, text: str) -> None: ...
+    def set_focused(self, element: Any, focused: bool = True) -> None: ...
+    def find_titled(self, title: str) -> list[tuple[str, Any]]: ...
+
+
+class MacBackend:
+    """真机上的后端。"""
+
+    def __init__(self, pid: int, *, foreground: ForegroundPolicy, front: Any = None, clicker: Any = None,
+                 keys: Any = None, read_idle: Callable[[], tuple[float | None, float | None]] | None = None) -> None:
+        from desktop_operator.click import system_clicker
+        from desktop_operator.front import SystemFront
+        from desktop_operator.idle import user_idle_seconds, wait_for_idle
+        from desktop_operator.keys import SystemKeys
+
+        self.pid = pid
+        self._foreground = foreground
+        self._front = front if front is not None else SystemFront()
+        self._front_pid = lambda: (cur.pid if (cur := self._front.current()) is not None else None)
+        self._clicker = clicker if clicker is not None else system_clicker(self._front_pid)
+        self._keys = keys if keys is not None else SystemKeys()
+        self._read_idle = read_idle if read_idle is not None else user_idle_seconds
+        self._wait_for_idle = wait_for_idle
+
+    def front_pid(self) -> int | None:
+        return self._front_pid()
+
+    def activate(self, pid: int) -> float | None:
+        return self._front.activate(pid)
+
+    def give_back(self, pid: int) -> bool:
+        from desktop_operator.front import FrontApp
+
+        return self._front.give_back(FrontApp(pid, ""))
+
+    def wait_idle(self, *, timeout_s: float) -> float | None:
+        return self._wait_for_idle(self._read_idle, self._foreground, timeout_s=timeout_s)
+
+    def click(self, point: Point, *, expect_pid: int, expect_roles: tuple[str, ...] | None = None) -> tuple[bool, str]:
+        return self._clicker.click(point, expect_pid=expect_pid, expect_roles=expect_roles)
+
+    def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None:
+        self._keys.post(pid, key, mods)
+
+
+class MacWrites:
+    """真机上的无障碍写操作。"""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def set_value(self, element: Any, text: str) -> None:
+        from desktop_operator import axact
+
+        axact.set_value(element, text)
+
+    def set_focused(self, element: Any, focused: bool = True) -> None:
+        from desktop_operator import axact
+
+        axact.set_focused(element, focused)
+
+    def find_titled(self, title: str) -> list[tuple[str, Any]]:
+        from desktop_operator import axact
+
+        return [(axact.text_attr(el, "AXIdentifier"), el) for el in axact.find_titled(axact.app_element(self.pid), title)]
+
+
+@dataclass
+class SwitchRecord:
+    """一次切换的经过。"""
+
+    switched: bool = False
+    how: str = ""
+    seconds: float = 0.0
+
+
+class WeChatDriver:
+    """对着一个微信窗口干活。所有会动微信的操作都从这里出去，别处不要直接碰。"""
+
+    def __init__(self, perceiver: Perceiver, backend: Backend, writes: Writes, *, policy: ChatPolicy, quota: Quota,
+                 stop: StopToken, send_log: SendLog, foreground: ForegroundPolicy, send_policy: SendPolicy,
+                 tracer: Tracer | None = None, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.perceiver = perceiver
+        self.backend = backend
+        self.writes = writes
+        self.policy = policy
+        self.quota = quota
+        self.stop = stop
+        self.send_log = send_log
+        self.foreground = foreground
+        self.send_policy = send_policy
+        self.tracer = tracer
+        self._sleep = sleep
+        self._clock = clock
+        self._prev_chat: str | None = None
+        self._prev_front: int | None = None
+        self._pinned: str | None = None
+        self._switched_by_us = False
+        self.last_operation: float = clock()
+
+    @property
+    def pid(self) -> int:
+        return int(self.perceiver.target.pid)
+
+    @property
+    def pinned_chat(self) -> str | None:
+        """我们正在用的会话（发过、读过）。"""
+        return self._pinned
+
+    @property
+    def switched_by_us(self) -> bool:
+        """当前这个会话是不是我们从别的会话切过来的。本来就开着的用完不用切回。"""
+        return self._pinned is not None and self._switched_by_us
+
+    # ---- 读 ----------------------------------------------------------------------------
+
+    def _observe(self) -> tuple[AXIndex, InputState]:
+        self.perceiver.refresh_target()
+        idx = self.perceiver.ax.index()
+        return idx, snapshot.read_input_state(self.perceiver.ax, idx)
+
+    def current_chat(self) -> str | None:
+        return self._observe()[1].chat_name
+
+    def sessions(self, *, limit: int | None = None) -> SessionSnapshot:
+        """可见的会话行。只读无障碍树，不截图。"""
+        idx, state = self._observe()
+        rows = snapshot.read_session_rows(self.perceiver.ax, idx)
+        shown = rows if limit is None else rows[:limit]
+        return SessionSnapshot(
+            rows=[
+                {
+                    "name": row.name,
+                    "preview": row.preview or "",
+                    "time_text": row.time_text or "",
+                    "unread": row.unread or 0,
+                    "muted": row.muted,
+                    "pinned": row.pinned,
+                    "flags": list(row.flags),
+                }
+                for row in shown
+            ],
+            total_unread=sum(row.unread or 0 for row in rows),
+            visible=len(rows),
+            current_chat=state.chat_name,
+            input_value=state.value,
+            send_enabled=state.send_enabled,
+            input_focused=state.input_focused,
+        )
+
+    def _row(self, idx: AXIndex, name: str) -> Any | None:
+        """可见会话行里名字对得上的那一行。"""
+        for element in self.perceiver.ax.children(idx.get(SELECTORS["session_list"])):
+            identifier = self.perceiver.ax.identifier(element) or ""
+            if identifier.startswith(ROW_PREFIX) and same_chat(identifier[len(ROW_PREFIX):], name):
+                return element
+        return None
+
+    # ---- 切换 ------------------------------------------------------------------------------
+
+    def open_chat(self, name: str) -> SwitchRecord:
+        """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下，再把前台还回去。"""
+        self.stop.check()
+        _, state = self._observe()
+        if same_chat(state.chat_name, name):
+            self._pinned = name
+            self.last_operation = self._clock()
+            return SwitchRecord(switched=False, how="already")  # 本来就开着：用完不用切回，也没有前台动作
+        if not self.foreground.allowed:
+            raise SwitchFailed("切到别的会话需要微信到前台，而配置里不允许抢前台（foreground.allowed）")
+        if self._pinned is None:
+            self._prev_chat = state.chat_name
+            self._prev_front = self.backend.front_pid()
+        waited = self.backend.wait_idle(timeout_s=self.foreground.idle_wait_timeout_s)
+        if waited is None:
+            raise Busy("你正在用电脑，没等到不碰键盘鼠标的空档，没有切会话")
+        if self.backend.activate(self.pid) is None:
+            raise SwitchFailed("没能把微信提到前台")
+        start = self._clock()
+        try:
+            self._sleep(0.25)
+            idx, _ = self._observe()
+            row = self._row(idx, name)
+            if row is not None:
+                ok, why = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+                how = "row"
+            else:
+                ok, why = self._open_by_search(idx, name)
+                how = "search"
+            if not ok:
+                raise SwitchFailed(f"没有点成：{why}")
+            if not self._wait_chat(name, timeout_s=1.5):
+                raise SwitchFailed("点了，但标题栏不是这个会话")
+        finally:
+            self._give_back()
+        self._pinned = name
+        self._switched_by_us = True
+        self.last_operation = self._clock()
+        if self.tracer is not None:
+            self.tracer.log("wechat.open", how=how, seconds=self._clock() - start)
+        return SwitchRecord(switched=True, how=how, seconds=self._clock() - start)
+
+    def _open_by_search(self, idx: AXIndex, name: str) -> tuple[bool, str]:
+        """行不可见时走搜索：点搜索框、写名字、点标题精确等于名字的那条结果。"""
+        search = idx.get(SELECTORS["search_field"])
+        box = self.perceiver.ax.frame(search)
+        ok, why = self.backend.click(centre(box), expect_pid=self.pid, expect_roles=INPUT_ROLES)
+        if not ok:
+            return False, why
+        self._sleep(0.3)
+        self.writes.set_value(search, name)
+        candidates: list[Box] = []
+        for _ in range(15):
+            self._sleep(0.1)
+            candidates = []
+            for identifier, element in self.writes.find_titled(name):
+                if identifier.startswith(ROW_PREFIX) or identifier.startswith("chat_"):
+                    continue
+                frame = self.perceiver.ax.frame(element)
+                if frame is not None and frame[1] >= box[3]:
+                    candidates.append(frame)
+            if candidates:
+                break
+        if not candidates:
+            self._clear_search()
+            return False, "搜索结果里没有标题精确匹配的项"
+        target = min(candidates, key=lambda frame: frame[1])
+        ok, why = self.backend.click(centre(target), expect_pid=self.pid)
+        self._clear_search()
+        return ok, why
+
+    def _clear_search(self) -> None:
+        search = self._observe()[0].get(SELECTORS["search_field"])
+        if search is not None and (self.perceiver.ax.value(search) or ""):
+            self.writes.set_value(search, "")
+
+    def _wait_chat(self, name: str, *, timeout_s: float) -> bool:
+        start = self._clock()
+        while True:
+            if same_chat(self._observe()[1].chat_name, name):
+                return True
+            if self._clock() - start >= timeout_s:
+                return False
+            self._sleep(0.1)
+
+    def _give_back(self) -> None:
+        if self._prev_front is not None and self._prev_front != self.pid:
+            self.backend.give_back(self._prev_front)
+
+    def release(self) -> dict[str, Any]:
+        """把我们切过去的会话切回用户原来开着的那个。用户自己已经换过会话时不动他的。"""
+        _, state = self._observe()
+        current = state.chat_name
+        if self._pinned is None or not same_chat(current, self._pinned):
+            self._forget()
+            return {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
+        if not self._switched_by_us:
+            self._forget()
+            return {"restored": False, "reason": "这个会话本来就开着，不是我们切过去的，不用切回"}
+        if self._prev_chat is None or same_chat(self._prev_chat, self._pinned):
+            self._forget()
+            return {"restored": False, "reason": "切之前微信没有打开任何会话，就让现在这个开着"}
+        if not self.foreground.allowed:
+            return {"restored": False, "reason": "不允许抢前台，晚些再切回"}
+        waited = self.backend.wait_idle(timeout_s=10.0)
+        if waited is None:
+            return {"restored": False, "reason": "你正在用电脑，晚些再切回"}
+        if self.backend.activate(self.pid) is None:
+            return {"restored": False, "reason": "没能把微信提到前台"}
+        try:
+            self._sleep(0.25)
+            idx, _ = self._observe()
+            row = self._row(idx, self._prev_chat)
+            if row is not None:
+                ok, _ = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+            else:
+                ok, _ = self._open_by_search(idx, self._prev_chat)
+            restored = ok and self._wait_chat(self._prev_chat, timeout_s=1.5)
+        finally:
+            self._give_back()
+        self._forget()
+        if self.tracer is not None:
+            self.tracer.log("wechat.release", ok=restored)
+        return {"restored": restored}
+
+    def _forget(self) -> None:
+        self._pinned = None
+        self._prev_chat = None
+        self._prev_front = None
+        self._switched_by_us = False
+
+    # ---- 动 ------------------------------------------------------------------------------
+
+    def send_text(self, name: str, text: str, *, client_msg_id: str | None = None, keep_open: bool = True) -> SendResult:
+        """往 name 发一条文字。返回三态：发出并核实了 / 确定没发出去 / 做了动作但核实不了。"""
+        start = self._clock()
+        steps: list[str] = []
+        self.stop.check()
+        self.policy.check_send(name)
+        if not (text or "").strip():
+            raise OperatorError("消息不能为空", code="empty_text")
+        if client_msg_id:
+            earlier = self.send_log.lookup(client_msg_id)
+            if earlier is not None and earlier.get("state") in (SENT, UNKNOWN):
+                return SendResult(state=str(earlier["state"]), chat=name, text=text, client_msg_id=client_msg_id,
+                                  replayed=True, reason="这个 client_msg_id 之前已经发出过，不重复发",
+                                  steps=["replayed"], detail={"chars": len(text), "first_seconds": earlier.get("seconds")})
+        self.quota.check(name)
+        self.open_chat(name)
+        steps.append("open")
+        try:
+            idx, state = self._observe()
+            if not same_chat(state.chat_name, name):
+                raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
+            if (state.value or "").strip():
+                raise DraftConflict("输入框里有没发出去的草稿，不覆盖")
+            element = idx.get(SELECTORS["input"])
+            self.writes.set_value(element, text)
+            self._sleep(0.2)
+            state = self._observe()[1]
+            if (state.value or "") != text or not same_chat(state.chat_name, name):
+                self._clear_input(expected=text)
+                raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
+            steps.append("write")
+            if not state.input_focused:
+                self.writes.set_focused(element)
+                self._sleep(0.15)
+            self.quota.acquire(name)
+            self.backend.post_key(self.pid, "return")
+            cleared = self._wait_input_empty(timeout_s=2.5)
+            if not cleared and self.send_policy.fallback_command_return:
+                self.backend.post_key(self.pid, "return", ("cmd",))
+                cleared = self._wait_input_empty(timeout_s=2.5)
+                steps.append("return-cmd" if cleared else "return-cmd-no-effect")
+            else:
+                steps.append("return")
+            state = "sent"
+            reason = ""
+            if not cleared:
+                self._clear_input(expected=text)
+                state, reason = FAILED, "按了发送键，输入框没有清空"
+            else:
+                self._sleep(0.4)
+                seen = self._last_message()
+                if seen is None or seen[0] != text:
+                    state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
+                elif seen[1] not in (None, "right"):
+                    state, reason = UNKNOWN, "新气泡不在右侧"
+            steps.append("verify")
+            result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
+                                seconds=self._clock() - start, reason=reason, steps=steps)
+        except OperatorError as exc:
+            self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
+                                 seconds=self._clock() - start, reason=exc.code, mode="silent")
+            if not keep_open:
+                self.release()
+            if self.tracer is not None:
+                self.tracer.log("wechat.send", ok=False, seconds=self._clock() - start, code=exc.code, chat=name, chars=len(text))
+            raise
+        self.send_log.record(chat=name, state=result.state, client_msg_id=client_msg_id or "", text=text,
+                             seconds=result.seconds, reason=reason, mode=result.mode)
+        self.last_operation = self._clock()
+        if self.tracer is not None:
+            self.tracer.log("wechat.send", ok=result.state == SENT, seconds=result.seconds, state=result.state, chat=name, chars=len(text))
+        if not keep_open:
+            self.release()
+        return result
+
+    def _wait_input_empty(self, *, timeout_s: float) -> bool:
+        start = self._clock()
+        while True:
+            if not (self._observe()[1].value or "").strip():
+                return True
+            if self._clock() - start >= timeout_s:
+                return False
+            self._sleep(0.1)
+
+    def _last_message(self) -> tuple[str, str | None] | None:
+        """列表末尾最后一条真消息的 (文字, 左右)。读不到返回 None。不截图（省一次截图）：左右多半是 None，核实用的是文字和顺序。"""
+        result = self.perceiver.read_chat(limit=30, pixels=False)
+        if not result.ok or result.data is None:
+            return None
+        real = [m for m in result.data.messages if not m.is_time_marker]
+        return (real[-1].text or "", real[-1].role) if real else None
+
+    def _clear_input(self, *, expected: str) -> None:
+        """只清掉我们自己写进去的那段字。输入框里的内容和它不一样时说明是别人的，不动。"""
+        idx, state = self._observe()
+        if state.value == expected:
+            self.writes.set_value(idx.get(SELECTORS["input"]), "")
+
+    def read_tail(self, name: str, *, limit: int = 10, keep_open: bool = True, pixels: bool = True) -> dict[str, Any]:
+        """读 name 末尾的几条消息。会先把这个会话打开（会清掉它的未读）。
+
+        pixels 决定要不要截图来判左右。返回里的 framed 说这一回到底截没截到图：没截到时 role 全是 None。
+        """
+        self.policy.check_read(name)
+        record = self.open_chat(name)
+        try:
+            result = self.perceiver.read_chat(limit=limit, pixels=pixels)
+            if not result.ok or result.data is None:
+                raise OperatorError(result.error or "没读到消息", code="read_failed")
+            messages = [
+                {"role": m.role, "kind": getattr(m, "kind", "text"), "text": m.text or "", "clipped": bool(getattr(m, "clipped", False)),
+                 "role_source": "pixels" if m.role_source == "pixel" else m.role_source}
+                for m in result.data.messages
+            ]
+            return {"chat": name, "messages": messages, "switched": record.switched, "how": record.how,
+                    "framed": "pixel:bubble_side" in result.fallbacks}
+        finally:
+            if not keep_open:
+                self.release()
+            self.last_operation = self._clock()
+
