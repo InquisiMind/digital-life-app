@@ -71,6 +71,7 @@
 | C4 交付账本 | repo↔云端文件版本（md5 清单落盘） | 部署后跑对账脚本，输出差异清单 |
 | C5 壳资源清单 | Info.plist 权限/capabilities/版本 | 打包后自动验机脚本 |
 | C6 数据隔离 | 声纹/实例数据测试写副本不写生产 | 测试守卫：断言生产数据路径未变 |
+| C7 模块接入契约 | module.yaml 字段 + 运行时契约（三个环境变量、退出码、SIGTERM、网关回话）——《模块接入指南》docs/operations/modules/ | tests/test_module_install.py 装一个测试模块走一遍；deskop 从前端从目录装一遍 |
 
 ## 5. 工作方式约定（回答"怎么让你有这个思维"）
 
