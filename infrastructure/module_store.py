@@ -6,27 +6,58 @@ specs/ecosystem-module-mechanism.md §0/§1 的落点：
 - 校验链的前两环：token 有效性 × 类型 ∈ 授权书（schema 校验与 emit 在路由层）
 
 只做存储与凭据，不含 HTTP（路由层在 application/api/module_routes.py，
+声明读取在 infrastructure/module_manifest.py，
 进程监督在 infrastructure/connector_supervisor.py）。
+
+模块数据目录 config/module_data/<id>/（§0.5 对接标准第 1 条，监督器启动时从这里取）：
+- connection.json  令牌 + 网关地址——登记/轮换时写入，撤销/删除时清掉
+- config.json      业务参数（config_schema 驱动）——保存配置时写入，模块只读
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
-import re
+import os
 import secrets
 import threading
+from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger("digital_life.module_store")
 
 _TOKEN_PREFIX = "dlk_"
-_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 _DEFAULT_RATE_LIMIT = 60  # 每分钟事件提交上限（60s 滑窗）
+# 声明里随重装更新的字段；令牌、启停态、业务配置、创建时间不在其中
+_DECLARATION_FIELDS = (
+    "name", "author", "version", "description", "runtime", "config_schema",
+    "tools", "cli", "source_dir", "rate_limit",
+)
 
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def module_data_dir(module_id: str):
+    """模块数据目录：config/module_data/<id>/（不入 git；凭据、业务参数、连接器日志都在这）。"""
+    from infrastructure.config import get_project_root
+
+    return get_project_root() / "config" / "module_data" / module_id
+
+
+def _write_private(path, data: dict[str, Any]) -> Path:
+    """数据目录文件原子写入，权限 0600（connection.json 里是明文令牌）。"""
+    from infrastructure.filesystem import atomic_write_text
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:  # Windows / 某些文件系统不支持：目录本身已是用户私有
+        pass
+    return path
 
 
 class ModuleStore:
@@ -108,11 +139,15 @@ class ModuleStore:
         config_schema: Optional[list[dict]] = None,
         runtime: Optional[dict] = None,
         rate_limit: int = _DEFAULT_RATE_LIMIT,
+        source_dir: str = "",
+        tools: Optional[list[dict]] = None,
+        cli: str = "",
     ) -> dict[str, Any]:
-        """注册模块并签发 token。返回 {"module_id", "token", "record"}——token 明文仅此处可得。"""
+        """注册模块并签发 token。返回 {"module_id", "token", "record"}——token 明文仅此处可得。
+
+        events 可空（§0.1：契约必填，内容可空——纯声明或只供工具的模块）。
+        """
         module_id = self._slugify(name)
-        if not events:
-            raise ValueError("module must declare at least one event type")
         bad = [e for e in events if not e.startswith(f"{module_id}.")]
         if bad:
             raise ValueError(f"event types must be namespaced as {module_id}.<event>: {bad}")
@@ -123,25 +158,117 @@ class ModuleStore:
             token = _TOKEN_PREFIX + secrets.token_urlsafe(24)
             from datetime import datetime, timezone
 
-            record = {
-                "id": module_id,
-                "name": name,
-                "kind": "external",
-                "author": author,
-                "version": version,
-                "description": description,
-                "events": list(dict.fromkeys(events)),
-                "rate_limit": int(rate_limit),
-                "config_schema": config_schema or [],
-                "runtime": runtime or {},
-                "config": {},
-                "enabled": True,
-                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
+            record = self._new_record(
+                module_id, name, list(dict.fromkeys(events)), author=author, version=version,
+                description=description, rate_limit=rate_limit, config_schema=config_schema or [],
+                runtime=runtime or {}, source_dir=source_dir, tools=tools or [], cli=cli,
+                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             self._modules[module_id] = {**record, "token_hash": _hash_token(token)}
             self._save()
             logger.info("MODULE_REGISTERED id=%s events=%s", module_id, record["events"])
             return {"module_id": module_id, "token": token, "record": record}
+
+    def upsert(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        """按一份模块声明登记或更新（从目录安装）。
+
+        首次安装 = register + 签发 token；重新安装 = 只更新声明字段（_DECLARATION_FIELDS），
+        令牌、启停态、业务配置、创建时间原样不动。授权书取并集：运行期经管理面扩过的
+        事件类型不因重装而丢。返回 {"module_id", "token"（仅首次非空）, "record", "created"}。
+        """
+        module_id = manifest["id"]
+        events = [str(e["id"]) for e in manifest.get("events") or []]
+        bad = [e for e in events if not e.startswith(f"{module_id}.")]
+        if bad:
+            raise ValueError(f"event types must be namespaced as {module_id}.<event>: {bad}")
+        # tools 原样入表：引用型条目（只有 mcp 名 + ref_only）留在声明里，
+        # 安装时据此只写带启动信息的服务（application/api/module_routes）
+        tools = [dict(t) for t in (manifest.get("tools") or [])]
+        with self._lock:
+            self._load()
+            existing = self._modules.get(module_id)
+            if existing is None:
+                token = _TOKEN_PREFIX + secrets.token_urlsafe(24)
+                from datetime import datetime, timezone
+
+                record = self._new_record(
+                    module_id, manifest["name"], events, author=manifest.get("author", ""),
+                    version=manifest.get("version") or "0.0.0",
+                    description=manifest.get("description", ""),
+                    rate_limit=int(manifest.get("rate_limit") or _DEFAULT_RATE_LIMIT),
+                    config_schema=list(manifest.get("config_schema") or []),
+                    runtime=dict(manifest.get("runtime") or {}),
+                    source_dir=str(manifest.get("dir") or ""), tools=tools,
+                    cli=str(manifest.get("cli") or ""),
+                    created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                self._modules[module_id] = {**record, "token_hash": _hash_token(token)}
+                created = True
+            else:
+                token = ""
+                # 并集且保序：原有授权书在前，声明里新加的在后
+                merged = list(dict.fromkeys(
+                    [str(e) for e in (existing.get("events") or [])] + events))
+                declaration = {
+                    "name": manifest["name"],
+                    "author": manifest.get("author", ""),
+                    "version": manifest.get("version") or "0.0.0",
+                    "description": manifest.get("description", ""),
+                    "rate_limit": int(manifest.get("rate_limit") or _DEFAULT_RATE_LIMIT),
+                    "config_schema": list(manifest.get("config_schema") or []),
+                    "runtime": dict(manifest.get("runtime") or {}),
+                    "source_dir": str(manifest.get("dir") or ""),
+                    "tools": tools,
+                    "cli": str(manifest.get("cli") or ""),
+                    "events": merged,
+                }
+                existing.update(declaration)
+                created = False
+            self._save()
+            record = {k: v for k, v in self._modules[module_id].items() if k != "token_hash"}
+        logger.info("MODULE_%s id=%s events=%s", "INSTALLED" if created else "REINSTALLED",
+                    module_id, record["events"])
+        return {"module_id": module_id, "token": token, "record": record, "created": created}
+
+    @staticmethod
+    def _new_record(module_id: str, name: str, events: list[str], *, author: str, version: str,
+                    description: str, rate_limit: int, config_schema: list, runtime: dict,
+                    source_dir: str, tools: list, cli: str, created_at: str) -> dict[str, Any]:
+        return {
+            "id": module_id,
+            "name": name,
+            "kind": "external",
+            "author": author,
+            "version": version,
+            "description": description,
+            "events": list(events),
+            "rate_limit": int(rate_limit),
+            "config_schema": config_schema,
+            "runtime": runtime,
+            "tools": tools,
+            "cli": cli,
+            "source_dir": source_dir,
+            "config": {},
+            "enabled": True,
+            "created_at": created_at,
+        }
+
+    # ── 数据目录（§0.5 对接标准第 1 条）────────────────────────────────
+
+    def write_connection(self, module_id: str, token: str, gateway_url: str) -> None:
+        """凭据落盘：监督器启动时读成 DL_MODULE_TOKEN / DL_GATEWAY_URL / DL_MODULE_DIR。"""
+        _write_private(module_data_dir(module_id) / "connection.json",
+                       {"token": token, "gateway_url": gateway_url, "module_id": module_id})
+
+    def clear_connection(self, module_id: str) -> None:
+        """撤销/删除时清凭据：监督器随之进 no_credentials，不再拉起。"""
+        path = module_data_dir(module_id) / "connection.json"
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("connection.json clear failed: %s", path, exc_info=True)
+
+    def write_config_file(self, module_id: str, config: dict[str, Any]) -> None:
+        """业务参数落盘到 <数据目录>/config.json；托管中的进程由调用方重启后生效。"""
+        _write_private(module_data_dir(module_id) / "config.json", dict(config or {}))
 
     def rotate(self, module_id: str) -> Optional[str]:
         """轮换 token：旧 token 立即失效，新明文仅本次返回。"""
@@ -225,6 +352,11 @@ class ModuleStore:
         """授权书校验：类型必须在该模块声明的 events 里。"""
         return type_id in (record.get("events") or [])
 
+    def has_token(self, module_id: str) -> bool:
+        """模块手里是否还有有效令牌（未撤销、未删除）——托管拉起的前提。"""
+        rec = self._get_internal(module_id)
+        return bool(rec and rec.get("token_hash"))
+
     @staticmethod
     def is_enabled(record: dict[str, Any]) -> bool:
         return bool(record.get("enabled", False))
@@ -255,10 +387,9 @@ class ModuleStore:
 
     @staticmethod
     def _slugify(name: str) -> str:
-        slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-        if not _ID_RE.match(slug):
-            raise ValueError(f"cannot derive module id from name: {name!r}")
-        return slug
+        from infrastructure.module_manifest import slugify
+
+        return slugify(name)
 
 
 STORE = ModuleStore()

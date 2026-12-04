@@ -596,6 +596,224 @@ def _logs(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── 模块命令（生态模块机制：全部走引擎接口，与设置页「事件与模块」同一套）────
+#
+# 托管进程的状态只在引擎主进程内存里（connector_supervisor），所以命令行不直接
+# 读写 config/modules.json，一律调 /api/modules/*。
+
+
+_MODULE_MODE_LABELS = {"managed": "托管", "manual": "自管"}
+_MODULE_STATE_LABELS = {
+    "": "待拉起",
+    "running": "运行中",
+    "crashed": "崩溃，退避重拉",
+    "failed": "熔断（连续失败，已停止重试）",
+    "exited": "已自行退出（不重拉）",
+    "stopped": "已停止",
+    "no_credentials": "缺凭据，未拉起",
+}
+
+
+def _module_api_port(args: argparse.Namespace) -> int:
+    """模块命令连哪个端口：--api-port > 上次启动记录 > 默认 8642。"""
+    if getattr(args, "api_port", None):
+        return int(args.api_port)
+    return _meta_api_port() or int(os.getenv("API_SERVER_PORT") or 8642)
+
+
+def _module_request(port: int, method: str, path: str, body: dict | None = None,
+                    timeout: float = 90.0) -> tuple[int, Any]:
+    """引擎管理面一次 JSON 请求。返回 (状态码, JSON)；连不上返回 (0, {...})。"""
+    import urllib.error
+    import urllib.request
+
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, json.loads(raw)
+        except ValueError:
+            return exc.code, {"ok": False, "error": raw[:300]}
+    except Exception as exc:
+        return 0, {"ok": False, "error": f"引擎不可达（{url}）：{exc}"}
+
+
+def _module_process_line(proc: dict | None, managed: bool = False) -> str:
+    """进程一句话。托管模块没有进程状态 = 开关关着、进程已停（和模块中心的徽章同一个判断）。"""
+    if not proc:
+        return "已停止" if managed else "不归引擎管（自管或纯声明）"
+    state = str(proc.get("state") or "")
+    line = _MODULE_STATE_LABELS.get(state, state)
+    if proc.get("pid"):
+        line += f" pid={proc['pid']}"
+    if proc.get("restarts"):
+        line += f" 重启 {proc['restarts']} 次"
+    return line
+
+
+def _module_fail(port: int, code: int, data: Any) -> int:
+    print(f"✗ 引擎返回 {code or '连接失败'}：{(data or {}).get('error') or data}")
+    for err in (data or {}).get("errors") or []:
+        print(f"  · {err}")
+    if code == 0:
+        print(f"  先启动引擎：digital-life start（模块命令连 127.0.0.1:{port}）")
+    return 1
+
+
+def _module_managed(rec: dict) -> bool:
+    return str(((rec or {}).get("runtime") or {}).get("run_mode") or "") == "managed"
+
+
+def _module_print_record(rec: dict, process: dict | None = None) -> None:
+    runtime = rec.get("runtime") or {}
+    mode = _MODULE_MODE_LABELS.get(str(runtime.get("run_mode") or ""), "纯声明")
+    flag = "启用" if rec.get("enabled") else "停用"
+    tools = [t.get("mcp") for t in (rec.get("tools") or []) if t.get("mcp")]
+    print(f"{rec['id']}  {rec.get('name', '')} v{rec.get('version', '')}")
+    proc = process if process is not None else rec.get("process")
+    print(f"  方式：{mode} · {flag} · 进程：{_module_process_line(proc, _module_managed(rec))}")
+    print(f"  事件：{', '.join(rec.get('events') or []) or '（无）'}")
+    if tools:
+        counts = rec.get("tool_counts") or {}
+        shown = [f"{n}（{counts.get(n, 0)} 个工具）" if n in counts else str(n) for n in tools]
+        print(f"  MCP 服务：{', '.join(shown)}")
+    if rec.get("source_dir"):
+        print(f"  来源目录：{rec['source_dir']}")
+    if rec.get("description"):
+        print(f"  说明：{rec['description']}")
+
+
+def _module_list(args: argparse.Namespace) -> int:
+    port = _module_api_port(args)
+    code, data = _module_request(port, "GET", "/api/modules")
+    if code != 200:
+        return _module_fail(port, code, data)
+    modules = (data or {}).get("modules") or []
+    if not modules:
+        print(f"还没有安装模块（引擎 127.0.0.1:{port}）")
+        print("  从目录安装：digital-life module install <模块目录>")
+        return 0
+    print(f"已安装模块（引擎 127.0.0.1:{port}）：")
+    for rec in modules:
+        _module_print_record(rec)
+    return 0
+
+
+def _module_status(args: argparse.Namespace) -> int:
+    if not args.id:
+        return _module_list(args)
+    port = _module_api_port(args)
+    code, data = _module_request(port, "GET", f"/api/modules/{args.id}/logs")
+    if code != 200:
+        return _module_fail(port, code, data)
+    print(f"{args.id}  进程：{_module_process_line((data or {}).get('process'), (data or {}).get('run_mode') == 'managed')}")
+    log = str((data or {}).get("log") or "").splitlines()
+    if log:
+        print(f"--- 连接器日志（最后 {min(args.lines, len(log))} 行）---")
+        print("\n".join(log[-args.lines:]))
+    else:
+        print("（还没有连接器日志：没拉起过，或进程没有输出）")
+    return 0
+
+
+def _module_preview(args: argparse.Namespace) -> int:
+    port = _module_api_port(args)
+    code, data = _module_request(port, "POST", "/api/modules/preview", {"path": args.path})
+    if code != 200:
+        return _module_fail(port, code, data)
+    manifest = (data or {}).get("manifest") or {}
+    runtime = manifest.get("runtime") or {}
+    print(f"模块：{manifest.get('name')}（id={manifest.get('id')}）v{manifest.get('version')}"
+          f"  {'已安装 ' + manifest['installed_version'] if manifest.get('installed') else '未安装'}")
+    print(f"目录：{manifest.get('dir')}")
+    print(f"运行：{runtime.get('kind') or '未声明'} · "
+          f"{_MODULE_MODE_LABELS.get(str(runtime.get('run_mode') or ''), '不拉起进程')}"
+          + (f" · {runtime.get('run')}" if runtime.get("run") else ""))
+    print("授权提交的事件类型：")
+    for ev in manifest.get("events") or []:
+        print(f"  · {ev.get('id')}  {ev.get('display_name') or ''}")
+    servers = [t for t in (manifest.get("tools") or []) if not t.get("ref_only")]
+    if servers:
+        print("随模块安装的 MCP 服务：")
+        for srv in servers:
+            print(f"  · {srv.get('mcp')}（{srv.get('transport')}"
+                  + (f" {srv.get('url')}" if srv.get("url") else f" {srv.get('command')}") + "）")
+    if manifest.get("skills"):
+        print(f"捆绑技能：{', '.join(manifest['skills'])}")
+    if manifest.get("config_schema"):
+        print(f"业务参数：{len(manifest['config_schema'])} 项（安装后在模块详情里填）")
+    for warning in manifest.get("warnings") or []:
+        print(f"  ⚠ {warning}")
+    print("  → 确认无误后安装：digital-life module install " + (manifest.get("dir") or args.path))
+    return 0
+
+
+def _module_install(args: argparse.Namespace) -> int:
+    port = _module_api_port(args)
+    code, data = _module_request(port, "POST", "/api/modules/install", {"path": args.path})
+    if code not in (200, 201):
+        return _module_fail(port, code, data)
+    data = data or {}
+    print(f"✓ {'已安装' if data.get('created') else '已更新声明（令牌不变）'}：{data.get('module_id')}")
+    _module_print_record(data.get("record") or {}, data.get("process"))
+    if data.get("token"):
+        print(f"  令牌：{data['token']}")
+        print("  （只显示这一次；已写进模块数据目录 connection.json，托管进程启动时自动带上）")
+    for note in data.get("notes") or []:
+        print(f"  · {note}")
+    return 0
+
+
+def _module_enable(args: argparse.Namespace, enabled: bool) -> int:
+    port = _module_api_port(args)
+    code, data = _module_request(port, "PATCH", f"/api/modules/{args.id}", {"enabled": enabled})
+    if code != 200:
+        return _module_fail(port, code, data)
+    rec = (data or {}).get("record") or {}
+    print(f"✓ {args.id} {'已启用' if rec.get('enabled') else '已停用'} · "
+          f"进程：{_module_process_line((data or {}).get('process'), _module_managed(rec))}")
+    return 0
+
+
+def _module_uninstall(args: argparse.Namespace) -> int:
+    if not args.yes:
+        answer = input(f"卸载模块 {args.id}（停进程、清凭据与数据目录、撤掉它声明的 MCP 服务）？[y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("已取消")
+            return 0
+    port = _module_api_port(args)
+    code, data = _module_request(port, "DELETE", f"/api/modules/{args.id}")
+    if code != 200:
+        return _module_fail(port, code, data)
+    print(f"✓ 已卸载 {args.id}")
+    return 0
+
+
+def _module(args: argparse.Namespace) -> int:
+    handlers = {
+        "list": _module_list,
+        "status": _module_status,
+        "preview": _module_preview,
+        "install": _module_install,
+        "enable": lambda a: _module_enable(a, True),
+        "disable": lambda a: _module_enable(a, False),
+        "uninstall": _module_uninstall,
+    }
+    handler = handlers.get(args.module_command or "")
+    if handler is None:
+        print("用法: digital-life module list|status [id]|preview <目录>|install <目录>|"
+              "enable <id>|disable <id>|uninstall <id>")
+        return 2
+    return handler(args)
+
+
 def _init(args: argparse.Namespace) -> int:
     """Bootstrap a new Digital Life instance.
 
@@ -655,6 +873,25 @@ def main(argv: list[str] | None = None) -> int:
     init_cmd.add_argument("--display-name", default=None,
                          help="Custom instance name. 不传则只打印指引（首启 start 会自动预置出厂实例）")
     init_cmd.set_defaults(func=_init)
+
+    module = subparsers.add_parser("module", help="生态模块：安装 / 启停 / 查看（走引擎接口）")
+    module.add_argument("--api-port", type=int, default=None,
+                        help="引擎 API 端口（默认读上次启动记录，再退回 8642）")
+    module_sub = module.add_subparsers(dest="module_command")
+    module_sub.add_parser("list", help="已安装模块与运行状态")
+    m_status = module_sub.add_parser("status", help="某个模块的进程状态与连接器日志尾部")
+    m_status.add_argument("id", nargs="?", default=None, help="不填等于 list")
+    m_status.add_argument("-n", "--lines", type=int, default=40)
+    m_preview = module_sub.add_parser("preview", help="只读模块目录的声明，看授权项，不安装")
+    m_preview.add_argument("path", help="模块目录（含 module.yaml）")
+    m_install = module_sub.add_parser("install", help="从目录安装（重复安装 = 更新声明，令牌不变）")
+    m_install.add_argument("path", help="模块目录（含 module.yaml）")
+    module_sub.add_parser("enable", help="启用模块（托管模块同时拉起进程）").add_argument("id")
+    module_sub.add_parser("disable", help="停用模块（托管进程随之停止，网关拒收其事件）").add_argument("id")
+    m_uninstall = module_sub.add_parser("uninstall", help="卸载模块")
+    m_uninstall.add_argument("id")
+    m_uninstall.add_argument("--yes", "-y", action="store_true", help="不再确认")
+    module.set_defaults(func=_module)
 
     args = parser.parse_args(argv)
     if not hasattr(args, "func"):

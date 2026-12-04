@@ -187,6 +187,19 @@ def _user_override_path() -> Path:
     return get_project_root() / "config" / "event_templates_override.yaml"
 
 
+def _read_types_file(path: Path) -> dict[str, dict] | None:
+    """读一份 {event_types: {id: cfg}} 形式的文件 → {id: cfg}。文件不存在 = 空；读不出来 = None。"""
+    try:
+        if not path.exists():
+            return {}
+        import yaml
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        logger.warning("event types file unreadable: %s (%s)", path, exc)
+        return None
+    return {str(k): dict(v) for k, v in (raw.get("event_types") or {}).items() if isinstance(v, dict)}
+
+
 def register_module_event_type(type_id: str, cfg: dict) -> None:
     """注册（或更新）一个模块事件类型：内存注册表 + 持久化落盘。
 
@@ -271,6 +284,72 @@ def _register_all() -> None:
 _register_all()
 
 
+# 注册表装好那一刻，两份运行时会被改写的文件长这样（对账基准：之后别的进程改了文件，按差重放）
+_module_types_layer: dict[str, dict] | None = _read_types_file(_module_types_path())
+_override_layer: dict[str, dict] | None = _read_types_file(_user_override_path())
+
+
+def sync_event_types() -> bool:
+    """让注册表跟上磁盘上后来改过的两层：模块事件类型、全局模板覆写。
+
+    引擎是「主进程 + 每个实例一个执行进程」，注册表每个进程各一份，启动时按文件装一次。
+    装模块、改模板都发生在主进程（它的注册表当场改了）；执行进程不自己重放一遍文件，
+    就得等到重启才认识新的事件类型、还在用旧模板。执行进程每拍唤醒前调这里。
+    两份文件和上次对账时一样就什么都不做。出厂定义（event_types.yaml）和扩展点登记的
+    类型不归这里管，不动。返回注册表动没动。
+    """
+    global _module_types_layer, _override_layer
+    module_now = _read_types_file(_module_types_path())
+    override_now = _read_types_file(_user_override_path())
+    if module_now is None or override_now is None:
+        return False  # 文件这会儿读不出来（正被改写、写坏了）：这一拍不对账，下一拍再看
+    module_before = _module_types_layer if _module_types_layer is not None else {}
+    override_before = _override_layer if _override_layer is not None else {}
+    if module_now == module_before and override_now == override_before:
+        return False
+    _module_types_layer, _override_layer = module_now, override_now
+    factory = _factory_types()
+    touched = [
+        type_id for type_id in sorted(set(module_before) | set(module_now) | set(override_before) | set(override_now))
+        if _replay_type(type_id, module_now, module_before, override_now, override_before, factory)
+    ]
+    if touched:
+        logger.info("EVENT_TYPES_SYNCED types=%s", touched)
+    return bool(touched)
+
+
+def _replay_type(type_id: str, module_now: dict, module_before: dict, override_now: dict,
+                 override_before: dict, factory: dict) -> bool:
+    """一个类型按文件现状重放：模块层给定义（出厂已有同名类型时让给出厂，同启动时的规矩），
+    覆写层盖模板。只管模块层的类型和出厂类型的模板，别处登记进来的类型不碰。"""
+    from dataclasses import replace
+
+    current = _registry.get(type_id)
+    removed = False
+    if type_id in module_before and type_id not in module_now and type_id not in factory and current is not None:
+        del _registry._definitions[type_id]  # 模块注销了（卸载时从文件里删掉）
+        removed, current = True, None
+    if type_id in module_now and type_id not in factory:
+        cfg = dict(module_now[type_id])
+        cfg.setdefault("module", type_id.rsplit(".", 1)[0] if "." in type_id else "base")
+        entry = _entry_from_cfg(type_id, cfg)
+    elif type_id in factory and current is not None:
+        # 先回到出厂，再盖覆写：撤掉的覆写才回得去
+        entry = replace(current, prompt_template=str(factory[type_id].get("wake_prompt") or ""))
+    else:
+        return removed  # 覆写文件里留着、注册表里却没有的类型：和启动时一样不管
+    layer = override_now.get(type_id) or {}
+    if layer.get("wake_prompt"):
+        entry = replace(entry, prompt_template=str(layer["wake_prompt"]))
+    if current == entry:
+        return removed
+    if current is None:
+        _registry.register(entry)
+    else:
+        _registry._definitions[type_id] = entry
+    return True
+
+
 def get_user_template_overrides() -> dict[str, str]:
     """读全局模板覆写 {type_id: prompt}（无文件/读炸返回空）。"""
     p = _user_override_path()
@@ -329,8 +408,8 @@ def set_user_template_override(type_id: str, prompt: str | None) -> bool:
         return False
 
 
-def get_factory_prompt(type_id: str) -> str:
-    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。"""
+def _factory_types() -> dict[str, dict]:
+    """出厂 event_types.yaml 原文 {type_id: cfg}。数据根没有时回退代码目录，同 _load_yaml_config。"""
     try:
         from infrastructure.config import _code_root, get_project_root
         import yaml
@@ -338,12 +417,16 @@ def get_factory_prompt(type_id: str) -> str:
         if not cfg_path.exists():
             cfg_path = _code_root() / "config" / "event_types.yaml"
         if not cfg_path.exists():
-            return ""
+            return {}
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        cfg = (raw.get("event_types") or {}).get(type_id) or {}
-        return str(cfg.get("wake_prompt") or "")
+        return {str(k): v for k, v in (raw.get("event_types") or {}).items() if isinstance(v, dict)}
     except Exception:
-        return ""
+        return {}
+
+
+def get_factory_prompt(type_id: str) -> str:
+    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。"""
+    return str(_factory_types().get(type_id, {}).get("wake_prompt") or "")
 
 
 def get_instance_template_override(instance_id: str | None, type_id: str) -> str:
@@ -470,5 +553,6 @@ __all__ = [
     "resolve_prompt_template",
     "resolve_allowed_tools",
     "resolve_event_config",
+    "sync_event_types",
     "validate_event_type",
 ]

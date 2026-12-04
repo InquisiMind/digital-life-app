@@ -2619,10 +2619,27 @@ async def _handle_mcp_server_put(request: web.Request) -> web.Response:
                 cfg[secret_key] = {str(k): str(val) for k, val in v.items() if str(val).strip()}
         elif secret_key in current:
             cfg[secret_key] = current[secret_key]
+    # 高级键：open_via（开门工具，工具组形态）/ exclude_tools / description_notes /
+    # instance_hidden / service_only——同一个约定：body 没带 → 保留原值；带了以 body
+    # 为准（空值 = 清除）
+    for key, kind in (("open_via", "text"), ("exclude_tools", "list"), ("description_notes", "dict"),
+                      ("instance_hidden", "bool"), ("service_only", "bool")):
+        if key not in data:
+            continue
+        value = data.get(key)
+        if kind == "text":
+            value = str(value or "").strip()
+        elif kind == "bool":
+            value = bool(value)
+        elif not isinstance(value, list if kind == "list" else dict):
+            value = None
+        if value or isinstance(value, bool):
+            cfg[key] = value
     servers = _read_mcp_servers()
-    # 额外高级键（exclude_tools/description_notes/instance_hidden…）原样保留
+    # 其余键（含 module=<id> 归属标记）原样保留；body 点到过的键以 body 为准
+    body_keys = set(data)
     for k, v in current.items():
-        if k not in {"transport", "url", "headers", "command", "args", "env"}:
+        if k not in {"transport", "url", "headers", "command", "args", "env"} and k not in body_keys:
             cfg.setdefault(k, v)
     servers[name] = cfg
     _write_mcp_servers(servers)

@@ -170,6 +170,14 @@ def _subscription_allows(kind: str, instance_channel: str) -> bool:
         return True
     return kind in subscribed
 
+
+def instance_subscribes(kind: str, instance_id: str) -> bool:
+    """某实例是否订阅了某事件类型——与入队闸同一判定。
+
+    模块网关按 instance="*" 分发时用它筛收件人（application/api/module_routes）。
+    """
+    return _subscription_allows(kind, f"instance:{instance_id}")
+
 from domain.lifecycle.event_bus import SqliteEventBus  # noqa: E402
 from domain.lifecycle.affairs.runtime import _conn, init_db  # noqa: E402
 

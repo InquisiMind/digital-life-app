@@ -189,6 +189,8 @@ runtime:
 
 ## 7. v1 实施清单
 
+> **进度（2026-12-04）**：G5 ✅ 接线完成——引擎启动时拉起全部托管模块、停止时全停（`infrastructure/http/server.py`），监督器补了按登记表对齐、重启、日志落盘、真实网关端口、cwd=模块目录、无令牌不拉起、稳定运行后再崩不累计熔断、`runtime.restart.max_backoff`。G3 ✅ 「添加模块 → 从目录安装」：预览授权项 → 确认 → 登记或更新（令牌不变）→ 写凭据文件 → 事件并入注册表 → 声明的 MCP 服务写入配置并热载 → 捆绑技能进查找链 → 托管且启用的立刻拉起；列表和详情带进程状态、日志尾部、工具清单、模块命令行、「重启进程」。G4 ✅ 对接文档 =《模块接入指南》（`docs/operations/modules/module-integration-guide.md`），示范 = deskop（`modules/desktop-operator/`，第一个走完整条链的真实模块）。另补三样通用能力：MCP 工具组 `open_via`、网关 `instance: "*"` 广播、`digital-life module` 命令行（和页面同一套接口）。还有一个接入时才暴露的缺口一并补了：引擎是「主进程 + 每个实例一个执行进程」，工具表和事件类型表各一份、启动时按文件装，热载只到主进程——现在执行进程每拍唤醒前对一次账（`infrastructure/registry_sync.py`），装完模块实例下一次醒来就看得见，不用重启。决策记录 ADR-0004。
+>
 > **进度（2026-11-06）**：G1/G2 ✅ 已实现（`infrastructure/module_store.py` + `application/api/module_routes.py` + event_registry 归属字段，`tests/test_module_gateway.py` 12 绿；server.py 已挂载）；G5 supervisor 类 ✅ 已实现（`infrastructure/connector_supervisor.py`，`tests/test_connector_supervisor.py` 6 绿）**待启动接线**；G3 ✅ Mac 端落地——设置页独立 `interfaces/web/app-shell/settings.html`（iframe 挂 index.html，飞书式左分区导航+右内容面板；列表/详情/添加/token 签发/启停/config_schema 表单/事件总览全通，浏览器端到端实测），与父壳 postMessage 四桥（init/close/主题/声纹进度）+ 自启 shellCall RPC；G4 未动。遗留：index.html 残留无用设置样式块（清理项）；主题/鉴权 helper 两文件同源副本，后续抽 shell.css/api.js。
 
 | 任务 | 内容 | 验收探针 |

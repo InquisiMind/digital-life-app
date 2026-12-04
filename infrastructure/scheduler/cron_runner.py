@@ -37,6 +37,11 @@ def _cron_loop(stop_event: threading.Event, interval: int) -> None:
 
         logger.debug("Cron tick: instances=%s", instances)
 
+        # 先把工具表、事件类型表和磁盘对齐（手改过配置文件、别的进程改过登记）
+        from infrastructure.registry_sync import sync_registries
+
+        sync_registries()
+
         for instance_id in instances:
             try:
                 # Switch instance context so all path functions resolve correctly

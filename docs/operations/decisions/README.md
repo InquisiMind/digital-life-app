@@ -15,3 +15,4 @@
 | [ADR-0001](ADR-0001-launchd-master-bootstrap.md) | 开机自启：launchd 薄壳拉起 master | proposed | 2026-08-31 |
 | [ADR-0002](ADR-0002-monitor-v2.md) | token_budget_monitor v2（含目录卫生巡检） | proposed | 2026-08-31 |
 | [ADR-0003](ADR-0003-social-takeover-daemon.md) | social_takeover daemon 升格与补账 | proposed | 2026-08-31 |
+| [ADR-0004](ADR-0004-module-install-and-managed-connectors.md) | 模块机制补全：从目录安装、托管连接器接线、工具组 | accepted | 2026-12-04 |

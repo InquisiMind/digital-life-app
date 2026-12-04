@@ -31,20 +31,12 @@ def _load_frontmatter(skill_file: Path) -> dict[str, Any]:
 def _find_skill(name: str) -> Path | None:
     """查找 skill SKILL.md 路径。
 
-    查找顺序：实例 skills/ → 系统 skills/。
-    跳过 platform 不兼容的 skill。
+    查找顺序见 interfaces.skills.skill_search_bases
+    （服务覆盖 → 实例 → 系统 → 模块捆绑）。跳过 platform 不兼容的 skill。
     """
-    from interfaces.skills import (
-        get_instance_skills_dir,
-        get_overlay_skills_dir,
-        get_system_skills_dir,
-        skill_matches_platform,
-    )
-    from infrastructure.config import get_app_instance_id
+    from interfaces.skills import skill_matches_platform, skill_search_bases
 
-    uuid = get_app_instance_id()
-    bases = [b for b in [get_overlay_skills_dir(uuid), get_instance_skills_dir(uuid), get_system_skills_dir()] if b]
-    for base in bases:
+    for _, base in skill_search_bases():
         skill_file = base / name / "SKILL.md"
         if skill_file.exists():
             fm = _load_frontmatter(skill_file)
@@ -61,60 +53,40 @@ def _handle_skills_list(args: dict[str, Any], **kwargs) -> str:
     """返回已注册 skill 的 name + description（tier 1）。
 
     返回结构：
-      {"skills": [{"name": "...", "description": "...", "version": "...", "source": "system"|"instance"}, ...]}
+      {"skills": [{"name": "...", "description": "...", "version": "...",
+                   "source": "system"|"instance"|"overlay"|"module"}, ...]}
     """
 
     from interfaces.skills import (
-        get_instance_skills_dir,
-        get_overlay_skills_dir,
-        get_system_skills_dir,
+        get_instance_registered_skills,
         iter_skill_files,
         skill_matches_platform,
-        get_instance_registered_skills,
+        skill_search_bases,
     )
-    from infrastructure.config import get_app_instance_id
 
-    uuid = get_app_instance_id()
-    system_dir = get_system_skills_dir()
-    instance_dir = get_instance_skills_dir(uuid)
-    overlay_dir = get_overlay_skills_dir(uuid)
-    registered = set(get_instance_registered_skills(uuid))
+    registered = set(get_instance_registered_skills())
 
-    # 收集：系统 skill（全部）+ 实例/定义层 skill + 服务覆盖 skill
-    # 同名时靠列表顺序后写覆盖（overlay 最后写 = 最高优先）
+    # 收集查找链上每一层的 skill；链是优先级从高到低，同名先到先得
     seen: dict[str, dict] = {}
-
-    for skills_dir in [system_dir, instance_dir, overlay_dir]:
-        if not skills_dir or not skills_dir.is_dir():
+    for source, skills_dir in skill_search_bases():
+        if not skills_dir.is_dir():
             continue
         for skill_file in iter_skill_files(skills_dir):
             name = skill_file.parent.name
+            if name in seen:
+                continue
             fm = _load_frontmatter(skill_file)
             if not skill_matches_platform(fm):
                 continue
-            if skills_dir == overlay_dir:
-                source = "overlay"
-            elif skills_dir == instance_dir:
-                source = "instance"
-            else:
-                source = "system"
             seen[name] = {
                 "name": fm.get("name", name),
                 "description": fm.get("description", ""),
                 "version": fm.get("version", ""),
                 "source": source,
-                # 标记是否在注册列表中
-                "registered": name in registered,
             }
 
     # 只返回已注册的 skill，按 name 排序
-    result = []
-    for name in sorted(registered):
-        if name in seen:
-            entry = seen[name]
-            # 去掉 registered 字段（内部用）
-            entry = {k: v for k, v in entry.items() if k != "registered"}
-            result.append(entry)
+    result = [seen[name] for name in sorted(registered) if name in seen]
 
     return _j({"skills": result})
 

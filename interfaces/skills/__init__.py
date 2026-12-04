@@ -9,6 +9,7 @@ Skill 是系统级定义（interfaces/skills/），实例通过 app.yaml 注册�
 
 注册与渲染：
 - get_instance_registered_skills()：读 app.yaml skills 字段
+- skill_search_bases()：技能查找链（服务覆盖 → 实例 → 系统 → 模块捆绑）
 - render_skill_index()：渲染 skill 索引供 system prompt 注入
 """
 
@@ -191,21 +192,56 @@ def get_overlay_skills_dir(instance_id: str | None = None) -> Path | None:
         return None
 
 
-def load_skill_metadata(skill_name: str, instance_id: str | None = None) -> dict[str, Any] | None:
-    """加载指定 skill 的 frontmatter。
+def get_module_skills_dirs() -> list[Path]:
+    """已安装模块的捆绑技能目录（<模块来源目录>/skills/），按登记先后。
 
-    查找顺序：服务覆盖 skills/ → 实例(定义层) skills/ → 系统 skills/。
-    找不到或 platform 不兼容返回 None。
+    生态模块机制的第三个对接面（specs/ecosystem-module-mechanism.md §0.5）：
+    模块目录里的 skills/<name>/SKILL.md 随安装进入查找链，实例仍按名字在
+    app.yaml 的 skills: 里启用。卸载（登记表里没了）技能随之消失。
+    """
+    try:
+        from infrastructure.module_store import STORE
+
+        out: list[Path] = []
+        for rec in STORE.list():
+            source = str(rec.get("source_dir") or "")
+            if not source:
+                continue
+            skills_dir = Path(source) / "skills"
+            if skills_dir.is_dir():
+                out.append(skills_dir)
+        return out
+    except Exception:  # noqa: BLE001 — 登记表读不了按没有模块处理
+        logger.warning("module skills dirs unavailable", exc_info=True)
+        return []
+
+
+def skill_search_bases(instance_id: str | None = None) -> list[tuple[str, Path]]:
+    """技能查找链，优先级从高到低：(来源, 目录)。
+
+    服务覆盖 skills/ → 实例(定义层) skills/ → 系统 skills/ → 各模块捆绑 skills/。
+    同名技能以排在前面的为准。各发现点（索引渲染、skills_list、skill_view）
+    都走这一条链，别各自拼。
     """
     from infrastructure.config import get_app_instance_id
 
     uuid = get_app_instance_id(instance_id)
-    instance_dir = get_instance_skills_dir(uuid)
-    system_dir = get_system_skills_dir()
+    bases = [
+        ("overlay", get_overlay_skills_dir(uuid)),
+        ("instance", get_instance_skills_dir(uuid)),
+        ("system", get_system_skills_dir()),
+    ]
+    bases.extend(("module", d) for d in get_module_skills_dirs())
+    return [(source, path) for source, path in bases if path]
 
-    # 覆盖层优先，其次实例，最后系统
-    bases = [b for b in [get_overlay_skills_dir(uuid), instance_dir, system_dir] if b]
-    for base in bases:
+
+def load_skill_metadata(skill_name: str, instance_id: str | None = None) -> dict[str, Any] | None:
+    """加载指定 skill 的 frontmatter。
+
+    查找顺序见 skill_search_bases（服务覆盖 → 实例 → 系统 → 模块捆绑）。
+    找不到或 platform 不兼容返回 None。
+    """
+    for _, base in skill_search_bases(instance_id):
         skill_dir = base / skill_name
         skill_file = skill_dir / "SKILL.md"
         if skill_file.exists():

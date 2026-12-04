@@ -217,5 +217,7 @@ config/perception.yaml
 # 模块注册/事件持久层是运行时自建状态（token 哈希等），缺失时引擎自动重建
 config/modules.json
 config/module_event_types.yaml
+# 模块数据目录：connection.json 是明文令牌，另有业务参数与连接器日志
+config/module_data/
 # 内部商业化 rollout 方案（定价/收入线），不出公开仓
 specs/mac-product-commercial-rollout.md

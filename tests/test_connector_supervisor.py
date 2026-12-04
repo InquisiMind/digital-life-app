@@ -148,3 +148,37 @@ def test_connection_env_injection(isolated_root):
     }
     missing = make_spec(isolated_root, "env-mod-missing", "echo")
     assert sup._connection_env(missing) is None  # 未配 token → no_credentials 路径
+
+
+class _DeadProcess:
+    """一个已经退出、退出码固定的假进程。"""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def poll(self) -> int:
+        return self.code
+
+
+def test_a_crash_after_a_stable_run_does_not_count_toward_the_breaker(isolated_root):
+    """熔断只认"一起来就死"：跑够一阵再崩，计数和退避从头来。不然隔几天崩一次的模块攒够五次也被永久停掉。"""
+    from infrastructure import connector_supervisor as cs
+
+    sup = cs.ConnectorSupervisor(poll_interval_s=600)
+    spec = make_spec(isolated_root, "flaky-mod", "true")
+    write_credentials(spec)
+    sup._specs[spec.module_id] = spec
+    state = sup._states[spec.module_id] = cs._ProcState()
+
+    state.backoff_s = 30.0
+    for _ in range(8):  # 每一回崩之前都稳定运行过
+        state.proc, state.started_at = _DeadProcess(3), time.time() - cs.STABLE_RUN_S - 1
+        sup._reap_and_retry()
+        assert state.state == "crashed" and state.consecutive_failures == 1 and state.backoff_s == 2.0
+
+    state.consecutive_failures = 0
+    for expected in range(1, cs.MAX_CONSECUTIVE_FAILURES + 1):  # 一起来就死：攒够五次熔断
+        state.proc, state.started_at = _DeadProcess(3), time.time()
+        sup._reap_and_retry()
+        assert state.consecutive_failures == expected
+    assert state.state == "failed" and state.restarts == 8 + cs.MAX_CONSECUTIVE_FAILURES

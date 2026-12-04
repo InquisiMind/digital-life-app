@@ -652,6 +652,7 @@ def _instance_cron_loop(
     import time
     from infrastructure.config import set_current_instance_id, reset_current_instance_id
     from domain.lifecycle.events import set_instance_context, reset_instance_context
+    from infrastructure.registry_sync import sync_registries
     from infrastructure.scheduler.cron_lifecycle import run_l4_tick
 
     interval = int(os.environ.get("L4_CRON_INTERVAL", "60"))
@@ -665,6 +666,8 @@ def _instance_cron_loop(
             ctx1 = set_current_instance_id(instance_id)
             ctx2 = set_instance_context(instance_id)
             try:
+                # 先把工具表、事件类型表和磁盘对齐：这一拍才看得见主进程刚装的模块、刚改的模板
+                sync_registries()
                 run_l4_tick(instance_id=instance_id)
 
                 # 每 6h 跑一次 slice freshness decay (让老记忆自然衰减)
@@ -918,6 +921,16 @@ async def run_master_gateway() -> None:
     app["supervisor"] = supervisor  # 暴露给 HTTP routes，用于 toggle active 时联动 spawn/stop
     await supervisor.start()
 
+    # 托管模块连接器随引擎启动（生态模块机制 G5 接线，specs/ecosystem-module-mechanism.md
+    # §0.4 伴随运行）：modules.json 里 run_mode=managed 且启用的模块在这里拉起并监督；
+    # 运行期的启停开关/安装/令牌轮换走 application/api/module_routes。失败不拖垮引擎。
+    try:
+        from infrastructure.connector_supervisor import SUPERVISOR
+
+        SUPERVISOR.start_all(SUPERVISOR.specs_from_store())
+    except Exception as exc:
+        logger.warning("Connector supervisor failed to start (non-fatal): %s", exc)
+
     # 敲门钩子注册（004 刀 1）：master 不是唤醒执行者，emit 事件后经
     # supervisor 的信号路由向实例 worker 发 SIGUSR2，worker 的巡队列等待
     # 被打断、尽快 tick。发不通（实例未跑）时事件仍在共享队列，由 worker
@@ -1094,6 +1107,14 @@ async def run_master_gateway() -> None:
             service_loop.stop()
         except Exception:
             pass
+    # 托管模块连接器反向全停（SIGTERM → 5s 宽限 → SIGKILL）：伴随引擎运行的模块
+    # 随引擎一起退出；自管模块的进程不归监督器管，不受影响
+    try:
+        from infrastructure.connector_supervisor import SUPERVISOR
+
+        await asyncio.to_thread(SUPERVISOR.stop_all)
+    except Exception:
+        logger.warning("Connector supervisor stop failed", exc_info=True)
     await supervisor.stop()
     # 主动关语音 WS（2026-11-06 退出慢根治）：runner.cleanup() 会等所有连接
     # 的 handler 自然退出，语音 WS 卡在等客户端帧、最坏等满 aiohttp

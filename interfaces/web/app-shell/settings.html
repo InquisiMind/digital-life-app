@@ -2464,21 +2464,26 @@ $("regToolSave").addEventListener("click",async()=>{
 });
 function renderModList(){
   const box=$("modList");
-  if(!_mods.length){box.innerHTML='<div class="mutedNote">还没有外部模块。点右上「＋ 添加模块」接第一个连接器——也可以只建纯声明模块，让你自己的脚本能叫醒 TA。</div>';return;}
+  if(!_mods.length){box.innerHTML='<div class="mutedNote">还没有模块。点右上「＋ 添加模块」从模块目录安装——也可以手工登记一个纯声明模块，让你自己的脚本能叫醒 TA。</div>';return;}
   box.innerHTML=_mods.map(m=>{
     const on=m.enabled!==false;
+    const managed=m.runtime&&m.runtime.run_mode==="managed";
+    const servers=(m.tools||[]).map(t=>t.mcp).filter(Boolean);
+    const tools=Object.values(m.tool_counts||{}).reduce((a,b)=>a+(b||0),0);
+    const proc=managed?`<span data-proc-mid="${m.id}" data-on="${on?1:0}">${_modStateBadge(on?m.process:null,managed)}</span>`:"";
     return `<div class="modrow" data-mid="${m.id}">
       <div class="modico" style="${on?"":"opacity:.45"}">🔌</div>
       <div style="flex:1;min-width:0">
         <div class="modname">${escHtml(m.name)}
           <span class="modbadge">连接器</span>
-          ${m.runtime&&m.runtime.run_mode==="managed"?'<span class="modbadge blue">托管</span>':(m.runtime&&m.runtime.run_mode==="manual"?'<span class="modbadge">自管</span>':'<span class="modbadge amber">纯声明</span>')}
+          ${_modModeBadge(m)}
+          ${proc}
         </div>
         <div class="moddesc">${escHtml(m.description||"")}</div>
-        <div class="modmeta">${(m.events||[]).length} 事件 · v${m.version||"1.0.0"}${m.author?" · "+escHtml(m.author):""}</div>
+        <div class="modmeta">${(m.events||[]).length} 事件${servers.length?` · ${servers.length} 个 MCP 服务${tools?`（${tools} 个工具已装载）`:"（工具未装载）"}`:""}${(m.skills||[]).length?` · ${m.skills.length} 个技能`:""} · v${m.version||"1.0.0"}${m.author?" · "+escHtml(m.author):""}</div>
       </div>
       <span class="modbadge ${on?"green":""}">${on?"已启用":"已停用"}</span>
-      <button class="dangerBtn" data-mod-del="${m.id}" title="删除模块" style="padding:3px 10px;font-size:11px">删除</button>
+      <button class="dangerBtn" data-mod-del="${m.id}" title="卸载模块" style="padding:3px 10px;font-size:11px">卸载</button>
       <label class="dl-sw"><input type="checkbox" data-modsw="${m.id}" ${on?"checked":""}><i></i></label>
     </div>`;}).join("");
   box.querySelectorAll(".modrow").forEach(r=>r.addEventListener("click",e=>{
@@ -2495,16 +2500,47 @@ function renderModList(){
     const name=(_mods.find(x=>x.id===mid)||{}).name||mid;
     // 两段式 arm 而非 confirm()（2026-11-10 zhp：壳 WKWebView 无 confirm
     // 面板代理，confirm 恒 false → 删除按钮恒无效）。首点武装，再点真删。
-    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认删除？";
-      setTimeout(()=>{b.classList.remove("arm");b.textContent="删除";},2500);return;}
-    b.classList.remove("arm");b.textContent="删除";
+    if(!b.classList.contains("arm")){b.classList.add("arm");b.textContent="确认卸载？";
+      setTimeout(()=>{b.classList.remove("arm");b.textContent="卸载";},2500);return;}
+    b.classList.remove("arm");b.textContent="卸载";
     fetch("/api/modules/"+encodeURIComponent(mid),{method:"DELETE"}).then(r=>r.json()).then(d=>{
-      if(d&&d.ok){toast("已删除 "+name);loadModulesPane();
+      if(d&&d.ok){toast("已卸载 "+name);loadModulesPane();
         const dt=$("modDetail");if(!dt.hidden)dt.hidden=true,$("modList").style.display="";
-      } else toast("删除失败："+((d&&(d.error||d.reason))||"未知"));
-    }).catch(()=>toast("删除失败：网络错误"));
+      } else toast("卸载失败："+((d&&(d.error||d.reason))||"未知"));
+    }).catch(()=>toast("卸载失败：网络错误"));
   }));
 }
+/* 托管进程状态：文案给安装结果用，徽章给列表/详情用。 */
+function _modStateText(p){
+  const map={running:"运行中",crashed:"崩溃，等待重拉",failed:"熔断，已停止重试",exited:"已自行退出",
+    stopped:"已停止",no_credentials:"缺凭据，未拉起","":"待拉起"};
+  let t=map[(p&&p.state)||""]||((p&&p.state)||"");
+  if(p&&p.state==="running"&&p.pid)t+=" · pid "+p.pid;
+  if(p&&p.restarts)t+=" · 重启过 "+p.restarts+" 次";
+  return t;
+}
+function _modStateBadge(p,managed){
+  if(managed&&!p)return '<span class="modbadge">进程已停</span>';
+  if(!p)return "";
+  const cls={running:"green",crashed:"amber",failed:"amber",no_credentials:"amber"}[p.state||""]||"";
+  return `<span class="modbadge ${cls}">${_modStateText(p)}</span>`;
+}
+function _modModeBadge(m){
+  const rm=m.runtime&&m.runtime.run_mode;
+  return rm==="managed"?'<span class="modbadge blue">托管</span>':(rm==="manual"?'<span class="modbadge">自管</span>':'<span class="modbadge amber">纯声明</span>');
+}
+/* 模块列表上的进程徽章定时原地刷新（重拉、熔断能被看见），不动其它内容。 */
+setInterval(async()=>{
+  const pg=document.querySelector('.syspage[data-sp="modules"]');
+  if(!pg||pg.style.display==="none"||_modSub!=="list"||_paneSub!=="list")return;
+  const spots=document.querySelectorAll("#modList [data-proc-mid]");
+  if(!spots.length)return;
+  try{
+    const d=await fetch("/api/modules").then(r=>r.json());
+    const st={};(d.modules||[]).forEach(m=>st[m.id]=m.process);
+    spots.forEach(el=>{el.innerHTML=_modStateBadge(el.dataset.on==="1"?(st[el.dataset.procMid]||null):null,true);});
+  }catch(e){}
+},4000);
 function openModDetail(mid){
   const m=_mods.find(x=>x.id===mid);if(!m)return;
   const myTypes=_allTypes.filter(t=>t.module===mid||(t.type_id||"").startsWith(mid+"."));
@@ -2512,21 +2548,32 @@ function openModDetail(mid){
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap">
       <div style="font-size:16px;font-weight:650">${escHtml(m.name)}</div>
       <span class="modbadge">连接器</span>
+      ${_modModeBadge(m)}
       <span class="modbadge ${m.enabled!==false?"green":""}">${m.enabled!==false?"已启用":"已停用"}</span>
       <label class="dl-sw" style="margin-left:auto"><input type="checkbox" id="modSw" ${m.enabled!==false?"checked":""}><i></i></label>
     </div>
     <div class="moddesc" style="margin-bottom:12px">${escHtml(m.description||"")}${m.author?" · "+escHtml(m.author):""} · v${m.version||"1.0.0"}</div>`;
   const rt=m.runtime||{};
-  h+=`<div class="modsec"><div class="modsec-h">运行</div><div class="modsec-b">
-    <div class="modkv"><b>方式</b><span>${rt.run_mode==="managed"?"托管——引擎拉起并监督，崩溃自动重启":rt.run_mode==="manual"?"自管——你自己启动连接程序":(m.token_hash===null?"已撤销 token":"网关对接（纯声明/外部程序）")}</span></div>
+  const managed=rt.run_mode==="managed";
+  const servers=(m.tools||[]).map(t=>t.mcp).filter(Boolean);
+  h+=`<div class="modsec"><div class="modsec-h">运行${managed?'<button class="modbtn modact" id="modRestart">重启进程</button>':""}</div><div class="modsec-b">
+    <div class="modkv"><b>方式</b><span>${managed?"托管——开关打开或引擎启动时拉起，崩溃自动重启，随引擎停止":rt.run_mode==="manual"?"自管——你自己启动连接程序，引擎只管授权和网关":(m.token_hash===null?"已撤销 token":"网关对接（纯声明/外部程序）")}</span></div>
+    ${managed?`<div class="modkv"><b>进程</b><span>${_modStateBadge(m.enabled!==false?m.process:null,true)}</span></div>`:""}
     ${rt.run?`<div class="modkv"><b>启动命令</b><span><code>${escHtml(rt.run)}</code></span></div>`:""}
+    ${m.source_dir?`<div class="modkv"><b>模块目录</b><span><code>${escHtml(m.source_dir)}</code></span></div>`:""}
+    ${m.cli?`<div class="modkv"><b>命令行</b><span><code>${escHtml(m.cli)}</code></span></div>`:""}
   </div></div>`;
+  if(managed){
+    h+=`<div class="modsec"><div class="modsec-h">日志<button class="modbtn modact" id="modLogRefresh">刷新</button></div><div class="modsec-b">
+      <pre id="modLog" style="margin:0;max-height:240px;overflow:auto;font:11px/1.5 ui-monospace,Menlo,monospace;color:var(--text);background:var(--surface2);padding:8px 10px;border-radius:7px;white-space:pre-wrap;word-break:break-all">加载中…</pre></div></div>`;
+  }
+  h+=`<div class="modsec"><div class="modsec-h">工具与技能</div><div class="modsec-b" id="modTools"><div class="pnote">加载中…</div></div></div>`;
   h+=`<div class="modsec"><div class="modsec-h">事件（授权书内的类型）<button class="modbtn modact" id="modAddEv">＋ 新增事件类型</button></div><div class="modsec-b">`;
   if(myTypes.length){myTypes.forEach(t=>{h+=`<div class="modkv"><b style="width:auto;flex:none"><code>${escHtml(t.type_id)}</code></b><span style="margin-left:auto;color:var(--muted)">${escHtml(t.display_name||"")}</span></div>`;});}
   else{h+=`<div class="pnote">尚未在注册表中找到归属事件——添加模块时会自动注册</div>`;}
   h+=`<div class="pnote" style="margin-top:6px">网关按 payload schema 校验：越权类型 403、字段不符 422。</div></div></div>`;
   h+=`<div class="modsec"><div class="modsec-h">Token<button class="modbtn modact" id="modRot">轮换</button><button class="modbtn danger modact" id="modRev">撤销</button></div>
-    <div class="modsec-b"><div class="pnote">Token 仅在签发/轮换时完整显示一次；撤销后旧 token 立即失效（401）。轮换后需更新连接器配置。</div></div></div>`;
+    <div class="modsec-b"><div class="pnote">Token 仅在签发/轮换时完整显示一次；撤销后旧 token 立即失效（401），托管进程随之停止。${managed?"轮换后托管进程自动重启换上新 token，不用手工改配置。":"轮换后需更新你自己的连接器配置。"}</div></div></div>`;
   if((m.config_schema||[]).length){
     h+=`<div class="modsec"><div class="modsec-h">配置<button class="modbtn primary modact" id="modCfgSave">保存</button></div><div class="modsec-b">`;
     (m.config_schema||[]).forEach(c=>{
@@ -2537,16 +2584,48 @@ function openModDetail(mid){
       else if(c.type==="bool"){h+=`<div class="modform"><label>${escHtml(title)}</label><span class="dl-sw"><input type="checkbox" data-ck="${escHtml(c.key)}" ${val?"checked":""}><i></i></span></div>`;}
       else{h+=`<div class="modform"><label>${escHtml(title)}</label><input type="${c.type==="secret"?"password":"text"}" data-ck="${escHtml(c.key)}" value="${escHtml(String(val))}"></div>`;}
     });
-    h+=`<div class="pnote" style="margin-top:6px">字段由模块声明的 config_schema 渲染；secret 类型引擎只代存不明语义。保存写入模块配置文件（连接器下次重启生效）。</div></div></div>`;
+    h+=`<div class="pnote" style="margin-top:6px">字段由模块声明的 config_schema 渲染；secret 类型引擎只代存不明语义。保存后写入模块数据目录的 config.json，${managed?"托管中的进程自动重启并生效":"下次启动连接器时生效"}。</div></div></div>`;
   }
-  h+=`<div class="pnote">删除会移除注册记录并使 Token 即刻失效，模块声明的事件类型一并注销；外部模块进程下次上报 401 自停。</div>`;
+  h+=`<div class="pnote">卸载会停掉托管进程、撤掉它声明的 MCP 服务、清掉凭据和数据目录，Token 即刻失效，事件类型一并注销。</div>`;
   const box=$("modDetail");box.innerHTML=h;box.hidden=false;$("modList").style.display="none";
   $("modBack").addEventListener("click",()=>{box.hidden=true;$("modList").style.display="";});
-  $("modSw").addEventListener("change",async()=>{await fetch("/api/modules/"+mid,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:$("modSw").checked})});_mods.find(x=>x.id===mid).enabled=$("modSw").checked;});
+  $("modSw").addEventListener("change",async()=>{await fetch("/api/modules/"+mid,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:$("modSw").checked})});loadModulesPane().then(()=>openModDetail(mid));});
+  async function _loadModLog(){
+    const el=$("modLog");if(!el)return;
+    try{const d=await fetch(`/api/modules/${encodeURIComponent(mid)}/logs`).then(r=>r.json());
+      el.textContent=d.log||"（还没有输出：进程没拉起过，或者它不往标准输出写）";}
+    catch(e){el.textContent="日志读取失败";}
+  }
+  if(managed){
+    _loadModLog();$("modLogRefresh").addEventListener("click",_loadModLog);
+    const rs=$("modRestart");rs.addEventListener("click",async()=>{
+      rs.disabled=true;
+      const r=await fetch(`/api/modules/${mid}/restart`,{method:"POST"}).then(r=>r.json()).catch(()=>({ok:false}));
+      toast(r&&r.ok?"已重启进程":"重启失败："+((r&&r.error)||""));
+      await loadModulesPane();openModDetail(mid);
+    });
+  }
+  // 工具清单：模块声明的 MCP 服务 × 引擎里已装载的工具（/api/system/mcp-servers 同源）
+  (async()=>{
+    const tb=$("modTools");if(!tb)return;
+    let html="";
+    if(servers.length){
+      const byName={};
+      try{const d=await fetch("/api/system/mcp-servers").then(r=>r.json());(d.servers||[]).forEach(s=>byName[s.name]=s);}catch(e){}
+      for(const s of servers){
+        const names=((byName[s]||{}).tools)||[];
+        html+=`<div class="modkv" style="align-items:flex-start"><b>MCP 服务</b><span><code>${escHtml(s)}</code> · ${names.length?names.length+" 个工具已装载":"尚未装载（服务没起来，或引擎还没连上；可在「MCP 服务」页重试）"}`;
+        if(names.length)html+=`<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">${names.map(n=>`<span class="modbadge">${escHtml(n.replace(/^mcp_[a-z0-9_-]+?_/,""))}</span>`).join("")}</div>`;
+        html+="</span></div>";
+      }
+    }
+    if((m.skills||[]).length)html+=`<div class="modkv" style="align-items:flex-start"><b>捆绑技能</b><span>${m.skills.map(s=>`<code>${escHtml(s)}</code>`).join("、")}<div class="pnote">实例在 app.yaml 的 skills: 里按名字启用后，skill_view 可读</div></span></div>`;
+    tb.innerHTML=html||'<div class="pnote">这个模块没有声明 MCP 服务，也没有捆绑技能。</div>';
+  })();
   const rot=$("modRot");if(rot)rot.addEventListener("click",async()=>{
     const r=await fetch(`/api/modules/${mid}/rotate`,{method:"POST"}).then(r=>r.json());
     if(r.token){$("modModalBack").hidden=false;
-      $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">新 Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(r.token)}</div><div class="pnote" style="margin:8px 0 12px">旧 token 已失效。请更新连接器的 connection.json / 环境变量。</div><div style="text-align:right"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true">完成</button></div>`;}
+      $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">新 Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(r.token)}</div><div class="pnote" style="margin:8px 0 12px">旧 token 已失效。${r.process?"托管进程已用新 token 重启。":"请更新你自己的连接器配置。"}</div><div style="text-align:right"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true;loadModulesPane()">完成</button></div>`;}
   });
   const rev=$("modRev");if(rev)rev.addEventListener("click",async()=>{
     // 两段式 arm（confirm() 在壳 WKWebView 恒 false，2026-11-10）
@@ -2558,8 +2637,9 @@ function openModDetail(mid){
   const save=$("modCfgSave");if(save)save.addEventListener("click",async()=>{
     const cfg={};box.querySelectorAll("[data-ck]").forEach(el=>{
       cfg[el.dataset.ck]=el.type==="checkbox"?el.checked:(el.type==="number"?Number(el.value):el.value);});
-    await fetch(`/api/modules/${mid}/config`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({config:cfg})});
-    m.config=cfg;alert("已保存。连接器下次重启生效。");
+    const r=await fetch(`/api/modules/${mid}/config`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({config:cfg})}).then(r=>r.json());
+    toast(r&&r.ok?"已保存。"+(managed?"托管进程正在重启并生效。":"下次启动连接器时生效。"):"保存失败："+((r&&r.error)||""));
+    m.config=cfg;
   });
   const addEv=$("modAddEv");if(addEv)addEv.addEventListener("click",()=>showModAdd(mid));
 }
@@ -2577,34 +2657,120 @@ function renderModEvents(){
     <tbody>${rows}</tbody></table>
     <div class="pnote" style="margin-top:8px">订阅/免打扰的实例级开关在「事件 → 事件类型」里管理；本表是全事件宇宙的归属视图。</div>`;
 }
+let _modInstallPath="";   // 预览通过、等用户确认安装的模块目录
+/* 读一个模块目录的声明并展示授权项（只读，不落盘）。通过后放开「确认安装」。 */
+async function _modPreviewDir(path){
+  const out=$("maPreview"),err=$("maErr"),go=$("maGo");
+  _modInstallPath="";go.disabled=true;err.textContent="";
+  out.innerHTML='<div class="pnote">读取声明中…</div>';
+  const r=await fetch("/api/modules/preview",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({path})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
+  if(r.status!==200){
+    out.innerHTML="";
+    err.textContent=(r.body.error||"读取失败（HTTP "+r.status+"）");
+    return;
+  }
+  const mf=r.body.manifest,rt=mf.runtime||{};
+  const servers=(mf.tools||[]).filter(t=>!t.ref_only);
+  _modInstallPath=path;go.disabled=false;
+  out.innerHTML=`<div class="modsec"><div class="modsec-h">安装前确认——下面就是这个模块拿到的权限</div><div class="modsec-b">
+    <div class="modkv"><b>模块</b><span>${escHtml(mf.name)} <code>${escHtml(mf.id)}</code> · v${escHtml(mf.version)}${mf.installed?' · 已安装'+(mf.installed_version?' v'+escHtml(mf.installed_version):'')+'（再装一次 = 更新声明，令牌不变）':' · 新安装'}</span></div>
+    ${mf.description?`<div class="modkv"><b>说明</b><span>${escHtml(mf.description)}</span></div>`:""}
+    <div class="modkv"><b>运行</b><span>${escHtml(rt.kind||"—")} · ${rt.run_mode==="managed"?"托管（随引擎启动，崩溃自动重启）":rt.run_mode==="manual"?"自管（你自己启动）":"不拉起进程"}${mf.launch_now?' · <b style="color:var(--acc)">安装后立即拉起</b>':""}</span></div>
+    ${rt.run?`<div class="modkv"><b>启动命令</b><span><code>${escHtml(rt.run)}</code></span></div>`:""}
+    <div class="modkv" style="align-items:flex-start"><b>可提交事件</b><span>${(mf.events||[]).length?(mf.events||[]).map(e=>`<code>${escHtml(e.id)}</code>${e.display_name?' '+escHtml(e.display_name):""}`).join("<br>"):"（无）"}<div class="pnote">最多 ${mf.rate_limit} 条/分钟；哪个实例被叫醒由实例订阅决定</div></span></div>
+    ${servers.length?`<div class="modkv" style="align-items:flex-start"><b>MCP 服务</b><span>${servers.map(s=>`<code>${escHtml(s.mcp)}</code>（${escHtml(s.transport)}${s.open_via?' · 开门工具 '+escHtml(s.open_via):""}）`).join("<br>")}<div class="pnote">工具进引擎工具面，实例在白名单里启停</div></span></div>`:""}
+    ${(mf.skills||[]).length?`<div class="modkv"><b>捆绑技能</b><span>${mf.skills.map(s=>`<code>${escHtml(s)}</code>`).join("、")}</span></div>`:""}
+    ${(mf.config_schema||[]).length?`<div class="modkv"><b>业务参数</b><span>${mf.config_schema.length} 项，安装后在模块详情里填</span></div>`:""}
+    ${(mf.warnings||[]).map(w=>`<div class="pnote" style="color:var(--warn)">⚠ ${escHtml(w)}</div>`).join("")}
+  </div></div>`;
+}
 function showModAdd(preModule){
-  $("modModalBack").hidden=false;
-  $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:10px">${preModule?"给「"+escHtml(preModule)+"」新增事件类型":"添加模块"}</div>
-    ${preModule?"":`<div class="modform"><label>模块名</label><input type="text" id="maName" placeholder="例如 stock-watcher（自动成为事件命名空间）"></div>
-    <div class="modform"><label>作者</label><input type="text" id="maAuthor" placeholder="可选"></div>`}
-    <div class="modform" style="align-items:flex-start"><label>事件类型</label><textarea id="maEvents" rows="3" placeholder="${preModule?"每行一个，如 stock-watcher.breakout":"每行一个；必须以模块名开头，如 stock-watcher.price_alert"}"></textarea></div>
+  $("modModalBack").hidden=false;_modInstallPath="";
+  if(preModule){
+    $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:10px">给「${escHtml(preModule)}」新增事件类型</div>
+    <div class="modform" style="align-items:flex-start"><label>事件类型</label><textarea id="maEvents" rows="3" placeholder="每行一个，如 stock-watcher.breakout"></textarea></div>
     <div class="pnote" style="margin:6px 0 12px">事件类型即授权书：该模块只能提交清单内的类型，越权被网关 403。</div>
     <div id="maErr" class="pnote" style="color:var(--danger)"></div>
-    <div style="text-align:right;margin-top:10px"><button class="modbtn" id="maCancel">取消</button> <button class="modbtn primary" id="maGo">${preModule?"注册":"注册并签发 Token"}</button></div>`;
-  $("maCancel").addEventListener("click",()=>{$("modModalBack").hidden=true;});
-  $("maGo").addEventListener("click",async()=>{
-    const lines=$("maEvents").value.split("\n").map(s=>s.trim()).filter(Boolean);
-    if(!lines.length){$("maErr").textContent="至少填一个事件类型";return;}
-    if(preModule){
+    <div style="text-align:right;margin-top:10px"><button class="modbtn" id="maCancel">取消</button> <button class="modbtn primary" id="maGo">注册</button></div>`;
+    $("maCancel").addEventListener("click",()=>{$("modModalBack").hidden=true;});
+    $("maGo").addEventListener("click",async()=>{
+      const lines=$("maEvents").value.split("\n").map(s=>s.trim()).filter(Boolean);
+      if(!lines.length){$("maErr").textContent="至少填一个事件类型";return;}
       const r=await fetch("/api/modules/"+preModule,{method:"PATCH",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({add_events:lines})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
       if(r.status!==200){$("maErr").textContent=r.body.error||"失败（HTTP "+r.status+"）";return;}
-      $("modModalBack").hidden=true;loadModulesPane();return;
+      $("modModalBack").hidden=true;loadModulesPane();
+    });
+    return;
+  }
+  $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:10px">添加模块</div>
+    <div class="cfgtabs" style="margin:0 0 10px">
+      <button class="ctab sel" data-ma="dir">从目录安装</button>
+      <button class="ctab" data-ma="manual">手工登记</button>
+    </div>
+    <div id="maDirPane">
+      <div class="modform"><label>模块目录</label><input type="text" id="maPath" placeholder="模块所在目录，里面有 module.yaml" spellcheck="false" style="flex:1"></div>
+      <div id="maFound" style="margin:0 0 10px"></div>
+      <div id="maPreview"></div>
+      <div id="maErr" class="pnote" style="color:var(--danger)"></div>
+      <div style="text-align:right;margin-top:10px"><button class="modbtn" id="maCancel">取消</button> <button class="modbtn primary" id="maGo" disabled>确认安装</button></div>
+    </div>
+    <div id="maManualPane" style="display:none">
+      <div class="modform"><label>模块名</label><input type="text" id="maName" placeholder="例如 stock-watcher（自动成为事件命名空间）"></div>
+      <div class="modform"><label>作者</label><input type="text" id="maAuthor" placeholder="可选"></div>
+      <div class="modform" style="align-items:flex-start"><label>事件类型</label><textarea id="maEvents" rows="3" placeholder="每行一个；必须以模块名开头，如 stock-watcher.price_alert"></textarea></div>
+      <div class="pnote" style="margin:6px 0 12px">事件类型即授权书：该模块只能提交清单内的类型，越权被网关 403。手工登记只建授权，适合没有目录可装的脚本；要让引擎代为拉起进程、装 MCP 服务和技能，用「从目录安装」。</div>
+      <div id="maErr2" class="pnote" style="color:var(--danger)"></div>
+      <div style="text-align:right;margin-top:10px"><button class="modbtn" id="maCancel2">取消</button> <button class="modbtn primary" id="maGo2">登记并签发 Token</button></div>
+    </div>`;
+  document.querySelectorAll(".ctab[data-ma]").forEach(t=>t.addEventListener("click",()=>{
+    document.querySelectorAll(".ctab[data-ma]").forEach(x=>x.classList.remove("sel"));t.classList.add("sel");
+    $("maDirPane").style.display=t.dataset.ma==="dir"?"":"none";
+    $("maManualPane").style.display=t.dataset.ma==="manual"?"":"none";
+  }));
+  $("maCancel").addEventListener("click",()=>{$("modModalBack").hidden=true;});
+  $("maCancel2").addEventListener("click",()=>{$("modModalBack").hidden=true;});
+  $("maPath").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();_modPreviewDir($("maPath").value.trim());}});
+  $("maGo").addEventListener("click",async()=>{
+    if(!_modInstallPath)return;
+    const go=$("maGo");go.disabled=true;go.textContent="安装中…";
+    const r=await fetch("/api/modules/install",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({path:_modInstallPath})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
+    if(r.status!==200&&r.status!==201){
+      go.disabled=false;go.textContent="确认安装";
+      $("maErr").textContent=(r.body.error||"安装失败（HTTP "+r.status+"）");return;
     }
+    const b=r.body;
+    $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">${b.created?"已安装 "+escHtml(b.module_id):"已更新声明 "+escHtml(b.module_id)+"（令牌不变）"}</div>
+      ${b.token?`<div style="font-weight:650;margin:10px 0 4px">Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(b.token)}</div><div class="pnote" style="margin:6px 0 0">已自动写进模块数据目录，托管进程启动时自己带上，不用手工抄。</div>`:""}
+      <div class="pnote" style="margin:8px 0 0">进程：${b.process?escHtml(_modStateText(b.process)):(((b.record||{}).runtime||{}).run_mode==="managed"?"已停止":"不归引擎管（自管或纯声明）")}</div>
+      ${(b.notes||[]).map(n=>`<div class="pnote">· ${escHtml(n)}</div>`).join("")}
+      <div style="text-align:right;margin-top:10px"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true;loadModulesPane()">完成</button></div>`;
+  });
+  $("maGo2").addEventListener("click",async()=>{
+    const lines=$("maEvents").value.split("\n").map(s=>s.trim()).filter(Boolean);
+    if(!lines.length){$("maErr2").textContent="至少填一个事件类型";return;}
     const name=$("maName").value.trim();
     const r=await fetch("/api/modules",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({name,events:lines,author:$("maAuthor").value.trim()})}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))}));
-    if(r.status!==201){$("maErr").textContent=r.body.error||"注册失败（HTTP "+r.status+"）";return;}
-    $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">已注册：${escHtml(r.body.module_id)}</div>
+    if(r.status!==201){$("maErr2").textContent=r.body.error||"登记失败（HTTP "+r.status+"）";return;}
+    $("modModalBody").innerHTML=`<div style="font-weight:650;margin-bottom:8px">已登记：${escHtml(r.body.module_id)}</div>
       <div style="font-weight:650;margin:10px 0 4px">Token（仅此一次完整显示）</div><div class="modtoken">${escHtml(r.body.token)}</div>
-      <div class="pnote" style="margin:8px 0 12px">网关地址：http://127.0.0.1:18421/module-gateway/v1/events<br>你的脚本带 Bearer Token POST 事件即可叫醒 TA。</div>
+      <div class="pnote" style="margin:8px 0 12px">网关地址：${escHtml(location.origin)}/module-gateway/v1/events<br>你的脚本带 Bearer Token POST 事件即可叫醒 TA。</div>
       <div style="text-align:right"><button class="modbtn primary" onclick="document.getElementById('modModalBack').hidden=true;loadModulesPane()">完成</button></div>`;
   });
+  // 本机自带模块：点一下填路径并预览（省得手敲）
+  (async()=>{
+    const found=$("maFound");if(!found)return;
+    try{
+      const d=await fetch("/api/modules/discover").then(r=>r.json());
+      if(!d.modules||!d.modules.length){found.innerHTML=`<span class="pnote">本机自带模块目录 ${escHtml(d.base_dir||"")} 下暂时没有可安装的模块，直接填路径。</span>`;return;}
+      found.innerHTML=`<div class="pnote" style="margin:0 0 4px">本机自带（${escHtml(d.base_dir)}）：</div>`+d.modules.map(x=>
+        `<button class="modbtn" data-madir="${escHtml(x.dir)}" title="${escHtml(x.error||x.description||"")}" style="margin:2px 4px 2px 0">${escHtml(x.name)}${x.installed?' · 已安装':''}${x.error?' · 声明有误':''}</button>`).join("");
+      found.querySelectorAll("[data-madir]").forEach(b=>b.addEventListener("click",()=>{$("maPath").value=b.dataset.madir;_modPreviewDir(b.dataset.madir);}));
+    }catch(e){}
+  })();
 }
 function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 
