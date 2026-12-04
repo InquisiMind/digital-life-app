@@ -5,7 +5,8 @@ specs/ecosystem-module-mechanism.md §0.4/§0.5 的落点：
 - 崩溃退避重启（1s→max_backoff 指数）；连续失败标记 failed 停止重试（防雪崩）
 - 停止语义：SIGTERM 宽限 5s → SIGKILL；引擎停止时反向全停
 - 配置注入：环境变量 DL_MODULE_TOKEN / DL_GATEWAY_URL / DL_MODULE_DIR，
-  凭据读模块数据目录的 connection.json（登记时一次性写入，明文不进引擎内存）
+  凭据读模块数据目录的 connection.json（登记时一次性写入，明文不进引擎内存）；
+  另带 DL_PYTHON（引擎自己用的解释器：打包版运行目录里没有 .venv，模块启动脚本拿它兜底）
 - 工作目录 = 模块来源目录（§0.3 "cwd=模块目录"）；stdout/stderr 落数据目录 connector.log
 
 接线：master 装配处调用 start_all(specs_from_store()) / stop_all()
@@ -22,6 +23,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -249,6 +251,7 @@ class ConnectorSupervisor:
                 "DL_MODULE_TOKEN": token,
                 "DL_GATEWAY_URL": data.get("gateway_url") or spec.gateway_url,
                 "DL_MODULE_DIR": str(spec.data_dir),
+                "DL_PYTHON": sys.executable,
             }
         except Exception:
             logger.warning("connection.json unreadable: %s", conn, exc_info=True)

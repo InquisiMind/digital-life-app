@@ -18,5 +18,6 @@ tools:
     transport: stdio
     command: ./deskop        # 相对模块目录；宿主每次调用起一个进程，转给常驻服务
     args: ["mcp"]
-    open_via: wechat_status  # 开门工具：调通它（preview=true）才放出其余 10 个工具
+    # 不设 open_via（开门工具）：11 个工具默认全部可见。2026-12-04 壳上实测——设了之后，
+    # 模型只能按名字点查工具，门后的 app_* 它找不到，问起别的应用就去走命令行了。
 cli: ./deskop                # 模块自带的命令行

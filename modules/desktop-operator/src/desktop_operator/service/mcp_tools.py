@@ -19,11 +19,11 @@ def register(mcp, remote: Remote) -> None:
 
     @mcp.tool()
     def wechat_status() -> dict[str, Any]:
-        """打开「Mac 电脑操作」工具组并看现状：微信在不在、当前打开的是哪个会话、名单和配额。
-        先调它。调通之后本组其余的工具才会出现。"""
+        """看现状：微信在不在、当前打开的是哪个会话、名单、配额、监控开没开。
+        动微信之前先调它——当前开着哪个会话、输入框里有没有没发完的草稿、用户在不在用电脑，都从这里看。"""
         response = remote.call("status")
         if response.get("ok"):
-            response["preview"] = True  # 宿主靠这一项认"开门工具调通了"，才放出本组其余工具
+            response["preview"] = True  # 宿主的"开门工具"约定：配了 open_via 的服务靠这一项认调通；本模块不配，留着不碍事
         return response
 
     @mcp.tool()

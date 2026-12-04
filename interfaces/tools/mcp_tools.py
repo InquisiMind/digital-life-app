@@ -111,7 +111,7 @@ def register_server(server: str, exclude: frozenset[str] = frozenset(),
     （服务侧发放走岗位面清单，见业务层 tool_face）。
     description_notes：裸工具名 → [使用注意] 补注，附加到描述末尾且保证可见
     （local.yaml mcp.servers 段 description_notes 键）。
-    open_via：开门工具的裸名（如 wechat_status）——"工具组"形态：只有开门工具
+    open_via：开门工具的裸名（如 <服务名>_<工具名> 里的工具名）——"工具组"形态：只有开门工具
     进默认面，本服务其余工具一律授予制（service_only）；开门工具调通并返回
     preview=true 时，经 V6 条件暴露（reveals_tools_on）放出其余工具，本场唤醒内
     可用。开门工具不在本服务的工具清单里时，按没配 open_via 处理并告警。

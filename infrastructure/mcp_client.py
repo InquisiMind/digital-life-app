@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +158,10 @@ async def _with_session(
     from mcp import StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    env = {**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}
+    # DL_PYTHON：引擎自己用的解释器。打包版运行目录里没有 .venv，用 Python 写的 MCP 服务
+    # 启动脚本拿它兜底（模块托管的那个进程由 connector_supervisor 用同一个变量交给它）
+    env = {**os.environ, "DL_PYTHON": sys.executable,
+           **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}
     params = StdioServerParameters(
         command=str(cfg["command"]),
         args=[str(a) for a in (cfg.get("args") or [])],

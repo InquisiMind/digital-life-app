@@ -178,6 +178,56 @@ def test_module_event_type_registration(isolated_root):
     assert "stock-watcher.price_alert" in persisted
 
 
+def test_registration_survives_an_empty_event_types_table(isolated_root):
+    """文件里写着 `event_types: null`（注销过模块的引擎就是这副样子）也得能登记。
+
+    2026-12-04 壳上实锤：第一次装模块就报"事件类型登记失败"——登记函数往空值里写。
+    """
+    import yaml
+
+    from application.api.module_routes import register_module_events
+    from domain.lifecycle.event_registry import get_event_type, unregister_module_events
+
+    path = isolated_root / "config" / "module_event_types.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("event_types: null\n", encoding="utf-8")
+    try:
+        register_module_events("fresh-mod", [
+            {"id": "fresh-mod.ping", "display_name": "通了", "payload_schema": {"n": "integer"}, "wake_prompt": "{n}"}
+        ])
+        assert get_event_type("fresh-mod.ping") is not None
+        table = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(table["event_types"], dict) and "fresh-mod.ping" in table["event_types"]
+    finally:
+        unregister_module_events("fresh-mod")
+
+
+def test_unregistering_everything_leaves_a_table_the_next_module_can_write_to(isolated_root):
+    """注销不该把文件写成 `event_types: null`：那之后任何模块都登记不上。"""
+    import yaml
+
+    from application.api.module_routes import register_module_events
+    from domain.lifecycle.event_registry import get_event_type, unregister_module_events
+
+    def one(mid: str) -> None:
+        register_module_events(mid, [
+            {"id": f"{mid}.ping", "display_name": "通了", "payload_schema": {"n": "integer"}, "wake_prompt": "{n}"}
+        ])
+
+    path = isolated_root / "config" / "module_event_types.yaml"
+    try:
+        one("first-mod")
+        one("second-mod")
+        unregister_module_events("first-mod")
+        unregister_module_events("second-mod")
+        assert (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("event_types") == {}
+        one("third-mod")  # 都注销了之后，下一个模块照样登记得上
+        assert get_event_type("third-mod.ping") is not None
+    finally:
+        for mid in ("first-mod", "second-mod", "third-mod"):
+            unregister_module_events(mid)
+
+
 # ───────────────── 网关校验链（C10 契约） ─────────────────
 
 

@@ -13,13 +13,15 @@ echo "── ① 同步引擎代码（排除用户数据与壳 ensure_root 拷�
 # 2026-11-05 事故修复：--delete 此前没有排除 runtime/deps/VERSION/*.db/logs
 # ——壳 ensure_root 从 bundle 拷进 ROOT 的运行时和升级锚点被反复删除，
 # 引擎一重启就 import 崩溃→壳反复拉起→页面反复白屏（"一直在刷新"的真根因）
+# 2026-12-04：排除项一律锚定在根目录（/apps 而不是 apps）。不带斜杠的 apps 会连
+# modules/<模块>/src/…/apps 这种子目录一起漏掉——deskop 在壳里因此缺了微信适配那一包。
 rsync -a --delete \
   --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
-  --exclude 'apps' --exclude '/config' --exclude 'var' \
-  --exclude 'projects' --exclude 'models' --exclude 'data' \
-  --exclude 'specs' --exclude 'docs' --exclude 'tests' \
-  --exclude 'runtime' --exclude 'deps' \
-  --exclude 'mac-app' \
+  --exclude '/apps' --exclude '/config' --exclude '/var' \
+  --exclude '/projects' --exclude '/models' --exclude '/data' \
+  --exclude '/specs' --exclude '/docs' --exclude '/tests' \
+  --exclude '/runtime' --exclude '/deps' \
+  --exclude '/mac-app' \
   --exclude 'VERSION' --exclude '.installed_version' \
   --exclude '*.db' --exclude 'logs' \
   "$REPO/" "$ROOT/"
@@ -32,9 +34,9 @@ BUNDLE_RES="/Applications/Digital Life.app/Contents/Resources"
 if [[ -d "$BUNDLE_RES/engine" ]]; then
   rsync -a --delete \
     --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
-    --exclude 'apps' --exclude '/config' --exclude 'var' \
-    --exclude 'projects' --exclude 'models' --exclude 'data' \
-    --exclude 'specs' --exclude 'docs' --exclude 'tests' \
+    --exclude '/apps' --exclude '/config' --exclude '/var' \
+    --exclude '/projects' --exclude '/models' --exclude '/data' \
+    --exclude '/specs' --exclude '/docs' --exclude '/tests' \
     "$REPO/" "$BUNDLE_RES/engine/"
   echo "  ✓ synced → $BUNDLE_RES/engine（防壳回滚）"
 fi

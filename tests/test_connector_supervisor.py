@@ -145,9 +145,27 @@ def test_connection_env_injection(isolated_root):
         "DL_MODULE_TOKEN": "dlk_abc",
         "DL_GATEWAY_URL": "http://127.0.0.1:18421",
         "DL_MODULE_DIR": str(spec.data_dir),
+        "DL_PYTHON": sys.executable,  # 引擎自己用的解释器：打包版运行目录里没有 .venv，模块拿它兜底
     }
     missing = make_spec(isolated_root, "env-mod-missing", "echo")
     assert sup._connection_env(missing) is None  # 未配 token → no_credentials 路径
+
+
+def test_a_managed_process_sees_the_engine_interpreter(isolated_root, tmp_path):
+    """打包版运行目录里没有 .venv：用 Python 写的模块靠 DL_PYTHON 兜底，所以子进程环境里必须带着它。"""
+    from infrastructure.connector_supervisor import ConnectorSupervisor
+
+    sup = ConnectorSupervisor(poll_interval_s=0.05)
+    out = tmp_path / "seen.txt"
+    spec = make_spec(isolated_root, "py-mod",
+                     f'/bin/sh -c \'printf "%s" "$DL_PYTHON" > "{out}"\'')
+    write_credentials(spec)
+    sup.start_all([spec])
+    try:
+        assert wait_until(out.exists, timeout=6.0)
+        assert out.read_text(encoding="utf-8") == sys.executable
+    finally:
+        sup.stop_all()
 
 
 class _DeadProcess:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from desktop_operator.config import Config
@@ -55,7 +56,7 @@ def test_the_agent_sees_exactly_the_safe_subset() -> None:
 def test_calls_reach_the_service_as_an_agent_and_never_raise(wire) -> None:
     asked, answers = wire
     mcp = build()
-    assert call(mcp.call_tool("wechat_status", {})) == {"ok": True, "result": {"echo": "status"}, "preview": True}  # 调通 = 开门
+    assert call(mcp.call_tool("wechat_status", {})) == {"ok": True, "result": {"echo": "status"}, "preview": True}  # 调通的标记
     assert asked == [("status", {}, "agent")]
     call(mcp.call_tool("wechat_send_message", {"chat": "文件传输助手", "text": "你好", "client_msg_id": "x1"}))
     assert asked[-1] == ("send_message", {"chat": "文件传输助手", "text": "你好", "client_msg_id": "x1", "keep_open": True}, "agent")
@@ -65,12 +66,25 @@ def test_calls_reach_the_service_as_an_agent_and_never_raise(wire) -> None:
     assert asked[-1] == ("app_press_menu", {"app": "网易云音乐", "menu": "控制", "item": "播放"}, "agent")
 
 
-def test_only_a_status_that_works_opens_the_group(wire) -> None:
-    """开门标记只跟着调通的 wechat_status 走：服务起不来时不能把其余工具放出去。"""
+def test_the_preview_marker_only_follows_a_status_that_works(wire) -> None:
+    """preview 是宿主"开门工具"约定的调通标记：只跟着调通的 wechat_status 走，服务起不来时不带。"""
     asked, answers = wire
     answers["status"] = {"ok": False, "error": {"code": "service_unavailable", "message": "常驻服务起不来"}}
     assert "preview" not in call(build().call_tool("wechat_status", {}))
-    assert "打开「Mac 电脑操作」工具组" in build()._tool_manager.list_tools()[0].description
+    assert "看现状" in build()._tool_manager.list_tools()[0].description
+
+
+def test_the_declaration_hides_nothing_behind_an_opener() -> None:
+    """不设开门工具：11 个工具默认全部可见。
+
+    2026-12-04 壳上实测：设了 open_via 之后，门后的 app_* 智能体找不到（tool_more 只在授权面里找），
+    让它看别的应用就改走命令行了。
+    """
+    import yaml
+
+    declaration = yaml.safe_load((Path(__file__).resolve().parents[1] / "module.yaml").read_text(encoding="utf-8"))
+    for server in declaration["tools"]:
+        assert "open_via" not in server, server
 
 
 def test_a_refusal_comes_back_as_data_not_as_an_exception(wire) -> None:

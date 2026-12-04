@@ -1,6 +1,6 @@
 ---
 name: mac_desktop_operator
-description: 操作这台 Mac 上的微信和别的应用（mcp_deskop_*）。先调 wechat_status 开门，再看分册。
+description: 操作这台 Mac 上的微信和别的应用（mcp_deskop_*）。动微信前先调 wechat_status 看现状，再看分册。
 version: 0.1.0
 platforms: [macos]
 ---
@@ -10,9 +10,9 @@ platforms: [macos]
 一组工具，让这台 Mac 上的微信和别的应用替你动手：看会话、读消息、发文字、启动和退出应用、按菜单项。
 **判断是你的事，工具只负责动手。** 每一步先看现状，再决定下一步。
 
-## 第一步永远是开门
+## 动手之前先看现状
 
-先调 `mcp_deskop_wechat_status`。它调通之前，本组其余 10 个工具不会出现。
+先调 `mcp_deskop_wechat_status`。它不是门槛（本组的工具都是现成的），但不看它就动手容易出错：
 
 它回的东西里先看这几项：
 
@@ -24,7 +24,7 @@ platforms: [macos]
 | 用户在不在用电脑 | `foreground.user_idle` | 切换会话要等他停手 |
 | 监控开没开 | `monitor.watching` | 没开时不会有新的事件产生 |
 
-只操作别的应用、不碰微信时，也要先调它：它是开门工具。然后直接用 `app_*`。
+只操作别的应用、不碰微信时，可以不调它，直接用 `app_*`：先 `app_fingerprint` 看这个应用好不好操作、`app_menus` 看有哪些菜单项，再决定按不按。
 
 ## 工具
 

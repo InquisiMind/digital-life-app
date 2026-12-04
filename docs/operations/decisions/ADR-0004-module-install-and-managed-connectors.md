@@ -21,6 +21,9 @@ deskop（Mac 电脑操作）是第一个真实的外部模块。zhp 的原则：
 3. **通用能力补四样，没有一样是为某个模块写的**：MCP 工具组 `open_via`（开门工具
    调通才放出其余工具，复用既有的 `service_only` 和 V6 条件暴露）；网关
    `instance: "*"` 送给所有订阅的实例；模块技能层；`digital-life module` 命令行。
+   `open_via` 留给工具真多的服务。deskop 自己不设：2026-12-04 壳上实测，门后的
+   工具智能体找不到（`tool_more` 只在授权面里找，开门前它们不在），让它看别的应用
+   就改走命令行了。十来个工具默认全部可见，平时只在低频索引里占名字。
 4. **引擎里不出现任何模块专用代码。** deskop 的东西全在 `modules/desktop-operator/`。
 5. **配置的例外**：一个模块的进程既会被引擎托管、也会被别的东西按需拉起时，
    配置放模块自己的状态目录，`config_schema` 留空——两种启动方式必须读到同一份配置。
@@ -32,6 +35,12 @@ deskop（Mac 电脑操作）是第一个真实的外部模块。zhp 的原则：
    出厂定义和扩展点的类型不动。顺带让管理页改 MCP 配置、改全局唤醒模板在工作进程
    模式下也真的不用重启。主进程装模块时自己当场热载，不走对账。
    枚举失败的 server 按退避重试：一分钟起、连败翻倍、封顶五分钟，配置文件一变马上试。
+7. **在打包版（壳）上跑通**（2026-12-04）。代码经 `mac-app/sync-root.sh` 进壳，路上补了
+   三处通用的坑：同步脚本的排除规则锚定到根目录（`/apps` 而不是 `apps`——不带斜杠的
+   `apps` 把模块里叫 `apps` 的子包也漏掉了）；`register_module_event_type` 容忍
+   `module_event_types.yaml` 里的空表（`event_types: null`，注销过模块的引擎就是这副样子，
+   之前一登记就崩）；引擎拉起子进程时带 `DL_PYTHON`（引擎自己用的解释器，用 Python 写的
+   模块启动脚本拿它兜底，不再依赖模块目录上两级正好有个 `.venv`）。
 
 ## 备选方案
 - 给 deskop 写专门的接入胶水（一段配置 + 专用拉起逻辑）：违背"按标准模块接入"，
@@ -47,6 +56,8 @@ deskop（Mac 电脑操作）是第一个真实的外部模块。zhp 的原则：
 - 枚举失败的 server 只认配置文件变化才重试：模块用 HTTP 方式接 MCP、比引擎起得慢时，
   实例第一次没连上就一直没有这个模块的工具，除非有人去改一次配置或重启实例。弃；
   改成定时退避重试，每拍都试则会把叫醒拖慢（枚举一次最长 60 秒）。
+- deskop 用 `open_via` 做成工具组（平时只露 `wechat_status`，调通才放出其余 10 个）：
+  省不了多少上下文（低频索引本来就只列名字），却让门后的工具找不到。弃，见决策 3。
 
 ## 影响面
 新增：`infrastructure/module_manifest.py`、`infrastructure/registry_sync.py`、
@@ -61,11 +72,16 @@ deskop（Mac 电脑操作）是第一个真实的外部模块。zhp 的原则：
 下线：`computer_*` 7 件进 `interfaces/tools/__init__.py` 的裁剪清单，代码保留。
 
 ## 验证方式
-- `tests/test_module_install.py`（28）、`tests/test_connector_supervisor.py`（7）、
-  `tests/test_registry_sync.py`（18，其中提示层那 1 个在提示层合入前自动跳过）。
+- `tests/test_module_install.py`（28）、`tests/test_connector_supervisor.py`（8）、
+  `tests/test_registry_sync.py`（18，其中提示层那 1 个在提示层合入前自动跳过）、
+  `tests/test_module_gateway.py`（16，其中 2 个盯着"事件表为空也能登记"）。
 - 从前端走一遍：模块中心 → 从目录安装 deskop → 开关关开 → 杀进程看自动重拉 →
   重启引擎看自动拉起 → 重装看令牌不变。
-- deskop 自己的测试：`.venv/bin/python -m pytest modules/desktop-operator/tests`（326）。
+- deskop 自己的测试：`.venv/bin/python -m pytest modules/desktop-operator/tests`（332，
+  其中 5 个是启动脚本找解释器的、1 个盯着声明不设开门工具）。
+- 壳上（2026-12-04）：从目录安装 → 托管进程在跑（用的是壳自带的解释器）、11 个工具、
+  事件类型登记、辅助功能和录屏的授权算壳的；壳里的小满被叫醒后调用
+  `mcp_deskop_wechat_status`，没有去碰已下线的 `computer_*`。
 
 ## 回退方式
 「从目录安装」和监督器接线都是新增路径，回退 = `git revert` 对应提交。

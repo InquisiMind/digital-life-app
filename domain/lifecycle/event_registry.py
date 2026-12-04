@@ -226,11 +226,23 @@ def register_module_event_type(type_id: str, cfg: dict) -> None:
         except Exception:
             logger.warning("module_event_types.yaml unreadable, rewriting: %s", path)
             data = {}
-    types = data.setdefault("event_types", {})
+    types = _module_types_table(data)
     cfg["module"] = entry.module
     types[type_id] = cfg
     atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=True))
     logger.info("MODULE_EVENT_TYPE_REGISTERED id=%s module=%s", type_id, entry.module)
+
+
+def _module_types_table(data: dict) -> dict:
+    """module_event_types.yaml 里的 event_types 表，保证是个字典。
+
+    文件里写着 `event_types: null`（注销过模块的引擎就是这样）时，setdefault 拿回来的是空值，
+    往里写会崩，之后任何模块的事件类型都登记不上。这里统一归成空表再写回去。
+    """
+    types = data.get("event_types")
+    if not isinstance(types, dict):
+        types = data["event_types"] = {}
+    return types
 
 
 def unregister_module_events(module_id: str) -> int:
@@ -253,7 +265,7 @@ def unregister_module_events(module_id: str) -> int:
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception:
             data = {}
-        types = data.get("event_types") or {}
+        types = _module_types_table(data)
         stale = [tid for tid in types if str(tid).startswith(f"{module_id}.")]
         for tid in stale:
             types.pop(tid, None)
