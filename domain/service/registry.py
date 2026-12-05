@@ -31,7 +31,8 @@ logger = logging.getLogger("digital_life.domain.service")
 # 客户页语音会话说话即落该事件，服务嘴（send_chat_message）的语音并行回复
 # 依赖它唤醒。事件驱动闸：没有活跃语音会话就没有该事件落库，恒放行不等于
 # 凭空唤醒。
-SERVICE_PASSTHROUGH_KINDS = {"message", "group_message", "perception_signal"}
+SERVICE_PASSTHROUGH_KINDS = {"message", "group_message", "perception_signal",
+                             "voice_note"}  # 环境语音（2026-12-03 语音 lane）：普通道语音句
 
 # 调度循环判定"到期事件是否拉起 worker"的恒含集合 = 消息类 + 自设闹钟。
 # timer 只能由服务自己在 worker 内 set_alarm 产生（落在自己的 state.db），

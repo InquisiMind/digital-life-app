@@ -95,7 +95,7 @@ tests/
 ## Key Design Decisions
 
 1. **居民 = 普通实例。** 每人 5 个文件：`config/app.yaml`（`active: false`、名字与角色、`sort_order: 900`、`model.follow_default`、`agent.reasoning_depth: quick`、无通道、不播种技能、`tools.whitelist` 只含五个行动工具与记忆工具、`town` 归属键）、`config/secrets.env`（复制建镇助手的模型密钥）、`config/event_subscriptions.yaml`（只订阅 `town.event`）、`persona/LIFE_PERSONA.md`、`persona/L4_PROMPT.md`。不写 `routines.yaml`（`routine` 不在放行名单，订阅闸会拦掉）；不写 `born_at`（不触发出生唤醒）。
-2. **调用者身份**（替代初版「轮流上台」，2026-11-29 zhp 否掉时间窗猜测）。MCP 调用本身不带身份，但引擎知道调用者——唤醒按实例进行，`get_app_instance_id()` 现成（发言工具 `express_to_human` 的发送者就是这么标注的，`interfaces/tools/action_tools.py:523`）。桥接层把实例 ID 放进 HTTP 头 `X-DL-Instance`：`interfaces/tools/mcp_tools.py` 的 handler 读上下文传出；`infrastructure/mcp_client.py` 按次建连，`streamablehttp_client(url, headers=…)` 原生收 headers（SDK 1.30）。小镇在 MCP 入口套几行的 Starlette 中间件，把头读进 contextvar。模型不填写、不可伪造；居民可并行醒，无需任何释放定时器；小镇顺带获得按人限流与按人日志。
+2. **调用者身份**（替代初版「轮流上台」，2026-11-29 zhp 否掉时间窗猜测）。MCP 调用本身不带身份，但引擎知道调用者——唤醒按实例进行，`get_app_instance_id()` 现成（发言工具 `send_message` 的发送者就是这么标注的，`interfaces/tools/action_tools.py:523`）。桥接层把实例 ID 放进 HTTP 头 `X-DL-Instance`：`interfaces/tools/mcp_tools.py` 的 handler 读上下文传出；`infrastructure/mcp_client.py` 按次建连，`streamablehttp_client(url, headers=…)` 原生收 headers（SDK 1.30）。小镇在 MCP 入口套几行的 Starlette 中间件，把头读进 contextvar。模型不填写、不可伪造；居民可并行醒，无需任何释放定时器；小镇顺带获得按人限流与按人日志。
 3. **对话通道。** 通道存客观原话；路由按说话者与听者的坐标距离与声音模式决定档位：平常 ≤ 1.0 清楚、≤ 2.5 模糊、≤ 4.0 只有声音；喊的阈值乘 1.5；压低声音只有对象听得清，同地点他人只知「在低声说话」。降质以话语序号为种子：模糊档每个非标点字符以 0.4 的概率保留，数字换成「几」，被挖掉的连续字符合并成「……」，再加「隐约听到{来处}有人好像在说：」的前缀。
 4. **投递规则。** 时段到点、被搭话、世界异变、个体触发、对抗结果统一在居民下一次醒来时并入正文；只有用户当面说的话单独即时投递。事件类型只有一个 `town.event`，载荷是扁平的 `{kind, headline, body}`，唤醒提示词就是 `{headline}\n\n{body}`。
 5. **时钟。** 快进：1 游戏日 = 10800 真实秒，五个时段各 2160 秒；暂停时长不计入；速度为倍率。连接器每 5 秒检查一次是否跨过时段边界。

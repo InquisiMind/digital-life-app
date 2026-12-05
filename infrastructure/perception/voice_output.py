@@ -309,6 +309,21 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
 _tts_queue: "queue.Queue[tuple[int, str, str, str, str, float]]" = queue.Queue()
 _cur_reply_ts = 0.0   # 当前回复的起点时刻（early-speak armed 时标记；抢话抑制/旧尾巴作废裁决材料）
 
+_section_synth_locks: dict[str, threading.Lock] = {}
+_section_synth_mx = threading.Lock()
+
+
+def _section_synth_lock(section: str) -> threading.Lock:
+    """per-section 合成锁：同 section 的段严格串行打服务端（会话态续合成
+    承受不起并发），空 section（非豆包声）各自独立不锁。"""
+    if not section:
+        return threading.Lock()
+    with _section_synth_mx:
+        lk = _section_synth_locks.get(section)
+        if lk is None:
+            lk = _section_synth_locks[section] = threading.Lock()
+        return lk
+
 # ── 豆包 section 会话级账本（2026-11-14 声音一致性）────────────────────────
 # iid:voice → 会话 UUID；静默超阈值视为新会话才换新（reset_doubao_section
 # 供语音会话生命周期显式重置）。同一会话内所有段共一个 UUID=声音底色整场一致。
@@ -316,12 +331,61 @@ _doubao_sections: dict[str, str] = {}
 _doubao_section_used_at: dict[str, float] = {}
 _DOUBAO_SECTION_IDLE_S = 600.0
 _doubao_section_mx = threading.Lock()
+_doubao_section_loaded = False   # 进程内只从盘载一次（懒加载旗标）
+
+
+def _doubao_section_file() -> "Path":
+    """section 账本落盘路径（runtime/doubao_sections.json）。
+
+    23:00 实案：账本纯内存，引擎每次重启=UUID 丢=服务端丢上下文=重新
+    抽卡（zhp 听到"明显音调变化"）。落盘后重启续用同 UUID，声音底色
+    跨重启稳定；10 分钟静默换新规则不变。损坏即弃（退回重新抽卡）。"""
+    from infrastructure.config import get_runtime_home
+
+    return get_runtime_home() / "doubao_sections.json"
+
+
+def _doubao_section_load() -> None:
+    try:
+        import json as _json
+
+        p = _doubao_section_file()
+        if not p.exists():
+            return
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        secs = data.get("sections") or {}
+        used = data.get("used_at") or {}
+        if isinstance(secs, dict) and isinstance(used, dict):
+            _doubao_sections.update({str(k): str(v) for k, v in secs.items()})
+            _doubao_section_used_at.update(
+                {str(k): float(v) for k, v in used.items() if str(v).replace(".", "", 1).isdigit()}
+            )
+    except Exception:
+        pass   # 损坏/缺失=退回重新抽卡，绝不阻塞合成
+
+
+def _doubao_section_save() -> None:
+    try:
+        import json as _json
+
+        _doubao_section_file().write_text(
+            _json.dumps(
+                {"sections": _doubao_sections, "used_at": _doubao_section_used_at},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 def _doubao_section(iid: str, voice: str) -> str:
     key = f"{iid}:{voice or ''}"
     now = time.time()
     with _doubao_section_mx:
+        if not _doubao_sections and not _doubao_section_loaded:
+            globals()["_doubao_section_loaded"] = True
+            _doubao_section_load()
         sec = _doubao_sections.get(key)
         if sec and now - _doubao_section_used_at.get(key, 0.0) > _DOUBAO_SECTION_IDLE_S:
             sec = ""   # 久静=新会话，重新定底色
@@ -330,6 +394,7 @@ def _doubao_section(iid: str, voice: str) -> str:
 
             sec = _doubao_sections[key] = _uuid.uuid4().hex
         _doubao_section_used_at[key] = now
+        _doubao_section_save()
         return sec
 
 
@@ -339,6 +404,7 @@ def reset_doubao_section(iid: str) -> None:
         for k in [k for k in _doubao_sections if k.startswith(f"{iid}:")]:
             _doubao_sections.pop(k, None)
             _doubao_section_used_at.pop(k, None)
+        _doubao_section_save()
 
 
 def mark_agent_reply_start() -> None:
@@ -508,10 +574,21 @@ def _synth_worker_loop() -> None:
     while True:
         seq, text, voice, rate, iid, reply_ts, section = _tts_queue.get()
         t0 = time.time()
-        logger.info("TTS synth begin: seq=%d %r iid=%s", seq, text[:20], iid[:8])
+        # voice/rate/section 入日志（23:09 同句内音调漂移排查）：段间声音
+        # 参数不一致=抽卡断链直接判案——section 没续上/voice 解析分叉一眼可见
+        logger.info(
+            "TTS synth begin: seq=%d %r iid=%s voice=%r rate=%r section=%s",
+            seq, text[:20], iid[:8], voice, rate, (section or "")[:8],
+        )
         _notify_turn_anchor(iid, "synth")  # 链路锚点⑤：合成线程取到首块
         try:
-            data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
+            # 同 section 串行（23:09 同句内音调漂移实锤）：section 续合成是
+            # 服务端会话态，同 section 并发请求互相抢上下文=第二段独立抽卡
+            # （seq=5/6 同秒推完=并行同打）。per-section 锁：同一段声音的段
+            # 严格顺序合成，不同 section（别的回复/实例）照旧并行不误伤。
+            _sec_lock = _section_synth_lock(section)
+            with _sec_lock:
+                data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
         except Exception as exc:
             logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
             _outbox_skip(seq)   # 该段不存在也要占位推进发送序，勿让发送线程死等

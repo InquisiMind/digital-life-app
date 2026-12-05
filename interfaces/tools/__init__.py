@@ -68,9 +68,9 @@ _PRUNED_TOOLS = {
     "resume_project", "suspend_project", "sense_projects", "sense_project_detail",
     "sense_project_todos", "sense_project_peers", "task_from_deliverable",
     # 自我文本细分口：write_file 万能口 1078 次在用，细分读写 12 件全零
-    "update_context", "update_rules", "update_scratchpad", "update_self_knowledge",
+    "update_context", "update_rules", "update_scratchpad",
     "write_diary", "sense_context", "sense_rules", "sense_scratchpad",
-    "sense_self_knowledge", "sense_memory", "sense_time", "sense_wake_reason",
+    "sense_memory", "sense_time", "sense_wake_reason",
     # 认知写冗余变体：add/update 在用，其余变体全零
     "delete_cognition", "mark_obsolete", "promote_memory", "cluster_born_memory",
     "revise_memory", "supersede_memory", "set_entity_profile",

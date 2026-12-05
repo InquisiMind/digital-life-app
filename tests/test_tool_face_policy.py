@@ -13,7 +13,7 @@ from domain import tool_face_policy as tfp
 
 # ── split_attention 纯逻辑 ──────────────────────────────────────────
 
-CORE = {"todo", "rest", "express_to_human", "tool_more"}
+CORE = {"todo", "rest", "send_message", "tool_more"}
 
 
 def test_core_intersection_only():

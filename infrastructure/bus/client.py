@@ -1,6 +1,6 @@
 """回流总线客户端（004 刀 4）——实例侧发送器。
 
-实例进程调工具（express_to_human / send_chat_message）时，经此客户端
+实例进程调工具（send_message / send_chat_message）时，经此客户端
 向持有出口的模块（语音前端 / 飞书适配）投递回流信封。
 
 连接策略：短连接（每次 connect→send→recv ACK→close）。音频旁路可选

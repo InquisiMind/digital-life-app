@@ -37,7 +37,7 @@ from typing import Iterable
 DEFAULT_CORE_TOOLS = frozenset(
     {
         # 嘴与躯体节律
-        "express_to_human",
+        "send_message",
         "rest",
         # 待办账本（zhp：以待办为中心做事）
         "todo",

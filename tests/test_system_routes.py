@@ -328,7 +328,7 @@ def test_event_type_create_read_update_delete(isolated_project):
         "type_id": "my_event",
         "display_name": "My Event",
         "trigger_type": "message",
-        "allowed_tools": ["express_to_human", "record_thought"],
+        "allowed_tools": ["send_message", "record_thought"],
         "prompt": "test prompt",
     }
     request = _make_request("POST", "/api/system/event-types", payload=body)
@@ -339,7 +339,7 @@ def test_event_type_create_read_update_delete(isolated_project):
     assert manifest.exists()
     raw = manifest.read_text(encoding="utf-8")
     assert "type_id: my_event" in raw
-    assert "express_to_human,record_thought" in raw
+    assert "send_message,record_thought" in raw
 
     # List
     request = _make_request("GET", "/api/system/event-types")
@@ -349,7 +349,7 @@ def test_event_type_create_read_update_delete(isolated_project):
     assert data["count"] == 1
     item = data["event_types"][0]
     assert item["type_id"] == "my_event"
-    assert item["allowed_tools"] == ["express_to_human", "record_thought"]
+    assert item["allowed_tools"] == ["send_message", "record_thought"]
 
     # Create conflict (POST 同 type_id)
     resp_conflict = asyncio.run(_handle_create_event_type(
@@ -672,13 +672,27 @@ def test_global_template_override_roundtrip(isolated_project):
 
     factory = get_factory_prompt("message")
     assert factory  # 出厂定义在
+    factory_note = get_factory_prompt("message", layer="note")
     try:
         assert set_user_template_override("message", "自定义全局模板A") is True
-        assert get_user_template_overrides().get("message") == "自定义全局模板A"
+        # 双通道（2026-12-03）：overrides 返回 {tid: {"wake_prompt":…, "note":…}}
+        assert get_user_template_overrides().get("message") == {"wake_prompt": "自定义全局模板A"}
         assert resolve_prompt_template("message") == "自定义全局模板A"      # 热应用
         assert get_factory_prompt("message") == factory                     # 基线不污染
+        assert get_factory_prompt("message", layer="note") == factory_note  # note 层基线同构
         merged = _load_yaml_config()                                        # 重启路径同语义
         assert merged["message"]["wake_prompt"] == "自定义全局模板A"
+
+        # 提示层覆写：同 key 覆盖语义，只动 note 不动事件层
+        assert set_user_template_override("message", None, note="自定义提示B") is True
+        ov = get_user_template_overrides().get("message")
+        assert ov == {"wake_prompt": "自定义全局模板A", "note": "自定义提示B"}
+        merged = _load_yaml_config()
+        assert merged["message"]["note"] == "自定义提示B"
+        assert merged["message"]["wake_prompt"] == "自定义全局模板A"
+        # note 层单独恢复出厂：wake_prompt 覆写保留
+        assert set_user_template_override("message", None, note="") is True
+        assert get_user_template_overrides().get("message") == {"wake_prompt": "自定义全局模板A"}
     finally:
         assert set_user_template_override("message", "") is True
     assert get_user_template_overrides() == {}

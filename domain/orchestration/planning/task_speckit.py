@@ -78,7 +78,7 @@ class AssignedTaskSpeckitBuilder:
                     "## SpecKit 拆解",
                     "- 先阅读 `speckit/spec.md` 明确目标和验收标准。",
                     "- 再按 `speckit/plan.md` 和 `speckit/tasks.md` 执行。",
-                    "- 完成后写入 task_note，并通过 express_to_human 回复结果。",
+                    "- 完成后写入 task_note，并通过 send_message 回复结果。",
                     "",
                 ]
             ),
@@ -105,7 +105,7 @@ class AssignedTaskSpeckitBuilder:
                 "- 任务目标、边界和约束已被明确记录。",
                 "- 实施计划已拆成可执行步骤。",
                 "- 执行结果写入 task_note。",
-                "- 最终结果通过 express_to_human 回复给对方。",
+                "- 最终结果通过 send_message 回复给对方。",
                 "",
             ]
         )

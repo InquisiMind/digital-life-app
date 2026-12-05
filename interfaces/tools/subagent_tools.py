@@ -26,7 +26,7 @@ def _current_runtime_id() -> str:
 
 
 def _before_send_gate(text: str, *, target_chat_id: str) -> str | None:
-    """发送关卡（与 express_to_human / send_chat_message 同一道闸）。"""
+    """发送关卡（与 send_message / send_chat_message 同一道闸）。"""
     try:
         from domain.lifecycle.communication import check_before_send
 

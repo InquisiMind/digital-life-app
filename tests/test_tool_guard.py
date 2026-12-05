@@ -35,7 +35,7 @@ class TestRiskLevels:
 
     def test_outbound_is_l3(self):
         from infrastructure.security.guard import RISK_OUTBOUND, risk_of
-        for n in ("express_to_human", "feishu_call", "web_search"):
+        for n in ("send_message", "feishu_call", "web_search"):
             assert risk_of(n) == RISK_OUTBOUND, n
 
     def test_meta_is_l4_and_unknown_fails_closed(self):

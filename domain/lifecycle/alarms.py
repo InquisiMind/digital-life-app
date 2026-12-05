@@ -118,7 +118,7 @@ def update_alarm_payload(alarm_id: int, payload: Dict[str, Any]) -> bool:
 def cancel_alarms_by_kind(event_kind: str) -> int:
     """按事件类型批量取消未触发的闹钟。返回取消数量。
 
-    用于 express_to_human 清除旧的 awaiting_reply 闹钟。
+    用于 send_message 清除旧的 awaiting_reply 闹钟。
     """
     with _conn() as conn:
         cur = conn.execute(
@@ -137,7 +137,7 @@ def cancel_alarms_by_filter(
 ) -> int:
     """按条件取消闹钟。payload_filter 中的 key=value 对必须在 payload 中匹配。
 
-    用于 express_to_human 清除同通道旧 awaiting_reply + task_runtime 清特定 task_id。
+    用于 send_message 清除同通道旧 awaiting_reply + task_runtime 清特定 task_id。
 
     V6.1 (2026-08-04): 不再只清 fired_at IS NULL 的, 已触发的也清。
     之前只清 pending → 已触发的旧 awaiting_reply 留在表里 →

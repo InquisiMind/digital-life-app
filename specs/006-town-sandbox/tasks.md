@@ -31,7 +31,7 @@ Mark `[P]` only when tasks touch different files and have no dependency.
 **Independent verification**: `pytest tests/test_agent_definition_l4.py tests/test_mcp_caller_identity.py` 全绿
 
 - [x] T011 [P] `domain/identity/agent_definition.py`：read_l4 增加实例回退分支——`apps/<iid>/persona/L4_PROMPT.md` 存在则整段替换（FR-014），服务路径不变
-- [x] T012 [P] `interfaces/tools/mcp_tools.py` + `infrastructure/mcp_client.py`：handler 取 `get_app_instance_id()`（与 `express_to_human` 的发送者标注同模式）；`call_server_tool(..., caller=…)` 经 `streamablehttp_client(url, headers={"X-DL-Instance": iid})` 携带（FR-046，按次建连 SDK 原生收 headers）；无身份时不带头
+- [x] T012 [P] `interfaces/tools/mcp_tools.py` + `infrastructure/mcp_client.py`：handler 取 `get_app_instance_id()`（与 `send_message` 的发送者标注同模式）；`call_server_tool(..., caller=…)` 经 `streamablehttp_client(url, headers={"X-DL-Instance": iid})` 携带（FR-046，按次建连 SDK 原生收 headers）；无身份时不带头
 - [x] T013 跑 T005/T006 与四个回归测试，全绿
 
 ### User Scenario 1 - 一句话定义世界 (Priority: P1)

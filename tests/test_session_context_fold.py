@@ -145,12 +145,12 @@ def test_fold_ladder_final_fallback_is_rule_head(monkeypatch: pytest.MonkeyPatch
     seg = [
         _msg("user", "问题", ts=100.0),
         _msg("assistant", None, ts=101.0, tool_calls=[
-            {"id": "t1", "function": {"name": "express_to_human", "arguments": "{}"}},
-            {"id": "t2", "function": {"name": "express_to_human", "arguments": "{}"}},
+            {"id": "t1", "function": {"name": "send_message", "arguments": "{}"}},
+            {"id": "t2", "function": {"name": "send_message", "arguments": "{}"}},
         ]),
     ]
     body = fold_of_segment(seg, "s1", 0)
-    assert "2 条消息" in body and "express_to_human×2" in body
+    assert "2 条消息" in body and "send_message×2" in body
 
 
 # ── wake prompt 指令剥离 ────────────────────────────────────────────────
@@ -159,7 +159,7 @@ def test_fold_ladder_final_fallback_is_rule_head(monkeypatch: pytest.MonkeyPatch
 def test_strip_wake_prompt_directives():
     from domain.memory.memory.experience.renderer import strip_wake_prompt_directives
 
-    raw = "人类消息原文\n如需回应，必须用 express_to_human 工具。\n── /当下事件 ──"
+    raw = "人类消息原文\n如需回应，必须用 send_message 工具。\n── /当下事件 ──"
     assert strip_wake_prompt_directives(raw) == "人类消息原文"
 
     plain = "没有指令的普通消息"

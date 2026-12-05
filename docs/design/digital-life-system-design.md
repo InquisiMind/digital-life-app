@@ -467,7 +467,7 @@ task_reminder 和 initiative 保持分开，它们的触发机制和提示词调
    - 很多待办本来就不需要执行类工具：决策类、等待类、整理类任务的笔记已能完整描述结果，逼着模型去找代码跑反而添乱。
    - 这条门禁只检查"调没调"，不检查"调用有没有意义"。模型可以瞎调 `terminal pwd` 就过，根本防不了自评自夸。
 
-2. **「必须 express_to_human 已送达」把工作节奏错配给系统硬卡死**
+2. **「必须 send_message 已送达」把工作节奏错配给系统硬卡死**
    - 很多内部整理类任务根本不需要给用户发消息。硬逼着发，要么制造噪音、要么漏的真信息混在敷衍里。
 
 3. **组合起来产生过死循环**
@@ -838,7 +838,7 @@ SELF_KNOWLEDGE.md 独立于上述碎片循环——它是"我在什么情况下�
 
 ### 14.2 一条消息的完整旅程
 
-一条消息从到达到发出去要经过 8 步；其中 6-8 是数字生命 OUTBOUND 表达通道（`express_to_human` 工具）的完整设计。
+一条消息从到达到发出去要经过 8 步；其中 6-8 是数字生命 OUTBOUND 表达通道（`send_message` 工具）的完整设计。
 
 **入站（人类 → 数字生命）**
 
@@ -847,7 +847,7 @@ SELF_KNOWLEDGE.md 独立于上述碎片循环——它是"我在什么情况下�
 3. **入队 + 沉库**：写入该实例的 events 队列（参与唤醒仲裁）+ messages.db（持久化对话历史）。如果是实例 RUNNING，同时通过 `_inject_events_to_running_session` 把事件写进**内存 signalled_events 池**——让正在跑的会话能感知到（cron tick 没法直接 wake RUNNING 中的实例）
 4. **路由**：~~按当前实例状态处理——BLOCKED → 等下次 cron tick 拉起来 wake；RUNNING → 注入到当前 session 的 prompt（mid-session injection）；实例醒着但没在跑 → 同 BLOCKED 语义~~ **(refactor/emit-driven-wake 修订)**：handler 不再看 affair 状态、不再分流。emit_event 内部统一接管——事务系统写完事件后立刻调 `_wake_or_inject(new_id)`，由它判断 affair 状态(BLOCKED→起线程 wake；RUNNING→signal 到内存池 mid-session)。**所有外部系统只 emit,叫醒决策只有一份代码**。
 
-**出站（数字生命 → 人类，`express_to_human` 工具的完整链路）**
+**出站（数字生命 → 人类，`send_message` 工具的完整链路）**
 
 5. **决策**：模型决定要说什么 + 说到哪个通道（`chat_id` 参数，可空=默认到当前对话上下文）。handler 解析 channel → `lark:<group|dm>:<chat_id>` 统一格式
 
@@ -876,7 +876,7 @@ SELF_KNOWLEDGE.md 独立于上述碎片循环——它是"我在什么情况下�
 8. **发送后处理 + 三种返回格式**
 
    **返回设计：3 种 sent 状态都不回显原 text**，因为：
-   - sent=true：原 text 已通过飞书 API 发到外部，echo 回来在 long context 里是 4KB 重复内容，浪费 token + 拖累模型 attention（2026-06-17 修，触发于 wake 993 长报告复盘 —— express_to_human 返回里回显 4169 chars 的原报告让模型 attention 漂移到错误 phase、重复表达同一份报告）
+   - sent=true：原 text 已通过飞书 API 发到外部，echo 回来在 long context 里是 4KB 重复内容，浪费 token + 拖累模型 attention（2026-06-17 修，触发于 wake 993 长报告复盘 —— send_message 返回里回显 4169 chars 的原报告让模型 attention 漂移到错误 phase、重复表达同一份报告）
    - sent=false（飞书 API 失败）：模型需要看 `error` 字段判错，原 text 在 prompt context 里已有版本，echo 多余
    - sent=false（拦截路径）：本来就不带 text，带的是 `recent_chat_log`
 
@@ -1604,7 +1604,7 @@ digital-life start
 | 文件 | 装什么 | 节奏 | 谁写 |
 | --- | --- | --- | --- |
 | **`state.db`** | 事件队列（events）、闹钟（timers）、affair 状态（affairs）、流转审计（flow_events） | 快、读写频繁 | cron + handler |
-| **`messages.db`** | 该实例看到的所有 in/out 消息（text + chat + sender） | 中、append 为主 | ingress + express_to_human |
+| **`messages.db`** | 该实例看到的所有 in/out 消息（text + chat + sender） | 中、append 为主 | ingress + send_message |
 | **`sessions.db`** | LLM session 历史（prompt / response / tool_calls） | 中、append | agent.py（每个 LLM call 一次 row） |
 | **`runtime_log.db`** | 唤醒审计：wake + turn + injection 三张表 | 快、append-only | scheduler.py（每次 wake） |
 | **`persona/LIFE_PERSONA.md`** | 该实例的人格文本 | 慢、人改 | 用户 |
@@ -1876,7 +1876,7 @@ return final
 - weekly review（周日）→ 项目经理 check thesis 是否成立 → 公布决议。
 
 **会议通过消息进行**：
-- 实例 express_to_human 到群 @ 其它成员 → 群消息事件唤醒他人 → 他人回应。
+- 实例 send_message 到群 @ 其它成员 → 群消息事件唤醒他人 → 他人回应。
 - 不需要专门的"会议 API"——消息通道就是会议通道。
 
 **Skill 引导会议结构**：
@@ -1965,7 +1965,7 @@ alpha bot 的 WS 也收到 → 写 alpha.messages.db（in）→ alpha.urgency �
 实例上飞书发的消息要广播给同群的兄弟实例：
 
 ```text
-zero express_to_human(text="...", chat_id=群G)
+zero send_message(text="...", chat_id=群G)
   ↓
 zero.messages.db 写一条 out
   ↓

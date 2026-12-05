@@ -299,7 +299,8 @@ def _patch_dangling_tool_calls(messages: list[dict]) -> list[dict]:
     return patched
 
 
-def _fetch_stream_msgs(chat_id: str, *, limit: int = 10) -> list[dict]:
+def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
+                       created_before: float = 0.0) -> list[dict]:
     """读一条对话流的近期消息（跨双库，读取侧统一）。
 
     数据源（历史遗留双库）：
@@ -309,11 +310,26 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10) -> list[dict]:
         私聊 wake 注入的"近期流水"是空白——chat_stream 注入与
         check_before_send 拦截加载共用此函数，修复私聊无内容问题）
 
-    返回 dict 含 sender_name / text。优先 messages.db，空则查 conversation_log。
+    返回 dict 含 sender_name / text / created_at。优先 messages.db，空则查
+    conversation_log。
+
+    created_before（epoch 秒，0=不限）：会话边界过滤（2026-12-02 zhp 收口
+    改制）——只取会话开始前的消息，会话内流水由 T0 原始带承载，续轮重带
+    =纯重复。另叠加语音投递水位（2026-12-03 zhp：流水不含当前——静默期
+    收集随唤醒事件整块送达，同批行不由流水重复携带）。过滤后回填取满
+    limit（多取 3 倍再裁尾）。
     """
     try:
+        from domain.lifecycle.conversation_log import pop_stream_delivered
+        _wm = pop_stream_delivered(chat_id)
+        if _wm > created_before:
+            created_before = _wm
+    except Exception:
+        logger.debug("stream delivered watermark lookup failed", exc_info=True)
+    try:
         from domain.conversations import list_chat_messages
-        msgs = list_chat_messages(chat_id, limit=limit)
+        msgs = list_chat_messages(chat_id, limit=limit * 3 if created_before else limit)
+        msgs = _filter_before(msgs, created_before, limit)
         if msgs:
             return msgs
     except Exception:
@@ -325,17 +341,121 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10) -> list[dict]:
         conn = _sql.connect(str(get_instance_state_db_path()))
         conn.row_factory = _sql.Row
         rows = conn.execute(
-            """SELECT direction, sender_name, text FROM conversation_log
+            """SELECT platform, direction, sender_name, text, created_at FROM conversation_log
                WHERE conversation_id = ? ORDER BY id DESC LIMIT ?""",
-            (chat_id, limit),
+            (chat_id, limit * 3 if created_before else limit),
         ).fetchall()
         conn.close()
-        # 倒序取出 → 反转成时间正序
-        return [{"sender_name": r["sender_name"], "text": r["text"]}
-                for r in reversed(rows)]
+        # 倒序取出 → 反转成时间正序；007 切片A（FR-018/019）：写入侧已改存
+        # 全文，模型回看的 2000 裁剪移到本读取侧——只对 voice/app 行截（飞书
+        # 等外部平台从未截过，保持不变），字数与旧行为持平。
+        return _filter_before(
+            [{"sender_name": r["sender_name"],
+              "text": (r["text"][:2000]
+                       if (r["platform"] or "") in ("voice", "app") else r["text"]),
+              "created_at": r["created_at"]} for r in reversed(rows)],
+            created_before, limit)
     except Exception:
         logger.debug("stream msgs from conversation_log failed", exc_info=True)
     return []
+
+
+def _filter_before(msgs: list[dict], created_before: float,
+                   limit: int) -> list[dict]:
+    """会话边界过滤：只留 created_at < created_before 的消息（epoch 秒比较，
+    ISO 串先 parse_iso；解析失败按会话前保留——宁带勿丢）。裁尾 limit。"""
+    if not created_before:
+        return msgs[-limit:] if limit else msgs
+    from domain.lifecycle.clock import parse_iso
+    kept = []
+    for m in msgs:
+        try:
+            ts = parse_iso(str(m.get("created_at") or "")).timestamp()
+        except Exception:
+            ts = 0.0
+        if not ts or ts < created_before:
+            kept.append(m)
+    return kept[-limit:] if limit else kept
+
+
+def _session_started_at(session_id: str) -> float:
+    """会话开始时刻（epoch 秒）。查不到/异常返回 0=不设边界（全量引导）。"""
+    if not session_id:
+        return 0.0
+    try:
+        import sqlite3 as _sql
+        from infrastructure.config import get_instance_state_db_path
+        conn = _sql.connect(str(get_instance_state_db_path()))
+        row = conn.execute(
+            "SELECT started_at FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        conn.close()
+        return float(row[0]) if row and row[0] else 0.0
+    except Exception:
+        return 0.0
+
+
+def _inject_chat_stream_block(chat_id: str, session_id: str,
+                              history: list, *, limit: int = 10) -> bool:
+    """注入单通道近期流水 sys 块（会话域一次性，2026-12-02 zhp 收口改制）。
+
+    流水载体唯一化：事件体内 {recent_context} 窗口块退役，chat_stream sys
+    块成为唯一载体，加两道会话域语义：
+      1. 会话边界：只带会话开始前的消息——会话内流水 T0 原始带本就是完整
+         流，续轮重带=纯重复（18:55 真机「这不还在嘛」实锤：窗口块缩到
+         2 行仍回声刚答完的一轮）
+      2. 注入账本：同一 session 同通道只引导一次（复用心跳层统一会话域
+         账本 _window_memo_seen），见过的行不重注
+    新会话首轮 → 全量引导；续轮 → 账本已见/会话边界滤尽 → 整块跳过。
+    返回是否注入（调用方据此登记 channel_views 已看账本）。
+    """
+    start = _session_started_at(session_id)
+    msgs = _fetch_stream_msgs(chat_id, limit=limit, created_before=start)
+    if not msgs:
+        return False
+    # 增量锚点：本实例在流里最后一次发言的位置（引导块标注用）
+    from infrastructure.config import get_instance_display_name
+    _me_name = (get_instance_display_name() or "").strip()
+    anchor_idx = -1
+    if _me_name:
+        for i in range(len(msgs) - 1, -1, -1):
+            if (msgs[i].get("sender_name") or "").strip() == _me_name:
+                anchor_idx = i
+                break
+    lines = []
+    for i, m in enumerate(msgs):
+        text = (m.get("text") or "").strip()
+        if not text:
+            continue
+        sender = (m.get("sender_name") or "").strip() or "未知"
+        marker = " ▶" if i == anchor_idx else ""
+        lines.append(f"{sender}{marker}：{text}")
+    if not lines:
+        return False
+    from domain.lifecycle.heartbeat import _window_memo_seen
+    novel = _window_memo_seen(f"chat-stream:{chat_id}", lines,
+                              session_id=session_id)
+    if not novel:
+        return False
+
+    snippet_lines = ["## ── 当前对话近期流水 ──",
+                     f"（{_stream_display_name(chat_id)}）"]
+    if anchor_idx >= 0:
+        new_after = len(msgs) - 1 - anchor_idx
+        if new_after > 0:
+            snippet_lines.append(
+                f"↓ 我（{_me_name}）上次的发言在下面 ↓（其后有 {new_after} 条新消息，从那里接着看）")
+        else:
+            snippet_lines.append(
+                f"↓ 我（{_me_name}）上次的发言是这条流里最新的一条 —— 之后没有任何新消息。")
+    snippet_lines.extend(lines)
+    snippet_lines.append("## ── /当前对话近期流水 ──")
+    history.append({
+        "role": "user",
+        "content": "\n".join(snippet_lines),
+        "_sys_tool": "chat_stream",
+    })
+    return True
 
 
 def _stream_display_name(chat_id: str) -> str:
@@ -533,6 +653,18 @@ def wake_digital_life(
     except Exception as exc:
         _wake_result_ok = False
         raise
+    except BaseException as exc:
+        # 错误契约补全（2026-12-05 僵尸会话案）：取消类异常（BaseException 族）
+        # 不在 Exception 捕获面内——旧行为 result_ok=None 且全程零 traceback，
+        # turn 死得无声无息，会话对一切新输入装死。这里只记录不吞：判败进
+        # 红驱 + 留全栈，异常原样上抛维持语义。
+        _wake_result_ok = False
+        logger.exception(
+            "wake_digital_life: non-Exception escape (%s) — turn died silently, "
+            "affair kept RUNNING until liveness rollback",
+            type(exc).__name__,
+        )
+        raise
     finally:
         _wake_in_progress.pop(instance_id, None)
         inst_lock.release()
@@ -612,6 +744,8 @@ def _render_workspace_intro(instance_id: str, my_projects: list | None = None) -
             "装工具/技能走 register_tool/register_skill"
         )
         lines.append("参考（只读）：docs/architecture/、CLAUDE.md")
+        # 本机 CLI 索引已拆独立稳块（_sys_tool=cli_index，见 wake 组装稳区），
+        # 不再混入 workspace——身份/能力/状态三层各自成块。
         return "\n".join(lines)
     except Exception:
         return ""
@@ -775,8 +909,17 @@ def _wake_digital_life_inner_safe(
         pass
 
     # 构建唤醒 prompt（先构建，不更新状态——agent 失败时不留副作用）
-    action_prompt, ref_context, covered_event_ids, task_prompt = build_wake_prompt(reason, extra=extra, pending_events=pending_events,
-                                    sleep_minutes=sleep_minutes, status="BLOCKED")
+    # 窗口 memo 的 session 域键（2026-12-02 去重改制）：prompt 构建先于 935 行
+    # session 定案，这里提前判一次续接（只读，两次判定间无 session 写入）——
+    # 续接沿用旧 id（memo 跨轮去重生效）；非续接给一次性新键（memo 重置=新
+    # 会话首轮整块窗口引导）。
+    try:
+        _memo_sid = _check_continuation(instance_id) or f"fresh:{time.time_ns()}"
+    except Exception:
+        _memo_sid = None
+    action_prompt, ref_context, covered_event_ids, note_block = build_wake_prompt(reason, extra=extra, pending_events=pending_events,
+                                    sleep_minutes=sleep_minutes, status="BLOCKED",
+                                    session_id=_memo_sid)
     _pe_n = len(pending_events) if isinstance(pending_events, list) else 0
     _branch = (
         "single_event_inline" if _pe_n == 1
@@ -800,7 +943,7 @@ def _wake_digital_life_inner_safe(
 
     # 设置当前事件来源 chat_id（消息事件 payload 携带；非消息事件为空）
     # agent._append_message 自动读此 ContextVar 并写入 messages.chat_id 列
-    # express_to_human 在模型未显式指定 chat_id 时用它做 fallback
+    # send_message 在模型未显式指定 chat_id 时用它做 fallback
     # ⚠ 多事件挤压时收集**全部去重后的 chat**（如 [群消息, 私聊, 私聊]
     # → {群, 私聊}）——chat_stream 会为每个事件源 chat 注入流水，
     # 否则私聊语境缺失、回复时被关卡二拦一轮。
@@ -850,7 +993,7 @@ def _wake_digital_life_inner_safe(
         pass
 
     # 检测 reply_channel：快捷键来源的 perception_signal 带 reply_channel=voice，
-    # 表示回复应走本地 TTS（而非飞书）。设 event_platform=voice 让 express_to_human
+    # 表示回复应走本地 TTS（而非飞书）。设 event_platform=voice 让 send_message
     # 默认 channel 路由到 voice:speaker。
     if pending_events:
         for ev in pending_events:
@@ -971,7 +1114,7 @@ def _wake_digital_life_inner_safe(
 
         # 人设：LIFE_PERSONA.md 作为 identity layer
         # 生命周期提示通过 ephemeral_system_prompt 注入（API-call 时追加）
-        # 「我的嘴」一句按运行体工具面渲染（实例=express_to_human，服务型=
+        # 「我的嘴」一句按运行体工具面渲染（实例=send_message，服务型=
         # 业务注册的发言工具）——提示词与工具面同一事实源。
         _l4_lifecycle = ""
         try:
@@ -979,7 +1122,7 @@ def _wake_digital_life_inner_safe(
             from infrastructure.extension import resolve_speech_tool
 
             _l4_lifecycle = render_l4_lifecycle(
-                resolve_speech_tool(instance_id or "", "express_to_human")
+                resolve_speech_tool(instance_id or "", "send_message")
             )
         except Exception:
             pass
@@ -1001,11 +1144,22 @@ def _wake_digital_life_inner_safe(
         except Exception:
             pass
 
-        # 技能索引：按实例注册动态注入（插在 lifecycle 和 persona 之间）
+        # 技能缩印：独立稳块注入（不再拼入 system prompt）——2026-12-02 zhp
+        # 拍板：system prompt 只留身份层（L4+人格+附加指令），能力索引各自
+        # 独立 sys 块，dump 分层可读。
         _skill_index = ""
         try:
             from interfaces.skills import render_skill_index
             _skill_index = render_skill_index(instance_id)
+        except Exception:
+            pass
+
+        # 本机 CLI 索引（元理①「知道有什么」）：独立稳块，语法面仍靠 --help
+        # 现场发现，不预注入。
+        _cli_line = ""
+        try:
+            from domain.capability.cli_index import render_cli_index_line
+            _cli_line = render_cli_index_line()
         except Exception:
             pass
 
@@ -1025,10 +1179,10 @@ def _wake_digital_life_inner_safe(
         # 工作空间介绍 — 不再拼入 _full_system, 改为 slow_ctx 的 sys_tool 注入(见下方)
         _workspace_intro = _render_workspace_intro(instance_id or "")
 
-        # _full_system = L4 + persona + skill_index (+ 服务级附加指令)
+        # _full_system = 纯身份层：L4 + persona (+ 服务级附加指令)。
+        # 技能缩印/CLI 索引已拆独立稳块（见下方稳区注入）。
         _full_system = "\n\n".join(
-            p for p in [_l4_lifecycle, _persona,
-                        _skill_index, _extra_prompt] if p
+            p for p in [_l4_lifecycle, _persona, _extra_prompt] if p
         )
 
         # 零凭据体验兜底（2026-11-10 体验走查 B 群实锤）：跳过引导的普通用户
@@ -1082,6 +1236,14 @@ def _wake_digital_life_inner_safe(
                 if pending_events and len(pending_events) == 1
                 else []
             ),
+        )
+        # 抢占合并（2026-12-02 zhp 定案）：单事件抢占链路把本 wake 源事件挂到
+        # agent——LLM 思考阶段被取消重拼时，与新到同类事件合并为一条重新投递
+        # （合并在取消点完成，零延迟；合批窗退役的老问题=按时间窗等，不复辟）。
+        agent._wake_source_event = (
+            pending_events[0]
+            if pending_events and len(pending_events) == 1
+            else None
         )
         try:
             agent.session_log_file = agent.logs_dir / make_wake_session_log_filename(session_id)
@@ -1163,62 +1325,47 @@ def _wake_digital_life_inner_safe(
         if is_continuation and prev_history:
             logger.info("Continuing session %s (%d prior messages)", session_id, len(prev_history))
 
-        # 折叠档位块每 wake 现注（保证信息最新）。slow_ctx 不落 messages 表
-        # （agent._convert_user_to_tool R1：只进 audit），随 prev_history 仅存在
-        # 于当轮 payload。
-        slow_ctx = exp["sys_blocks"]
-        if ref_context:
-            slow_ctx.insert(0, {"role": "user", "content": ref_context, "_sys_tool": "system_context"})
-        prev_history.extend(slow_ctx)
+        # ── 前缀带（铺在 T0 原文之前）：阅读序＝身份→环境→快照→压缩时间线→
+        # 原文→事件。每块每 wake 只渲染一次、session 内恒定——占认知顶部
+        # （primacy 注意区），又让逐轮增长的历史吃到完整前缀缓存。
+        _pre_ctx: list = []
 
-        # social_context:oplastics contacts + 群 + 岗位，让模型决定回哪发哪
-        try:
+        def _pre(tag: str, render) -> None:
+            """前缀带登记：单块渲染失败只记 debug（不炸 wake、不拖累其他块），空内容跳过。"""
+            try:
+                body = (render() or "").strip()
+            except Exception as exc:
+                logger.debug("%s inject failed: %s", tag, exc)
+                return
+            if body:
+                _pre_ctx.append({"role": "user", "content": body, "_sys_tool": tag})
+
+        _pre("skill_index", lambda: _skill_index)
+        _pre("cli_index", lambda: _cli_line)
+        _pre("workspace", lambda: _workspace_intro)
+
+        def _social():
             from domain.social_context import render_social_context
-            sc_body = render_social_context(instance_id).strip()
-            if sc_body:
-                prev_history.append({
-                    "role": "user",
-                    "content": sc_body,
-                    "_sys_tool": "social_context",
-                })
-        except Exception as exc:
-            logger.debug("social_context inject failed: %s", exc)
+            return render_social_context(instance_id)
 
-        # schedule: 近期日程 + 每日作息，让模型无需主动调 sense_schedule
-        # 就能预判后续安排（每条闹钟带 id，方便 rest 时 reuse）。
-        try:
-            from domain.lifecycle.alarms import get_schedule_overview, format_schedule_for_human
-            _sched_overview = get_schedule_overview(days_ahead=7)
-            _sched_body = format_schedule_for_human(_sched_overview).strip()
-            if _sched_body:
-                prev_history.append({
-                    "role": "user",
-                    "content": _sched_body,
-                    "_sys_tool": "schedule",
-                })
-        except Exception as exc:
-            logger.debug("schedule inject failed: %s", exc)
+        _pre("social_context", _social)  # 联系人+群+岗位：决定回哪发哪
 
-        # task_skill: 当前 in_progress task 的 type → 对应 skill 注入 prompt
-        # P2: task 带 type，type 有对应 skill 文件 → 读取内容注入
-        try:
-            from domain.todos import resolve_skill_for_current_task
-            skill_text = resolve_skill_for_current_task().strip()
-            if skill_text:
-                prev_history.append({
-                    "role": "user",
-                    "content": f"## ── 当前任务执行方法论（来自 task.type → skill）──\n{skill_text}\n## ── /方法论 ──",
-                    "_sys_tool": "task_skill",
-                })
-        except Exception as exc:
-            logger.debug("task_skill inject failed: %s", exc)
+        def _schedule():
+            from domain.lifecycle.alarms import format_schedule_for_human, get_schedule_overview
+            return format_schedule_for_human(get_schedule_overview(days_ahead=7))
 
-        # 扩展唤醒上下文：业务层注册的 provider（如业务的项目待办看板）。
-        # 语义不变——仍是"本次唤醒的快照"，按 wake_seq 记账，查看器按事件回放。
+        _pre("schedule", _schedule)  # 近期日程+作息：闹钟带 id，方便 rest 时 reuse
+
+        # 2026-12-03 zhp：task_skill 独立 T0 块退役——skill 名并入待办块
+        # （进行中条目行内一笔带过），方法论全文挂 todo start 返回与
+        # task_skill 工具（开工那一刻才是生效时刻）。
+
+        # 扩展唤醒上下文：业务层注册的 provider（tag 由 provider 自带）。
+        # 语义不变——"本次唤醒的快照"，按 wake_seq 记账，查看器按事件回放。
         try:
             from infrastructure import extension as _extension
             for _blk in _extension.run_wake_context_providers(instance_id, reason):
-                prev_history.append({
+                _pre_ctx.append({
                     "role": "user",
                     "content": str(_blk.get("content") or ""),
                     "_sys_tool": str(_blk.get("sys_tool") or "ext_context"),
@@ -1226,37 +1373,34 @@ def _wake_digital_life_inner_safe(
         except Exception as exc:
             logger.debug("wake context providers failed: %s", exc)
 
-        # my_context: 我的待办面板（单一渲染入口 domain.todos.board）
-        try:
+        def _my_board():
             from domain.todos.board import render_my_board
             from infrastructure.config import get_app_instance_id
             from domain.lifecycle import clock
             iid = get_app_instance_id() or ""
-            text = render_my_board(iid, clock.now_dt()) if iid else ""
-            if text:
-                prev_history.append({
-                    "role": "user",
-                    "content": text,
-                    "_sys_tool": "my_context",
-                })
-        except Exception as exc:
-            logger.debug("my_context inject failed: %s", exc)
+            return render_my_board(iid, clock.now_dt()) if iid else ""
 
-        # task_board 每次注入最新任务列表（agent 端会 dedup）
-        if task_prompt:
-            prev_history.append({
-                "role": "user",
-                "content": task_prompt,
-                "_sys_tool": "task_board",
-            })
+        _pre("my_context", _my_board)  # 待办面板=唯一待办面（task_board 已随 task_prompt 退役删除）
 
-        # workspace: 工作空间 + 三层空间 + sandbox 约束 — 从 _full_system 摘出, 改为 sys_tool 注入
-        if _workspace_intro:
-            prev_history.append({
-                "role": "user",
-                "content": _workspace_intro,
-                "_sys_tool": "workspace",
-            })
+        # ── 前缀带尾：现状参考 + 压缩时间线。经历流本质是「时间的压缩」，
+        # 紧贴 T0 原文之上——昨天/时段/折叠（压缩）→ 原文（刚刚）→ 事件，
+        # 时间梯度连续；ref_context（教训/实体记忆/未消费库存）属现状快照。
+        # slow_ctx 不落 messages 表（agent._convert_user_to_tool R1：只进
+        # audit），随 prev_history 仅存在于当轮 payload。
+        if ref_context:
+            _pre_ctx.append({"role": "user", "content": ref_context, "_sys_tool": "system_context"})
+        _pre_ctx.extend(exp["sys_blocks"])
+        # 协议头（2026-12-02 源头化）：前缀带经 _convert_user_to_tool 全转为
+        # assistant/tool 对（缓存稳定形态），而 OpenAI/DeepSeek 协议要求非
+        # system 首条必须 user——过去靠 agent 头守卫每次运行时插合成
+        # 「接续」行（实例日志一天 240 次 WARNING，稳态意外）。改为组装期
+        # 有意放置的稳定 opener：位置逐字恒定=前缀缓存顶部；工具索引块
+        # （_inject_tool_index 找第一条 user）也稳定落这里。文案=一行真实
+        # 导读（2026-12-02 zhp：原「接续上一段工作」无内容价值——告诉模型
+        # 后面是系统注入的快照、事件在最后，才有用）。
+        _pre_ctx.insert(0, {"role": "user",
+                            "content": "（会话开场：以下先是我的稳定背景快照——技能/工具/日程/待办等系统注入，不用逐条回应；待处理的事件在最后。）"})
+        prev_history[:0] = _pre_ctx
 
         # chat_stream：注入**全部事件源对话**的近期流水（去重）。
         #
@@ -1272,65 +1416,27 @@ def _wake_digital_life_inner_safe(
         #     "当前对话"，反而绕过了 viewed 校验，已废）。
         #   - 数据源统一：messages.db（群）+ conversation_log（私聊/语音，
         #     旧实现只读 messages.db，私聊在数据源里为 0——已修复）
+        # chat_stream：注入**全部事件源对话**的近期流水（去重）。
+        #
+        # 设计原则（2026-08-18 定稿）：注入跟随事件源，发送靠拦截兜底。
+        #   - 消息类事件（message/group_message/perception_signal）唤醒：
+        #     每个 pending 事件涉及的 chat（去重）各注入一块
+        #   - awaiting_reply 唤醒：回复目标通道明确 → 注入该通道
+        #   - timer/routine/initiative 唤醒：**无事件源 chat → 不注入**。
+        #     （拦截机制 check_before_send 关卡二兜底，注入侧不越权不猜测）
+        #   2026-12-02 zhp 收口改制：载体唯一化+会话域一次性+会话边界
+        #   （会话内流水 T0 本就是完整流；实现与账本见
+        #   _inject_chat_stream_block / _fetch_stream_msgs）。
         for _stream_chat_id in _wake_chat_ids:
             try:
-                msgs = _fetch_stream_msgs(_stream_chat_id, limit=10)
-                if not msgs:
-                    continue
-                disp = _stream_display_name(_stream_chat_id)
-                # 增量锚点：本实例在流里最后一次发言的位置。
-                # 标注后模型知道"自己上次说到哪、之后是新情况"——
-                # 不把 10 条流水当全新信息重读，直接从锚点接话。
-                from infrastructure.config import get_instance_display_name
-                _me_name = (get_instance_display_name() or "").strip()
-                anchor_idx = -1
-                if _me_name:
-                    for i in range(len(msgs) - 1, -1, -1):
-                        if (msgs[i].get("sender_name") or "").strip() == _me_name:
-                            anchor_idx = i
-                            break
-                snippet_lines = [
-                    "## ── 当前对话近期流水 ──",
-                    f"（{disp}）",
-                ]
-                if anchor_idx >= 0:
-                    new_after = len(msgs) - 1 - anchor_idx
-                    if new_after > 0:
-                        snippet_lines.append(
-                            f"↓ 我（{_me_name}）上次的发言在下面 ↓（其后有 {new_after} 条新消息，从那里接着看）"
-                        )
-                    else:
-                        # awaiting_reply 触发时，同通道的 await 闹钟已被
-                        # inbound 消费链路取消（对方回 = message 事件先到，
-                        # 闹钟不会再 fire）——所以这里**必然是没人回**。
-                        # 标注的意义是让模型不用自己翻流水确认这一点。
-                        snippet_lines.append(
-                            f"↓ 我（{_me_name}）上次的发言是这条流里最新的一条 —— 之后没有任何新消息。"
-                        )
-                for i, m in enumerate(msgs):
-                    text = (m.get("text") or "").strip()
-                    if not text:
-                        continue
-                    sender = (m.get("sender_name") or "").strip() or "未知"
-                    marker = " ▶" if i == anchor_idx else ""
-                    snippet_lines.append(f"{sender}{marker}：{text}")
-                snippet_lines.append("## ── /当前对话近期流水 ──")
-                prev_history.append({
-                    "role": "user",
-                    "content": "\n".join(snippet_lines),
-                    "_sys_tool": "chat_stream",
-                })
-                # 展示过 → 登记「本 session 已查看」（关卡二的 viewed 账本）
-                try:
-                    from domain.lifecycle.channel_views import mark_channel_viewed
-                    mark_channel_viewed(_stream_chat_id)
-                except Exception:
-                    logger.debug("channel_views mark failed for chat %s", _stream_chat_id[:16], exc_info=True)
-                logger.info(
-                    "Injected chat_stream: %d msgs from event-source chat %s (anchor=%s)",
-                    len(msgs), _stream_chat_id[:16],
-                    anchor_idx if anchor_idx >= 0 else "none",
-                )
+                if _inject_chat_stream_block(_stream_chat_id, session_id, prev_history):
+                    # 展示过 → 登记「本 session 已查看」（关卡二的 viewed 账本；
+                    # session 续接继承桶，跳过注入的续轮无需重登）
+                    try:
+                        from domain.lifecycle.channel_views import mark_channel_viewed
+                        mark_channel_viewed(_stream_chat_id)
+                    except Exception:
+                        logger.debug("channel_views mark failed for chat %s", _stream_chat_id[:16], exc_info=True)
             except Exception as exc:
                 logger.debug("chat_stream injection failed for %s: %s", _stream_chat_id[:16], exc)
 
@@ -1375,6 +1481,7 @@ def _wake_digital_life_inner_safe(
                     conversation_history=prev_history or None,
                     is_continuation=is_continuation,
                     wake_reason=reason,
+                    note_block=note_block,
                 )
             except Exception as e:
                 agent_error = e

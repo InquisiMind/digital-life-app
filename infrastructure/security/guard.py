@@ -45,7 +45,7 @@ _TOOL_RISK: dict[str, int] = {
     "computer_screenshot": RISK_READONLY,
     "computer_list_windows": RISK_READONLY,
     # L3 外发：对外世界
-    "express_to_human": RISK_OUTBOUND,
+    "send_message": RISK_OUTBOUND,
     "send_chat_message": RISK_OUTBOUND,
     "feishu_call": RISK_OUTBOUND,
     "feishu_download": RISK_OUTBOUND,
@@ -83,7 +83,6 @@ _TOOL_RISK: dict[str, int] = {
     "manage_plan": RISK_WORKSPACE_WRITE,
     "manage_work": RISK_WORKSPACE_WRITE,
     "update_rules": RISK_WORKSPACE_WRITE,
-    "update_self_knowledge": RISK_WORKSPACE_WRITE,
     "update_scratchpad": RISK_WORKSPACE_WRITE,
     "write_diary": RISK_WORKSPACE_WRITE,
     "remember_him": RISK_WORKSPACE_WRITE,
@@ -96,10 +95,10 @@ _TOOL_RISK: dict[str, int] = {
 # 工具 args 里承载"本地路径"的字段名（带这些参数的工具过路径守卫）
 _PATH_ARG_KEYS = ("path", "file_path", "output_path", "save_path", "download_path")
 
-# 发言豁免：express_to_human 是 TA 的嘴——被拦就连"开口请求授权"都做不到，
+# 发言豁免：send_message 是 TA 的嘴——被拦就连"开口请求授权"都做不到，
 # 全档位放行；send_chat_message（群发/跨房）有真实外发属性，strict 下仍拦
 # （锁紧=对外动作都要确认），ask 下豁免。
-_SPEECH_ALWAYS = {"express_to_human"}
+_SPEECH_ALWAYS = {"send_message"}
 # 生命线豁免：rest 是 TA 结束唤醒的唯一出口（被拦=醒着下不去，躯体机制断裂），
 # 任何档位放行——命令黑名单/路径守卫对它本就不触发
 _LIFELINE = {"rest"}

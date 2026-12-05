@@ -612,11 +612,17 @@ svg.ic{width:14px;height:14px}
 /* 深色输入框统一（zhp：白底输入框在黑背景上很丑） */
 #sysOverlay input[type=text],#sysOverlay input[type=password],#sysOverlay input:not([type]),
 #cfgDrawer input:not([type=file]),#cfgDrawer textarea,
-#wizard input:not([type=file]),#wizard textarea{
+#wizard input:not([type=file]),#wizard textarea,
+.syspage input[type=text],.syspage input[type=password],.syspage input:not([type]),.syspage select,.syspage textarea,
+.rgmodal input[type=text],.rgmodal input[type=password],.rgmodal input:not([type]),.rgmodal select,.rgmodal textarea{
   background:var(--bg);border:1px solid var(--hairline);color:var(--text);border-radius:8px;
   padding:7px 10px;font-size:12px;outline:none;width:100%;box-sizing:border-box}
-#sysOverlay input:focus,#cfgDrawer input:focus,#cfgDrawer textarea:focus,#wizard input:focus,#wizard textarea:focus{border-color:var(--pri)}
-#sysOverlay input::placeholder,#cfgDrawer input::placeholder,#cfgDrawer textarea::placeholder,#wizard textarea::placeholder{color:var(--muted);opacity:.6}
+#sysOverlay input:focus,#cfgDrawer input:focus,#cfgDrawer textarea:focus,#wizard input:focus,#wizard textarea:focus,
+.syspage input:focus,.syspage select:focus,.syspage textarea:focus,
+.rgmodal input:focus,.rgmodal select:focus,.rgmodal textarea:focus{border-color:var(--pri)}
+#sysOverlay input::placeholder,#cfgDrawer input::placeholder,#cfgDrawer textarea::placeholder,#wizard textarea::placeholder,
+.syspage input::placeholder,.syspage textarea::placeholder,
+.rgmodal input::placeholder,.rgmodal textarea::placeholder{color:var(--muted);opacity:.6}
 /* 系统设置统一保存栏（右下角一个保存按钮） */
 .sysfoot{display:flex;align-items:center;gap:10px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--hairline);position:sticky;bottom:0;background:var(--surface)}
 /* 侧栏显式底色（2026-11-10 zhp"侧边栏黑/配置白"：此前透明靠下层透出，主题链路
@@ -763,6 +769,20 @@ svg.ic{width:14px;height:14px}
 #sysOverlay .dl-seg input:checked+span,.syspage .dl-seg input:checked+span{background:var(--acc);color:#fff}
 #sysOverlay .dl-seg input:checked+span small,.syspage .dl-seg input:checked+span small{color:rgba(255,255,255,.78)}
 #sysOverlay .dl-seg input:checked+span .segsub,.syspage .dl-seg input:checked+span .segsub{color:rgba(255,255,255,.78)}
+/* 注册页页级表头（2026-12-02 zhp 两轮定案：表头进卡片=盒中盒）+ 圆形添加钮 */
+.syspage .rghead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:2px 0 10px}
+.syspage .rghead .ti{font-size:13px;font-weight:650;flex:1;min-width:0}
+.syspage .rghead .ti small{display:block;color:var(--muted);font-weight:400;margin-top:2px;font-size:11px}
+.syspage .rgadd{width:28px;height:28px;border-radius:50%;border:1px solid var(--hairline);background:transparent;color:var(--muted);font-size:15px;line-height:1;cursor:pointer;padding:0;flex:none;transition:border-color .15s,color .15s}
+.syspage .rgadd:hover{border-color:var(--pri);color:var(--pri)}
+/* 注册页表单弹窗（2026-12-02 zhp：表单 inline 鼓包→弹窗；点哪开哪，页面不跳） */
+.rgmodal-wrap{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45);padding:24px}
+.rgmodal{background:var(--surface);border:1px solid var(--hairline);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.35);width:min(560px,100%);max-height:86vh;display:flex;flex-direction:column}
+.rgmodal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px 0;flex:none}
+.rgmodal-title{font-size:13.5px;font-weight:650}
+.rgmodal-x{width:26px;height:26px;border-radius:50%;border:1px solid var(--hairline);background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer;padding:0;flex:none}
+.rgmodal-x:hover{border-color:var(--pri);color:var(--pri)}
+.rgmodal-body{padding:12px 16px 16px;overflow:auto}
 .dl-sw{position:relative;display:inline-block;width:36px;height:20px;flex:none;cursor:pointer;vertical-align:middle}
 .dl-sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;pointer-events:none}
 .dl-sw i{position:absolute;inset:0;border-radius:10px;background:var(--surface2);border:1px solid var(--hairline);transition:background .15s,border-color .15s}
@@ -1058,16 +1078,14 @@ svg.ic{width:14px;height:14px}
           <button class="ctab sel" data-rt="skills">技能</button>
           <button class="ctab" data-rt="tools">工具</button>
           <button class="ctab" data-rt="mcp">MCP 服务</button>
+          <button class="ctab" data-rt="clis">CLI</button>
         </div>
         <div id="regWrapSkills">
+          <div class="rghead"><span class="ti">技能目录<small>内置只读 + 已注册通用 · 各实例自行订阅</small></span>
+            <span class="dl-seg" style="flex:none"><label><input type="radio" name="regSkillMode" value="new"><span>手写</span></label><label><input type="radio" name="regSkillMode" value="zip"><span>上传 zip</span></label><label><input type="radio" name="regSkillMode" value="url"><span>从链接安装</span></label></span></div>
         <div class="card">
-          <div class="trow"><span class="ti">技能目录（全量）<small style="display:block;color:var(--muted);font-weight:400">内置（框架自带，只读）+ 已注册（通用技能，所有实例可见各自订阅）</small></span>
-            <span style="display:flex;gap:6px">
-              <button class="saveBtn" id="regSkillNew" style="padding:6px 14px;font-size:12px">＋ 新建技能</button>
-              <button class="saveBtn" id="regSkillUpload" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">上传 zip</button>
-              <input type="file" id="regSkillZipFile" accept=".zip" hidden>
-            </span></div>
-          <div id="regSkillBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+          <input type="file" id="regSkillZipFile" accept=".zip" hidden>
+          <div id="regSkillBox" hidden>
             <div class="pnote" id="regSkillBoxTitle" style="margin:0 0 6px"></div>
             <textarea id="regSkillMd" spellcheck="false" style="width:100%;min-height:180px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box"></textarea>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
@@ -1075,15 +1093,22 @@ svg.ic{width:14px;height:14px}
               <button class="saveBtn" id="regSkillSave" style="padding:6px 14px;font-size:12px">保存</button>
             </div>
           </div>
+          <div id="regSkillUrlBox" hidden>
+            <div class="fvrow"><label>来源</label><input id="regSkillUrl" placeholder="git 仓库 URL / SKILL.md 直链 / 本地路径，如 https://github.com/org/skills" style="flex:1"></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <span class="pnote" id="regSkillUrlOut" style="flex:1;margin:0;align-self:center">装完各实例可在配置抽屉订阅 · 外来内容未经审查，skill_view 阅读时留意可疑指令</span>
+              <button class="saveBtn" id="regSkillUrlGo" style="padding:6px 14px;font-size:12px">安装</button>
+            </div>
+          </div>
           <div id="regSkillList" class="sklist"><div class="pnote">加载中…</div></div>
           <div class="pnote">上方列表=全量技能目录（内置 + 已注册）。zip 内需含 SKILL.md（frontmatter name 定名），≤2MB。删除需点两次确认。内置技能启停在实例配置抽屉。</div>
         </div>
         </div>   <!-- /regWrapSkills -->
         <div id="regWrapTools" hidden>
+          <div class="rghead"><span class="ti">自定义工具<small>注册即热载 · 各实例在配置抽屉订阅；引擎内置工具不在这里</small></span>
+            <button id="regToolNew" title="新建自定义工具" class="rgadd">＋</button></div>
         <div class="card">
-          <div class="trow"><span class="ti">自定义工具<small style="display:block;color:var(--muted);font-weight:400">你注册的工具（注册即热载，所有实例可订阅）· 引擎内置工具不在这里，去实例配置抽屉的工具页启停</small></span>
-            <button class="saveBtn" id="regToolNew" style="padding:6px 14px;font-size:12px">＋ 新建工具</button></div>
-          <div id="regToolBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+          <div id="regToolBox" hidden>
             <div class="pnote" id="regToolBoxTitle" style="margin:0 0 6px"></div>
             <div class="fvrow"><label>工具名</label><input id="regToolName" placeholder="小写字母开头，如 query_order" style="flex:1"></div>
             <div class="fvrow"><label>描述</label><input id="regToolDesc" placeholder="给 agent 看的一句话用途说明" style="flex:1"></div>
@@ -1098,11 +1123,11 @@ svg.ic{width:14px;height:14px}
         </div>
         </div>   <!-- /regWrapTools -->
         <div id="regWrapMcp" hidden>
-        <div class="card">
-          <div class="trow"><span class="ti">外部工具源<small style="display:block;color:var(--muted);font-weight:400">连接 MCP Server · 工具自动进引擎工具面（mcp_服务名_工具名）· 两种注册方式二选一</small></span>
+          <div class="rghead"><span class="ti">外部工具源<small>连接 MCP Server · 工具自动进引擎工具面</small></span>
             <!-- 注册方式显式互斥（2026-11-10 zhp：此前 JSON 粘贴框与 URL 表单可同时展开） -->
-            <span class="dl-seg"><label><input type="radio" name="regMcpMode" value="json"><span>粘贴 JSON</span></label><label><input type="radio" name="regMcpMode" value="url"><span>填 URL 表单</span></label></span></div>
-          <div id="regMcpJsonBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+            <span class="dl-seg" style="flex:none"><label><input type="radio" name="regMcpMode" value="json"><span>粘贴 JSON</span></label><label><input type="radio" name="regMcpMode" value="url"><span>填 URL 表单</span></label></span></div>
+        <div class="card">
+          <div id="regMcpJsonBox" hidden>
             <div class="pnote" style="margin:0 0 6px">粘贴 mcpServers 配置（Claude/Cursor 同款格式，支持多个服务一次导入）：</div>
             <textarea id="regMcpJson" spellcheck="false" style="width:100%;min-height:130px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box" placeholder='{
   "mcpServers": {
@@ -1125,7 +1150,7 @@ svg.ic{width:14px;height:14px}
               <button class="saveBtn" id="regMcpJsonGo" style="padding:6px 14px;font-size:12px">解析并导入</button>
             </div>
           </div>
-          <div id="regMcpBox" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin:8px 0">
+          <div id="regMcpBox" hidden>
             <div class="fvrow"><label>服务名</label><input id="regMcpName" placeholder="小写字母开头，如 bocha" style="flex:1"></div>
             <div class="fvrow"><label>传输</label><select id="regMcpTransport" style="flex:1"><option value="http">http · 远程托管</option><option value="stdio">stdio · 本地子进程</option></select></div>
             <div class="fvrow" id="regMcpUrlRow"><label>URL</label><input id="regMcpUrl" placeholder="https://mcp.example.com/mcp" style="flex:1"></div>
@@ -1144,6 +1169,23 @@ svg.ic{width:14px;height:14px}
           <div class="pnote">保存即热载进引擎工具面（mcp_服务名_工具名），各实例在配置抽屉的工具面白名单里启停。鉴权头/环境变量只存本地 config/local.yaml，不回显。</div>
         </div>
         </div>   <!-- /regWrapMcp -->
+        <div id="regWrapClis" hidden>
+          <div class="rghead"><span class="ti">能力目录<small>常用推荐 · 安装后 TA 终端直接可用</small></span>
+            <button id="regCliNew" title="添加自定义 CLI" class="rgadd">＋</button></div>
+        <div class="card">
+          <div id="regCliBox" hidden>
+            <div class="pnote" style="margin:0 0 8px">填 CLI 名（如 jq）或安装命令（如 brew install pandoc）——自动安装并登记，下个 wake 进 TA 索引。已装好的填名字即可。</div>
+            <div class="fvrow"><label>命令</label><input id="regCliCommand" placeholder="CLI 名或安装命令" style="flex:1"></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+              <span class="pnote" id="regCliOut" style="flex:1;margin:0;align-self:center"></span>
+              <button class="saveBtn" id="regCliCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
+              <button class="saveBtn" id="regCliSave" style="padding:6px 14px;font-size:12px">安装</button>
+            </div>
+          </div>
+          <div id="regCliList" class="sklist"><div class="pnote">加载中…</div></div>
+          <div class="pnote">未装条目的「安装」按钮会执行其声明的装法命令（最长 10 分钟）；装完即被 TA 发现，无需其他动作。自定义条目写本机 local.yaml 的 clis 段。</div>
+        </div>
+        </div>   <!-- /regWrapClis -->
       </div>   <!-- /syspage registry -->
 <div id="sysModules" class="syspage" data-sp="modules" style="display:none">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
@@ -2106,11 +2148,13 @@ async function loadEvTplPane(){
       </summary>
       <div style="border-top:1px dashed var(--hairline);margin-top:8px;padding-top:8px">
         ${g.description?`<div class="pnote" style="margin:0 0 6px">${_evTplEsc(g.description)}</div>`:""}
-        <div style="font-size:11px;font-weight:650;color:var(--text);margin:4px 0 4px">全局模板${g.overridden?"（已改 · 下方恢复出厂可还原）":""}</div>
+        <div style="font-size:11px;font-weight:650;color:var(--text);margin:4px 0 4px">事件层（元数据+环境 · 随唤醒落历史）${g.overridden?"（已改 · 恢复出厂可还原）":""}</div>
         <textarea data-gp="${_evTplEsc(g.type_id)}" spellcheck="false" style="width:100%;min-height:96px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box">${_evTplEsc(g.prompt)}</textarea>
+        <div style="font-size:11px;font-weight:650;color:var(--text);margin:8px 0 4px">提示层（行为引导 · 只随本轮注入，不落历史）${g.note_overridden?"（已改）":""}</div>
+        <textarea data-gn="${_evTplEsc(g.type_id)}" spellcheck="false" style="width:100%;min-height:64px;border:1px solid var(--hairline);border-radius:8px;background:var(--surface2);color:var(--text);font:11.5px/1.55 ui-monospace,Menlo,monospace;padding:8px;box-sizing:border-box">${_evTplEsc(g.note||"")}</textarea>
         <div style="display:flex;gap:8px;justify-content:flex-end;margin:6px 0 10px;align-items:center">
           <span class="pnote" data-gout="${_evTplEsc(g.type_id)}" style="flex:1;margin:0;align-self:center"></span>
-          ${g.overridden?`<button class="saveBtn" data-greset="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">恢复出厂</button>`:""}
+          ${(g.overridden||g.note_overridden)?`<button class="saveBtn" data-greset="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">恢复出厂</button>`:""}
           <button class="saveBtn" data-gsave="${_evTplEsc(g.type_id)}" style="padding:5px 12px;font-size:11px">保存全局</button>
         </div>
       </div></details>`;}).join("");
@@ -2126,8 +2170,12 @@ async function saveEvTpl(mode,tid,box){
   const ta=box.querySelector(inst?`[data-ip="${tid}"]`:`[data-gp="${tid}"]`);
   const out=box.querySelector(inst?`[data-iout="${tid}"]`:`[data-gout="${tid}"]`);
   let body,url,method;
-  if(mode==="global"){url=`/api/system/event-templates/${tid}`;body={prompt:ta.value};method="PUT";}
-  else if(mode==="global-reset"){url=`/api/system/event-templates/${tid}`;body={prompt:""};method="PUT";}
+  if(mode==="global"){
+    // 双通道（2026-12-03）：两层一起保存；恢复出厂=两层都还原
+    const taN=box.querySelector(`[data-gn="${tid}"]`);
+    url=`/api/system/event-templates/${tid}`;method="PUT";
+    body=(mode==="global-reset")?{prompt:"",note:""}:{prompt:ta.value,note:taN?taN.value:""};
+  }
   else if(mode==="inst"){url=`/api/app/instances/${selId||(instances[0]||{}).id}/event-templates/${tid}`;body={prompt:ta.value};method="PUT";}
   else{url=`/api/app/instances/${selId||(instances[0]||{}).id}/event-templates/${tid}`;body={prompt:""};method="PUT";}
   if(out)out.textContent="保存中…";
@@ -2192,19 +2240,23 @@ document.querySelectorAll(".ctab[data-rt]").forEach(t=>t.addEventListener("click
   $("regWrapSkills").hidden=_regSub!=="skills";
   $("regWrapTools").hidden=_regSub!=="tools";
   $("regWrapMcp").hidden=_regSub!=="mcp";
+  $("regWrapClis").hidden=_regSub!=="clis";
 }));
 async function loadRegistryPane(){
   try{
-    const [cat,ct,mc]=await Promise.all([
+    const [cat,ct,mc,cl]=await Promise.all([
       fetch("/api/system/skills").then(r=>r.json()),
       fetch("/api/system/custom-tools").then(r=>r.json()),
-      fetch("/api/system/mcp-servers").then(r=>r.json()).catch(()=>({servers:[]}))
+      fetch("/api/system/mcp-servers").then(r=>r.json()).catch(()=>({servers:[]})),
+      fetch("/api/system/clis").then(r=>r.json()).catch(()=>({clis:[]}))
     ]);
     renderRegSkills(cat.skills||[]);   // 全量目录（scope=system 内置 + shared 已注册）
     renderRegMcp(mc.servers||[]);
     // 工具页只列「已注册」自定义工具（2026-11-10 zhp 删减：引擎内置 83 个工具
     // 是实例订阅面，管理在实例配置抽屉工具页——系统注册页不再并内置清单）
     renderRegTools((ct.tools||[]).map(t=>({name:t.name,description:t.description||"",code:t.code||""})));
+    renderRegClis(cl.clis||[]);
+    refreshLarkAuth();
   }catch(e){
     $("regSkillList").innerHTML='<div class="pnote">加载失败</div>';
     $("regToolList").innerHTML='<div class="pnote">加载失败</div>';
@@ -2227,7 +2279,7 @@ function renderRegSkills(items){
       const r=await fetch("/api/system/skills/registry/"+encodeURIComponent(name));const d=await r.json();
       _regSkillEdit=name;$("regSkillMd").value=d.content||"";
       $("regSkillBoxTitle").textContent="编辑技能： "+name;
-      $("regSkillBox").hidden=false;
+      openRgModal($("regSkillBox"),"编辑技能："+name);
     }catch(e){toast("读取失败");}
   }));
   el.querySelectorAll("[data-skill-del]").forEach(b=>b.addEventListener("click",async()=>{
@@ -2242,13 +2294,34 @@ function renderRegSkills(items){
     }catch(e){toast("删除失败");}
   }));
 }
-$("regSkillNew").addEventListener("click",()=>{
+function openRegSkillNew(){
   _regSkillEdit="";
   $("regSkillMd").value=REG_SKILL_TPL;
   $("regSkillBoxTitle").textContent="新建技能（frontmatter name 定名）";
   $("regSkillBox").hidden=false;$("regSkillMd").focus();
+}
+function _regSkillModeReset(){document.querySelectorAll('input[name="regSkillMode"]').forEach(r=>r.checked=false);}
+/* 技能添加方式分段（2026-12-02 方法论 F03：多来源=dl-seg 与 MCP 同语言；zip=即发文件框不落选，手写/链接=互斥展开、再点同项收起） */
+let _regSkillPrev="";
+function syncRegSkillMode(){
+  const v=_segVal("regSkillMode")||"";
+  $("regSkillBox").hidden=v!=="new";
+  $("regSkillUrlBox").hidden=v!=="url";
+}
+document.querySelectorAll('input[name="regSkillMode"]').forEach(r=>{
+  r.addEventListener("change",()=>{
+    if(r.value==="zip"){r.checked=false;syncRegSkillMode();$("regSkillZipFile").click();return;}
+    _regSkillPrev=r.value;
+    if(r.value==="new"&&!_regSkillEdit&&$("regSkillMd").value==="")openRegSkillNew();
+    syncRegSkillMode();
+    if(r.value==="new")openRgModal($("regSkillBox"),_regSkillEdit?"编辑技能："+_regSkillEdit:"新建技能");
+    else if(r.value==="url")openRgModal($("regSkillUrlBox"),"从链接安装技能");
+  });
+  r.addEventListener("click",()=>{   // 点已选中项=收起（同值重选不触发 change）
+    if(_regSkillPrev===r.value&&r.checked){r.checked=false;_regSkillPrev="";syncRegSkillMode();}
+  });
 });
-$("regSkillCancel").addEventListener("click",()=>{$("regSkillBox").hidden=true;});
+$("regSkillCancel").addEventListener("click",()=>closeRgModal());
 $("regSkillSave").addEventListener("click",async()=>{
   const content=$("regSkillMd").value;
   let name=_regSkillEdit;
@@ -2261,11 +2334,173 @@ $("regSkillSave").addEventListener("click",async()=>{
     const r=await fetch("/api/system/skills/registry/"+encodeURIComponent(name),
       {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({content})});
     const d=await r.json();
-    if(d.ok){toast("已保存 "+name+" · 各实例可在配置抽屉订阅");$("regSkillBox").hidden=true;loadRegistryPane();}
+    if(d.ok){toast("已保存 "+name+" · 各实例可在配置抽屉订阅");closeRgModal();loadRegistryPane();}
     else toast("失败："+(d.reason||d.error||""));
   }catch(e){toast("保存失败");}
 });
-$("regSkillUpload").addEventListener("click",()=>$("regSkillZipFile").click());
+/* 技能包·从链接安装 */
+$("regSkillUrlGo").addEventListener("click",async()=>{
+  const src=$("regSkillUrl").value.trim();if(!src)return toast("先填来源链接");
+  $("regSkillUrlGo").disabled=true;$("regSkillUrlOut").textContent="安装中（git 仓库最长 90 秒）…";
+  try{
+    const r=await fetch("/api/system/skills/install",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({source:src})});
+    const d=await r.json();
+    $("regSkillUrlOut").textContent=d.ok?("已安装 "+d.skill_name+" · 各实例可在配置抽屉订阅"):"失败："+_skillFailHuman((d.reason||"")+"");
+    if(d.ok){$("regSkillUrl").value="";loadRegistryPane();}
+  }catch(e){$("regSkillUrlOut").textContent="请求失败";}
+  $("regSkillUrlGo").disabled=false;
+});
+
+/* 安装失败人话转译（2026-12-02 方法论 SC03）：常见 stderr 模式 → 用户能行动的一句话 */
+function _cliFailHuman(raw){
+  /* 情景走查实锤（SC03）：后端报的是 Python 措辞（Errno 2 / No such file or directory），不能只认 shell 措辞 */
+  const miss = raw.match(/['"]([A-Za-z0-9_.-]+)['"]/);
+  if(/No such file or directory|Errno 2|ENOENT/i.test(raw)){
+    const n = miss ? miss[1] : "";
+    if(n==="brew")return "本机没有 Homebrew——可先安装 brew，或在「＋」里给该 CLI 写免 brew 的装法";
+    if(n==="npm"||n==="node")return "本机没有 Node.js——先装 Node 再试";
+    if(n)return "装法命令 "+n+" 本机不可用——可在「＋」里修改装法";
+    return "装法命令不可用——检查本机工具链，或在「＋」里修改装法";
+  }
+  if(/command not found/i.test(raw)){
+    if(/brew/i.test(raw))return "本机没有 Homebrew——可先安装 brew，或在「＋」里给该 CLI 写免 brew 的装法";
+    if(/npm|node/i.test(raw))return "本机没有 Node.js——先装 Node 再试";
+    return "装法命令不可用——检查本机工具链";
+  }
+  if(/timed?\s*out|ETIMEDOUT|ECONNRESET|network/i.test(raw))return "网络超时——稍后重试，或走镜像源";
+  if(/EACCES|permission denied/i.test(raw))return "权限不足——把装法的安装目标改到用户目录后重试";
+  return raw.length>120?raw.slice(0,120)+"…":raw;
+}
+/* 技能安装失败人话转译（2026-12-02 情景走查 SC04）：git 原始报错带临时路径，翻译成可行动一句话 */
+function _skillFailHuman(raw){
+  if(/not found|not a git repository/i.test(raw))return "来源不存在——检查链接是否正确（支持 git 仓库 / SKILL.md 直链 / 本地目录）";
+  if(/timed?\s*out|Unable to access|Could not resolve|network/i.test(raw))return "网络不通——检查网络或换镜像地址";
+  if(/description/i.test(raw))return "SKILL.md 缺 frontmatter description——业界标准要求，补上再装";
+  if(/Authentication failed|403|401/i.test(raw))return "仓库需要权限——私有仓库暂不支持直接安装";
+  return raw.length>140?raw.slice(0,140)+"…":raw;
+}
+/* 注册页表单弹窗原语（2026-12-02 zhp：表单 inline 鼓包→弹窗）。
+   盒元素搬进 modal，关闭时归还原位；ESC/遮罩/× 三路可关；关时复位来源分段。 */
+let _rgModal=null;
+function openRgModal(box,title){
+  if(_rgModal&&_rgModal.box===box){_rgModal.titleEl.textContent=title;return;}
+  closeRgModal();
+  const wrap=document.createElement("div");wrap.className="rgmodal-wrap";
+  const card=document.createElement("div");card.className="rgmodal";
+  const head=document.createElement("div");head.className="rgmodal-head";
+  const tEl=document.createElement("span");tEl.className="rgmodal-title";tEl.textContent=title;
+  const x=document.createElement("button");x.className="rgmodal-x";x.textContent="×";x.title="关闭";
+  x.addEventListener("click",()=>closeRgModal());
+  head.appendChild(tEl);head.appendChild(x);
+  const body=document.createElement("div");body.className="rgmodal-body";
+  box._rgHome=box.parentNode;box._rgNext=box.nextSibling;
+  body.appendChild(box);box.hidden=false;
+  card.appendChild(head);card.appendChild(body);wrap.appendChild(card);
+  wrap.addEventListener("click",e=>{if(e.target===wrap)closeRgModal();});
+  document.body.appendChild(wrap);
+  _rgModal={wrap,box,titleEl:tEl};
+}
+function closeRgModal(){
+  const m=_rgModal;if(!m)return;_rgModal=null;
+  if(m.box._rgHome){m.box._rgHome.insertBefore(m.box,m.box._rgNext||null);m.box.hidden=true;}
+  m.wrap.remove();
+  /* 复位来源分段，下次打开是干净态 */
+  if(document.querySelector('input[name="regSkillMode"]:checked')){_regSkillModeReset();syncRegSkillMode();}
+  if(document.querySelector('input[name="regMcpMode"]:checked'))syncRegMcpMode("");
+}
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&_rgModal)closeRgModal();});
+/* CLI 注册：罗列目录 + 自定义（WorkBuddy 式） */
+let _regCliEdit="";
+const _CLI_EMOJI={lark:"🐦","lark-cli":"🐦",pandoc:"📄",gh:"🐙","yt-dlp":"📹",ffmpeg:"🎬",jq:"⚙️"};
+function renderRegClis(items){
+  _regCliItems=items||[];
+  const el=$("regCliList");
+  const needAuth=c=>c.auth==="device_flow"&&!(LARK_AUTH.user_authorized);
+  const chip=(txt,bg,fg)=>`<span style="flex:none;font-size:10.5px;font-weight:650;padding:3px 10px;border-radius:99px;background:${bg};color:${fg}">${txt}</span>`;
+  const outlineBtn=(attr,txt)=>`<button class="saveBtn" ${attr} style="padding:5px 16px;font-size:11.5px;font-weight:600;background:transparent;border:1px solid var(--pri,#8b7cf8);color:var(--pri,#8b7cf8)">${txt}</button>`;
+  el.innerHTML=items.map(c=>{
+    const emoji=c.emoji||_CLI_EMOJI[c.command]||_CLI_EMOJI[c.key]||"🧩";
+    let chipHtml="",btn="";
+    if(!c.installed){
+      /* 未装不发 chip——安装按钮本身就是状态（zhp 12-02：未装+安装是一件事） */
+      if(c.install)btn=outlineBtn(`data-cli-install="${esc(c.key)}"`,"安装");
+    }else if(needAuth(c)){
+      /* 已装但授权未完成=单一状态「待授权」，按钮叫打开授权页（pending 与否端点都会复用在飞流程） */
+      chipHtml=chip("待授权","rgba(217,164,65,.15)","#d9a441");
+      btn=outlineBtn(`data-cli-install="${esc(c.key)}"`,"打开授权页");
+    }else{
+      chipHtml=chip("已装","rgba(46,158,91,.14)","#3fbf72");
+    }
+    return `<div class="trow" style="gap:12px;padding:9px 10px">
+      <span style="flex:none;width:36px;height:36px;border-radius:10px;background:rgba(255,255,255,.06);display:flex;align-items:center;justify-content:center;font-size:18px">${emoji}</span>
+      <span class="ti" style="flex:1;min-width:0"><b style="font-size:12.5px">${esc(c.name||c.key)}</b>
+        <small style="display:block;color:var(--muted);font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((c.desc||"").slice(0,110))}</small>
+        <small style="display:block;font-family:ui-monospace,Menlo,monospace;font-size:10px;color:var(--muted);opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.command)}${c.install?" · "+esc(c.install):""}</small></span>
+      <span style="display:flex;gap:8px;align-items:center;flex:none">${chipHtml}${btn}</span></div>`;
+  }).join("")||'<div class="pnote">目录为空</div>';
+  el.querySelectorAll("[data-cli-install]").forEach(b=>b.addEventListener("click",async()=>{
+    const k=b.dataset.cliInstall;b.disabled=true;const old=b.textContent;b.textContent="安装中…";
+    try{
+      const r=await fetch(`/api/system/clis/${k}/install`,{method:"POST"});
+      const d=await r.json();
+      if(d.ok&&d.auth&&d.auth.url){await openExternal(d.auth.url);toast("已打开授权页，在飞书确认即可（用户码 "+(d.auth.user_code||"")+"）");refreshLarkAuth();}
+      else if(d.ok)toast("安装完成，已可被 TA 发现");
+      else toast("失败："+_cliFailHuman(((d.reason||d.output_tail||"未知错误")+"")));
+    }catch(e){toast("请求失败");}
+    b.textContent=old;b.disabled=false;
+  }));
+  el.querySelectorAll("[data-cli-edit]").forEach(b=>b.addEventListener("click",()=>{
+    const k=b.dataset.cliEdit;
+    fetch("/api/system/clis").then(r=>r.json()).then(d=>{
+      const c=(d.clis||[]).find(x=>x.key===k);if(!c)return;
+      $("regCliCommand").value=c.install||c.command||"";
+      _regCliEdit=k;openRgModal($("regCliBox"),"编辑 CLI："+k);
+    });
+  }));
+  el.querySelectorAll("[data-cli-del]").forEach(b=>b.addEventListener("click",async()=>{
+    const k=b.dataset.cliDel;
+    if(!b.dataset.arm){b.dataset.arm="1";b.textContent="再点确认";setTimeout(()=>{b.dataset.arm="";b.textContent="删除";},2500);return;}
+    const r=await fetch(`/api/system/clis/${k}`,{method:"DELETE"});
+    const d=await r.json();
+    if(d.ok){toast("已移除（已装本体不动）");loadRegistryPane();}else toast("失败："+(d.reason||""));
+  }));
+}
+/* CLI 能力链（2026-12-02 zhp 最简交互）：一个「安装」按钮跑完整链——
+ 装→非交互初始化→自动打开授权页→轮询徽章变绿；人的动作只剩飞书里确认一次。 */
+let _larkPoll=null,LARK_AUTH={},_regCliItems=[];
+async function refreshLarkAuth(){
+  try{
+    const d=await fetch("/api/system/lark/auth/status").then(r=>r.json());
+    LARK_AUTH=d;
+    if(d.status==="pending"&&!_larkPoll)_larkPoll=setInterval(refreshLarkAuth,3000);
+    if(d.status!=="pending"&&_larkPoll){clearInterval(_larkPoll);_larkPoll=null;}
+    if(d.status==="done")toast("飞书用户身份已授权");
+    renderRegClis(_regCliItems);
+    return d;
+  }catch(e){return null;}
+}
+
+$("regCliNew").addEventListener("click",()=>{
+  _regCliEdit="";$("regCliCommand").value="";
+  $("regCliOut").textContent="";openRgModal($("regCliBox"),"安装 CLI");
+});
+$("regCliCancel").addEventListener("click",()=>closeRgModal());
+$("regCliSave").addEventListener("click",async()=>{
+  const raw=$("regCliCommand").value.trim();
+  if(!raw){$("regCliOut").textContent="填 CLI 名或安装命令";return;}
+  $("regCliSave").disabled=true;$("regCliOut").textContent="安装中（最长 10 分钟）…";
+  try{
+    const r=await fetch("/api/system/clis/auto-register",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({input:raw,key:_regCliEdit||""})});
+    const d=await r.json();
+    if(d.ok){
+      $("regCliOut").textContent="";closeRgModal();loadRegistryPane();
+      toast(d.name+(d.used_cmd?" 已装好并登记":" 已登记")+" · 下个 wake 进 TA 索引");
+    }
+    else $("regCliOut").textContent="失败："+_cliFailHuman(((d.reason||"未知错误")+""));
+  }catch(e){$("regCliOut").textContent="请求失败";}
+  $("regCliSave").disabled=false;
+});
+
 $("regSkillZipFile").addEventListener("change",async()=>{
   const f=$("regSkillZipFile").files&&$("regSkillZipFile").files[0];if(!f)return;
   const fd=new FormData();fd.append("file",f);
@@ -2296,7 +2531,7 @@ function renderRegTools(items){
     $("regToolDesc").value=t.description||"";$("regToolCode").value=t.code||"";
     $("regToolBoxTitle").textContent="编辑工具： "+t.name;
     $("regToolSave").textContent="保存更改";
-    $("regToolBox").hidden=false;
+    openRgModal($("regToolBox"),"编辑工具："+name);
   }));
   el.querySelectorAll("[data-tool-del]").forEach(b=>b.addEventListener("click",async()=>{
     const name=b.dataset.toolDel;
@@ -2316,9 +2551,9 @@ $("regToolNew").addEventListener("click",()=>{
   $("regToolDesc").value="";$("regToolCode").value=REG_TOOL_TPL;
   $("regToolBoxTitle").textContent="新建工具";
   $("regToolSave").textContent="注册工具";
-  $("regToolBox").hidden=false;$("regToolName").focus();
+  openRgModal($("regToolBox"),"新建工具");$("regToolName").focus();
 });
-$("regToolCancel").addEventListener("click",()=>{$("regToolBox").hidden=true;});
+$("regToolCancel").addEventListener("click",()=>closeRgModal());
 /* MCP 服务注册 */
 let _regMcpEdit="";
 function renderRegMcp(items){
@@ -2379,8 +2614,9 @@ function syncRegMcpMode(v){
     $("regMcpTestOut").textContent="";
     syncMcpTransport();
   }
-  if(v==="json")$("regMcpJson").focus();
-  if(v==="url")$("regMcpName").focus();
+  if(v==="json"){openRgModal($("regMcpJsonBox"),"粘贴 JSON 导入 MCP");$("regMcpJson").focus();}
+  else if(v==="url"){openRgModal($("regMcpBox"),_regMcpEdit?("编辑 MCP："+_regMcpEdit):"接入 MCP 服务");$("regMcpName").focus();}
+  else closeRgModal();
 }
 document.querySelectorAll('input[name="regMcpMode"]').forEach(r=>r.addEventListener("change",()=>syncRegMcpMode()));
 $("regMcpJsonCancel").addEventListener("click",()=>syncRegMcpMode(""));
@@ -2458,7 +2694,7 @@ $("regToolSave").addEventListener("click",async()=>{
     const r=await fetch("/api/system/custom-tools/"+encodeURIComponent(name),
       {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({description:desc,code})});
     const d=await r.json();
-    if(d.ok){toast((_regToolEdit?"已保存更改":"已注册")+" · 各实例工具面可见，白名单控制启停");$("regToolBox").hidden=true;loadRegistryPane();}
+    if(d.ok){toast((_regToolEdit?"已保存更改":"已注册")+" · 各实例工具面可见，白名单控制启停");closeRgModal();loadRegistryPane();}
     else toast("失败："+(d.reason||d.error||""));
   }catch(e){toast("注册失败");}
 });

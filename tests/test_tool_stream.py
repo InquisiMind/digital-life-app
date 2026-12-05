@@ -111,14 +111,14 @@ def test_agent_dispatch_strips_prefix(monkeypatch):
     with patch.object(agent_mod, "registry", _FakeRegistry):
         # 模拟 run_conversation 里的分派分支逻辑
         _prespeak = getattr(agent, "_voice_prespeak_chars", 0)
-        if _prespeak > 0 and True:  # name == express_to_human
+        if _prespeak > 0 and True:  # name == send_message
             from domain.lifecycle.runtime_context import set_voice_prespeak_offset
             set_voice_prespeak_offset(_prespeak)
             try:
-                _FakeRegistry.dispatch("express_to_human", {}, session_id="s")
+                _FakeRegistry.dispatch("send_message", {}, session_id="s")
             finally:
                 reset_voice_prespeak_offset()
-    assert calls == [("express_to_human", 8)]
+    assert calls == [("send_message", 8)]
     assert get_voice_prespeak_offset() == 0
 
 
@@ -164,7 +164,7 @@ def test_sanitize_ds_compatibility():
         {"role": "system", "content": "s"},
         {"role": "tool", "tool_call_id": None, "name": "wake_signal", "content": "上下文注入"},   # 孤儿 tool
         {"role": "assistant", "content": None, "tool_calls": [                                      # null content
-            {"id": "tc1", "type": "function", "function": {"name": "express_to_human", "arguments": "{}"}}
+            {"id": "tc1", "type": "function", "function": {"name": "send_message", "arguments": "{}"}}
         ]},
         {"role": "tool", "tool_call_id": "tc1", "content": '{"sent": true}'},                       # 合法对
     ]
@@ -614,7 +614,7 @@ def test_mode_note_override_used_in_emit():
     sess.apply_settings({"ambient": True, "mode_note": "自定义约定：只在我点名时说话"})
     with patch("infrastructure.perception.voice_router.emit_segment_to_instance", return_value=1) as me:
         sess._emit_to_instance("测试")
-    assert me.call_args.kwargs["extra_payload"]["voice_mode_note"].startswith("自定义约定")
+    assert me.call_args.kwargs["extra_payload"]["notes"]["mode"].startswith("自定义约定")
     assert me.call_args.kwargs["extra_payload"]["ambient"] is True
 
 

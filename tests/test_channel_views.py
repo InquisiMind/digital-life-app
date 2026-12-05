@@ -95,7 +95,7 @@ class TestEmptyValuesFailOpen:
     def test_empty_chat_id_has_viewed_returns_true(self) -> None:
         """空 chat_id 查询 → True（放行）。
 
-        校验层对空目标 fail-open：空目标另有 express_to_human 的拒绝逻辑兜底，
+        校验层对空目标 fail-open：空目标另有 send_message 的拒绝逻辑兜底，
         不应让本账本阻塞。
         """
         assert channel_views.has_viewed_channel("", session_id="tx_a") is True

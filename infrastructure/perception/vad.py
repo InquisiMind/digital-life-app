@@ -36,7 +36,8 @@ class SpeechVAD:
     _shared_model_ready = False
     _shared_lock = threading.Lock()
 
-    def __init__(self, threshold: float = 0.5) -> None:
+    def __init__(self, threshold: float = 0.5,
+                 min_speech_duration: float = 0.25) -> None:
         self._vad = None
         self._buf = np.zeros(0, dtype=np.float32)
         self._last_speech = False
@@ -50,7 +51,7 @@ class SpeechVAD:
                 threshold=threshold,
                 # 段级参数对帧级判定影响小；取常用默认
                 min_silence_duration=0.25,
-                min_speech_duration=0.25,
+                min_speech_duration=min_speech_duration,
                 max_speech_duration=20.0,
             )
             self._vad = sherpa_onnx.VoiceActivityDetector(

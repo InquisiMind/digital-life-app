@@ -50,14 +50,14 @@ def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
         tool_calls=[{
             "id": "c1",
             "type": "function",
-            "function": {"name": "express_to_human", "arguments": '{"text":"张好"}'},
+            "function": {"name": "send_message", "arguments": '{"text":"张好"}'},
         }],
         finish_reason="tool_calls",
         reasoning="张在群里等我回",
         token_count=500,
     )
     ctx.tool_result(
-        tool_name="express_to_human",
+        tool_name="send_message",
         tool_call_id="c1",
         content="\"sent ok\"",
     )
@@ -103,7 +103,7 @@ def test_full_wake_renders_correct_inputs_at_each_call(tmp_path: Path) -> None:
     # tool_call_id of the real tool_result is preserved.
     real_tool_msgs = [m for m in msgs_call_1 if m["role"] == "tool" and not m.get("_is_fake")]
     assert real_tool_msgs[0]["tool_call_id"] == "c1"
-    assert real_tool_msgs[0]["name"] == "express_to_human"
+    assert real_tool_msgs[0]["name"] == "send_message"
 
     # Verify wake meta persisted end-of-wake info.
     wake = db.get_wake(ctx.wake_id)

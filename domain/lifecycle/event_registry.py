@@ -8,7 +8,8 @@
   display_name: 显示名称
   description: 描述
   priority: 优先级（越高越优先唤醒）
-  prompt_template: 唤醒时注入的 prompt 模板
+  prompt_template: 唤醒时注入的事件层模板（落历史）
+  note_template:   提示层模板（yaml `note:`，临时注入不落历史）
   trigger_type: 触发类型（external/cron/system）
   debounce_window_s: 防抖窗口（秒）
   merge_policy: 合并策略（latest/accumulate/count）
@@ -96,8 +97,14 @@ def _load_yaml_config() -> dict[str, dict]:
                 with open(override_path, "r", encoding="utf-8") as f:
                     ov_raw = yaml.safe_load(f) or {}
                 for type_id, cfg in (ov_raw.get("event_types") or {}).items():
-                    if isinstance(cfg, dict) and cfg.get("wake_prompt") and type_id in merged:
+                    if not (isinstance(cfg, dict) and type_id in merged):
+                        continue
+                    # 同 key 覆盖语义对模板族两键同构生效（事件层/提示层）；
+                    # 缺哪个键就只覆盖出现的那个。
+                    if cfg.get("wake_prompt"):
                         merged[type_id]["wake_prompt"] = str(cfg["wake_prompt"])
+                    if cfg.get("note"):
+                        merged[type_id]["note"] = str(cfg["note"])
             except Exception as exc:
                 logger.warning("failed to merge event_templates_override.yaml: %s", exc)
         return merged
@@ -118,6 +125,7 @@ def _entry_from_cfg(type_id: str, cfg: dict):
         trigger_type=trigger_type,
         payload_schema=cfg.get("payload_schema", {}),
         prompt_template=cfg.get("wake_prompt", ""),
+        note_template=str(cfg.get("note", "") or ""),
         allowed_tools=tuple(cfg.get("allowed_tools", [])),
         context_policy=cfg.get("context_policy", {}),
         auth_policy={},
@@ -293,9 +301,6 @@ def _register_all() -> None:
             pass  # idempotent on re-import
 
 
-_register_all()
-
-
 # 注册表装好那一刻，两份运行时会被改写的文件长这样（对账基准：之后别的进程改了文件，按差重放）
 _module_types_layer: dict[str, dict] | None = _read_types_file(_module_types_path())
 _override_layer: dict[str, dict] | None = _read_types_file(_user_override_path())
@@ -347,12 +352,16 @@ def _replay_type(type_id: str, module_now: dict, module_before: dict, override_n
         entry = _entry_from_cfg(type_id, cfg)
     elif type_id in factory and current is not None:
         # 先回到出厂，再盖覆写：撤掉的覆写才回得去
-        entry = replace(current, prompt_template=str(factory[type_id].get("wake_prompt") or ""))
+        base = factory[type_id]
+        entry = replace(current, prompt_template=str(base.get("wake_prompt") or ""),
+                        note_template=str(base.get("note") or ""))
     else:
         return removed  # 覆写文件里留着、注册表里却没有的类型：和启动时一样不管
     layer = override_now.get(type_id) or {}
     if layer.get("wake_prompt"):
         entry = replace(entry, prompt_template=str(layer["wake_prompt"]))
+    if layer.get("note"):
+        entry = replace(entry, note_template=str(layer["note"]))
     if current == entry:
         return removed
     if current is None:
@@ -362,8 +371,15 @@ def _replay_type(type_id: str, module_now: dict, module_before: dict, override_n
     return True
 
 
-def get_user_template_overrides() -> dict[str, str]:
-    """读全局模板覆写 {type_id: prompt}（无文件/读炸返回空）。"""
+_register_all()
+
+
+def get_user_template_overrides() -> dict[str, dict[str, str]]:
+    """读全局模板覆写 {type_id: {"wake_prompt":…, "note":…}}（模板族同构）。
+
+    双通道（2026-12-03 zhp）：事件层/提示层两键同构存取。只出现用户改过
+    的键（缺键=该层跟随出厂）。
+    """
     p = _user_override_path()
     if not p.exists():
         return {}
@@ -372,17 +388,26 @@ def get_user_template_overrides() -> dict[str, str]:
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         out = {}
         for type_id, cfg in (raw.get("event_types") or {}).items():
-            if isinstance(cfg, dict) and cfg.get("wake_prompt"):
-                out[str(type_id)] = str(cfg["wake_prompt"])
+            if not isinstance(cfg, dict):
+                continue
+            entry = {}
+            if cfg.get("wake_prompt"):
+                entry["wake_prompt"] = str(cfg["wake_prompt"])
+            if cfg.get("note"):
+                entry["note"] = str(cfg["note"])
+            if entry:
+                out[str(type_id)] = entry
         return out
     except Exception:
         return {}
 
 
-def set_user_template_override(type_id: str, prompt: str | None) -> bool:
-    """写/清一个全局模板覆写并热应用到内存注册表。prompt 为空 = 恢复出厂。
+def set_user_template_override(type_id: str, prompt: str | None,
+                               note: str | None = None) -> bool:
+    """写/清全局模板覆写并热应用。prompt/note 为空 = 该层恢复出厂。
 
-    Returns: 是否成功（非法 type_id 拒绝）。
+    双通道（2026-12-03 zhp）：事件层（wake_prompt）与提示层（note）同构
+    写入——同 key 覆盖语义，只动传入的层；两层都空且无存量 = 删整个键。
     """
     if type_id not in _registry._definitions:
         return False
@@ -391,14 +416,25 @@ def set_user_template_override(type_id: str, prompt: str | None) -> bool:
     p.parent.mkdir(parents=True, exist_ok=True)
     try:
         # 出厂基线先算好（热应用回落用），再落盘——半写状态不留盘
-        factory = get_factory_prompt(type_id)
-        effective = str(prompt).strip() if (prompt and str(prompt).strip()) else factory
+        effective = str(prompt).strip() if (prompt and str(prompt).strip()) else get_factory_prompt(type_id)
+        effective_note = str(note).strip() if (note is not None and str(note).strip()) else get_factory_prompt(type_id, layer="note")
         raw = {}
         if p.exists():
             raw = _yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         types = raw.get("event_types") or {}
-        if prompt and str(prompt).strip():
-            types[type_id] = {"wake_prompt": str(prompt)}
+        entry = dict(types.get(type_id) or {})
+        if prompt is not None:
+            if str(prompt).strip():
+                entry["wake_prompt"] = str(prompt)
+            else:
+                entry.pop("wake_prompt", None)
+        if note is not None:
+            if str(note).strip():
+                entry["note"] = str(note)
+            else:
+                entry.pop("note", None)
+        if entry:
+            types[type_id] = entry
         else:
             types.pop(type_id, None)
         if types:
@@ -409,11 +445,15 @@ def set_user_template_override(type_id: str, prompt: str | None) -> bool:
             p.write_text(_yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
         elif p.exists():
             p.unlink()
-        # 热应用（不重启生效）
+        # 热应用（不重启生效）：只动传入的层，另一层保持现值
         from dataclasses import replace
         definition = _registry.get(type_id)
         if definition:
-            _registry._definitions[type_id] = replace(definition, prompt_template=effective or "")
+            _registry._definitions[type_id] = replace(
+                definition,
+                prompt_template=effective or "" if prompt is not None else definition.prompt_template,
+                note_template=effective_note or "" if note is not None else definition.note_template,
+            )
         return True
     except Exception as exc:
         logger.warning("set_user_template_override(%s) failed: %s", type_id, exc)
@@ -436,9 +476,12 @@ def _factory_types() -> dict[str, dict]:
         return {}
 
 
-def get_factory_prompt(type_id: str) -> str:
-    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。"""
-    return str(_factory_types().get(type_id, {}).get("wake_prompt") or "")
+def get_factory_prompt(type_id: str, layer: str = "wake_prompt") -> str:
+    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。
+
+    layer = "wake_prompt"（事件层）| "note"（提示层），双通道同构。
+    """
+    return str(_factory_types().get(type_id, {}).get(layer) or "")
 
 
 def get_instance_template_override(instance_id: str | None, type_id: str) -> str:

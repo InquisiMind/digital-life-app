@@ -30,7 +30,7 @@ def test_perception_signal_registered():
     assert et.merge_policy == "latest"
     # allowed_tools 应含回看工具
     assert "sense_media" in et.allowed_tools
-    assert "express_to_human" in et.allowed_tools
+    assert "send_message" in et.allowed_tools
     # get_latest_input 已退役（2026-11-02 zhp）；静默期三工具替代
     assert "get_latest_input" not in et.allowed_tools
     assert "set_silent_period" in et.allowed_tools

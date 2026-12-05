@@ -85,7 +85,7 @@ def read_timers_range(start: datetime, end: datetime) -> List[Dict[str, Any]]:
 
     kind=routine 排除：那些行是 routine 调度器逐日展开的实现细节，展示统一
     吃 routine_occurrences()（否则同一作息画两块）；kind=awaiting_reply 排除：
-    回复等待旗是内部机制（express_to_human 的重试闹钟），不是日程承诺——
+    回复等待旗是内部机制（send_message 的重试闹钟），不是日程承诺——
     放出来会把密集日画成砖墙（2026-11-07 zhp："唤醒事件太密集了，堆积要合并"）。
     人可编辑的 timer 本体编辑走 timers 行（改 fire_at=挪本次）。
     """

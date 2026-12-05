@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""express_to_human 必填制测试（2026-09-24 zhp 定稿；2026-11-10 二次收紧）。
+"""send_message 必填制测试（2026-09-24 zhp 定稿；2026-11-10 二次收紧）。
 
 三起误发事故（9/16、9/22、9/24）根治：留空 chat_id/channel 一律报错并附
 「猜我想发的窗口」清单；不再走 LRU/事件源隐式路由。2026-11-10 zhp 收紧：
@@ -103,21 +103,18 @@ def test_default_marker_errors_not_lru(monkeypatch):
     assert "猜我想发的窗口" in out["error"]
 
 
-# ── 2026-11-10 通道权威契约：channel 唯一目标权威，通道形 chat_id 升级兼容 ──
+# ── 2026-12-03 参数统一：chat_id/kind 退役，channel 唯一目标权威 ──
 
-def test_channel_shaped_chat_id_promotes(monkeypatch):
-    """chat_id 填通道 ID（customer:*_voice）→ 按通道理解，不再包 feishu:dm: 打飞书。"""
+def test_retired_chat_id_is_not_a_target(monkeypatch):
+    """chat_id 退役：只传 chat_id 不再兜底解析，走必填报错附候选——目标只认 channel。"""
     _patch_rt(monkeypatch, _RT(chat_id="", platform="voice"))
-    captured = {}
-    monkeypatch.setattr(at, "_send_voice_local",
-                        lambda channel, text, ctx, men, **kw: captured.update(ch=channel) or '{"sent": true}')
     out = json.loads(_express_one({"text": "hi", "chat_id": "customer:zhp_voice"}, channel=""))
-    assert captured["ch"] == "customer:zhp_voice"
-    assert out.get("sent") is True
+    assert "必填" in (out.get("error") or "")
+    assert out.get("sent") is not True
 
 
-def test_explicit_channel_beats_chat_id(monkeypatch):
-    """channel 显式给值时不被 chat_id 抢路由（与多通道扇出层同一语义）。"""
+def test_explicit_channel_wins_over_leftover_chat_id(monkeypatch):
+    """残留 chat_id 不参与路由：显式 channel 直达语音路径。"""
     _patch_rt(monkeypatch, _RT(chat_id="app:group:59de34d6287f", platform="voice"))
     captured = {}
     monkeypatch.setattr(at, "_send_voice_local",
@@ -148,5 +145,5 @@ def test_explicit_chat_id_unaffected(monkeypatch):
     _patch_rt(monkeypatch, _RT(chat_id="oc_0d5fAAA", platform="feishu"))
     _patch_chats(monkeypatch, ROWS_3)
     out = json.loads(_express_one({"text": "hi", "chat_id": "oc_818fBBB"}, channel=""))
-    # 显式 chat_id 正常走渠道解析，不进必填报错
-    assert "必填" not in (out.get("error") or "")
+    # chat_id 退役后不再是目标：照走必填报错（绝不猜目标）
+    assert "必填" in (out.get("error") or "")

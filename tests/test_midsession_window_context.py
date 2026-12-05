@@ -1,15 +1,15 @@
-"""窗口上下文注入测试（2026-09-20, todo 9ba5191f；2026-10-10 统一读口重构；
-2026-11-11 zhp：注入判定改按 chat_id 数据、语音通道 perception_signal 同样注入；
-2026-11-14 注入形态收敛：渲染文本以单条 user 消息进 messages（原 sys_tool 对））。
+"""注入上下文测试（2026-09-20 建；2026-10-10 统一读口；2026-12-02 收口改制）。
 
-窗口上下文（{recent_context}）由 heartbeat._resolve_event_prompt 统一填充——
-wake 与 mid-session 注入共用 conversation_log 这一份窗口账本，模板裸占位、
-头部由 _window_context_block 负责，空则整段不出现。本测试锁定：
-  1. message/group_message → 附带上下文段（含头部）
-  2. 带 chat_id 的 perception_signal（语音）→ 同样附带；无 chat_id → 不附带
-  3. read_window_context 异常 → 静默降级，注入不炸
-  4. exclude_text/platform 参数正确传递（语音 transcript 剥说话人前缀对齐账本）
-  5. 空上下文 → 头部也不出现（不再有空标题）
+2026-12-02 zhp 收口改制，本文件锁定三件事：
+  1. 事件体内 {recent_context}「本窗口最近对话」窗口块**退役**——流水载体
+     唯一化归 chat_stream sys 块（scheduler._inject_chat_stream_block），
+     事件体不再重带窗口流水（zhp「作为 sys 块注入而非写入事件内部」+
+     18:55 真机「这不还在嘛」实锤：novel-only 缩到 2 行仍回声刚答完的一轮）
+  2. 语音模式提示进提示层（payload.notes）——2026-12-03 双通道拍板后
+     事件层不再含任何提示文本，「会话域一次性」账本语义随之消亡
+     （提示不落历史=天然无重复），锁定「事件层零提示」不变量
+  3. 会话域账本语义（chat_stream 沿用）：同 session 去重、换 session
+     重置、增量补新行
 """
 from __future__ import annotations
 
@@ -20,12 +20,23 @@ import infrastructure.ai.agent as agent_mod
 _HEADER = "本窗口最近对话"
 
 
+@pytest.fixture(autouse=True)
+def _clear_window_memo():
+    """会话域账本是 heartbeat 模块级状态，跨用例必须清。"""
+    from domain.lifecycle import heartbeat as hb
+
+    hb._WINDOW_INJECTED.clear()
+    yield
+    hb._WINDOW_INJECTED.clear()
+
+
 class _FakeAgent:
     instance_id = "test-window-ctx"
-    model = ""  # 无视觉判定短路用（payload 无 attachments 时不触）
+    model = ""
     session_id = None
-    session_db = None  # 走 _do_consume_events legacy 回退（无原子事务路径）
+    session_db = None
     audit_ctx = None
+    _sys_tool_counter = 0
     _injected_signal_event_ids = set()
 
     def _do_consume_events(self, events):
@@ -34,29 +45,29 @@ class _FakeAgent:
     def _append_message(self, *a, **k):
         pass
 
+    def _sys_tool_call(self, name, content):
+        """与 agent._sys_tool_call 同构的 fake 对（round_note 块用）。"""
+        _FakeAgent._sys_tool_counter += 1
+        tid = f"sys_{_FakeAgent._sys_tool_counter:03d}"
+        return (
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": tid, "type": "function",
+                             "function": {"name": name, "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": tid, "name": name, "content": content},
+        )
+
+    # 借用真实现：_attach_round_note 只依赖 _sys_tool_call / audit_ctx，
+    # fake 走真逻辑才能锁住「独立块、零拼接」的真实形态
+    _attach_round_note = agent_mod.AIAgent._attach_round_note
+
 
 def _injected_text(messages: list) -> str:
-    """新形态：渲染文本在单条 user 注入消息里（末条）。"""
-    assert messages, "注入后 messages 不应为空"
-    last = messages[-1]
-    assert last["role"] == "user"
-    content = last["content"]
+    """注入形态：事件渲染文本在单条 user 注入消息里；提示层是独立
+    round_note sys 块（2026-12-03 二次拍板），不在事件消息体里。"""
+    users = [m for m in messages if m.get("role") == "user"]
+    assert users, "注入后应有事件 user 消息"
+    content = users[-1]["content"]
     return content if isinstance(content, str) else str(content)
-
-
-@pytest.fixture()
-def capture_ctx(monkeypatch):
-    calls = []
-
-    def fake_read(conversation_id, platform="", exclude_text="", limit=5, self_name="我"):
-        calls.append(dict(conversation_id=conversation_id, platform=platform,
-                          exclude_text=exclude_text, limit=limit))
-        return "[09-20 10:02] 李明：之前的方案聊到哪了"
-
-    monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_window_context", fake_read
-    )
-    return calls
 
 
 def _msg_event(kind="message", text="重启呗，那就", chat_id="oc_test"):
@@ -64,39 +75,7 @@ def _msg_event(kind="message", text="重启呗，那就", chat_id="oc_test"):
             "description": "", "payload": {"text": text, "chat_id": chat_id, "platform": "feishu"}}
 
 
-def test_message_event_includes_window_context(capture_ctx):
-    agent = _FakeAgent()
-    messages: list = []
-    agent_mod.AIAgent._consume_human_events(agent, [_msg_event()], messages)
-    text = _injected_text(messages)
-    assert _HEADER in text
-    assert "之前的方案聊到哪了" in text
-    # 参数透传
-    assert capture_ctx == [dict(conversation_id="oc_test", platform="feishu",
-                                exclude_text="重启呗，那就", limit=5)]
-
-
-def test_group_message_includes_window_context(capture_ctx):
-    agent = _FakeAgent()
-    messages: list = []
-    agent_mod.AIAgent._consume_human_events(agent, [_msg_event(kind="group_message")], messages)
-    assert _HEADER in _injected_text(messages)
-
-
-def test_non_message_kind_has_no_window_context(capture_ctx):
-    agent = _FakeAgent()
-    ev = _msg_event(kind="timer")
-    ev["payload"] = {}
-    messages: list = []
-    agent_mod.AIAgent._consume_human_events(agent, [ev], messages)
-    text = _injected_text(messages)
-    assert _HEADER not in text
-    assert capture_ctx == []
-
-
 def _voice_event(chat_id="customer:zhp_voice"):
-    """语音通道 perception_signal 事件（通道统一入口的 payload 形态：
-    transcript 带说话人前缀、账本正文不带，无 text 字段）。"""
     return {"event_id": 2, "kind": "perception_signal", "display_name": "语音消息",
             "description": "",
             "payload": {"source": "voice_session", "media": "voice",
@@ -106,108 +85,77 @@ def _voice_event(chat_id="customer:zhp_voice"):
                         "reply_channel": "voice"}}
 
 
-def test_voice_perception_signal_includes_window_context(capture_ctx):
-    """2026-11-11 zhp：语音通道唤醒也要 sys 注入本通道近期聊天——
-    perception_signal 带 chat_id 即注入，与 message 同一读口。"""
+# ── 1. 窗口块退役 ──────────────────────────────────────────────
+
+def test_window_block_retired_message():
+    """message 唤醒不再带「本窗口最近对话」块（流水归 chat_stream sys 块）。"""
+    agent = _FakeAgent()
+    messages: list = []
+    agent_mod.AIAgent._consume_human_events(agent, [_msg_event()], messages)
+    text = _injected_text(messages)
+    assert _HEADER not in text
+    assert "重启呗，那就" in text  # 事件本体渲染仍在
+
+
+def test_window_block_retired_group_message():
+    agent = _FakeAgent()
+    messages: list = []
+    ev = _msg_event(kind="group_message")
+    agent_mod.AIAgent._consume_human_events(agent, [ev], messages)
+    assert _HEADER not in _injected_text(messages)
+
+
+def test_window_block_retired_voice():
+    """语音 perception_signal 同样不再带窗口块（提示语正文照旧）。"""
     agent = _FakeAgent()
     messages: list = []
     agent_mod.AIAgent._consume_human_events(agent, [_voice_event()], messages)
     text = _injected_text(messages)
-    assert _HEADER in text
-    # transcript 剥掉说话人前缀后作为 exclude_text（账本正文不带前缀）
-    assert capture_ctx == [dict(conversation_id="customer:zhp_voice", platform="voice",
-                                exclude_text="喂，小马，再查一下比亚迪。", limit=5)]
+    assert _HEADER not in text
+    assert "喂，小马，再查一下比亚迪" in text
 
 
-def test_voice_perception_signal_no_chat_id_no_window_context(capture_ctx):
-    agent = _FakeAgent()
+# ── 2. 提示层收编（2026-12-03 双通道：事件层零提示）──────────────
+
+def test_voice_mode_note_in_note_layer_only():
+    """mode note 走 payload.notes 提示层：事件层（落历史）永不含提示文本；
+    提示层渲染带出且逐轮可重复（不落历史=无需去重，账本语义消亡）。"""
     ev = _voice_event()
-    ev["payload"].pop("chat_id")
-    messages: list = []
-    agent_mod.AIAgent._consume_human_events(agent, [ev], messages)
-    text = _injected_text(messages)
-    assert _HEADER not in text
-    assert capture_ctx == []
+    ev["payload"]["notes"] = {"mode": "现在是环境收音模式。"}
+    from domain.lifecycle import heartbeat as hb
+
+    facts = hb.render_event_facts("perception_signal", [ev], session_id="s9")
+    assert "听觉信号" in facts          # 事件层事实仍在
+    assert "环境收音" not in facts      # 事件层零提示
+    note = hb.render_event_note("perception_signal", [ev], session_id="s9")
+    assert "环境收音" in note           # 提示层带出
+    note_again = hb.render_event_note("perception_signal", [dict(ev)], session_id="s9")
+    assert note_again == note           # 逐轮同渲染（历史不留=天然无重复）
 
 
-def test_read_window_context_failure_degrades_silently(monkeypatch):
-    def boom(**k):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_window_context", boom
-    )
+def test_round_note_is_separate_block():
+    """mid-session 注入同协议：事件消息体零拼接，提示走独立 round_note
+    sys 块（_sys_tool_call 对，zhp「要一个 sys 块」二次拍板）。"""
     agent = _FakeAgent()
     messages: list = []
     agent_mod.AIAgent._consume_human_events(agent, [_msg_event()], messages)
-    text = _injected_text(messages)
-    # 未崩、未附加
-    assert _HEADER not in text
-    assert "重启呗" in text  # 原始渲染仍在
+    assert messages[0]["role"] == "user"
+    assert "重启呗，那就" in messages[0]["content"]
+    assert "send_message" not in messages[0]["content"]   # 事件体零提示
+    note_msgs = [m for m in messages[1:] if m.get("role") == "tool"]
+    assert note_msgs and note_msgs[0].get("name") == "round_note"
+    assert "send_message" in note_msgs[0]["content"]      # 提示整块独立
 
 
-def test_empty_context_no_section(capture_ctx, monkeypatch):
-    monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_window_context",
-        lambda **k: "",
-    )
-    agent = _FakeAgent()
-    messages: list = []
-    agent_mod.AIAgent._consume_human_events(agent, [_msg_event()], messages)
-    assert _HEADER not in _injected_text(messages)
+# ── 3. 会话域账本语义 ──────────────────────────────────────────
 
+def test_window_memo_session_domain_reset():
+    """会话域账本：同 session 去重（全见过 → 空）；换 session 重置=整块
+    重新引导；同 session 增量补新行。chat_stream 与 mode note 共用。"""
+    from domain.lifecycle.heartbeat import _window_memo_seen
 
-def test_recap_window_trims_old_digests():
-    """摘要总量窗（2026-11-01 zhp"上下文最多 30 分钟对话量"）：折叠摘要
-    超过 _RECAP_KEEP_MAX 条时丢更早的（30 分钟内的保），不无限膨胀。"""
-    import time as _time
-    from unittest.mock import patch
-    from domain.lifecycle import scheduler as sched
-
-    now = _time.time()
-    msgs = []
-
-# ─────────────── 2026-11-30 加宽：5×100 → 10×200 ───────────────
-
-
-def test_window_context_default_limit_widened_to_10(monkeypatch):
-    """默认窗口 10 条（原 5 条）：连发指令串不能掉出窗口（11-30 事故）。"""
-    import domain.lifecycle.conversation_log as cl
-
-    seen = {}
-
-    def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
-        seen["limit"] = limit
-        return [
-            {"direction": "in", "text": f"第{i}句", "sender_name": "小明",
-             "created_at": f"2026-11-30T22:{i:02d}:00"}
-            for i in range(20)
-        ]
-
-    monkeypatch.setattr(cl, "read_conversation", fake_read_conversation)
-    out = cl.read_window_context(conversation_id="c", platform="voice")
-    assert seen["limit"] == 12, "底层拉取 limit+2（10+2 防当前话占位）"
-    lines = [ln for ln in out.splitlines() if ln.startswith("[")]
-    assert len(lines) == 10, f"窗口应回 10 条，实际 {len(lines)}"
-
-
-def test_window_context_line_truncation_200_not_100(monkeypatch):
-    """单条截断 200 字（原 100）：「这个窗口你在这个窗口跟…」式指令不能被拦腰斩断。"""
-    import domain.lifecycle.conversation_log as cl
-
-    long_text = ("把这个对比文档投到左边那个「计划」窗口里去，投完给我留个记录，别发飞书链接；"
-                 "补充背景：这是记忆分级压缩方案的 M0 对比稿，工程那边等着拿去改打断策略，" + "细节" * 80)
-
-    def fake_read_conversation(*, platform, conversation_id, limit, offset=0):
-        return [
-            {"direction": "in", "text": long_text, "sender_name": "小明",
-             "created_at": "2026-11-30T22:04:00"},
-        ]
-
-    monkeypatch.setattr(cl, "read_conversation", fake_read_conversation)
-    out = cl.read_window_context(conversation_id="c", platform="voice")
-    line = [ln for ln in out.splitlines() if ln.startswith("[")][0]
-    kept = line.split("：", 1)[1]
-    assert len(kept) == 200, f"截断应为 200 字，实际 {len(kept)}"
-    # 100 字截断点之后的原文必须保留（旧实现在这里就断了）
-    assert "投完给我留个记录" in kept
+    lines = ["[10:02] 李明：方案聊到哪了", "[10:03] 我：第二节"]
+    assert _window_memo_seen("k", list(lines), session_id="s1") == lines
+    assert _window_memo_seen("k", list(lines), session_id="s1") == []
+    assert _window_memo_seen("k", list(lines), session_id="s2") == lines
+    assert _window_memo_seen("k", ["[10:04] 新行"], session_id="s2") == ["[10:04] 新行"]

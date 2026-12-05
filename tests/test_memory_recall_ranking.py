@@ -335,7 +335,7 @@ def test_session_summary_full_text_compression_and_custom_tools() -> None:
     filler = [{"role": "assistant", "content": "读手册" * 400, "tool_calls": None, "timestamp": float(i)}
               for i in range(120)]
     filler.insert(60, {"role": "assistant", "content": None,
-                       "tool_calls": json.dumps([{"function": {"name": "express_to_human",
+                       "tool_calls": json.dumps([{"function": {"name": "send_message",
                                                                 "arguments": json.dumps({"text": "中段交付：报告发了",
                                                                                           "channel": "oc_x"})}}]),
                        "timestamp": 60.5})

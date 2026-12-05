@@ -920,3 +920,36 @@ def resolve_skill_for_current_task() -> str:
         return resolve_skill_for_task_type(task_type)
     except Exception:
         return ""
+
+
+def skill_name_for_task_type(task_type: str) -> str:
+    """只查 type → skill 名（不读 SKILL.md 内容）。看板一笔带过用（2026-12-03）。
+
+    与 resolve_skill_for_task_type 同一套门槛（yaml 映射 + note 待写跳过 +
+    skill 文件存在），但空 type 不兜底 default——看板行不为无类型待办挂
+    通用方法论名（那是对所有行重复的噪音）。"""
+    import yaml as _yaml
+    from infrastructure.config import get_project_root
+
+    if not task_type:
+        return ""
+    yaml_path = get_project_root() / "config" / "task_types.yaml"
+    if not yaml_path.exists():
+        return ""
+    try:
+        data = _yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return ""
+    entry = (data.get("task_types") or {}).get(task_type)
+    if not entry or not isinstance(entry, dict):
+        return ""
+    skill_name = (entry.get("skill") or "").strip()
+    if not skill_name:
+        return ""
+    note = (entry.get("note") or "").strip().lower()
+    if "暂不注入" in note or "pending" in note or "待写" in note:
+        return ""
+    skill_path = get_project_root() / "interfaces" / "skills" / skill_name / "SKILL.md"
+    if not skill_path.exists():
+        return ""
+    return skill_name

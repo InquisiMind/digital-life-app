@@ -161,8 +161,8 @@ registry.register(
             "录一段麦克风音频并转写成文字。\n"
             "\n"
             "什么时候调：\n"
-            "  - 我想听一下周围的声音 / 用户在说什么\n"
-            "  - 用户说「听听」「周围有什么声音」时\n"
+            "  - 我想听一下周围的声音 / 对方在说什么\n"
+            "  - 对方说「听听」「周围有什么声音」时\n"
             "\n"
             "注意：需要 sounddevice 且授予麦克风权限。seconds 建议 3~15 秒。"
         ),
@@ -193,7 +193,7 @@ registry.register(
             "回看一个已落盘的原始媒体文件（图片/音频），返回视觉模型描述或 ASR 转写。\n"
             "\n"
             "什么时候调：\n"
-            "  - 收到 perception_signal 事件，payload 里有 media_path，想看原始画面/听原始音频\n"
+            "  - 收到 perception_signal / voice_note 语音事件，payload 里有 media_path，想看原始画面/听原始音频\n"
             "  - 想确认感知系统理解得对不对\n"
             "\n"
             "支持：图片（png/jpg/webp）、音频（wav/mp3/m4a）。视频需先抽帧。"
@@ -203,7 +203,7 @@ registry.register(
             "properties": {
                 "media_path": {
                     "type": "string",
-                    "description": "媒体文件绝对路径（来自 perception_signal 事件的 media_path）",
+                    "description": "媒体文件绝对路径（来自 perception_signal/voice_note 事件的 media_path）",
                 },
                 "question": {
                     "type": "string",

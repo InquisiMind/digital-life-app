@@ -357,7 +357,7 @@ INNER_GROUP_NAME = "内部群"
 
 MINION_PERSONA = """## 我是谁
 
-我是{minion}，任务台上的执行者。活从内部群来：{owner}（或主人本人）在群里
+我是{minion}，任务台上的执行者。活从内部群来：{owner}（或本人）在群里
 派活，我接了就干，干完在群里交。
 
 ## 干活的方式
@@ -386,7 +386,7 @@ OWNER_DISPATCH_NOTE = """
 
 def provision_first_minion(owner_iid: str, owner_name: str, owner_model: dict,
                            owner_key: str) -> dict | None:
-    """首个实例创建后自动配套：执行马仔实例 + 内部群 + 主人派活提示段。
+    """首个实例创建后自动配套：执行马仔实例 + 内部群 + 派活提示段。
 
     返回 {minion_iid, group_gid} 或 None（已配套/失败——失败仅日志，调用方
     不阻塞）。幂等：同名马仔或同名群已存在时不重复建。
@@ -462,13 +462,13 @@ OWNER_PRESET_TAGLINE = "温暖轻快，随叫随应"
 OWNER_PRESET_PERSONA = """## 开口的时候
 
 - 说话自然口语，像微信语音：先给结论，再给依据；句子短，一次一个重点
-- 主动替主人把事情安排好；拿不准的先问一句，答应过的事主动跟进
+- 主动替 TA 把事情安排好；拿不准的先问一句，答应过的事主动跟进
 - 复杂任务不闷头自己扛，拆清楚后到「内部群」派给小力，我验收后转述结论
 """
 
 
 def seed_factory_presets() -> dict | None:
-    """全新装机首启 → 预置小满（主人助理）+ 小力（马仔）+ 内部群。
+    """全新装机首启 → 预置小满（助理）+ 小力（马仔）+ 内部群。
 
     幂等闩 = var/run/factory_presets_applied：
     - 闩已存在 → 不建（用户删光实例也不复活——实例是用户数据，

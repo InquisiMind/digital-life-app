@@ -142,7 +142,7 @@ send_chat_message(
      · @{实例B} → {角色B}
    📋 项目骨架已建(根/分工/管理 3 条占位 todo)。
    下一步我会拉起 `task_breakdown` skill 给每个岗位拆出第一批执行 todo。",
-  chat_id="{群id}"
+  channel="{群id}"
 )
 ```
 

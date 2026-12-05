@@ -9,33 +9,27 @@ event_types:
       sender_id: string?
       sender_name: string?
       attachments: object[]?
+      notes: object?
     description: 你发消息（打字或语音）时触发，TA 因此醒来回应
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    wake_prompt: '💬 新消息（私聊）。
-
+    # ── 双通道模板（2026-12-03 zhp 拍板）──
+    # wake_prompt = 事件层：元数据+必要信息+完整环境，随唤醒 user 消息落会话历史
+    # note       = 提示层：per-kind 行为引导 + {notes_block}（payload.notes 随带提示），
+    #              装配时现算、不落历史；同类型下次出现旧提示自然消失
+    wake_prompt: |-
+      💬 新消息（私聊）。
       窗口：{chat_id}（私聊）
-
       发言：{sender_name}（{sender_id}）：{text}
-
       {spoken_delay_block}
-
       {attachments_block}
-
-
-      {sender_notes_block}
-
-
-      {recent_context}
-
-      —— 回复：express_to_human 的 channel 填上方「窗口」值（必填，留空会被拦截）。@ 人直接在文本里写 @名字。
-
-      如果上文中出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
-
-      '
+    note: |-
+      回复：send_message 的 channel 填事件里的「窗口」值（必填，留空会被拦截）。@ 人直接在文本里写 @名字。
+      如果事件里出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
+      {notes_block}
     allowed_tools:
-    - express_to_human
+    - send_message
     - sense_conversation
     - write_file
     - record_thought
@@ -52,7 +46,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false
@@ -71,36 +64,25 @@ event_types:
       mention_names: string?
       mention_map: string?
       attachments: object[]?
+      notes: object?
     description: 群聊中有新消息时触发
     debounce_window_s: 45
     merge_policy: accumulate
     consumption_policy: on_trigger
-    wake_prompt: '💬 群聊有新消息。
-
+    wake_prompt: |-
+      💬 群聊有新消息。
       窗口：{chat_name}（{chat_id}，群）
-
       发言：{sender_name}{sender_position}（{sender_id}）：{text}
-
       {spoken_delay_block}
-
       {_merged_texts_block}
-
       {attachments_block}
-
-      {sender_notes_block}
-
-      {recent_context}
-
-
-      —— 回复：express_to_human 的 channel 填上方「窗口」值（必填，留空会被拦截）。@ 人直接写 @名字。
-
-      多条消息合并送达时，可读后决定是否一并发声，沉默也合理。
-
-      如果上文中出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
-
-      '
+    note: |-
+      回复：send_message 的 channel 填事件里的「窗口」值（必填，留空会被拦截）。@ 人直接写 @名字。
+      多条消息合并送达时，读后决定是否一并发声，沉默也合理。
+      如果事件里出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
+      {notes_block}
     allowed_tools:
-    - express_to_human
+    - send_message
     - sense_users
     - sense_image
     - register_attachment
@@ -113,7 +95,6 @@ event_types:
       include_consciousness: false
       include_session_digests: false
       include_entity_recall: false
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -128,20 +109,13 @@ event_types:
     debounce_window_s: 300
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '⚡ 主动推进的好时机——
-
-      已空闲：{hours_idle} 小时。
-
-
-      看你注入的待办看板：有 in_progress 的事 → 接着推；有今天/过期未处理的 → 优先清掉；
-
+    wake_prompt: |-
+      ⚡ 主动推进的好时机——已空闲：{hours_idle} 小时。
+    note: |-
+      看注入的待办看板：有 in_progress 的事 → 接着推；有今天/过期未处理的 → 优先清掉；
       看板干净 → 想想有没有该做但没列上的，创建一条再开干；没什么真要做 → rest，别刷存在感。
-
       有明确目标就优先推具体目标；没有则可以探索或整理。
-
       做完 `write_file(name="scratchpad")` 留进度。
-
-      '
     allowed_tools:
     - sense_file
     - todo
@@ -149,7 +123,7 @@ event_types:
     - todo_plan
     - write_file
     - skill_view
-    - express_to_human
+    - send_message
     - rest
     - sense_social_feed
     context_policy:
@@ -159,7 +133,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: true
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: true
@@ -181,13 +154,11 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '📋 任务「{task_title}」需要推进了。{content}
-
-
+    wake_prompt: |-
+      📋 任务「{task_title}」需要推进了。{content}
+      {speckit_hint}{remaining_hint}{notes_hint}
+    note: |-
       先 `todo get {task_id}` 读取上下文（笔记、计划、进度），然后基于已有信息判断下一步并动手。
-
-
-      {speckit_hint}{remaining_hint}{notes_hint}'
     allowed_tools:
     - sense_todos
     - todo
@@ -202,7 +173,6 @@ event_types:
       include_consciousness: true
       include_session_digests: false
       include_entity_recall: true
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -221,7 +191,10 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '{prompt}'
+    wake_prompt: |-
+      🗓️ 作息到点：{name}（{time}）{description}
+    note: |-
+      {prompt}
     allowed_tools:
     - sense_status
     - sense_my_projects
@@ -243,7 +216,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: true
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: true
@@ -262,7 +234,10 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '{prompt}'
+    wake_prompt: |-
+      🪞 自我迭代评审到点：{name}（{time}）
+    note: |-
+      {prompt}
     allowed_tools:
     - sense_file
     - sense_todos
@@ -276,7 +251,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: true
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: true
@@ -290,16 +264,17 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    # 2026-11-11 zhp「新手引导=两页提示卡」定稿：对话式出生引导退役——原
-    # wake_prompt 指示「读 birth_onboarding skill 走 语音→音色→称呼→命名」，
-    # birth 唤醒不再触发任何引导仪式（新手指引由壳首启提示卡承担）。无凭据时
-    # 唤醒本就被 scheduler 零凭据兜底拦截，走不到模型。回滚看 git。
-    wake_prompt: '🌅 你醒来了——这是你在这台电脑上的第一次醒来。先感受一下世界
-      然后安静待命，等对方的第一句话。'
+    # 2026-11-11 zhp「新手引导=两页提示卡」定稿：对话式出生引导退役——
+    # birth 唤醒不再触发任何引导仪式（新手指引由壳首启提示卡承担）。
+    # 2026-12-03 双通道拆分：醒来自述进事件层，待命指引进提示层。
+    wake_prompt: |-
+      🌅 首次醒来（初始化唤醒）——这是我在这台电脑上的第一次醒来。
+    note: |-
+      先感受一下世界，然后安静待命，等对方的第一句话。
     allowed_tools:
     - sense_status
     - skill_view
-    - express_to_human
+    - send_message
     - add_cognition
     - record_thought
     - rest
@@ -310,7 +285,6 @@ event_types:
       include_consciousness: false
       include_session_digests: false
       include_entity_recall: false
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -328,21 +302,17 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '⏰ 你设的闹钟响了。
-
+    wake_prompt: |-
+      ⏰ 我设的闹钟响了。
       原因：{reason}
-
       上一轮留下的备注：{mental_context}
-
-
-      按"原因 + 备注"接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度。
-
-      '
+    note: |-
+      按「原因 + 备注」接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度。
     allowed_tools:
     - sense_file
     - todo
     - write_file
-    - express_to_human
+    - send_message
     - rest
     - sense_social_feed
     context_policy:
@@ -352,7 +322,6 @@ event_types:
       include_consciousness: false
       include_session_digests: false
       include_entity_recall: false
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -370,17 +339,12 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '🎯 任务到期。
-
-
+    wake_prompt: |-
+      🎯 任务到期。
       任务：{task_id}
-
       待办：{content}
-
-
+    note: |-
       做这件事，或显式延期。完成后 `todo(action="update", todo_id=<id>, status="done")` 标记，进度写 `write_file(name="scratchpad")`。
-
-      '
     allowed_tools:
     - todo
     - todo_note
@@ -395,7 +359,6 @@ event_types:
       include_consciousness: false
       include_session_digests: false
       include_entity_recall: false
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -409,13 +372,12 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    wake_prompt: '💡 系统提示：你围绕当前事件已经做了很多轮工作了。考虑一下：
-
+    wake_prompt: |-
+      💡 轮次预算提醒。
+    note: |-
+      我围绕当前事件已经做了很多轮工作了。考虑一下：
       - 当前任务是否可以拆分成更小的步骤？有些部分下次苏醒后再做？
-
       - 用 record_thought 或 write_file(name="scratchpad") 记下进度，收尾休息。
-
-      '
     allowed_tools: []
     context_policy:
       include_history: false
@@ -424,7 +386,6 @@ event_types:
       include_consciousness: false
       include_session_digests: false
       include_entity_recall: false
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -440,37 +401,24 @@ event_types:
       transcript: string?
       media_path: string?
       ok: boolean?
+      notes: object?
     description: 你的语音消息（每说一句，TA 就收到一条并回应）
     # 8s 合批退役（2026-11-16 zhp「每句话即时回应」→ 11-18 小满壳同病同修）：
     # 语音对话每句=一个即时事件，合批让每句话干等窗口到期才唤醒。
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    wake_prompt: '👁️ 人类在呼唤你
-
-      {voice_ack_note}
-
-
-      你的听觉信号：{transcript}
-
-
+    # 双通道（2026-12-03 zhp）：转写事实落历史；点名应答纪律与打断三件套
+    # （payload.notes 随带）只进提示层，不逐字留存。
+    wake_prompt: |-
+      👁️ 语音消息（点名/对话延续）。
+      我的听觉信号：{transcript}
       {_merged_texts_block}
-
-      {recent_context}
-
-      {voice_mode_note}
-
-      {voice_progress_note}
-
-      {interrupted_tts_note}
-
-      {interrupted_agent_text_note}
-
-      {playback_stopped_at_note}
-
-      '
+    note: |-
+      大概率在等我回应，先应一声再干活；唯一例外：明显是 TA 和旁人聊天顺带提到我。
+      {notes_block}
     allowed_tools:
-    - express_to_human
+    - send_message
     - set_silent_period
     - end_silent_period
     - get_silent_log
@@ -489,7 +437,58 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: false
+      include_proactive_policy: false
+      include_recent_sent: true
+      include_vector_recall: false
+  voice_note:
+    display_name: 环境语音
+    trigger_type: external
+    trigger_description: 你听到 TA 说话但没有点名唤你时触发（语音普通道）
+    priority: 9
+    payload_schema:
+      source: string
+      summary: string
+      details: object?
+      transcript: string?
+      media_path: string?
+      ok: boolean?
+      lane: string?
+      notes: object?
+    description: 你顺带听到的话（没点名唤你，与其他输入一样排队处理，不打断手头工作）
+    # 普通道（2026-12-03 zhp 语音 lane 立项）：唤醒词未命中/对话已冷的
+    # 语音走这里——不在任何实例 preempt_kinds 清单内=agent 在飞时不抢占
+    # （软注入，当前会话循环下一个 LLM 节点自动拾取）；agent 空闲时照常
+    # 即时唤醒（两条道在空闲时没有差异）。
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_trigger
+    wake_prompt: |-
+      👂 环境语音。
+      我的听觉信号：{transcript}
+      {_merged_texts_block}
+    note: |-
+      看内容判断：在对我说话就自然回应；只是旁人聊天就不必出声。手头有活在干可以继续干，这句话留在事件清单里。
+      {notes_block}
+    allowed_tools:
+    - send_message
+    - set_silent_period
+    - end_silent_period
+    - get_silent_log
+    - sense_image
+    - sense_media
+    - sense_status
+    - record_thought
+    - write_file
+    - todo
+    - rest
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: true
+      include_daily: false
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false
@@ -509,19 +508,14 @@ event_types:
     debounce_window_s: 1
     merge_policy: accumulate
     consumption_policy: on_trigger
-    wake_prompt: '📸 屏幕画面已送达
-
-      你调用了截图工具（来源：{source}），画面帧以图片附在本条消息之后——直接看图说话/给像素坐标操作，不要再调 sense_image。
-
+    wake_prompt: |-
+      📸 屏幕画面已送达（来源：{source}）。
       {summary}
-
       {_merged_texts_block}
-
-      {recent_context}
-
-      '
+    note: |-
+      画面帧以图片附在本条消息之后——直接看图说话/给像素坐标操作，不要再调 sense_image。
     allowed_tools:
-    - express_to_human
+    - send_message
     - computer_screenshot
     - computer_click
     - computer_type
@@ -542,7 +536,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false
@@ -558,18 +551,15 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    wake_prompt: '⏸️→▶️ 系统重启打断了你的上一个工作段（不是你的错误）。原对话历史已接续加载。
-
+    wake_prompt: |-
+      ⏸️→▶️ 系统重启打断了我上一个工作段（不是我的错误）。原对话历史已接续加载。
       打断时距最后一次动作：{turn_age_s} 秒（中断时刻：{interrupted_at}）
-
-
+    note: |-
       从中断处继续未完成的事——已完成的不重做，做完正常收尾。若发现无事可续，说明中断前刚好收尾完成，正常 rest 即可。
-
-      '
     allowed_tools:
     - sense_file
     - sense_todos
-    - express_to_human
+    - send_message
     - record_thought
     - write_file
     - todo
@@ -582,7 +572,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
@@ -598,16 +587,12 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_detail
-    wake_prompt: '💬 你之前给对方发了消息，还没等到回复。原话：
-
+    wake_prompt: |-
+      💬 我之前给对方发了消息，还没等到回复。原话：
       "{last_sent_text}"
-
-
-      1.如果是需要对方拍板 → 大概率对方默认你自己决定，别等，继续推进。
-
-      2.如果不是需要对方拍板的，继续上一轮的状态，干活或休息。
-
-      '
+    note: |-
+      1. 需要对方拍板 → 大概率对方默认让我自己决定，别等，继续推进。
+      2. 不需要对方拍板 → 继续上一轮的状态，干活或休息。
     allowed_tools:
     - rest
     context_policy:
@@ -617,7 +602,6 @@ event_types:
       include_consciousness: true
       include_session_digests: true
       include_entity_recall: true
-      include_self_review: false
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false

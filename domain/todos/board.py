@@ -293,49 +293,30 @@ def _render_badges(item: dict, now_dt: Any) -> str:
 
 
 def _render_todo_lines(item: dict, now_dt: Any) -> list[str]:
-    """渲染单条 todo（最多 5 行）。"""
+    """渲染单条 todo：两行——标题行（id+徽章，进行中一笔带过方法论名）+ 简介行。
+
+    （2026-12-03 zhp「列表列明就是名称和简介」：详情/完成标准/笔记/计划全文
+    归 todo get（了解背景）与 todo start（开工注入方法论），面板只做账目。）
+    """
     task = item["task"]
     lines: list[str] = []
 
-    # 行 1：标题 + id + 徽章
+    # 行 1：标题 + id + 徽章；进行中的顺带一笔带过方法论 skill 名
     badges = _render_badges(item, now_dt)
-    lines.append(f"- **{task.title}** (id={task.id})  {badges}")
-
-    # 行 2：描述摘要（不重复标题）
-    if task.description:
-        lines.append(f"  · {_truncate(task.description, 100)}")
-
-    # 行 2.5：详情记忆(如有)——模型每次 sense_todos 都能看到的"上下文记忆"。
-    # 这是 rest 前可以编辑的整段字段(增删改,非 append-only),区别于 todo_note。
-    # 列空 / 纯空白不渲染。truncate 200 字防 board 超长。
-    if getattr(task, "detail", "") and task.detail.strip():
-        lines.append(f"  📝 {_truncate(task.detail, 200)}")
-
-    # 行 3：完成标准（缺失要 ⚠️）
-    if task.acceptance_criteria:
-        lines.append(f"  ✅ {_truncate(task.acceptance_criteria, 100)}")
-    else:
-        lines.append(f"  ⚠️ 完成标准未写 —— 用 `todo(action=\"update\", todo_id=\"{task.id}\", acceptance_criteria=\"...\")` 先补")
-
-    # 行 4：最近笔记
-    note = item.get("latest_note")
-    if note and note.get("content"):
-        note_text = _truncate(note["content"], 80)
-        try:
-            from domain.lifecycle import clock
-            note_dt = clock.parse_iso(note["created_at"])
-            ndays = (now_dt - note_dt).total_seconds() / 86400
-            age = "今天" if ndays < 1 else (f"{int(ndays)} 天前" if ndays < 30 else f"{int(ndays/30)} 月前")
-        except Exception:
-            age = ""
-        lines.append(f"  💭 {note_text} ({age})")
-
-    # 行 5：待执行步骤
     pc = item.get("plan_counts") or {"pending": 0, "total": 0}
     if pc["total"] > 0:
-        next_step = item.get("next_plan", "")
-        next_str = f" → 下一步: {_truncate(next_step, 60)}" if next_step else ""
-        lines.append(f"  📋 {pc['pending']}/{pc['total']} 待执行{next_str}")
+        badges += f"  📋 {pc['pending']}/{pc['total']}"
+    skill_tag = ""
+    if task.status == "in_progress":
+        from .crud import skill_name_for_task_type
+        sk = skill_name_for_task_type(getattr(task, "type", "") or "")
+        if sk:
+            skill_tag = f" · 方法论:{sk}"
+    lines.append(f"- **{task.title}** (id={task.id})  {badges}{skill_tag}")
+
+    # 行 2：简介摘要
+    if task.description:
+        lines.append(f"  · {_truncate(task.description, 80)}")
 
     return lines
 
@@ -367,7 +348,7 @@ def _sort_key(item: dict, now_dt: Any) -> tuple:
     return (status_pri, due_pri, earliest_due if earliest_due is not None else 1e9)
 
 
-def _render_stats(items: list[dict]) -> str:
+def _render_stats(items: list[dict], now_dt: Any) -> str:
     """末尾统计行。简洁强提示，让模型自觉补齐/推进。"""
     total = len(items)
     if total == 0:
@@ -474,7 +455,7 @@ def render_my_board(iid: str, now_dt: Any) -> str:
             if item["task"].id not in rendered_ids:
                 lines.extend(_render_todo_lines(item, now_dt))
 
-    lines.append(_render_stats(items))
+    lines.append(_render_stats(items, now_dt))
     lines.append(_board_guidance())
     lines.append("## ── /待办 ──")
 
@@ -482,22 +463,12 @@ def render_my_board(iid: str, now_dt: Any) -> str:
 
 
 def _board_guidance() -> str:
-    """待办面板末尾的「行为指引」——告诉模型面板的归属、生命周期与操作语义。
-
-    面板本身只是数据陈列，没有它模型会"看了不知道该做什么"。指引补三件事：
-      1. 归属：这些是我自己设的待办（不是被人派单），自主权在我
-      2. 生命周期：任务不主动关闭就一直留存，需要我判断推进/收尾
-      3. 操作语义：执行 / 更新 / 关闭三类判断，以及状态含义
-    """
+    """面板末尾一行执行路径（2026-12-03 zhp「名称+简介」瘦身）：列表只是账目，
+    详情按需取，执行前先 get 了解背景。方法论不提——start 返回体自足呈现。"""
     return (
-        "\n> **面板用法**：这是我自主维护的待办（不是被指派的任务）。"
-        "只要不显式关闭，任务会一直留存。每次看到时自行判断要否动它：\n"
-        "> · **执行**：切到 进行中（开始动手）/ **暂停**（权衡后再启）——尤其 ⚡ 高优 且 0/N 待执行的\n"
-        "> · **更新**：推进后写 note / 调状态 / 修订验收标准\n"
-        "> · **关闭**：完成（验收达标）/ 作废（不再需要）——别让已完成的任务堆着\n"
-        "> 不需要每个都动；本次没动的原样留存待下次。\n"
-        "> ⚠️ 面板每条内容有省略（描述/详情/笔记均截断）——要继续推动某条，"
-        "先 `todo(action=\"get\", todo_id=…)` 查看完整详情（含历史笔记与会话轨迹）。"
+        "\n> 面板只列名称与简介。要动某条：先 `todo(action=\"get\", todo_id=…)` "
+        "查完整详情与背景，再开工；推进后写 note、更新状态，完成或作废就关闭。"
+        "本次没动的原样留存。"
     )
 
 

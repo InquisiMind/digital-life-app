@@ -252,3 +252,53 @@ def test_dispatch_async_path_also_truncated():
     out = reg.dispatch("async_big", {})
     assert len(out) < 9000
     assert "RESULT TRUNCATED" in out
+
+
+# ── 3. BaseException 逃网拦截（2026-12-05 僵尸会话案根修刀A）───────────────
+#
+# 自注册工具以 `raise SystemExit` 收尾（独立脚本惯用法），在进程内执行时
+# 继承 BaseException 穿破五层 except Exception → affair 无人收尸 → 会话
+# 装死 30 分钟。dispatch 咽喉必须把它转成 tool_error（模型可见、可改道）。
+
+
+def test_dispatch_converts_systemexit_to_tool_error():
+    reg = _make_registry()
+    reg.register(
+        name="exit_tool",
+        toolset="test",
+        schema={"name": "exit_tool", "description": "", "parameters": {"type": "object"}},
+        handler=lambda args, **_: (_ for _ in ()).throw(SystemExit),
+        check_fn=lambda: True,
+    )
+    out = reg.dispatch("exit_tool", {})  # 不得向上传播
+    assert "SystemExit" in out
+    assert "crashed" in out
+
+
+def test_dispatch_converts_keyboardinterrupt_to_tool_error():
+    reg = _make_registry()
+    reg.register(
+        name="ki_tool",
+        toolset="test",
+        schema={"name": "ki_tool", "description": "", "parameters": {"type": "object"}},
+        handler=lambda args, **_: (_ for _ in ()).throw(KeyboardInterrupt),
+        check_fn=lambda: True,
+    )
+    out = reg.dispatch("ki_tool", {})
+    assert "KeyboardInterrupt" in out
+
+
+def test_dispatch_normal_exception_path_unchanged():
+    """普通 Exception 仍走原错误通道（带类型与消息），行为不回归。"""
+    reg = _make_registry()
+    reg.register(
+        name="boom_tool",
+        toolset="test",
+        schema={"name": "boom_tool", "description": "", "parameters": {"type": "object"}},
+        handler=lambda args, **_: (_ for _ in ()).throw(ValueError("bad arg")),
+        check_fn=lambda: True,
+    )
+    out = reg.dispatch("boom_tool", {})
+    assert "Tool execution failed" in out
+    assert "ValueError" in out
+    assert "bad arg" in out

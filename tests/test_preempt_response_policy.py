@@ -76,3 +76,31 @@ def test_agent_registers_only_when_configured(tmp_path):
         reset_current_instance_id(tok)
         with session_events._cancel_lock:
             session_events._cancel_events.pop("t-preempt", None)
+
+
+def test_preempt_cross_process_mark_and_peek(tmp_path, monkeypatch):
+    """跨进程抢占桥（23:00 断链实修）：事件层在非执行进程 fire 永远 False →
+    落标记文件；执行进程 _preempt_watch 侧 peek 拾取。旧标记不误切新调用。"""
+    import time
+
+    monkeypatch.setattr(
+        "infrastructure.config.get_runtime_home", lambda: tmp_path
+    )
+    from domain.lifecycle.session_events import (
+        fire_cancel,
+        fire_cancel_cross_process,
+        peek_preempt_mark,
+    )
+
+    iid = "iid-mark-test"
+    # 无注册者：本地 fire False（master 视角），跨进程标记落成功
+    assert fire_cancel(iid) is False
+    assert fire_cancel_cross_process(iid) is True
+    mtime = peek_preempt_mark(iid, since_ts=0.0)
+    assert mtime > 0
+    # 新调用（since=现在）：晚于调用起点的标记命中
+    assert peek_preempt_mark(iid, since_ts=time.time() - 60) == mtime
+    # 旧账不误切：调用晚于标记落盘 → 返回 0
+    assert peek_preempt_mark(iid, since_ts=time.time() + 5) == 0.0
+    # 无标记实例：0
+    assert peek_preempt_mark("iid-none", since_ts=0.0) == 0.0

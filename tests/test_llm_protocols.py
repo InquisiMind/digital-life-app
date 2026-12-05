@@ -177,3 +177,53 @@ def test_anthropic_stream_events():
     assert tool[0]["id"] == "t1" and tool[0]["name"] == "expr"
     assert tool[1]["args_frag"] == '{"text":'
     assert evs[-1]["usage"]["completion_tokens"] == 30
+
+
+# --- sanitize_messages_for_wire（2026-12-05 空 tool_calls 400 案）----------
+
+
+def test_sanitize_strips_null_and_empty_tool_calls():
+    from infrastructure.ai.protocols import sanitize_messages_for_wire
+
+    msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "assistant", "content": "", "tool_calls": None},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "user", "content": "u"},
+    ]
+    out = sanitize_messages_for_wire(msgs)
+    assert "tool_calls" not in out[1]
+    assert "tool_calls" not in out[2]
+    assert out[0] == {"role": "system", "content": "s"}
+    assert out[3] == {"role": "user", "content": "u"}
+
+
+def test_sanitize_keeps_real_tool_calls():
+    from infrastructure.ai.protocols import sanitize_messages_for_wire
+
+    tc = [{"id": "c1", "type": "function",
+           "function": {"name": "sense_time", "arguments": "{}"}}]
+    msgs = [{"role": "assistant", "content": "", "tool_calls": tc}]
+    out = sanitize_messages_for_wire(msgs)
+    assert out[0]["tool_calls"] == tc
+
+
+def test_sanitize_is_non_mutating():
+    from infrastructure.ai.protocols import sanitize_messages_for_wire
+
+    msgs = [{"role": "assistant", "content": "", "tool_calls": None}]
+    sanitize_messages_for_wire(msgs)
+    assert msgs[0]["tool_calls"] is None
+
+
+def test_build_payload_washes_legacy_empty_tool_calls():
+    # 咽喉点接线：build_payload 出站的 assistant 行永不带空 tool_calls 键
+    # （DeepSeek 严格校验会因此 400）。
+    p = OpenAIChatProtocol()
+    msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "assistant", "content": "", "tool_calls": None},
+        {"role": "user", "content": "hi"},
+    ]
+    wire = p.build_payload(model="m", messages=msgs, tools=[], extra={})
+    assert "tool_calls" not in wire["messages"][1]

@@ -30,23 +30,23 @@ class MessageDisplayBlock:
 
 
 def _tool_call_name(call: dict[str, Any]) -> str:
-    """Check if this message involves express_to_human."""
-    if tool_name == "express_to_human":
+    """Check if this message involves send_message."""
+    if tool_name == "send_message":
         return True
     for call in tool_calls:
         name = _tool_call_name(call)
-        if name == "express_to_human":
+        if name == "send_message":
             return True
     return False
 
 
-def _is_express_to_human(tool_calls: list[dict[str, Any]], tool_name: str | None) -> bool:
-    """Check if this message involves express_to_human."""
-    if tool_name == "express_to_human":
+def _is_send_message(tool_calls: list[dict[str, Any]], tool_name: str | None) -> bool:
+    """Check if this message involves send_message."""
+    if tool_name == "send_message":
         return True
     for call in tool_calls:
         name = _tool_call_name(call)
-        if name == "express_to_human":
+        if name == "send_message":
             return True
     return False
 
@@ -165,7 +165,7 @@ class MessageDisplayViewBuilder:
                 ))
             for index, call in enumerate(tool_calls):
                 name = _tool_call_name(call)
-                kind = "sent_message" if name == "express_to_human" else "tool_call"
+                kind = "sent_message" if name == "send_message" else "tool_call"
                 blocks.append(MessageDisplayBlock(
                     f"tool_call_{index}", kind,
                     f"{'发送消息' if kind == 'sent_message' else '工具调用'}: {name}",
@@ -181,7 +181,7 @@ class MessageDisplayViewBuilder:
         # ── tool result ──
         if role == "tool":
             name = tool_name or tool_call_id or "tool"
-            kind = "sent_message" if _is_express_to_human([], tool_name) else "tool_result"
+            kind = "sent_message" if _is_send_message([], tool_name) else "tool_result"
             blocks.append(MessageDisplayBlock(
                 "tool_result", kind,
                 f"{'发送消息' if kind == 'sent_message' else '工具结果'}: {name}",

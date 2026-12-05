@@ -28,7 +28,7 @@ class SqliteSessionEvidenceReader(SessionEvidenceReader):
         if not session_id:
             return False
         rows = self._session_message_rows(str(session_id))
-        express_call_ids = collect_tool_call_ids(rows, {"express_to_human"})
+        express_call_ids = collect_tool_call_ids(rows, {"send_message"})
         if not express_call_ids:
             return False
         for row in rows:

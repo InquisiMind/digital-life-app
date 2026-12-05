@@ -1,15 +1,15 @@
-"""Board rendering tests — 验证 render_my_board 输出结构（按项目分组 + 完整展开）。
+"""Board rendering tests — 验证 render_my_board 输出结构（按项目分组 + 账目化）。
 
-设计原则（见 domain/todos/board.py）：
+设计原则（见 domain/todos/board.py，2026-12-03 zhp「名称+简介」瘦身）：
   - todos 实体是面板的唯一真相
   - 单一渲染入口
-  - 完整展开每条 todo（描述/完成标准/笔记/步骤）
+  - 每条两行：标题行（id+徽章+进行中方法论名）+ 简介行；
+    详情/完成标准/笔记/计划全文归 todo get / start 按需
 
 用例覆盖：
   - 多状态 + 多 project 分组渲染
-  - acceptance_criteria 缺失 → ⚠️ 提示
-  - 完成标准已写 → ✅ 显示
-  - 笔记/步骤行渲染
+  - 名称+简介渲染；长文（标准/笔记/计划步骤）不上面板
+  - 缺完成标准只在统计行提示，不做每条教学行
   - done/cancelled 不上面板
   - 单条项目分组 + 多项目分组
   - 排序：进行中 → 过期 → ... 
@@ -146,11 +146,11 @@ def test_done_cancelled_not_shown(tmp_path, monkeypatch):
     assert "t-cancel" not in text
 
 
-# ── 2. 完整展开字段 ──────
+# ── 2. 名称+简介（2026-12-03 zhp 瘦身锁形）──────
 
 
-def test_full_todo_renders_all_fields(tmp_path, monkeypatch):
-    """完整展开：标题/描述/完成标准/笔记/步骤。"""
+def test_todo_renders_name_and_intro_only(tmp_path, monkeypatch):
+    """每条两行：标题（id+徽章+计划数）+ 简介；标准/笔记/计划全文不上面板。"""
     db_path = _setup_isolated_db(tmp_path, monkeypatch)
     _insert_todo(
         db_path, "t-full", "搭建量化系统",
@@ -167,25 +167,22 @@ def test_full_todo_renders_all_fields(tmp_path, monkeypatch):
     from domain.todos.board import render_my_board
     text = render_my_board("alpha", _NOW)
 
-    # 标题 + id
+    # 名称 + id + 简介
     assert "**搭建量化系统**" in text
     assert "id=t-full" in text
-    # 描述摘要
     assert "Python 搭一套" in text
-    # 完成标准
-    assert "✅" in text
-    assert "夏普比 > 1.2" in text
-    # 最近笔记
-    assert "💭" in text
-    assert "event loop 骨架" in text
-    # 待执行步骤计数 + 下一步
-    assert "📋" in text
-    assert "2/3" in text  # 2 pending of 3 total
-    assert "接价格数据源" in text
+    # 计划数折进标题行徽章
+    assert "2/3" in text
+    # 长文不上面板：完成标准 / 笔记 / 计划步骤详情 / 教学行
+    assert "✅" not in text
+    assert "夏普比 > 1.2" not in text
+    assert "💭" not in text
+    assert "event loop 骨架" not in text
+    assert "接价格数据源" not in text
 
 
-def test_missing_acceptance_criteria_warns(tmp_path, monkeypatch):
-    """没写 acceptance_criteria → ⚠️ 提示。"""
+def test_missing_criteria_only_in_stats(tmp_path, monkeypatch):
+    """缺完成标准：不做每条 ⚠️ 教学行，只在末尾统计行提示。"""
     db_path = _setup_isolated_db(tmp_path, monkeypatch)
     _insert_todo(db_path, "t-no-criteria", "随便记一笔", status="planned",
                  acceptance_criteria="")
@@ -193,9 +190,8 @@ def test_missing_acceptance_criteria_warns(tmp_path, monkeypatch):
     from domain.todos.board import render_my_board
     text = render_my_board("alpha", _NOW)
 
-    assert "⚠️" in text
-    assert "完成标准未写" in text
-    # 应该带上 todo_id 提示模型怎么补
+    assert "完成标准未写" not in text
+    assert "⚠️ 1 条缺完成标准" in text
     assert "t-no-criteria" in text
 
 

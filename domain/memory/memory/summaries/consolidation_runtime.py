@@ -628,7 +628,7 @@ def _build_segment_conversation_text(messages: list) -> str:
                         args = json.loads(args_str) if isinstance(args_str, str) else args_str
                     except Exception:
                         args = {}
-                    if name == "express_to_human":
+                    if name == "send_message":
                         lines.append(f"[发消息]: {args.get('text', '')[:80]}")
                     elif name == "write_diary":
                         lines.append(f"[写日记]: {args.get('text', '')[:80]}")
@@ -1207,7 +1207,7 @@ def _build_conversation_text(rows: list, session_id: str) -> str:
                         args = json.loads(args_str)
                     except Exception:
                         args = {}
-                    if name == "express_to_human":
+                    if name == "send_message":
                         lines.append(f"[发消息]: {args.get('text', '')[:80]}")
                     elif name == "write_diary":
                         lines.append(f"[写日记]: {args.get('text', '')[:80]}")

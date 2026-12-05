@@ -63,7 +63,7 @@ def format_proactive_reporting_policy(
         "- 遇到阻塞或连续失败",
         "- 已经做出明确成果或发现需要用户知道的异常",
         "",
-        "如果有实质内容需要汇报，可以在 rest() 前调用一次 express_to_human。",
+        "如果有实质内容需要汇报，可以在 rest() 前调用一次 send_message。",
         "没有新内容则不发送——不要为了发而发。消息保持简短，1-2 句即可。",
     ]
     if triggers:

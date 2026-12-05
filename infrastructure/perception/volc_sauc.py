@@ -27,6 +27,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import queue
 import struct
 import threading
@@ -44,6 +45,28 @@ RESOURCE_ID = "volc.seedasr.sauc.duration"  # Seed-ASR 2.0 时长版（实测已
 FRAME_SIZE = 3200          # 100ms @ 16k/16bit/mono
 # 空闲静音保活：服务端音频包间隔超时 ~6-15s（45000081 实测判死），4s 留足余量
 KEEPALIVE_INTERVAL = 4.0
+
+# ── 节拍闸（2026-12-04 夜间烧钱根修）────────────────────────────────────
+# 计费=火山收到的音频秒数；本发送循环原为无节拍透传。12-04 凌晨实锤：
+# 壳 AEC3 发散泵速 579KB/s = 9× 实时（正常 192KB/3s），墙钟 3.2h 被
+# 计成十几小时。本闸把队列消费钉死在 1× 实时（令牌桶，3s 突发额度抗
+# 抖动）：超速帧只会来自壳侧泵异常（AEC3 发散的重复/陈旧垃圾帧），
+# 正常实时进料物理上不可能超速，丢弃无损。
+# 档位：voice_sense.yaml perception.stream.pace_mode（显式配置）> env
+# ASR_PACE_MODE > 缺省 enforce。off=逃生舱（回退纯透传）；shadow（计数+
+# 日志仍放行）；enforce（真丢）。缺省 enforce 的理由：正常实时进料物理上
+# 不可能超速，真超速必是壳侧泵异常的重复/陈旧垃圾帧，丢弃无损——这是
+# 正确性闸不是实验开关（12-05 zhp 拍板转正；此前 launchctl 塞 env 的
+# shadow 属临时观测协议，重启即丢不持久）。
+_PACE_RATE = FRAME_SIZE * 10      # 实时 = 10 帧/秒 × 3200B = 32000 B/s（1× 墙钟）
+_PACE_BURST_FRAMES = 30           # 3 秒突发额度
+_PACE_LOG_EVERY = 1000            # 超速记账每 1000 帧记一行日志
+
+
+def _pace_mode(configured: str = "") -> str:
+    """档位解析：显式配置 > env > 缺省 enforce。"""
+    v = (configured or os.environ.get("ASR_PACE_MODE", "")).strip().lower()
+    return v if v in ("off", "shadow", "enforce") else "enforce"
 # 服务端"等音频包超时，会话已结束"（长时间无音频包）——可恢复：静默重开新会话
 _ERR_AUDIO_TIMEOUT = 45000081
 
@@ -175,6 +198,7 @@ class VolcSaucStream:
         on_sentence: Callable[..., None] | None = None,
         on_error: Callable[[str], None] | None = None,
         hotword_id: str = "",
+        pace_mode: str = "",   # 空=归 _pace_mode 落 env/缺省 enforce
     ) -> None:
         self._creds = (app_id, access_key)
         self._resource_id = resource_id
@@ -198,6 +222,14 @@ class VolcSaucStream:
         self._send_thread: threading.Thread | None = None
         self._recv_thread: threading.Thread | None = None
         self._last_sent_at = 0.0
+        # 节拍闸状态（见模块头注释）：1× 实时令牌桶 + 超速记账。档位构造时
+        # 一次定死（改配置重启会话生效——流生命周期与档位同代际，中途换档
+        # 反而破坏对账口径）
+        self._pace_mode = _pace_mode(pace_mode)
+        self._pace_tokens = float(_PACE_BURST_FRAMES * FRAME_SIZE)
+        self._pace_last = 0.0
+        self._pace_dropped = 0
+        self._pace_dropped_total = 0
         # 成句去重（同句会在后续响应里重复出现）+ 时间戳回退链
         self._emitted: set[tuple[int, int]] = set()
         self._sent_sentences: set[str] = set()  # 定稿句内容去重（每帧重复携带）
@@ -316,6 +348,36 @@ class VolcSaucStream:
 
     # ── 内部：发送线程 ──────────────────────────────────────────────────────
 
+    def _pace_allow(self) -> bool:
+        """节拍闸：1× 实时令牌桶。返回 False = 本帧超速（enforce 才真丢）。
+
+        保活静音帧与尾包不走此闸（引擎自产，非壳侧进料）。"""
+        if self._pace_mode == "off":
+            return True
+        now = time.time()
+        if self._pace_last <= 0.0:
+            self._pace_last = now
+            return True  # 首帧直接放行，给桶一个起点
+        self._pace_tokens = min(
+            float(_PACE_BURST_FRAMES * FRAME_SIZE),
+            self._pace_tokens + (now - self._pace_last) * _PACE_RATE,
+        )
+        self._pace_last = now
+        if self._pace_tokens >= FRAME_SIZE:
+            self._pace_tokens -= FRAME_SIZE
+            return True
+        # 超速：壳侧进料超 1× 实时（AEC3 发散泵速签名）
+        self._pace_dropped += 1
+        self._pace_dropped_total += 1
+        if self._pace_dropped >= _PACE_LOG_EVERY:
+            logger.warning(
+                "sauc pace-guard mode=%s 超速记账累计=%d 帧 (+%d 本轮) — "
+                "进料超 1× 实时（AEC3 泵速签名），超出部分为重复/陈旧垃圾音频",
+                self._pace_mode, self._pace_dropped_total, self._pace_dropped,
+            )
+            self._pace_dropped = 0
+        return self._pace_mode != "enforce"
+
     def _send_loop(self) -> None:
         buf = b""
         while True:
@@ -338,6 +400,9 @@ class VolcSaucStream:
             if item is not None:
                 buf += item
             while len(buf) >= FRAME_SIZE:
+                if not self._pace_allow():
+                    buf = buf[FRAME_SIZE:]  # 超速帧：enforce 丢弃 / shadow 已记账放行
+                    continue
                 if not self._send_audio(buf[:FRAME_SIZE], last=False):
                     return
                 buf = buf[FRAME_SIZE:]

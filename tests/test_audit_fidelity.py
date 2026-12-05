@@ -85,11 +85,11 @@ class AuditFidelityTest(unittest.TestCase):
             ctx.assistant(
                 content=None,
                 tool_calls=[{"id": "c1", "type": "function",
-                            "function": {"name": "express_to_human", "arguments": "{}"}}],
+                            "function": {"name": "send_message", "arguments": "{}"}}],
                 finish_reason="tool_calls",
                 reasoning="觉得应该回复张",
             )
-            ctx.tool_result(tool_name="express_to_human", tool_call_id="c1", content='{"sent":true,"channel":"lark:group:oc_test"}')
+            ctx.tool_result(tool_name="send_message", tool_call_id="c1", content='{"sent":true,"channel":"lark:group:oc_test"}')
 
             ctx.next_call()
             ctx.recall("entity_recall", "[记忆联想] - 张上次问 ETF")
@@ -160,9 +160,9 @@ class AuditFidelityTest(unittest.TestCase):
                 {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [{"id": "c1", "function": {"name": "express_to_human"}}],
+                    "tool_calls": [{"id": "c1", "function": {"name": "send_message"}}],
                 },
-                {"role": "tool", "name": "express_to_human", "tool_call_id": "c1", "content": '{"sent":true,"channel":"lark:group:oc_test"}'},
+                {"role": "tool", "name": "send_message", "tool_call_id": "c1", "content": '{"sent":true,"channel":"lark:group:oc_test"}'},
             ]
             for sys_tool, content in [("entity_recall", "[记忆联想] - 张上次问 ETF"), ("wake_signal", "[新事件 #999] system 注入新消息")]:
                 fake_id_n = expected_inj_id_next()

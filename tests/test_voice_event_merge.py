@@ -146,7 +146,7 @@ def test_consumed_event_breaks_merge_chain(voice_env):
 def test_merged_block_rendered_in_wake_prompt(voice_env):
     """唤醒模板 {_merged_texts_block}：合并的逐句内容 + 逐条时间标注可见。"""
     from domain.lifecycle.events import emit_event, peek_unconsumed_event
-    from domain.lifecycle.heartbeat import _resolve_event_prompt
+    from domain.lifecycle.heartbeat import render_event_facts
 
     token = _ctx("test-voice-merge")
     try:
@@ -154,7 +154,7 @@ def test_merged_block_rendered_in_wake_prompt(voice_env):
         emit_event("perception_signal", payload=_voice_payload("今天怎么样", "2026-10-30T11:00:09+08:00"))
 
         ev = peek_unconsumed_event(eid)
-        rendered = _resolve_event_prompt("perception_signal", [ev])
+        rendered = render_event_facts("perception_signal", [ev])
         assert "今天怎么样" in rendered, "主行 = 最新一条"
         assert "之前合并的 1 条消息" in rendered
         assert "你好" in rendered, "合并历史里的旧句也要可见"
@@ -167,7 +167,7 @@ def test_merged_block_rendered_in_wake_prompt(voice_env):
 def test_group_message_merge_still_has_sender(voice_env):
     """群消息 accumulate 回归：sender 正常入档、带前缀渲染（不被语音改动破坏）。"""
     from domain.lifecycle.events import emit_event, peek_unconsumed_event
-    from domain.lifecycle.heartbeat import _resolve_event_prompt
+    from domain.lifecycle.heartbeat import render_event_facts
 
     token = _ctx("test-voice-merge")
     try:
@@ -184,7 +184,7 @@ def test_group_message_merge_still_has_sender(voice_env):
         senders = [t.get("sender") for t in payload["_merged_texts"]]
         assert senders == ["合伙人", "质控"]
 
-        rendered = _resolve_event_prompt("group_message", [peek_unconsumed_event(eid)])
+        rendered = render_event_facts("group_message", [peek_unconsumed_event(eid)])
         assert "合伙人：第一条" in rendered
         assert "质控：第二条" in rendered
     finally:

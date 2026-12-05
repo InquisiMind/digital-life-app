@@ -27,7 +27,7 @@ agent 工具面（九大工具集 actions/senses/tasks/web/terminal/research/mcp
 | L0 只读 | sense_*/recall_*/查询类 | 无需守卫 |
 | L1 工作区写 | 记忆/文档/todo 写入 | 路径守卫（限工作区+授权目录） |
 | L2 执行 | terminal/execute_code/process | 路径守卫 + seatbelt 沙箱 + 授权卡 |
-| L3 外发 | express_to_human/send_chat_message/feishu_call/web 出站 | 授权卡（按档） |
+| L3 外发 | send_message/send_chat_message/feishu_call/web 出站 | 授权卡（按档） |
 | L4 元能力 | register_*/subagent/配置修改 | 授权卡 + 永不自动名单 |
 
 ## 需求（编号即验收）

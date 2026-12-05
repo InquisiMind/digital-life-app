@@ -332,12 +332,12 @@ class SpeakerRegistry:
             logger.info("speaker registry: enroll %s (%s) count=%d", p.speaker_id, p.label, p.count)
             return p
 
-    def enroll_user(self, embedding: np.ndarray, label: str = "主人") -> SpeakerProfile:
+    def enroll_user(self, embedding: np.ndarray, label: str = "联系人") -> SpeakerProfile:
         """现场注册/刷新唯一 user 档（"重新录声纹"入口，2026-11-01）。
 
-        默认 label 中性化（2026-11-10 打包凭据终扫）：模板/出厂形态不得
-        预设主人名——真实注册链走 enroll_speaker（调用方显式传 label），
-        本默认只在直调兜底时生效。
+        默认 label 中性化（2026-11-10 打包凭据终扫；2026-12-03 主人语义
+        消解）：模板/出厂形态不得预设具体称谓——真实注册链走
+        enroll_speaker（调用方显式传 label），本默认只在直调兜底时生效。
         """
         with self._lock:
             p = self.get_user_profile()

@@ -393,7 +393,7 @@ async def run_instance_gateway(instance_id: str) -> None:
         await adapter.start()
         started_adapters.append(adapter)
         # 三态收条:把本进程的 adapter 注册到 reaction_state,
-        # 这样 express_to_human 发送完不需要拿 adapter 引用也能撤 ⚙️
+        # 这样 send_message 发送完不需要拿 adapter 引用也能撤 ⚙️
         if hasattr(adapter, "add_reaction"):
             try:
                 from application.ingress.reaction_state import register_adapter
@@ -999,6 +999,16 @@ async def run_master_gateway() -> None:
         logger.info("Dump GC daemon started")
     except Exception as exc:
         logger.warning("Dump GC daemon failed to start: %s", exc)
+
+    # 历史事件清扫守护（2026-12-05 zhp「清理历史事件」固化）：已消费且超
+    # 保留窗（缺省 7 天）的事件逐实例删，未消费永不删。与 dump_gc 同族节奏。
+    try:
+        from infrastructure.scheduler.event_gc import start_event_gc_daemon
+
+        start_event_gc_daemon()
+        logger.info("Event GC daemon started")
+    except Exception as exc:
+        logger.warning("Event GC daemon failed to start: %s", exc)
 
     # 启动 AudioSenseService（持续语音感知，master 级，可选）
     # 读 config/voice_sense.yaml，enabled=false 时跳过

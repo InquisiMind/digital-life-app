@@ -1,6 +1,6 @@
-"""发送前上下文检查 — express_to_human 发送消息前拦截。
+"""发送前上下文检查 — send_message 发送消息前拦截。
 
-check_before_send() 是 express_to_human 和实际发送之间的拦截层。
+check_before_send() 是 send_message 和实际发送之间的拦截层。
 只问一个问题：会话中有没有被模型忽略的人类/群聊消息？
 
 如果有 → 拦截发送，加载最近几轮对话流水（含新到消息）让模型重新组织
@@ -79,6 +79,7 @@ def check_before_send(
     try:
         from domain.lifecycle.events import pop_due_events
         from domain.lifecycle.event_registry import get_event_type
+        from infrastructure.perception.voice_router import is_voice_session_kind
 
         for ev in pop_due_events(limit=20):
             eid = ev.get("event_id")
@@ -98,9 +99,11 @@ def check_before_send(
                     "text": raw_text,
                     "sender": sender,
                 })
-            elif kind == "perception_signal" and payload.get("reply_channel") == "voice":
+            elif is_voice_session_kind(kind) and payload.get("reply_channel") == "voice":
                 # 语音会话句（2026-10-28 zhp：发言前保证回复基于最新语音消息——
-                # 语音句走同一道未读闸，模型会带着新句重写回复再发）
+                # 语音句走同一道未读闸，模型会带着新句重写回复再发）。
+                # kind 集合谓词单一来源（voice_router，2026-12-03 语音 lane
+                # 后含 perception_signal/voice_note 两态）
                 seen_ids.add(eid)
                 unread.append({
                     "event_id": eid,
@@ -115,6 +118,7 @@ def check_before_send(
     # In-memory signalled events (from cron tick during RUNNING session)
     try:
         from domain.lifecycle.session_events import peek_signalled_events
+        from infrastructure.perception.voice_router import is_voice_session_kind
 
         for ev in peek_signalled_events():
             eid = ev.get("event_id")
@@ -132,7 +136,7 @@ def check_before_send(
                     "text": raw_text,
                     "sender": payload.get("sender_name", ""),
                 })
-            elif kind == "perception_signal" and payload.get("reply_channel") == "voice":
+            elif is_voice_session_kind(kind) and payload.get("reply_channel") == "voice":
                 seen_ids.add(eid)
                 unread.append({
                     "event_id": eid,

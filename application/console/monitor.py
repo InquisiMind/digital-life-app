@@ -84,7 +84,7 @@ class MonitorConsoleWorkflow:
         return wait_intent.get("resume_when") or heartbeat.get("fired_at")
 
     def _event_queue_summary(self) -> dict[str, Any]:
-        """未消费事件摘要，特别标注会阻塞 express_to_human 的人类/群聊消息。"""
+        """未消费事件摘要，特别标注会阻塞 send_message 的人类/群聊消息。"""
         try:
             from domain.lifecycle.events import pop_due_events
             events = pop_due_events(limit=200)

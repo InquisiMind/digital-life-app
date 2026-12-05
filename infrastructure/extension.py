@@ -104,14 +104,14 @@ def register_speech_tool_resolver(ref: str) -> None:
     """发言工具解析器：业务层按运行体返回其发言工具名。
 
     基座 L4 提示词的「我的嘴」一句按此渲染——提示词与工具面同一事实源
-    （2026-10-13 事故：服务 PM 工具清单里没有 express_to_human，但 L4 硬
+    （2026-10-13 事故：服务 PM 工具清单里没有 send_message，但 L4 硬
     编码它"是我的嘴"，模型照文盲调→未送达）。返回 None/空 = 用基座默认
-    express_to_human（实例/飞书线）。
+    send_message（实例/飞书线）。
     """
     _SPEECH_TOOL_RESOLVERS.append(ref)
 
 
-def resolve_speech_tool(instance_id: str, default: str = "express_to_human") -> str:
+def resolve_speech_tool(instance_id: str, default: str = "send_message") -> str:
     load_extensions()
     for ref in _SPEECH_TOOL_RESOLVERS:
         try:

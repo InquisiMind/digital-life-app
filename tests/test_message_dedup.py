@@ -143,7 +143,7 @@ def test_open_id_regex_matches_underscore_and_hyphen():
     """
     import re
 
-    # 与 action_tools._handle_express_to_human fan-out 分支同款正则
+    # 与 action_tools._handle_send_message fan-out 分支同款正则
     pat = r'<at user_id="(ou_[a-zA-Z0-9_-]+)"></at>'
 
     cases = {

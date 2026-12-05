@@ -104,7 +104,7 @@ def test_sentence_emitted_with_quick_first_reply(cfg, marker):
     assert args[0] == "iid-x"
     assert args[1] == "未知说话人：帮我查个东西。"  # 声纹不可用=未知说话人（utterance 级前缀）
     ep = kwargs["extra_payload"]
-    assert ep["quick_first_reply"] is True and "voice_mode_note" in ep
+    assert ep["quick_first_reply"] is True and "notes" in ep
     assert {"type": "sentence", "text": "帮我查个东西。"} in pushed
     # event_sent 带 utterance 全文（2026-10-30：前端落用户消息气泡的数据源；
     # 2026-11-01 分段投递起另带 in_progress，终断事件恒为 False）
@@ -390,8 +390,11 @@ def _barge_in(session, partial="小满等一下，我插句嘴"):
 
     partial 带点名"小满"——指令式打断（2026-11-01）的触发词判据；测试
     实例无 persona 文件，手动注入 _agent_names（真实会话从 persona 解析）。
+    2026-12-05 起会话缺省 interrupt_mode=onset（开口即断、不预约恢复）——
+    本助手驱动的恢复族契约挂 command 档锁形（配置可回退的旧行为）。
     """
     session._agent_names = ("小满",)
+    session.interrupt_mode = "command"
     session.note_agent_reply("小满正在播报的很长的一段话。")
     with patch.object(web_voice, "is_tts_active", return_value=True), patch(
         "infrastructure.perception.voice_output.stop_playback", return_value=True
@@ -575,7 +578,7 @@ def test_turn_timing_excludes_tool_work(cfg, marker):
         session.note_agent_step("web_search", "start")
         time.sleep(0.15)                                  # 干活 0.15s
         session.note_agent_step("web_search", "end")
-        session.note_agent_step("express_to_human", "start")
+        session.note_agent_step("send_message", "start")
     session.note_turn_anchor("speak")
     session.push_tts_audio(b"wav", "回话。", 0)   # seq=0：下发排序从 0 起（乱序缓冲等首段）
     session._push_turn_timing()
@@ -794,7 +797,7 @@ def test_final_flush_after_definite_lands(cfg, marker):
     kwargs = mock_emit.call_args.kwargs
     assert kwargs["extra_payload"]["voice_in_progress"] is False
     # 终断=默认态不提醒（2026-11-02 zhp 措辞终版：只有"还在转写"才提）
-    assert kwargs["extra_payload"]["voice_progress_note"] == ""
+    assert kwargs["extra_payload"]["notes"].get("progress", "") == ""
     assert not session._buf.pending_content()             # 队列清空
     assert session._vad_speech_started_at == 0.0          # 本轮封口
 
@@ -941,21 +944,24 @@ def test_same_speaker_no_hard_flush(cfg, marker):
 
 
 def test_vp_degraded_fail_open(cfg, marker):
-    """声纹失效带（10 分钟无 user 命中）三放行（2026-11-02 打断失灵根治）：
-    ① 句级白字停播放行（确认句是比 partial 更强的真人证据）
+    """声纹失效带（10 分钟无 user 命中）行为（12-05 晚开放缺省定调）：
+    ① 句级白字停播：保守档（interrupt_playback_open=False 显式 opt-out）
+      收窄为指令式——degraded 非指令白字不停播（声纹失效+背景源失准 →
+      开放资格让位；喊停词恒开即停）；open（缺省）恢复「白字即停」。
     ② 注意力门放行（基于不可信判据的严格拦截=把真用户关门外）
-    ③ partial 级 _speaker_is_user_now 返回 None（判不了→打断保守放行）。"""
+    ③ partial 级 _speaker_is_user_now 返回 None（判不了）。"""
     from types import SimpleNamespace
 
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._agent_names = ("小满",)
     session.attention = "user"
+    session.interrupt_playback_open = False   # 先验保守档（显式 opt-out）
     # 失效带：从未命中（_last_user_hit_at=0）
     assert session._vp_degraded() is True
     assert session._speaker_is_user_now() is None          # ③
 
-    # ① 句级白字停播：matched=False 仍停（degraded fail-open）
+    # ① 句级白字停播：degraded 带非指令白字不停播（播报保守档 12-05 改判）
     stopped: list[int] = []
     session.note_agent_reply("小满正在播报今天的日程安排。")
     with patch.object(session, "_slice_sentence_pcm", return_value=None), patch(
@@ -976,7 +982,22 @@ def test_vp_degraded_fail_open(cfg, marker):
         side_effect=lambda **kw: stopped.append(1) or True,
     ):
         session._on_sentence("我说的话不被声纹认识但确实在说")
-    assert stopped == [1]                                    # ① 白字即停（degraded）
+    assert stopped == []                                     # ① 保守档：非指令白字不停播
+    with patch.object(session, "_tts_echo_suspect", return_value=True), patch(
+        "infrastructure.perception.voice_output.stop_playback",
+        side_effect=lambda **kw: stopped.append(1) or True,
+    ):
+        session._on_sentence("停")                           # 喊停词恒开
+    assert stopped == [1]                                    # ①' 喊停词即停
+    # open（缺省）：degraded 白字即停恢复
+    session.interrupt_playback_open = True
+    stopped.clear()
+    with patch.object(session, "_tts_echo_suspect", return_value=True), patch(
+        "infrastructure.perception.voice_output.stop_playback",
+        side_effect=lambda **kw: stopped.append(1) or True,
+    ):
+        session._on_sentence("我说的话不被声纹认识但确实在说")
+    assert stopped == [1]                                    # ①'' open：白字即停恢复
 
     # ② 注意力门：degraded 带 UNKNOWN 句放行进链路（无"注意力外"拦截）
     with patch(
@@ -1132,7 +1153,7 @@ def test_silent_period_lifecycle(cfg, marker):
         assert "小满，你在吗" in summary and "←触发句" in summary
         assert "触发了结束" not in summary           # 头部触发说明已删（2026-11-03 zhp：与尾部标注重复）
         k = mock_emit.call_args.kwargs
-        _ack = k["extra_payload"]["voice_ack_note"]
+        _ack = k["extra_payload"]["notes"].get("ack", "")
         assert "叫我做事" in _ack and "不必出声" in _ack      # 条件式 ack（2026-11-03 zhp：
         # 叫做事/问题完整→应；仅提到关键词→安静判断；76dd0ec 提示词改第一人称）
         assert not session._in_silent()             # 静默期已结束
@@ -1322,23 +1343,42 @@ def test_silent_summary_truncation(cfg, marker):
 
 
 def test_chitchat_does_not_interrupt(cfg, marker):
-    """指令式打断（2026-11-01 zhp："只有指令才打断"）：播报中旁人闲聊——
-    内容与播报完全对不上（确非回声）但不含点名/叫停词 → 不停播不闩锁。"""
+    """旁人闲聊打断语义（2026-12-05 晚开放缺省定调）：
+
+    - 保守档（interrupt_playback_open=False 显式 opt-out 逃生舱）：播报中
+      开放式资格全部让位——旁人闲聊/声纹判不了/声纹确证本人都不断，只认
+      指令式（喊停词零门槛 + 词表/点名）。背景源被坏声纹标成本人的实证见 10:52。
+    - open（缺省）：声纹确证本人 + ≥3 字非回声 → 断；旁人（False）仍拦。
+    """
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._agent_names = ("小满",)
+    session.interrupt_playback_open = False   # 先验保守档（显式 opt-out）
     stopped: list[int] = []
     session.note_agent_reply("小满正在播报今天的日程安排，上午有两个会。")
     with patch.object(web_voice, "is_tts_active", return_value=True), patch(
         "infrastructure.perception.voice_output.stop_playback",
         side_effect=lambda **kw: stopped.append(1) or True,
     ):
-        # 旁人闲聊（无触发词）：覆盖率极低也绝不打断
+        # ── 保守档：闲聊绝不断（含声纹确证本人），点名断 ──
+        session._user_interrupted = False
         session._maybe_barge_in("旁边同事在聊今天的午饭吃什么")
         assert stopped == [] and session._user_interrupted is False
-        # 同样内容点名的 → 打断
-        session._maybe_barge_in("小满旁边同事在聊午饭")
+        with patch.object(session, "_speaker_is_user_now", return_value=True):
+            session._maybe_barge_in("我有句要紧的话要说")   # 确证本人但非指令
+        assert stopped == [] and session._user_interrupted is False
+        session._maybe_barge_in("小满旁边同事在聊午饭")       # 点名=指令式
         assert stopped == [1] and session._user_interrupted is True
+        # ── open 档：确证本人 + 非回声 ≥3 字 → 断；旁人仍拦 ──
+        session.interrupt_playback_open = True
+        session._user_interrupted = False
+        with patch.object(session, "_speaker_is_user_now", return_value=True):
+            session._maybe_barge_in("我有句要紧的话要说")
+        assert len(stopped) == 2 and session._user_interrupted is True
+        session._user_interrupted = False
+        with patch.object(session, "_speaker_is_user_now", return_value=False):
+            session._maybe_barge_in("又一句完全无关的闲聊内容")
+        assert len(stopped) == 2 and session._user_interrupted is False
 
 
 # ── partial 尾巴兜底 + 空终断（2026-11-01"说完好几分钟都没形成输入"根治）──
@@ -1519,10 +1559,10 @@ def test_ack_note_on_name_call(cfg, marker):
     ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
         session._emit_to_instance("小满，帮我查个东西")
         ep1 = mock_emit.call_args.kwargs["extra_payload"]
-        assert "先自然地应一声" in ep1["voice_ack_note"]
+        assert "先自然地应一声" in ep1["notes"].get("ack", "")
         session._emit_to_instance("今天天气不错啊")
         ep2 = mock_emit.call_args.kwargs["extra_payload"]
-        assert ep2["voice_ack_note"] == ""
+        assert ep2["notes"].get("ack", "") == ""
 
 
 # ── 本地 ASR 档（2026-11-07 三档）：终断整段转写接 on_sentence 定稿链 ──────────
@@ -1790,3 +1830,501 @@ def test_interrupt_sets_voice_end_anchor_to_now(cfg, marker):
     time.sleep(0.01)
     session.note_playback_stopped_at(3, "被打断的半句")
     assert session._last_agent_spoke_at > before
+
+
+def test_mode_note_pure_delivery_no_time_policy():
+    """mode note 纯投递（2026-12-02 源头化）：hub 不自带任何去重/时间窗策略，
+    重复调用返回同一常量——一次性语义在注入层会话域账本（heartbeat）收口。"""
+    sess = _make_session({}, [])
+    n1 = sess._current_mode_note()
+    assert n1.strip()
+    assert sess._current_mode_note() == n1
+    sess.ambient = not sess.ambient
+    assert sess._current_mode_note().strip()
+    assert sess._current_mode_note() == sess._current_mode_note()
+
+
+# ── ASR 日预算阀（2026-12-03 zhp「怎么避免这个大量的消耗」）───────────────────
+
+
+@pytest.fixture
+def _budget_dir(monkeypatch, tmp_path):
+    """预算账本指到 tmp（get_instance_data_dir 打桩）。"""
+    monkeypatch.setattr(
+        "infrastructure.config.get_instance_data_dir", lambda: tmp_path
+    )
+    return tmp_path
+
+
+def test_asr_budget_accumulate_and_gate(cfg, _budget_dir, monkeypatch):
+    monkeypatch.setenv("ASR_DAILY_BUDGET_MIN", "300")
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    assert not session._asr_budget_exceeded()
+    session._asr_budget_add(299)
+    assert not session._asr_budget_exceeded()
+    session._asr_budget_add(5)
+    assert session._asr_budget_exceeded()
+
+
+def test_asr_budget_tick_counts_only_open_cloud_stream(cfg, _budget_dir):
+    """记账拍：云端流开着记 0.5 分钟；流 None / 本地档不记（本地零计费）。"""
+    session = _make_session(cfg, [])
+    session._cloud_lazy = True
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == 0.0
+    session._stream = object()
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == 0.5
+    session._cloud_lazy = False   # 本地 sensevoice 档
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == 0.5
+
+
+def test_asr_budget_gate_blocks_reopen_once_notice(cfg, _budget_dir, monkeypatch):
+    """超预算：补开器拒开 + 一次性 asr_error 通知（不再起重开线程）。"""
+    monkeypatch.setenv("ASR_DAILY_BUDGET_MIN", "300")
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._cloud_lazy = True
+    session._asr_budget_add(999)
+    session._kick_reopen()
+    assert session._stream_creating is False
+    assert any(
+        p.get("type") == "asr_error" and "预算" in p.get("message", "")
+        for p in pushed
+    )
+    session._kick_reopen()
+    assert len([p for p in pushed if p.get("type") == "asr_error"]) == 1
+
+
+def test_asr_budget_resets_next_day(cfg, _budget_dir, monkeypatch):
+    """跨日自动恢复：昨日账本作废、分钟数与通知旗一并重置。"""
+    import datetime as dt
+    import json as _json
+
+    monkeypatch.setenv("ASR_DAILY_BUDGET_MIN", "300")
+    session = _make_session(cfg, [])
+    session._asr_budget_add(999)
+    assert session._asr_budget_exceeded()
+    (_budget_dir / "asr_budget.json").write_text(_json.dumps(
+        {"date": (dt.date.today() - dt.timedelta(days=1)).isoformat(),
+         "minutes": 999.0, "notified": True}), encoding="utf-8")
+    assert not session._asr_budget_exceeded()
+    assert session._asr_budget_state()["notified"] is False
+
+
+def test_asr_budget_disabled_by_default(cfg, _budget_dir, monkeypatch):
+    """缺省关闭（2026-12-03 zhp「不要加这种限制」）：不设 env 永不咬人，
+    上限只是兜底逃生口，消耗控制归机制=开闸判据。"""
+    monkeypatch.delenv("ASR_DAILY_BUDGET_MIN", raising=False)
+    session = _make_session(cfg, [])
+    session._asr_budget_add(99999)
+    assert not session._asr_budget_exceeded()
+
+
+def test_asr_budget_zero_disables_gate(cfg, _budget_dir, monkeypatch):
+    """ASR_DAILY_BUDGET_MIN≤0 = 关闸逃生口。"""
+    monkeypatch.setenv("ASR_DAILY_BUDGET_MIN", "0")
+    session = _make_session(cfg, [])
+    session._asr_budget_add(99999)
+    assert not session._asr_budget_exceeded()
+
+
+# ── 唤醒分流门（2026-12-03 zhp「常听+三分流」P1：云端前声学分闸）────────────
+
+
+def _gate_pcm(amp: int) -> bytes:
+    import struct as _struct
+
+    return _struct.pack("<256h", *([amp] * 256))
+
+
+def _drive_gate(session, speech_amp: int, noise_amp: int,
+                n_speech: int = 25, n_silence: int = 5):
+    """喂门：先铺底噪静音帧再喂人声帧，返回最后一个人声帧的判定。"""
+    for _ in range(n_silence):
+        session._wake_gate_permits(_gate_pcm(noise_amp), False)
+    out = None
+    for _ in range(n_speech):
+        out = session._wake_gate_permits(_gate_pcm(speech_amp), True)
+    return out
+
+
+def test_wake_gate_quiet_room_any_voice_allows(cfg):
+    """安静屋（底噪≈0）：任何声音都算突出——隔房间喊也开。"""
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=3000, noise_amp=40) is True
+
+
+def test_wake_gate_murky_blocked_and_holdover_stays_blocked(cfg, monkeypatch):
+    """办公室底噪高、人声勉强高过底噪（ratio<1.4）→ 不上云；
+    余晖静音帧继续拦——流不能被静默打开。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=2400, noise_amp=2000) is False
+    assert session._wake_gate_permits(_gate_pcm(2000), False) is False
+
+
+def test_wake_gate_new_loud_utterance_after_quiet_recovers(cfg, monkeypatch):
+    """糊声轮被拦后，静默 ≥1s 收尾，新一轮真话（ratio≥2）放行。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=2400, noise_amp=2000) is False
+    for _ in range(65):
+        session._wake_gate_permits(_gate_pcm(2000), False)
+    assert _drive_gate(session, speech_amp=8000, noise_amp=2000) is True
+
+
+def test_wake_gate_voiceprint_false_never_blocks(cfg, monkeypatch):
+    """12-03 实弹教训：声纹 False 连突出 26 倍的呼喊都拦过——声纹永不拦载。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._stream = None
+    session._vad_is_user = False
+    # 安静屋 + 高突出度，声纹说不是主人：照样放行
+    assert _drive_gate(session, speech_amp=6000, noise_amp=40) is True
+
+
+def test_wake_gate_bypass_when_stream_open(cfg):
+    """对话中（流开着）门旁路——醒着全听。"""
+    session = _make_session(cfg, [])
+    session._stream = object()
+    assert session._wake_gate_permits(_gate_pcm(100), True) is True
+
+
+def test_wake_gate_master_voiceprint_always_allows(cfg):
+    """声纹判明主人：无条件放行（声纹只做放行偏向不做拦载）。"""
+    session = _make_session(cfg, [])
+    session._stream = None
+    session._vad_is_user = True
+    assert _drive_gate(session, speech_amp=2400, noise_amp=2000) is True
+
+
+def test_wake_gate_shadow_never_blocks(cfg, monkeypatch):
+    """shadow 模式：判定只进日志，行为零变化。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "shadow")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=2400, noise_amp=2000) is True
+
+
+# ── 区间账本（2026-12-03 zhp 三原则：投递即消费/只有一条线/没有补丁）────────
+
+
+def _ledger_feed_ring(session, n_bytes: int) -> None:
+    session._pcm_ring = bytearray(n_bytes)
+    session._pcm_dropped = 0
+
+
+def test_ledger_delivery_advances_watermark(cfg):
+    """原则1：交付即消费——水位推进到 ASR 已听位，不越过在途活语音。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    _ledger_feed_ring(session, 1000)
+    session._asr_heard_abs = 50000
+    session.feed_sentence("账本测试。")
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._flush_pending(force=True)
+    assert session._consumed_abs_hi == min(50000, 1000)
+
+
+def test_ledger_consumed_definite_dropped_in_enforce(cfg, monkeypatch):
+    """已消费区间的定稿重识别 → enforce 下不入队不上屏（投递即消费）。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    session._consumed_abs_hi = 40000   # [0,32k) 已消费
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._on_sentence("旧话重识别。", bg_ms=0, ed_ms=1000)
+        session._flush_pending(force=True)
+    assert not session._buf.has_unflushed()
+    assert not any(d.get("type") == "event_sent" for d in pushed)
+
+
+def test_ledger_shadow_keeps_behavior_unchanged(cfg, monkeypatch):
+    """shadow（缺省）：判定只进日志，已消费定稿照旧入队——行为零变化。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "shadow")
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    session._consumed_abs_hi = 40000
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._on_sentence("旧话重识别。", bg_ms=0, ed_ms=1000)
+        session._flush_pending(force=True)
+    assert any(d.get("type") == "event_sent" for d in pushed)
+
+
+def _stall_only_hits(session):
+    """布置成只有 ASR停吐 命中：VAD/门/停嘴证据全部新鲜。"""
+    now = time.time()
+    session._last_vad_speech_at = now - 0.1
+    session._last_gate_open_at = now - 0.1
+    session._last_speech_at = now - 0.1
+    session._last_asr_activity_at = now - 5.0   # 停吐 5s ≥1.75s
+
+
+def test_ledger_retranscribe_window_bans_fallback_in_enforce(cfg, monkeypatch):
+    """恢复禁手窗内，停吐兜底不交半句（enforce）；窗口过恢复兜底。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._buf.feed_partial("你好，今天天气真不错呀", key="conn1")
+    assert session._buf.pending_content()
+    _stall_only_hits(session)
+    session._retranscribe_until = time.time() + 10
+    ok, reason = session._delivery_decision(force=False)
+    assert ok is False
+    session._retranscribe_until = 0.0
+    ok, reason = session._delivery_decision(force=False)
+    assert ok is True and "ASR停吐" in reason
+
+
+def test_ledger_retranscribe_window_shadow_keeps_fallback(cfg, monkeypatch):
+    """shadow：窗口内禁手只记日志，兜底照常交（行为零变化）。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "shadow")
+    session = _make_session(cfg, [])
+    session._buf.feed_partial("你好，今天天气真不错呀", key="conn1")
+    _stall_only_hits(session)
+    session._retranscribe_until = time.time() + 10
+    ok, reason = session._delivery_decision(force=False)
+    assert ok is True and "ASR停吐" in reason
+
+
+def test_ledger_confirmed_content_not_banned_by_window(cfg, monkeypatch):
+    """禁手只挡未定稿半句：全定稿内容即使窗内也照常交（正常主路无感）。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._buf.feed_sentence("定稿完整句。")
+    assert session._buf.is_fully_confirmed()
+    _stall_only_hits(session)
+    session._retranscribe_until = time.time() + 10
+    ok, reason = session._delivery_decision(force=False)
+    assert ok is True
+
+
+def test_ledger_stuck_ban_once_per_episode(cfg, monkeypatch):
+    """连续 STUCK 禁手只开一次窗（19:15 长独白丢字实锤：STUCK 每 3s 续
+    12s 窗=无限禁言=不成句内容永久丢）；回合被划断后允许再禁。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
+    session = _make_session(cfg, [])
+    buf = session._buf
+    buf.feed_partial("然后就是电脑不是核心逻辑，是蹭电脑，是玩游戏", key="conn1")
+    assert buf.pending_content()
+    buf.first_pending_at = time.time() - 9.0
+    session._last_emit_at = time.time() - 30.0
+    # 第一回 STUCK：开窗（缺省 3s）
+    session._log_stuck_if_any()
+    assert session._stuck_ban_used is True
+    first_until = session._retranscribe_until
+    assert first_until > time.time()
+    # 同回合第二回 STUCK（绕过 3s 限频）：不续窗
+    session._stuck_warned_at -= 3.1
+    session._log_stuck_if_any()
+    assert session._retranscribe_until == first_until
+    # definite 到（与 _on_sentence 同款复位）=新回合：允许再禁
+    session._stuck_ban_used = False
+    session._stuck_warned_at -= 3.1
+    session._log_stuck_if_any()
+    assert session._retranscribe_until > first_until
+
+
+def test_tts_hold_freeze_preserves_order(cfg, monkeypatch):
+    """押有段=出口冻结（22:49:44 实锤 seq=6 插队已押的 3/4/5 → 先播了
+    后说的）：换气残烟期的新段必须排队尾不得直通，释放按扣住顺序补播。"""
+    from infrastructure.perception.web_voice import get_web_voice_hub
+
+    monkeypatch.setattr(
+        "infrastructure.perception.voice_output.is_tts_enabled", lambda iid: True
+    )
+    session = _make_session(cfg, [])
+    hub = get_web_voice_hub()
+    hub._session = session
+    session.hold_tts_audio(b"w3", "三", 3, 0.0)
+    session.hold_tts_audio(b"w4", "四", 4, 0.0)
+    session._last_vad_speech_at = time.time() - 2.0   # 换气残烟（>1.5s）
+    pushed: list[int] = []
+    monkeypatch.setattr(
+        session, "push_tts_audio", lambda wav, text, seq=-1: pushed.append(seq) or True
+    )
+    ok = hub.push_tts_audio("iid-x", b"w6", "六", 6)
+    assert ok is False                      # 冻结：拒绝直通
+    assert pushed == []                     # seq=6 没有插队飞出
+    assert [s for _, _, s, _, _ in session._held_tts] == [3, 4, 6]
+    released = session._release_held_tts()  # 停嘴释放：按序补播
+    assert pushed == [3, 4, 6]
+    assert released == 3
+
+
+def test_buffer_revision_alignment_short_sentence_threshold(cfg):
+    """修订对齐阈值分母=来句（15:23:30/32 双交实锤：33 字修订句永远够不到
+    0.6*160 窗口线 → 同句修订整句重交）。同句修订应吞掉不入队。"""
+    session = _make_session(cfg, [])
+    buf = session._buf
+    buf._delivered_tail = (
+        "因为10月份确实是有这个bug我我们也修了应该12月份应该不会有这个"
+        + "程序一直在改" * 6
+    )
+    buf.feed_sentence("因为11月份确实是有这个 bug 我我们也修了，应该12月份应该不会有这东西。")
+    joined = "".join(buf._done)
+    assert "因为11月份" not in joined
+
+
+# ── 模式提示点名回应动词（2026-12-03 send_message 事故锁形）──────────────
+
+
+def test_mode_note_names_send_message_with_channel(cfg):
+    """旁听/对话道的模式提示必须点名 send_message 并给通道实值——
+    事故：提示只说"自然回应"，send_message 改名/参数统一后模型纯文本
+    应答（纯文本不合成=静默，浩普喊三声没反应）。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    note = session._current_mode_note()
+    assert "send_message" in note
+    assert "channel=" in note
+
+
+def test_mode_note_customer_channel_value(cfg):
+    """客户语音会话：提示里的 channel 是会话实值 customer:<id>。"""
+    pushed: list[dict] = []
+    with patch.object(WebVoiceSession, "start", return_value=True):
+        session = WebVoiceSession(
+            "iid-x", config=cfg, push_client=pushed.append, customer="zhp")
+    note = session._current_mode_note()
+    assert 'channel="customer:zhp"' in note
+
+
+def test_wake_gate_ghost_quiet_room_blocked_in_enforce(cfg, monkeypatch):
+    """静室幽灵（16:53 实测：RMS 0~37 近静音被 VAD 判人声，零底噪 ratio 巨大
+    全放行=持续烧钱）——近场响度线下 enforce 拦截，余晖静音帧继续拦。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=100, noise_amp=40) is False
+    assert session._wake_gate_permits(_gate_pcm(40), False) is False
+
+
+def test_wake_gate_ghost_shadow_allows(cfg, monkeypatch):
+    """shadow：幽灵判定只进日志，行为零变化（铁律）。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "shadow")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=100, noise_amp=40) is True
+
+
+def test_wake_gate_ghost_promote_never_self_flips(cfg, monkeypatch):
+    """零底噪下幽灵 ratio 巨大——promote 加近场线后不得自我翻案；
+    真声（近场响度够）仍 promote。"""
+    monkeypatch.setenv("ASR_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._stream = None
+    assert _drive_gate(session, speech_amp=100, noise_amp=40) is False
+    session._wake_gate_last_check = time.time() - 2.0   # 触发 1s 复查
+    out = None
+    for _ in range(20):
+        out = session._wake_gate_permits(_gate_pcm(100), True)   # ratio=2.5≥2 但 avg<250
+        assert out is False   # 幽灵不得靠 ratio 翻案
+    out = None
+    for _ in range(25):
+        session._wake_gate_last_check = time.time() - 2.0   # 每帧触发复查
+        out = session._wake_gate_permits(_gate_pcm(600), True)   # 近场真声
+        if out is True:
+            break
+    assert out is True   # 真声 promote 放行
+
+
+# ── 降噪剥离前端（2026-12-03 zhp「剥离为空则不投递」）──────────────────────
+
+
+class _FakeVadNs:
+    # 假剥离后 VAD：恒返回构造时的判定
+
+    def __init__(self, verdict):
+        self.v = verdict
+
+    def feed(self, pcm):
+        return self.v
+
+
+class _FakeDen:
+    """假降噪器：strip=True 输出全零（剥离为空），否则原样通过。"""
+
+    def __init__(self, strip: bool):
+        self.strip = strip
+
+    def run(self, samples, sample_rate):
+        import numpy as np
+        out = np.zeros_like(samples) if self.strip else samples
+        class _R:
+            pass
+        r = _R()
+        r.samples = out
+        return r
+
+
+def test_ns_enforce_suppresses_ghost_frames(cfg, monkeypatch):
+    """enforce：原始 VAD 说有人声、剥离为空 → 压制（不刷新话音计时）。"""
+    monkeypatch.setenv("NS_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._ns = _FakeDen(strip=True)
+    session._vad_ns = _FakeVadNs(False)
+    session._stream = None
+
+    class _RawVadAlways:
+        def feed(self, pcm):
+            return True
+    session._vad = _RawVadAlways()
+    for _ in range(24):
+        session.feed_pcm(_gate_pcm(100))   # 原始VAD喊人声，剥离后没有
+    assert session._vad_true_run_ms == 0   # 幽灵帧不得刷新任何话音计时
+    assert session._last_vad_speech_at == 0.0
+
+
+def test_ns_shadow_keeps_vad_bookkeeping(cfg, monkeypatch):
+    """shadow：只记分歧，原始 VAD 的话音计时照常刷新（行为零变化）。"""
+    monkeypatch.setenv("NS_GATE_MODE", "shadow")
+    session = _make_session(cfg, [])
+    session._ns = _FakeDen(strip=True)
+    session._vad_ns = _FakeVadNs(False)
+    session._stream = None
+
+    class _RawVadAlways:
+        def feed(self, pcm):
+            return True
+    session._vad = _RawVadAlways()
+    for _ in range(24):
+        session.feed_pcm(_gate_pcm(100))
+    assert session._vad_true_run_ms > 0    # 话音计时照常（零变化）
+
+
+def test_ns_gate_exempt_during_playback(cfg, monkeypatch):
+    """播报中零干预（2026-12-05 双讲吞话实证）：enforce+TTS 播报中，剥离为空
+    也不压制原始 VAD——浏览器 AEC 把 TTS 回声与抢话一起衰减，GTCRN 对衰减
+    残段剥成空，"剥离为空"在播报中不是幽灵证据而是双讲常态（10:38 一秒
+    38 连压制、真话没进 ASR）。"""
+    monkeypatch.setenv("NS_GATE_MODE", "enforce")
+    session = _make_session(cfg, [])
+    session._ns = _FakeDen(strip=True)
+    session._vad_ns = _FakeVadNs(False)
+    session._stream = None
+
+    class _RawVadAlways:
+        def feed(self, pcm):
+            return True
+    session._vad = _RawVadAlways()
+    with patch.object(web_voice, "is_tts_active", return_value=True):
+        for _ in range(24):
+            session.feed_pcm(_gate_pcm(100))   # 播报中真话：原始VAD喊人声
+    assert session._vad_true_run_ms > 0        # 原始 Silero 站住，不压制

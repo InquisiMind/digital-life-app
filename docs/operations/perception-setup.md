@@ -144,7 +144,7 @@ python scripts/perception_daemon.py --instance zero --mode cli
      type=0 确认句 = 云端断句点）
   → 每句 emit perception_signal（reply_channel=voice + quick_first_reply）
   → 实例首轮 LLM 调用降 quick 档速答（所有事件皆然，2026-11-29），之后回基本档继续干活
-  → 回复走 express_to_human → voice:speaker → 本地 TTS 扬声器
+  → 回复走 send_message → voice:speaker → 本地 TTS 扬声器
 ```
 
 要点：
@@ -158,7 +158,7 @@ python scripts/perception_daemon.py --instance zero --mode cli
 
 - **模型**：语音小张（6f307170）用 DS 官方 `deepseek-flash`（控制台名 DeepSeek-V4.1-Flash-1017）。实测同 payload 比 GLM 快：首响 1-3.6s（GLM 2-4s 且晚高峰尖刺 6-9s）。DS 严格校验由 `DeepSeekProvider`（providers.py）+ `_sanitize_payload_messages` 归一消化：null content→""、孤儿 tool→user、剥历史 reasoning_content、`thinking:disabled`（V4 思考模式拒绝"tool 结尾"的 agent 循环形状）
 - **流式**：`agent._chat` SSE 流式消费（provider `supports_stream` 声明，env `DIGITAL_LIFE_LLM_STREAM=0` 可关），read 超时退化为 chunk 间隔
-- **提前按句 TTS**：`infrastructure/ai/tool_stream.py` 增量解码 express_to_human 的 text 参数，句成即 `speak()`（不必等整段生成完）；分派时经 `voice_prespeak_offset` ContextVar 剥已播前缀只播尾巴，日志记全文。首句发声 ≈ 说完后 2s
+- **提前按句 TTS**：`infrastructure/ai/tool_stream.py` 增量解码 send_message 的 text 参数，句成即 `speak()`（不必等整段生成完）；分派时经 `voice_prespeak_offset` ContextVar 剥已播前缀只播尾巴，日志记全文。首句发声 ≈ 说完后 2s
 - **打断（barge-in）**：播报中若讯飞 partial 与最近播报文本"覆盖率 <0.5"（`web_voice._maybe_barge_in`）= 真人插话 → `stop_playback()` 停声（模型继续干活、文字照常下发前端）；回声（覆盖率高）忽略。被打断后下一句绕过回声闸门直接注入
 - **前端**：/voice 字幕区显示小张回复（绿色"小张 · "前缀）与打断提示
 - **TTS 声音**：`perception.tts_voice` 配置。zm_030/zf_001=本地 Kokoro 神经声（kokoro_tts_server :8300）；zh-CN-*=edge-tts 云端；macOS 声名=say。讯飞在线合成未接——Kokoro/edge 已够用，要接再加引擎

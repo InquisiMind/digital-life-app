@@ -55,7 +55,7 @@ def attach_speckit_plan(task_id: str, speckit: dict[str, Any]) -> dict[str, Any]
                 "## SpecKit 拆解\n"
                 "- 先阅读 `speckit/spec.md` 明确目标和验收标准。\n"
                 "- 再按 `speckit/plan.md` 和 `speckit/tasks.md` 执行。\n"
-                "- 完成后写入 task_note，并通过 express_to_human 回复结果。"
+                "- 完成后写入 task_note，并通过 send_message 回复结果。"
             )
         notes_file.write_text(
             existing_notes.rstrip()

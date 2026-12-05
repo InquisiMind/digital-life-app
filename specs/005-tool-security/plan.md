@@ -52,7 +52,7 @@ OS 层 sandbox-exec：profile 动态生成（内核强制）
 - 任何档位弹卡；"允许一次"也仅本次
 
 ### 分级默认（risk 推断）
-- 内置工具表：显式标注（terminal/execute_code/process=L2；express_to_human/
+- 内置工具表：显式标注（terminal/execute_code/process=L2；send_message/
   send_chat_message/feishu/web=L3；register_*/subagent=L4；其余 L0/L1）
 - 自注册工具：一律 L4（模型注册的工具不可信为低危）
 

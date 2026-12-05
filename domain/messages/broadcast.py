@@ -248,7 +248,7 @@ def broadcast_outbound(
 
     msg_ref:
       优先用平台返回的真实 msg_id 做去重(接收方 UNIQUE(source, msg_ref));
-      如果调用方传空(如 express_to_human 快速路径没等飞书回 msg_id),
+      如果调用方传空(如 send_message 快速路径没等飞书回 msg_id),
       本地生成一个唯一 ref,保证 broadcast 仍然触发——历史 BUG:msg_id="" 守卫
       让 alpha→zero 广播全部静默跳过,zero 误以为 alpha 没说话 → 看到的人类
       后续追问被错误归到 zero 头上。

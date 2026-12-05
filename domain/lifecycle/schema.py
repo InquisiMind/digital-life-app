@@ -265,7 +265,7 @@ def activate_personal_assistant(instance_id: str) -> None:
                 "用户需要处理的、或者需要未来提醒他的。考虑一下如何帮助用户。\n\n"
                 "用 sense_social_feed 获取最新的用户消息(飞书群, daemon 每 30min 拉取)。\n"
                 "拿到消息后按 personal_assistant skill 的方法论执行:\n"
-                "需要做的形成待办, 需要提醒的发 express_to_human, 没什么就跳过。\n\n"
+                "需要做的形成待办, 需要提醒的发 send_message, 没什么就跳过。\n\n"
                 "不强制每次有产出。这条是我「持续关注用户」的常驻信号。"
             ),
             priority="medium",

@@ -290,12 +290,14 @@ class AudioSenseService:
             return ""
 
     def _emit_wake(self, transcript: str, target_instance: str) -> None:
-        """emit perception_signal（唤醒）。"""
+        """emit perception_signal（唤醒）。KWS 命中=声学层点名，恒快速道。"""
         try:
+            from infrastructure.perception.voice_lane import Lane
             from infrastructure.perception.voice_router import emit_segment_to_instance
             from infrastructure.perception.config import load_config
             cfg = load_config(target_instance)
-            emit_segment_to_instance(target_instance, transcript, "", cfg)
+            emit_segment_to_instance(target_instance, transcript, "", cfg,
+                                     lane=Lane.FAST)
         except Exception:
             logger.exception("emit_wake failed")
 
@@ -458,13 +460,16 @@ class AudioSenseService:
             cfg = load_config(instance_id)
 
             def _on_transcript(wav_path: str, text: str) -> None:
-                """每段转写完成 → 注入实例作为 perception_signal。"""
+                """每段转写完成 → 注入实例。手动会话=KWS 点名后的对话态，
+                全部快速道（2026-12-03 语音 lane：会话状态拥有方判 FAST）。"""
                 if not text or not text.strip():
                     logger.debug("empty transcript, skip injection")
                     return
                 try:
+                    from infrastructure.perception.voice_lane import Lane
                     from infrastructure.perception.voice_router import emit_segment_to_instance
-                    emit_segment_to_instance(instance_id, text, wav_path, cfg)
+                    emit_segment_to_instance(instance_id, text, wav_path, cfg,
+                                             lane=Lane.FAST)
                     logger.info("voice segment injected to %s: %s",
                                 instance_id[:8], text[:40])
                 except Exception:

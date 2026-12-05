@@ -40,7 +40,7 @@ def test_ask_blocks_execute_but_allows_speech(inst, tmp_path):
     r = guard.guard_tool_call("terminal", {"command": "ls"}, inst)
     assert r["ok"] is False and r["level"] == "needs_confirm"
     # 发言豁免：TA 必须能开口请求授权
-    assert guard.guard_tool_call("express_to_human", {"text": "需要授权"}, inst)["ok"] is True
+    assert guard.guard_tool_call("send_message", {"text": "需要授权"}, inst)["ok"] is True
     # L1 写不受 ask 影响（路径在工作区语义内）
     assert guard.guard_tool_call("write_file", {"path": None}, inst)["ok"] is True
 
@@ -49,7 +49,7 @@ def test_strict_blocks_workspace_write(inst, tmp_path):
     _set_policy(tmp_path, inst, "strict")
     r = guard.guard_tool_call("write_diary", {"content": "x"}, inst)
     assert r["ok"] is False and r["level"] == "needs_confirm"
-    assert guard.guard_tool_call("express_to_human", {"text": "x"}, inst)["ok"] is True
+    assert guard.guard_tool_call("send_message", {"text": "x"}, inst)["ok"] is True
 
 
 def test_reason_carries_policy_name(inst, tmp_path):

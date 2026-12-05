@@ -12,7 +12,7 @@ from .crud import (
     create_plan, list_plans, complete_plan, skip_plan, update_plan,
     add_note, read_notes,
     create_todo, list_todos, get_todo, update_todo, delete_todo, cancel_todos_by_task,
-    resolve_skill_for_task_type, resolve_skill_for_current_task,
+    resolve_skill_for_task_type, resolve_skill_for_current_task, skill_name_for_task_type,
 )
 from .session_tracking import (
     record_session_human_reply,
@@ -71,5 +71,6 @@ __all__ = [
     "update_todo",
     "resolve_skill_for_task_type",
     "resolve_skill_for_current_task",
+    "skill_name_for_task_type",
     "check_task_momentum",
 ]

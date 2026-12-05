@@ -182,6 +182,16 @@ def register_task_tools(
                 if detail is not None:
                     detail["session_trail"] = _task_session_trail(task_id)
                 result["task_detail"] = detail
+                # 开工时刻注入方法论全文（2026-12-03 按需注入改制：T0 只留
+                # 指针，开工那一刻才是方法论的生效时刻）
+                try:
+                    from domain.todos import resolve_skill_for_task_type
+                    _t = detail.get("type") or (detail.get("task") or {}).get("type") or ""
+                    _skill = resolve_skill_for_task_type(_t).strip()
+                    if _skill:
+                        result["methodology"] = _skill
+                except Exception:
+                    pass
                 if others:
                     titles = "、".join(((t.get("title") or "")[:14]) for t in others[:2])
                     result["warn"] = (
@@ -240,17 +250,12 @@ def register_task_tools(
         schema={
             "name": "todo",
             "description": (
-                "待办/任务管理工具——创建、查看、推进、完成我要做的事。"
-                "一切皆待办：小到回一条消息、大到搭建系统，都是这条工具管。"
-                "action='create' 创建（title必填，title 写成动词开头的行动步骤：一步能推进、做完可验收；description 写清背景与为什么——任务要有认知；强烈建议同时填 acceptance_criteria 写明完成标准；拆解大任务时传 parent_id 建成子账——子账是行动步骤，一个父账拆出多个子账）；"
-                "action='list' 列出；"
-                "action='get' 查看完整详情：历史笔记/会话轨迹/计划/进度；"
-                "action='update' 改属性（含 parent_id 拆解/挂父、has_workspace 挂空间、acceptance_criteria 补完成标准）；"
-                "action='pause' 暂停——卡住的账不能躺平：必须写一条 todo_note 说清卡点与恢复条件（等谁/缺什么/几号重启），或决定绕行/降级/求助；"
-                "action='start' 获取任务详情并开工——返回全量详情（描述/完成标准/历史笔记/计划步骤），取详情即签到开始执行（查了=开始）；"
-                "action='done' 完成（需先执行+回复用户）；"
-                "action='cancel' 取消；"
-                "action='search' 搜索。"
+                "待办/任务管理——我要做的事都走这条账（一切皆待办）。action：\n"
+                "· create 建账；list 列出；get 查完整详情；search 搜关键词\n"
+                "· update 改属性；start 取详情开工（查了=开工）\n"
+                "· done 完成（前提=已执行且已回复对方）\n"
+                "· pause 暂停——必须配 todo_note 说清卡点与恢复条件，卡账不能躺平；cancel 取消\n"
+                "建账质量与拆解（parent_id 子账）见各参数说明。"
             ),
             "parameters": {
                 "type": "object",
@@ -262,6 +267,10 @@ def register_task_tools(
                     },
                     "todo_id": {"type": "string", "description": "待办ID（get/update/start/pause/done/cancel必填）"},
                     "title": {"type": "string", "description": "任务标题（create必填）"},
+                    "parent_id": {
+                        "type": "string",
+                        "description": "挂到父账=拆解大任务（子账=行动步骤，父账看板聚合子账进度）；传 '' 清空解除父子关系。create/update 均可传。",
+                    },
                     "description": {"type": "string", "description": "任务详细描述——写下背景、上下文、为什么要做这件事；别只重复标题。"},
                     "acceptance_criteria": {
                         "type": "string",
@@ -324,6 +333,47 @@ def register_task_tools(
         check_fn=lambda: True,
         emoji="📋",
         max_result_size_chars=8000,
+    )
+
+    # ── task_skill：待办执行方法论按需取（2026-12-03 按需注入改制）──
+    def _handle_task_skill(args: Dict[str, Any], **_) -> str:
+        todo_id = (args.get("todo_id") or "").strip()
+        try:
+            from domain.todos import resolve_skill_for_task_type
+            task_type = ""
+            if todo_id:
+                d = get_task(todo_id)
+                if d is None:
+                    return _j({"ok": False, "reason": f"待办 {todo_id} 不存在"})
+                task_type = d.get("type") or (d.get("task") or {}).get("type") or ""
+            else:
+                tasks = list_tasks(status_filter="in_progress")
+                if tasks:
+                    task_type = tasks[0].get("type") or ""
+            return _j({
+                "ok": True,
+                "task_type": task_type or "(默认 todo_execution 通用方法论)",
+                "methodology": resolve_skill_for_task_type(task_type).strip(),
+            })
+        except Exception as e:
+            return _j({"ok": False, "reason": f"{type(e).__name__}: {e}"})
+
+    registry.register(
+        name="task_skill",
+        toolset="actions",
+        schema={
+            "name": "task_skill",
+            "description": "取待办的执行方法论全文（task.type→skill 映射）。开工/切换任务时调；不传 todo_id=当前 in_progress 那条。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todo_id": {"type": "string", "description": "待办 ID（可选，缺省=最近 in_progress）"},
+                },
+            },
+        },
+        handler=_handle_task_skill,
+        check_fn=lambda: True,
+        emoji="🧭",
     )
 
     # ── task_plan ──

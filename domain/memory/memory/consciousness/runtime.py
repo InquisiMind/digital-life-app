@@ -96,7 +96,6 @@ def _plans_path() -> Path: return _mem_dir() / "PLANS.md"
 def _rules_path() -> Path: return _mem_dir() / "RULES.md"
 def _context_path() -> Path: return _mem_dir() / "CONTEXT.md"
 def _lessons_path() -> Path: return _mem_dir() / "LESSONS.md"
-def _self_knowledge_path() -> Path: return _mem_dir() / "SELF_KNOWLEDGE.md"
 def _insights_path() -> Path: return _mem_dir() / "INSIGHTS.md"
 
 _MAX_ENTRIES = 50
@@ -985,7 +984,7 @@ def add_lesson(text: str, entities: list[str] | None = None, section: str = "oth
     section 是主题分类,LESSONS.md 按这个组织。可选:
       - trading    交易策略 / 量化
       - system     代码工程 / 系统行为
-      - tool       工具使用 (express_to_human / terminal / sense_*)
+      - tool       工具使用 (send_message / terminal / sense_*)
       - workflow   工作方式 / 复盘方法论
       - rule       沟通规则 / 权限边界
       - other      其他
@@ -1091,29 +1090,6 @@ def add_lesson(text: str, entities: list[str] | None = None, section: str = "oth
             pass
         _write_entities(entities, memory_type="lesson",
                         memory_id=f"lesson:{section}:{ts}", snippet=text)
-
-
-# ---- 自我认知 (SELF_KNOWLEDGE) ----
-
-
-def read_self_knowledge() -> str:
-    """读自我认知档案。观察自己的行为模式。"""
-    if not _self_knowledge_path().exists():
-        return ""
-    return _self_knowledge_path().read_text(encoding="utf-8")
-
-
-def update_self_knowledge(text: str, mode: str = "append") -> None:
-    """更新自我认知档案。mode: append（追加）/ replace（整体替换）。"""
-    _ensure_files()
-    if not _self_knowledge_path().exists():
-        _self_knowledge_path().write_text("# 自我认知\n\n观察到的行为模式。这是我的自省档案。\n\n", encoding="utf-8")
-    if mode == "replace":
-        _self_knowledge_path().write_text(text, encoding="utf-8")
-    else:
-        entry = f"\n- [{now_iso()}] {text.strip()}\n"
-        with _self_knowledge_path().open("a", encoding="utf-8") as f:
-            f.write(entry)
 
 
 def dedup_lessons() -> str:
@@ -1227,8 +1203,6 @@ __all__ = [
     "update_context",
     "read_lessons",
     "add_lesson",
-    "read_self_knowledge",
-    "update_self_knowledge",
     "dedup_lessons",
     "check_memory_health",
     "read_daily",

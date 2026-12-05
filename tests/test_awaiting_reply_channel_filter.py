@@ -182,7 +182,7 @@ def test_snapshot_scenario_channel_independence(tmp_path, monkeypatch):
 def test_resend_to_same_channel_resets_timer(tmp_path, monkeypatch):
     """同通道重发 → 清旧的 + 建新的（计时重置）。
 
-    express_to_human 实现：先 cancel_alarms_by_filter("awaiting_reply", {channel})
+    send_message 实现：先 cancel_alarms_by_filter("awaiting_reply", {channel})
     再 set_alarm 新的。这里直接模拟这两个步骤。
     """
     db_path = _setup_isolated_db(tmp_path, monkeypatch)

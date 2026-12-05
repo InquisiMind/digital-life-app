@@ -51,11 +51,11 @@ L4_LIFECYCLE_PROMPT = r"""# 🧬 意识唤醒
 (语气、口头禅、说话风格是我的个性, 写在我的人设里——这里只管"说还是不说"的纪律。)""".strip()
 
 
-def render_l4_lifecycle(speech_tool: str = "express_to_human") -> str:
-    """L4 渲染：发言工具名按运行体工具面解析后填入（实例=express_to_human，
+def render_l4_lifecycle(speech_tool: str = "send_message") -> str:
+    """L4 渲染：发言工具名按运行体工具面解析后填入（实例=send_message，
     服务型=业务注册的发言工具，见 infrastructure.extension.resolve_speech_tool）。
     提示词与工具面必须同一事实源——2026-10-13 服务 PM 照提示词盲调面外
-    express_to_human 致"未送达"事故的根治点。"""
+    send_message 致"未送达"事故的根治点。"""
     return L4_LIFECYCLE_PROMPT.replace("{speech_tool}", speech_tool)
 
 

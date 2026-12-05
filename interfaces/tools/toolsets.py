@@ -12,19 +12,18 @@ from __future__ import annotations
 CORE_TOOLS = [
     # 写入
     "add_cognition", "record_thought",
-    # 覆盖/删除
-    "supersede_memory", "mark_obsolete", "delete_cognition",
-    # 召回
-    "recall_memory", "recall_cognition_by_key", "find_conflict_buckets", "search_history",
+    # 召回（覆盖/删除/实体查已随 _PRUNED_TOOLS 退役——update_cognition +
+    # 认知状态机制覆盖；recall_memory + search_history 承载召回）
+    "recall_memory", "search_history",
     # 感知
-    "sense_file", "sense_status", "sense_conversation", "sense_entity",
+    "sense_file", "sense_status", "sense_conversation",
     "sense_social_feed", "sense_schedule", "sense_my_projects", "sense_my_tools", "sense_image",
     # 文件
     "write_file",
     # 飞书 API 代理 (读写统管, token 隐藏, 写操作两步确认)
     "feishu_call", "feishu_download",
     # 行动
-    "express_to_human", "rest", "terminal", "execute_code", "process",
+    "send_message", "rest", "terminal", "execute_code", "process",
     "register_attachment", "register_tool",
     # 技能
     "skill_view", "skills_list", "register_skill",
@@ -35,13 +34,10 @@ TOOLSETS = {
     "senses": {
         "description": "Digital Life sense tools for time, state, events, and memory",
         "tools": [
-            "sense_wake_reason",
-            "sense_time",
+            "sense_status",   # time+alarms+wake_reason 三合一（sense_time/wake_reason 已退役）
             "sense_event_queue",
             "sense_event_detail",
-            "sense_self",
-            "sense_memory",
-            "sense_scratchpad",
+            "sense_todos",
             "sense_todos",
             "sense_contacts",
             "contact_manage",  # 联系人整理（merge/rename/note）
@@ -54,10 +50,8 @@ TOOLSETS = {
     "actions": {
         "description": "Digital Life action tools for expression, journaling, thoughts, and rest",
         "tools": [
-            "express_to_human",
-            "write_diary",
+            "send_message",
             "record_thought",
-            "update_scratchpad",
             "rest",
             "terminal",
             "execute_code",

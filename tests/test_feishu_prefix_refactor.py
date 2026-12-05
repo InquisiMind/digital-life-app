@@ -65,12 +65,12 @@ class TestFeishuChannelHelpers:
 class TestKindDerivationFromIdPrefix:
     """kind 由 chat_id 前缀派生（取代 wake_reason）。验证核心派生逻辑直接性。
 
-    完整 express_to_human 流程由 e2e/audit 测试覆盖，这里单独验证派生规则。
+    完整 send_message 流程由 e2e/audit 测试覆盖，这里单独验证派生规则。
     """
 
     def test_oc_prefix_is_group(self) -> None:
         """oc_ 前缀（群/会话 chat_id）→ group。"""
-        # 模拟 kind 派生判定（与 _handle_express_to_human 内一致）
+        # 模拟 kind 派生判定（与 _handle_send_message 内一致）
         for cid in ("oc_test123", "oc_5ff7967b"):
             assert ("group" if cid.startswith("oc_") else "dm") == "group"
 

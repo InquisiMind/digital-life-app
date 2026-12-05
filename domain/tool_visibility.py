@@ -19,7 +19,7 @@
   - service_only=True：从所有默认面排除。协作工具——实例间协作走 broadcast
     对等链语义不同，服务侧则必须经岗位授予才可见（这是岗位收紧能成立的
     前提）；实例今后经授予同样可获得（接管类场景的预留通路）。
-  - host_only=True：服务默认面排除。express_to_human——服务没有"对人的
+  - host_only=True：服务默认面排除。send_message——服务没有"对人的
     嘴"；web 部署无飞书凭据时调用必败诱发模型连环重试（2026-10-13
     svc-657a5b078201 事故），对客户/群发言统一走 send_chat_message。
   - capability_scope="shared"：agent 自注册（register_tool）的 shared 层

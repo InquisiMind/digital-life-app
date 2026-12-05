@@ -323,3 +323,115 @@ def test_admin_provider_options_and_doubao_paths():
     fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
     assert "voice.stream_asr_provider" not in fields   # 讯飞通道下线，字段随删
     assert fields["voice.doubao_app_id"].path == "perception.doubao.app_id"
+
+
+# ────────────────────────── 节拍闸（ASR_PACE_MODE，2026-12-04） ──────────────────────────
+# 背景：壳 AEC3 发散泵速 9× 实时透传到火山按 9× 计费（12-04 凌晨实锤）。
+# 闸把发送钉死在 1× 实时：正常实时进料物理上不可能超速，超速帧=发散垃圾。
+
+class _FakeClock:
+    """可控时钟：替身 infrastructure.perception.volc_sauc.time。"""
+
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def time(self) -> float:
+        return self.t
+
+
+def _pace_stream(mode: str, clock: _FakeClock, *, empty: bool = False):
+    import infrastructure.perception.volc_sauc as vs
+
+    s, _got = _stream_with_hooks()
+    s._pace_mode = mode
+    # 缺省=真实启动态（桶满）；empty=True 模拟零额度（只验实时收支平衡）
+    s._pace_tokens = 0.0 if empty else float(vs._PACE_BURST_FRAMES * vs.FRAME_SIZE)
+    s._pace_last = clock.t  # 跳过首帧直通分支，直接进令牌桶逻辑
+    return s
+
+
+def test_pace_guard_off_always_allows(monkeypatch):
+    import infrastructure.perception.volc_sauc as vs
+
+    clock = _FakeClock()
+    monkeypatch.setattr(vs, "time", clock)
+    s = _pace_stream("off", clock)
+    s._pace_tokens = -999999.0
+    assert all(s._pace_allow() for _ in range(50))
+    assert s._pace_dropped_total == 0
+
+
+def test_pace_guard_realtime_never_blocked(monkeypatch):
+    """零突发额度下按 100ms/帧 实时进料：令牌收支平衡，永不应拒。"""
+    import infrastructure.perception.volc_sauc as vs
+
+    clock = _FakeClock()
+    monkeypatch.setattr(vs, "time", clock)
+    s = _pace_stream("enforce", clock, empty=True)
+    for _ in range(300):  # 30 秒实时流
+        clock.t += 0.1
+        assert s._pace_allow(), "实时进料被节拍闸误杀"
+    assert s._pace_dropped_total == 0
+
+
+def test_pace_guard_burst_then_block_and_recover(monkeypatch):
+    """3 秒突发额度放行超速突发，额度耗尽后 enforce 拒、时间回补后恢复。"""
+    import infrastructure.perception.volc_sauc as vs
+
+    clock = _FakeClock()
+    monkeypatch.setattr(vs, "time", clock)
+    s = _pace_stream("enforce", clock)
+    burst = vs._PACE_BURST_FRAMES
+    for i in range(burst):  # 一口气 30 帧（突发额度内）
+        assert s._pace_allow(), f"突发第 {i} 帧被拒"
+    assert not s._pace_allow()  # 额度耗尽 → 拒
+    clock.t += 0.05  # 仅回补 50ms（1600 < 3200）仍拒
+    assert not s._pace_allow()
+    clock.t += 2.0  # 回补 2s（64000）恢复
+    assert s._pace_allow()
+
+
+def test_pace_guard_shadow_counts_but_sends(monkeypatch):
+    """shadow 模式：超速帧照发不误（返回 True），只累计记账。"""
+    import infrastructure.perception.volc_sauc as vs
+
+    clock = _FakeClock()
+    monkeypatch.setattr(vs, "time", clock)
+    s = _pace_stream("shadow", clock)
+    for _ in range(vs._PACE_BURST_FRAMES + 5):
+        assert s._pace_allow(), "shadow 不应真拦"
+    assert s._pace_dropped_total == 5
+
+
+def test_pace_mode_resolution_config_over_env_over_default(monkeypatch):
+    """档位解析链（12-05 zhp 拍板转正）：显式配置 > env ASR_PACE_MODE >
+    缺省 enforce。launchctl 塞 env 的 shadow 是临时观测协议（重启即丢不
+    持久）；转正后缺省 enforce=正确性闸——正常实时进料物理上不可能超速，
+    真超速必是壳侧泵异常的重复/陈旧垃圾帧，丢弃无损。"""
+    from infrastructure.perception.volc_sauc import _pace_mode
+
+    monkeypatch.setenv("ASR_PACE_MODE", "shadow")
+    assert _pace_mode("off") == "off"          # 显式配置最高
+    assert _pace_mode("") == "shadow"          # 空配置=落 env
+    monkeypatch.delenv("ASR_PACE_MODE", raising=False)
+    assert _pace_mode("") == "enforce"         # 无配置无 env=缺省 enforce
+    assert _pace_mode("nonsense") == "enforce" # 非法值归 enforce
+    monkeypatch.setenv("ASR_PACE_MODE", "off")
+    assert _pace_mode("") == "off"             # env 逃生舱仍有效
+
+
+def test_pace_mode_plumbed_from_yaml(monkeypatch, tmp_path):
+    """voice_sense.yaml perception.stream_asr.pace_mode → 配置 → 流构造。"""
+    monkeypatch.setattr(
+        "infrastructure.config.get_project_root", lambda: tmp_path, raising=False
+    )
+    from infrastructure.perception import config as pc
+
+    cfg = pc.load_config()   # 空 root：yaml 缺键 → 空串（落缺省 enforce）
+    assert cfg.stream_asr_pace_mode == ""
+    stream = VolcSaucStream(
+        app_id="a", access_key="k", pace_mode=cfg.stream_asr_pace_mode
+    )
+    assert stream._pace_mode == "enforce"
+    stream2 = VolcSaucStream(app_id="a", access_key="k", pace_mode="off")
+    assert stream2._pace_mode == "off"

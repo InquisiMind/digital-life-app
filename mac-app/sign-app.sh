@@ -47,7 +47,7 @@ else
     echo "── 证书 $CERT 已在钥匙串 ──"
 fi
 
-echo "── 重签 $APP（$CERT）──"
+echo "── 重签 ${APP}（${CERT}）──"
 codesign --force --deep --sign "$CERT" "$APP"
 codesign --verify --deep --strict "$APP"
 codesign -dv "$APP" 2>&1 | grep -E "Authority|Identifier"

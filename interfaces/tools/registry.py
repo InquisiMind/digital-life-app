@@ -235,6 +235,24 @@ class ToolRegistry:
         except Exception as exc:
             logger.exception("Tool %s dispatch error: %s", name, exc)
             return tool_error(f"{deprecated_prefix}Tool execution failed: {type(exc).__name__}: {exc}")
+        except BaseException as exc:
+            # BaseException 逃网拦截（2026-12-05 僵尸会话案根修刀A）：自注册工具以
+            # `raise SystemExit` 收尾（写独立脚本的惯用法），在进程内执行时它继承
+            # BaseException，穿破 dispatch→agent 循环→_run_agent→inner_safe→wake
+            # runner 整整五层 except Exception——turn 无声死亡、affair 无人收尸、
+            # 会话对一切新输入装死到 30 分钟守卫判死。工具结果通道是工具失败的
+            # 唯一正宗出口：转 tool_error 让模型看见并可改道。
+            # （信号类 KeyboardInterrupt 只投递主线程，到不了 worker 线程；能到
+            # 这里的都是工具代码自找的退出/取消意图，拦截无副作用。）
+            logger.error(
+                "Tool %s raised BaseException %r — converted to tool_error",
+                name, exc,
+            )
+            return tool_error(
+                f"{deprecated_prefix}Tool {name} crashed with {type(exc).__name__} "
+                "(工具代码试图退出进程/取消——属工具 bug，已拦截；请改用其他动作，"
+                "或在 register_tool 里修掉这个 handler 再用)"
+            )
 
     def get_definitions(self, tool_names: set[str], quiet: bool = False) -> list[dict[str, Any]]:
         definitions: list[dict[str, Any]] = []

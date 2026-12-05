@@ -10,7 +10,7 @@ _send_segments_in_loop，与函数签名 (segments, post_one, asyncio_mod) 错�
   3. 部分成功语义（第 2 段失败仍 sent=True + 透出 first_err）
   4. 全失败时 sent=False
 
-注：_send_segments_in_loop 是 _handle_express_to_human 闭包内的嵌套函数，
+注：_send_segments_in_loop 是 _handle_send_message 闭包内的嵌套函数，
 不在模块顶层，无法直接 import。本测试改用一个最小复刻来锁定「(segments,
 post_one, asyncio_mod)」三参契约必须成立——一旦有人再加/减参数或调换顺序，
 这里定义的调用样本就会暴露问题。

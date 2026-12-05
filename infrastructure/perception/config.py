@@ -71,6 +71,10 @@ class PerceptionConfig:
     # 应用打开默认静默值守（2026-11-06 zhp）：豆包凭据已配的实例，语音会话
     # 一建立即进静默值守——说话只收集，喊名字才唤醒；文字对话不受影响。
     silent_open: bool = True
+    # 流式 ASR 节拍闸档位（voice_sense.yaml perception.stream.pace_mode）：
+    # off/shadow/enforce；空=归 volc_sauc._pace_mode 落缺省 enforce
+    # （正常实时进料物理上不可能超速，真超速=壳侧泵异常垃圾帧，丢弃无损）。
+    stream_asr_pace_mode: str = ""
     # 打断范围三档（2026-11-06 zhp）：user=仅本人 / registered=已注册声纹 /
     # anyone=任何人。回声防线在文本层，不受此档影响。
     barge_in_scope: str = "user"
@@ -220,6 +224,7 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
         vision_task_hint=str(perc_cfg.get("vision_task_hint") or ""),
         asr_provider=asr_provider,
         stream_asr_provider=(str(stream_cfg.get("provider") or "").strip() or "volc_sauc"),
+        stream_asr_pace_mode=str(stream_cfg.get("pace_mode") or "").strip().lower(),
         live_transcribe=bool(perc_cfg.get("live_transcribe", True)),
         live_min_segment_seconds=float(perc_cfg.get("live_min_segment_seconds", 1.5)),
         live_silence_frames=int(perc_cfg.get("live_silence_frames", 32)),

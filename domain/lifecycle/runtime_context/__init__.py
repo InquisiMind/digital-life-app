@@ -48,7 +48,7 @@ def get_current_conversation_id() -> str:
 
 # 当前正在处理的事件来源 chat_id（消息事件携带，prompt hint + reply channel 默认值）
 # set 由 scheduler wake 入口、mid-session inject 路径负责
-# express_to_human 在模型未显式指定 chat_id 时用它做 fallback
+# send_message 在模型未显式指定 chat_id 时用它做 fallback
 # 与 conversation_id 的区别：conversation_id 更宽泛（含主动发起的会话），
 # event_chat_id 严格表示"当前刺激来源 chat"
 _event_chat_id: ContextVar[str] = ContextVar("digital_life_event_chat_id", default="")
@@ -73,7 +73,7 @@ def reset_current_event_chat_id(token) -> None:
 
 # ── 多通道上下文：当前事件来自哪个平台 + 通道相关的 platform token ──────────
 # 平台前缀统一用 feishu（旧数据可能存 lark，读侧需兜底认两者）。
-# express_to_human 用来决定发到哪个通道(action_tools.py channel 前缀)
+# send_message 用来决定发到哪个通道(action_tools.py channel 前缀)
 _event_platform: ContextVar[str] = ContextVar("digital_life_event_platform", default="")
 
 
@@ -103,14 +103,14 @@ def reset_current_event_platform(token) -> None:
 
 
 # ── 语音提前播报：已提前 TTS 的 text 前缀长度 ───────────────────────────────
-# 流式解析（infrastructure/ai/tool_stream.py）在模型还在生成 express_to_human
+# 流式解析（infrastructure/ai/tool_stream.py）在模型还在生成 send_message
 # 参数时就按句提前 TTS；工具正式分派时 agent 把已播长度放进本 ContextVar，
 # _send_voice_local 读取后只播剩余尾巴（日志仍记全文）。
 _voice_prespeak_offset: ContextVar[int] = ContextVar("digital_life_voice_prespeak_offset", default=0)
 
 
 def set_voice_prespeak_offset(chars: int) -> object:
-    """设置 express_to_human 本次调用已被提前播报的前缀字符数。"""
+    """设置 send_message 本次调用已被提前播报的前缀字符数。"""
     return _voice_prespeak_offset.set(max(0, int(chars)))
 
 
@@ -123,7 +123,7 @@ def reset_voice_prespeak_offset() -> None:
 
 
 # ClawBot context_token：微信 ClawBot 发回复必须传的对话令牌
-# express_to_human → _send_wechat_clawbot 读取它
+# send_message → _send_wechat_clawbot 读取它
 _context_token: ContextVar[str] = ContextVar("digital_life_context_token", default="")
 
 
@@ -161,7 +161,7 @@ def reset_current_event_images(token) -> None:
 
 
 # 当前 wake 对应的"入站原消息 msg_id"(三态收条用)
-# handler 入站 set；express_to_human 发送成功后读它 -> clear_on_reply 撤掉 ⚙️
+# handler 入站 set；send_message 发送成功后读它 -> clear_on_reply 撤掉 ⚙️
 # wake 结束(没回任何消息)时也该清掉残留 ⚙️ —— 由 wake_inner finally 调 reset
 _reply_msg_id: ContextVar[str] = ContextVar("digital_life_reply_msg_id", default="")
 

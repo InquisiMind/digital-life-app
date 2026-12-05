@@ -116,3 +116,42 @@ def fire_cancel(instance_id: str | None = None) -> bool:
         return False
     evt.set()
     return True
+
+
+# ── 跨进程抢占标记（23:00 实案：注册表在实例执行进程，事件武装在 master——
+# master 查自家空注册表永远 False，PREEMPT_FIRED 全历史 0 次的断点）────────
+
+def fire_cancel_cross_process(instance_id: str | None = None) -> bool:
+    """本进程无注册者时落每实例标记文件；执行进程的 _preempt_watch 0.2s
+    轮询顺带 stat 拾取（不新增线程、不动 knock 协议）。"""
+    try:
+        import time as _time
+
+        from infrastructure.config import get_runtime_home
+
+        d = get_runtime_home() / "preempt"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{_resolve_instance_id(instance_id)}.stamp").write_text(
+            str(_time.time()), encoding="utf-8"
+        )
+        return True
+    except Exception:
+        return False
+
+
+def peek_preempt_mark(instance_id: str | None, since_ts: float) -> float:
+    """返回本实例抢占标记的 mtime；无标记或早于 since_ts 视为旧账返回 0.0。
+    since_ts 传当前 LLM 调用起点——调用开始前落的旧标记不切断新调用
+    （那批事件已由新调用的软注入携带，重切只会空烧一轮）。"""
+    import os as _os
+
+    try:
+        from infrastructure.config import get_runtime_home
+
+        p = get_runtime_home() / "preempt" / f"{_resolve_instance_id(instance_id)}.stamp"
+        m = _os.stat(p).st_mtime
+        return m if m > since_ts else 0.0
+    except OSError:
+        return 0.0
+    except Exception:
+        return 0.0

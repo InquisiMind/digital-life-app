@@ -188,7 +188,7 @@ async def handle_message(*, adapter: IngressAdapter, msg: NormalizedMessage) -> 
 
     # 三态收条-态 1: 入站已收到 → 加 ✅ 表情。
     # batch 合并时:merged_texts 里每条消息都加 ✅。
-    # 后续 mark_processing 切 🤔,express_to_human 发送后全部撤。
+    # 后续 mark_processing 切 🤔,send_message 发送后全部撤。
     if not getattr(msg, "sender_is_bot", False):
         try:
             from application.ingress.reaction_state import register_received
@@ -278,7 +278,7 @@ async def handle_message(*, adapter: IngressAdapter, msg: NormalizedMessage) -> 
                 # app_identity：从 adapter 自己拿（"平台知识唯一家园" = Adapter）。
                 # 接第二个平台时只需该平台 adapter 实现 app_identity，这里零改动。
                 app_id=getattr(adapter, "app_identity", "") or "",
-                # 多通道：把 platform + ClawBot context_token 穿透到 express_to_human
+                # 多通道：把 platform + ClawBot context_token 穿透到 send_message
                 platform=msg.platform,
                 ctx_token=getattr(msg, "context_token", "") or "",
                 merged_texts=getattr(msg, "merged_texts", None) or None,
@@ -520,12 +520,12 @@ def _route_to_life(
                 )
                 set_current_event_platform(platform)
                 set_current_context_token(ctx_token or "")
-                # 三态收条:记录当前 wake 的入站原消息 id,供 express_to_human 发送后撤 ⚙️
+                # 三态收条:记录当前 wake 的入站原消息 id,供 send_message 发送后撤 ⚙️
                 set_current_reply_msg_id(msg_id or "")
             except Exception:
                 pass
 
-            # 同时存 _REPLY_CONTEXT（为 express_to_human fallback 用）
+            # 同时存 _REPLY_CONTEXT（为 send_message fallback 用）
             try:
                 import interfaces.tools.action_tools as _at2
                 # 用固定的 instance_id 作为 key + 设全局 mirror
@@ -555,7 +555,7 @@ def _route_to_life(
                 import interfaces.tools.action_tools as _at
                 _at._GROUP_REPLY_CHAT_ID = None
 
-        # 同步 wake_reason：让 express_to_human 的 is_group_wake 判断看到最新消息类型，
+        # 同步 wake_reason：让 send_message 的 is_group_wake 判断看到最新消息类型，
         # 而不是 session 启动时的 wake 类型（避免 DM 在群聊 session 中响应到群）
         try:
             from domain.lifecycle.runtime_context import set_current_wake_reason
@@ -736,7 +736,9 @@ def _emit_l4_human_event(
                     "sender_name": sender_name,
                     "sender_id": sender_id,
                     "sender_position": sender_position,
-                    "sender_notes_block": _sender_notes(sender_id, sender_name),
+                    # 联系人备注=提示层数据（2026-12-03 zhp 双通道）：随事件
+                    # 投递、只进本轮提示注入，不落会话历史
+                    "notes": {"sender": _sender_notes(sender_id, sender_name)},
                     "chat_name": chat_name,
                     "chat_id": chat_id,
                     "mentions_bot": mentions_bot,
@@ -802,7 +804,9 @@ def _emit_l4_human_event(
                 "text": text,
                 "sender_name": sender_name,
                 "sender_id": sender_id,
-                "sender_notes_block": _sender_notes(sender_id, sender_name),
+                # 联系人备注=提示层数据（2026-12-03 zhp 双通道）：随事件投递、
+                # 只进本轮提示注入，不落会话历史
+                "notes": {"sender": _sender_notes(sender_id, sender_name)},
                 "chat_id": chat_id,
                 "source": f"gateway:{pf}",
                 "at": now_iso(),

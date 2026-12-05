@@ -5,7 +5,7 @@
   数字生命应用内：发送地址=活语音窗（customer:*），声纹 ID 只是身份不是地址。
 - 社群 = 群 → 成员名册（在群里说话过的身份；权威维护在「我的朋友」段）。
 - 死口子不展示（归档零流量窗不注入）；subagent: 服务窗=自我会话不属社交。
-- 完整 ID 必须保留——模型原样填回 express_to_human(channel=...)，截断即废字符串。
+- 完整 ID 必须保留——模型原样填回 send_message(channel=...)，截断即废字符串。
 - 关系乱了 → tool_more 召回 contact_manage 整理（合并/改名/备注）。
 
 每次 wake 注入到 prompt 里（_sys_tool=social_context）。
@@ -174,7 +174,7 @@ def render_social_context(instance_id: str) -> str:
 
         lines.append(
             "\n提示：朋友名下的通道行与社群地址就是私聊地址，可直接填 "
-            "express_to_human 的 channel；群内 @人 直接在文本写 @名字"
+            "send_message 的 channel；群内 @人 直接在文本写 @名字"
             "（飞书群自动转成正式 @；内部群按成员显示名点名，被点名者优先接话）；"
             "识别谁在说话用括注的声纹身份 ID；"
             "关系乱了（重名、同人重复建档、备注缺失）→ 用 tool_more 召回 "

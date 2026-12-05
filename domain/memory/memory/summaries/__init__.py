@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional
 IGNORE_TOOLS = frozenset(
     {
         "sense_time",
-        "sense_self",
         "sense_wake_reason",
         "sense_event_queue",
         "sense_event_detail",
@@ -139,7 +138,7 @@ def summarize_tool_call(name: str, args: Dict[str, Any]) -> str:
         first_line = args.get("text", "").split("\n")[0][:60].strip()
         return f"日记: {first_line}"
 
-    if name == "express_to_human":
+    if name == "send_message":
         text = args.get("text", "")[:60].strip()
         return f"发消息: {text}"
 
@@ -164,9 +163,6 @@ def summarize_tool_call(name: str, args: Dict[str, Any]) -> str:
     if name == "update_rules":
         text = (args.get("text") or "")[:60].strip()
         return f"更新规则: {text}" if text else "更新规则"
-    if name == "update_self_knowledge":
-        text = (args.get("text") or "")[:60].strip()
-        return f"更新自我认知: {text}" if text else "更新自我认知"
 
     # ── 产出类: cognition 形成 ──
     if name == "promote_memory":

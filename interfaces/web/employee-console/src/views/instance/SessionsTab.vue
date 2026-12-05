@@ -479,12 +479,12 @@ function revealEvent(ev) {
     })
   })
 }
-function toolCallClass(tc) { const n=safeToolName(tc); if(n==='express_to_human')return 'tc-msg'; if(n==='rest')return 'tc-rest'; return '' }
+function toolCallClass(tc) { const n=safeToolName(tc); if(n==='send_message')return 'tc-msg'; if(n==='rest')return 'tc-rest'; return '' }
 // 给 turn 整体加 accent 修饰类(基于第一个 tool_call 类型) —— head 行也染色，扫视时一眼区分特殊 call
 function turnAccentClass(m) {
   if (!Array.isArray(m?.tool_calls) || !m.tool_calls.length) return ''
   const n = safeToolName(m.tool_calls[0])
-  if (n === 'express_to_human') return 'turn-accent-msg'
+  if (n === 'send_message') return 'turn-accent-msg'
   if (n === 'rest') return 'turn-accent-rest'
   return ''
 }
@@ -492,12 +492,12 @@ function turnAccentClass(m) {
 function firstActionTag(m) {
   if (!Array.isArray(m?.tool_calls) || !m.tool_calls.length) return null
   const n = safeToolName(m.tool_calls[0])
-  if (n === 'express_to_human') return { text: '发送', cls: 'at-msg' }
+  if (n === 'send_message') return { text: '发送', cls: 'at-msg' }
   if (n === 'rest') return { text: '休息', cls: 'at-rest' }
   return null
 }
-function toolCallLabel(tc) { const n=safeToolName(tc); if(n==='express_to_human')return '📤 发送消息'; if(n==='rest')return '😴 休息'; return '⚙ tool_call' }
-function toolCallColor(tc) { const n=safeToolName(tc); if(n==='express_to_human')return '#ff9944'; if(n==='rest')return '#7ce07c'; return 'var(--neon-pink)' }
+function toolCallLabel(tc) { const n=safeToolName(tc); if(n==='send_message')return '📤 发送消息'; if(n==='rest')return '😴 休息'; return '⚙ tool_call' }
+function toolCallColor(tc) { const n=safeToolName(tc); if(n==='send_message')return '#ff9944'; if(n==='rest')return '#7ce07c'; return 'var(--neon-pink)' }
 function safeToolName(tc) { return safeSlice((tc&&(tc.function?.name||tc.name))||'tool',0,40) }
 function safeToolArgs(tc) { let a=(tc&&(tc.function?.arguments||tc.arguments))||''; if(typeof a!=='string'){try{a=JSON.stringify(a,null,2)}catch{a=String(a)}} return String(a) }
 // pretty 化：JSON 串 → 美化输出；非 JSON → 原样返回

@@ -875,7 +875,7 @@ function onEventSent(msg) {
   setTyping("已收到，小满处理中…");
 }
 
-/* ── 小满回复气泡：一次 express_to_human = 一条气泡 ──
+/* ── 小满回复气泡：一次 send_message = 一条气泡 ──
    生命周期：prespeak 的 tts_segment 先到（流式提前出声）→ express 工具
    start（同一次调用继续追加）→ agent_reply 全文（收口 gotReply）→ 剩余段
    继续追加。下一次 express start 且上一条已 gotReply → 新开气泡。 */
@@ -1081,7 +1081,7 @@ async function loadHistory() {
 const TOOL_META = {
   "__thinking__":     { chip: "k-think", icon: "🧠", label: (a) => "第" + (parseArgs(a).round || "?") + "轮推理" },
   "get_latest_input": { chip: "k-tool",  icon: "📥", label: () => "看一眼最新语音输入" },
-  "express_to_human": { chip: "k-say",   icon: "💬", label: () => "开口说话" },
+  "send_message": { chip: "k-say",   icon: "💬", label: () => "开口说话" },
   "web_search":       { chip: "k-tool",  icon: "🔍", label: () => "联网搜索" },
   "terminal":         { chip: "k-tool",  icon: "⌨️", label: () => "跑终端命令" },
   "execute_code":     { chip: "k-tool",  icon: "🐍", label: () => "执行代码" },
@@ -1127,9 +1127,9 @@ function addStep(msg) {
   const name = msg.name || "";
   const meta = TOOL_META[name] || { chip: "k-sys", icon: "🔧", label: () => name };
 
-  // express_to_human 开始 = 小满新一轮开口：
+  // send_message 开始 = 小满新一轮开口：
   // 上一条气泡已完成（gotReply）→ 收口换新气泡；未完成（prespeak 同一次调用）→ 继续追加
-  if (name === "express_to_human" && msg.phase === "start") {
+  if (name === "send_message" && msg.phase === "start") {
     if (currentReply && currentReply.gotReply) closeReply();
     // 轮锚回填：prespeak 段先于 express start 建块时轮号取的是上一轮
     // （2026-11-02 zhp"跳转不生效"第二根因）——这里拿到权威 turn_no 补正
@@ -1176,7 +1176,7 @@ function addStep(msg) {
     stepRunning = card; stepRunningName = name;
     stepsClearEmpty();
     stepsState(label + (sum ? " · " + sum : ""));
-    if (name !== "express_to_human" && name !== "rest") setTyping(label + "…");
+    if (name !== "send_message" && name !== "rest") setTyping(label + "…");
     list.scrollTop = list.scrollHeight;
   } else if (msg.phase === "end" && stepRunning && stepRunningName === name) {
     finishStep(stepRunning, msg.result || "");

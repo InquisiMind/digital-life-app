@@ -183,3 +183,107 @@ def test_rest_until_sentinel_has_revoke_fields():
     assert data.get(_BLOCK_SENTINEL) is True
     assert "affair_id" in data                    # 必须有
     assert "wake_at" in data                      # 必须有
+
+
+# ── mental_context 语义：当前状态快照=整体替换（2026-12-03 zhp）──────────
+# 旧实现 reuse 路径 concat（previous + "\n\n" + 新段）：当天每醒以 reuse 收尾，
+# 闹钟 payload 每醒多一段无限膨胀（13:47-13:49 #171 七段、六段重复收尾语实锤）。
+
+def test_rest_reuse_mental_context_replaces_not_appends():
+    """reuse 带新留言 = 整体替换旧文，绝不拼接。"""
+    from interfaces.tools.action_tools import _handle_rest, _BLOCK_SENTINEL
+
+    old_payload = json.dumps({
+        "reason": "午后检查",
+        "mental_context": "旧留言第一段\n\n旧留言第二段",
+    }, ensure_ascii=False)
+    captured = {}
+    with patch("domain.lifecycle.alarms.list_pending_alarms",
+               return_value=[{"id": 171, "event_kind": "timer",
+                              "fire_at": "2026-12-03T14:00:00+08:00",
+                              "payload_json": old_payload}]), \
+         patch("domain.lifecycle.alarms.update_alarm_payload",
+               side_effect=lambda aid, p: captured.update({"aid": aid, "p": p})), \
+         patch("interfaces.tools.action_tools.get_current_affair",
+               return_value=None, create=True):
+        result = _handle_rest({
+            "reuse": 171, "mental_context": "新快照", "confirm": True})
+
+    data = json.loads(result)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert captured["aid"] == 171
+    assert captured["p"]["mental_context"] == "新快照"     # 整体替换
+    assert "旧留言" not in captured["p"]["mental_context"]
+    assert data["mental_context"] == "新快照"
+
+
+def test_rest_reuse_without_mental_keeps_previous():
+    """reuse 不带留言 = 不碰 payload（替换语义只在带新留言时发生写盘）。"""
+    from interfaces.tools.action_tools import _handle_rest, _BLOCK_SENTINEL
+
+    old_payload = json.dumps({"reason": "r", "mental_context": "旧快照"},
+                             ensure_ascii=False)
+    captured = {}
+    with patch("domain.lifecycle.alarms.list_pending_alarms",
+               return_value=[{"id": 172, "event_kind": "timer",
+                              "fire_at": "2026-12-03T21:00:00+08:00",
+                              "payload_json": old_payload}]), \
+         patch("domain.lifecycle.alarms.update_alarm_payload",
+               side_effect=lambda aid, p: captured.update({"aid": aid, "p": p})), \
+         patch("interfaces.tools.action_tools.get_current_affair",
+               return_value=None, create=True):
+        result = _handle_rest({"reuse": 172, "confirm": True})
+
+    data = json.loads(result)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert captured == {}                                 # 无留言=零写盘
+
+
+def test_rest_reuse_mental_append_mode_concatenates():
+    """append=显式追加动词：旧留言仍有效的补充场景（2026-12-03 zhp 场景推演
+    ——追加是合理动作，与 update_scratchpad 的 mode 惯例同构；框架忠实拼接）。"""
+    from interfaces.tools.action_tools import _handle_rest, _BLOCK_SENTINEL
+
+    old_payload = json.dumps({"reason": "午后检查", "mental_context": "旧留言"},
+                             ensure_ascii=False)
+    captured = {}
+    with patch("domain.lifecycle.alarms.list_pending_alarms",
+               return_value=[{"id": 173, "event_kind": "timer",
+                              "fire_at": "2026-12-03T14:00:00+08:00",
+                              "payload_json": old_payload}]), \
+         patch("domain.lifecycle.alarms.update_alarm_payload",
+               side_effect=lambda aid, p: captured.update({"aid": aid, "p": p})), \
+         patch("interfaces.tools.action_tools.get_current_affair",
+               return_value=None, create=True):
+        result = _handle_rest({
+            "reuse": 173, "mental_context": "另外看看新消息",
+            "mental_mode": "append", "confirm": True})
+
+    data = json.loads(result)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert captured["p"]["mental_context"] == "旧留言\n\n另外看看新消息"
+    assert data["mental_context"] == "旧留言\n\n另外看看新消息"
+
+
+def test_rest_reuse_mental_mode_invalid_falls_back_to_replace():
+    """非法 mode 回落 replace（写当下快照的保守语义）。"""
+    from interfaces.tools.action_tools import _handle_rest, _BLOCK_SENTINEL
+
+    old_payload = json.dumps({"reason": "r", "mental_context": "旧留言"},
+                             ensure_ascii=False)
+    captured = {}
+    with patch("domain.lifecycle.alarms.list_pending_alarms",
+               return_value=[{"id": 174, "event_kind": "timer",
+                              "fire_at": "2026-12-03T14:00:00+08:00",
+                              "payload_json": old_payload}]), \
+         patch("domain.lifecycle.alarms.update_alarm_payload",
+               side_effect=lambda aid, p: captured.update({"aid": aid, "p": p})), \
+         patch("interfaces.tools.action_tools.get_current_affair",
+               return_value=None, create=True):
+        result = _handle_rest({
+            "reuse": 174, "mental_context": "新快照",
+            "mental_mode": "merge", "confirm": True})
+
+    data = json.loads(result)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert captured["p"]["mental_context"] == "新快照"

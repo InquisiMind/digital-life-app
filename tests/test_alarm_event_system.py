@@ -303,11 +303,11 @@ class TestAlarmToEventIntegration:
         assert not any(e["event_id"] in {t["event_id"] for t in timer_events} for e in remaining)
 
     def test_awaiting_reply_alarm_flow(self, test_db):
-        """Simulate express_to_human setting an awaiting_reply alarm."""
+        """Simulate send_message setting an awaiting_reply alarm."""
         from domain.lifecycle.alarms import set_alarm, cancel_alarms_by_kind, fire_due_alarms
         from domain.lifecycle.events import pop_due_events
 
-        # express_to_human: clear old, set new
+        # send_message: clear old, set new
         set_alarm("timer", fire_at="2026-06-01T08:05:00")
         cancel_alarms_by_kind("timer")  # clear old
         fire_at = (_clock_now_dt() - timedelta(hours=1)).isoformat(timespec="seconds")

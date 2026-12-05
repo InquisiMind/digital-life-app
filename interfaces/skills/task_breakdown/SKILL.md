@@ -113,7 +113,7 @@ project_todo(action="update",
 ### Step 5:群里宣布
 
 ```
-express_to_human(
+send_message(
   "@所有人 🔧 项目「{name}」首批 {N} 条执行 todo 已拆好,按岗位分配:
 
    👤 @architect → 「理解原型 + 制定规范」
@@ -121,7 +121,7 @@ express_to_human(
    👤 @product → 「确认验收标准」
 
    各位 sense_project_tos 查看自己的 todo,acceptance_criteria 都在里头。shift + 答复开始执行 → ~2-3 天后我 review 下一批。",
-  chat_id="{群 id}"
+  channel="{群 id}"
 )
 ```
 

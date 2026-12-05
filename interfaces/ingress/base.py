@@ -11,7 +11,7 @@ class ChannelCapabilities:
     """声明这个通道支持什么——上层据此决策，不在业务代码里写 if platform == 'xxx'。
 
     每个平台能力差异很大（如 ClawBot 只能私聊、不能主动推送）。adapter 构造时
-    填好这组 flag，上层（express_to_human / handler / social_context）查它就行。
+    填好这组 flag，上层（send_message / handler / social_context）查它就行。
     """
 
     supports_group: bool = True       # 能收/发群消息

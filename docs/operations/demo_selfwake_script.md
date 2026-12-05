@@ -11,7 +11,7 @@
 |---|---|---|---|---|
 | 09:30 | 小张 | 闹钟自醒 | sense_my_projects → project_todo 派活给小李(诊断)+小王(选品)，带验收标准 | 前端看板出现 2 条待办 |
 | ~09:35 | 小李/小王 | todo trigger 自醒 | 各自 retail_query 查真库（SKU341 类问题）→ project_deliver | 前端待办转 in_progress → done |
-| ~09:50 | 小张 | deliver 完成通知 | 汇总 → express_to_human 上报群里 @zhp | 群里收到无人代发的经营简报 |
+| ~09:50 | 小张 | deliver 完成通知 | 汇总 → send_message 上报群里 @zhp | 群里收到无人代发的经营简报 |
 | zhp | 人类 | 唯一一次出手 | 回"准/再想想" | 系统对人的响应闭环 |
 
 ## 异常彩排（加分项，预演过再上）

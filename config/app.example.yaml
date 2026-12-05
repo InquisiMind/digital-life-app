@@ -30,7 +30,7 @@ channels:
 # ── 群聊行为 ──
 group_chat:
   attention_keywords: ["xiaoman", "小满"]   # 含这些词的群消息立即响应
-  owner_names: ["主人"]                    # 这些人发言立即响应
+  owner_names: ["你的名字"]                  # 这些人发言立即响应（填具体名字）
 
 # ── 已注册技能 ──
 skills:

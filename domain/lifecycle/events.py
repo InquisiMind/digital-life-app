@@ -98,7 +98,11 @@ def reset_wake_suppressed(token: contextvars.Token) -> None:
 # screen_frame 同理放行（2026-11-14 实案：截图工具契约承诺"画面已送达"，
 # 若被订阅闸拦下，工具返回变成谎言且无任何日志线索；工具自面孔事件
 # 是工具行为的一部分，不是外部馈源，不该过订阅审查）。
-_ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth", "screen_frame"}
+_ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth", "screen_frame",
+                             "voice_note"}
+# voice_note（2026-12-03 语音 lane 普通道）：同为"人发的语音必须能叫醒"——
+# 与 message 同语义；显式枚举订阅的实例没配它也不许静默失聪
+# （perception_signal 走实例既有订阅面，不动）。
 
 
 # 出厂禁用清单缓存(mtime 变化即重读,写完即生效——与订阅闸同款约定)
@@ -873,7 +877,10 @@ def _inject_to_running_session(event_id: int, instance_id: str) -> None:
         # 重拼重请求。清单空（缺省）→ fire 无注册者，纯软注入行为不变。
         try:
             from domain.lifecycle.scheduler import _load_preempt_kinds
-            from domain.lifecycle.session_events import fire_cancel
+            from domain.lifecycle.session_events import (
+                fire_cancel,
+                fire_cancel_cross_process,
+            )
 
             if kind in _load_preempt_kinds(instance_id):
                 if fire_cancel(instance_id):
@@ -881,11 +888,21 @@ def _inject_to_running_session(event_id: int, instance_id: str) -> None:
                         "PREEMPT_FIRED kind=%s event=%d instance=%s",
                         kind, eid, instance_id,
                     )
+                else:
+                    # 本进程无注册者=执行权在实例进程（004 执行权闸）：注册表
+                    # 跨进程不可见，fire 在 master 永远 False（PREEMPT_FIRED
+                    # 全历史 0 次的断点）——落标记文件，执行进程的
+                    # _preempt_watch 0.2s 轮询顺带拾取。
+                    if fire_cancel_cross_process(instance_id):
+                        logger.info(
+                            "PREEMPT_MARKED kind=%s event=%d instance=%s — 跨进程标记已落",
+                            kind, eid, instance_id,
+                        )
         except Exception:
             logger.debug("preempt fire failed", exc_info=True)
 
         # 语音呼唤注入 RUNNING session 时，也要把 event_platform 切到 voice，
-        # 否则 express_to_human 默认走飞书（用户的语音会被飞书文字回复）。
+        # 否则 send_message 默认走飞书（用户的语音会被飞书文字回复）。
         # wake 启动路径在 scheduler._wake_digital_life_inner 里检测 reply_channel，
         # 但 inject 不走那条路——这里补上。
         #

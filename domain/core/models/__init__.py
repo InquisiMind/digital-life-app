@@ -8,7 +8,10 @@ EventTypeDefinition — 事件类型定义（注册在 event_registry 中）
     display_name:         中文显示名称
     trigger_type:         触发类型（time/condition/message/manual/system/external）
     payload_schema:       事件携带数据的 schema 定义
-    prompt_template:      唤醒时注入 LLM 的 prompt 模板（含 {占位符}）
+    prompt_template:      唤醒时注入 LLM 的事件层模板（含 {占位符}）——元数据+必要信息+
+                          完整环境，随唤醒 user 消息逐字落会话历史
+    note_template:        提示层模板（yaml `note:` 键）——per-kind 行为引导与随事件
+                          投递的临时数据（payload[notes]），装配时现算、不落历史
     allowed_tools:        该事件推荐使用的工具列表
     priority:             优先级（1-10），越高越优先唤醒
     debounce_window_s:    防抖窗口（秒），窗口期内同类型事件合并
@@ -88,6 +91,10 @@ class EventTypeDefinition:
     trigger_type: EventTriggerType
     payload_schema: Mapping[str, Any] = field(default_factory=dict)
     prompt_template: str = ""
+    # 提示层模板（2026-12-03 zhp 事件注入/提示注入双通道拍板）：事件层
+    # （prompt_template）落历史；提示层每次出现现算现用，同类型下次出现
+    # 旧提示自然消失。缺省空串=该类型无提示，渲染层跳过整块。
+    note_template: str = ""
     allowed_tools: tuple[str, ...] = ()
     context_policy: Mapping[str, Any] = field(default_factory=dict)
     auth_policy: Mapping[str, Any] = field(default_factory=dict)

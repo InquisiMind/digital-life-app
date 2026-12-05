@@ -80,6 +80,24 @@ class ChatProtocol:
 # ── OpenAI chat/completions（现有 agent 内联逻辑原样收拢，行为零变化）──────
 
 
+def sanitize_messages_for_wire(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """出站消息线格式不变式：assistant 消息只在确有 tool_calls 时携带该键。
+
+    显式 ``tool_calls: null`` / ``[]`` 会被 DeepSeek 严格校验判为
+    "tool_calls 未应答" 直接 400（2026-12-05 tx_routine 197 条长会话实案：
+    持久化历史里的存量空壳在回放时打死了整条 wake）。出生端（agent 拼装）
+    已改为不产空键；本函数在唯一出站咽喉点把存量与任何来源的脏行一次性
+    洗净——清洗是非变异的（不动调用方的列表）。
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("tool_calls"):
+            out.append({k: v for k, v in m.items() if k != "tool_calls"})
+        else:
+            out.append(m)
+    return out
+
+
 class OpenAIChatProtocol(ChatProtocol):
     """OpenAI-compatible chat/completions —— GLM/DeepSeek/StepFun/月之暗面/
     vLLM/ollama/newapi 网关等一整类端点（当前唯一在生产验证的协议族）。"""
@@ -99,7 +117,7 @@ class OpenAIChatProtocol(ChatProtocol):
     def build_payload(self, *, model, messages, tools, extra):
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": sanitize_messages_for_wire(list(messages or [])),
             "tools": tools,
         }
         payload.update(extra)   # 家族层 reasoning/thinking 等 + agent 公共项

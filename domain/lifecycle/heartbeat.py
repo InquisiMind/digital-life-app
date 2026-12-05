@@ -229,41 +229,38 @@ wakeup_prompts.configure_runtime_hooks(
 )
 
 
-def _window_context_block(payload: dict) -> str:
-    """渲染 {recent_context}：同窗口最近对话段；无内容返回 ""（模板不印头部）。
+# 注入会话域账本（2026-12-02 zhp 去重改制收口）：一次性引导语义的统一
+# 事实源——语音模式提示（mode-note:{chat}）与近期流水 sys 块
+# （chat-stream:{chat}，scheduler _inject_chat_stream_block 调用）都经它
+# 按 session 域记账：同 session 只带一次（进 T0 即常驻可见，逐轮重带=纯
+# 重复，150 语音轮×2K≈40 万字符顶爆 DeepSeek 128K→400 当日实锤）；
+# session 域切换（非续接新会话）→ 重置=新会话首轮重新引导。
+# 事件体内 {recent_context} 窗口块同日退役：流水载体唯一化归 chat_stream
+# sys 块（zhp「作为 sys 块注入而非写入事件内部」+18:55「这不还在嘛」）。
+_WINDOW_INJECTED: dict[str, dict] = {}
 
-    数据源是 conversation_log（飞书入站、广播接收、本实例外发统一落账的
-    唯一窗口账本）——唤醒与 mid-session 注入共用同一读口，指代消解不再
-    依赖两套上下文机制（2026-10-10 zhp：实例间对话从上下文窗口消失）。
-    读失败静默降级：观察通道不得成为新故障源。
+
+def _window_memo_seen(chat_key: str, lines: list[str],
+                      session_id: str | None = None) -> list[str]:
+    """返回未注入过的新行，并把新行记入 memo（每窗口上限 400 行，FIFO 淘汰）。
+
+    session_id 变化（新会话）即重置该窗口 memo——新会话 T0 为空，需要整块
+    窗口引导；同 session 连续轮共享 seen 集合。
     """
-    chat_id = str(payload.get("chat_id") or "").strip()
-    if not chat_id:
-        return ""
-    # 当前话排除文本：text 直用；语音事件在 transcript（带说话人前缀），
-    # 账本落的是剥前缀后的正文——对齐账本才能精确排除，免得块里重复出现
-    # 模型刚从听觉信号读过的一句
-    cur = str(payload.get("text") or "").strip()
-    if not cur:
-        cur = str(payload.get("transcript") or "").strip()
-        for label in (payload.get("speaker_label"), payload.get("sender_name")):
-            label = str(label or "").strip()
-            if label and cur.startswith(f"{label}："):
-                cur = cur[len(label) + 1:].strip()
-                break
-    try:
-        from domain.lifecycle.conversation_log import read_window_context
-        ctx = read_window_context(
-            conversation_id=chat_id,
-            platform=str(payload.get("platform") or ""),
-            exclude_text=cur,
-        )
-    except Exception:
-        logger.debug("window context read failed", exc_info=True)
-        return ""
-    if not ctx:
-        return ""
-    return f"—— 本窗口最近对话（旧→新，供上下文参考，不必逐条回复）——\n{ctx}"
+    entry = _WINDOW_INJECTED.get(chat_key)
+    if not isinstance(entry, dict) or entry.get("sid") != session_id:
+        entry = {"sid": session_id, "lines": {}}
+        _WINDOW_INJECTED[chat_key] = entry
+    seen = entry["lines"]
+    novel = [l for l in lines if l not in seen]
+    for l in novel:
+        seen[l] = None
+    while len(seen) > 400:
+        _k = next(iter(seen), None)
+        if _k is None:
+            break
+        seen.pop(_k)
+    return novel
 
 
 def _render_backlog_block(exclude_ids: set) -> str:
@@ -305,160 +302,195 @@ def _render_backlog_block(exclude_ids: set) -> str:
     return body
 
 
-def _resolve_event_prompt(reason: str, pending_events: list | None = None) -> str:
-    """从事件注册表解析 prompt 模板，兜底用通用唤醒 prompt。
+def _event_render_ctx(reason: str, ev: dict, session_id: str | None = None) -> dict:
+    """构造单事件渲染上下文：payload 副本 + 计算块（事实层/提示层共用）。
 
-    模板占位符（如 {prompt}, {action_label}）从第一个匹配
-    事件的 payload 中通过 str.format() 解析。
+    计算块是从事件环境推导的可读事实（发言延迟/合并明细/附件清单）——
+    两个渲染层基于同一份上下文各取所需，保证「一次事件读取、两种渲染」。
+    """
+    payload = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+    ctx = dict(payload)  # copy 避免污染原 payload
 
-    缺失字段会用空字符串代替（不会 fallback 到原文带 {xxx} 的样子），
-    保证 LLM 看到的 prompt 总是清理过的文本。
+    # 发言时刻延迟标注（2026-09-10 zhp 反馈）：消息事件积压时（实例忙/停摆
+    # 恢复），wake prompt 只有唤醒时刻，模型会把几小时前的发言当"刚发生"。
+    # payload["at"] 是入站时刻，延迟 >2min 渲染 spoken_delay_block。
+    ctx["spoken_delay_block"] = ""
+    _at_raw = str(payload.get("at") or "").strip()
+    if _at_raw and reason in ("message", "group_message"):
+        try:
+            from .clock import beijing_now_dt, parse_iso as _pi
+            _delay_s = (beijing_now_dt() - _pi(_at_raw)).total_seconds()
+            if _delay_s > 120:
+                _mins = int(_delay_s // 60)
+                _human = f"{_mins}分钟" if _mins < 60 else f"{_mins // 60}小时{_mins % 60}分"
+                _st = _pi(_at_raw).strftime("%m-%d %H:%M")
+                ctx["spoken_delay_block"] = (
+                    f"⏳ 该发言发生于 {_st}（{_human}前），非刚发生——回应时注意时序。"
+                )
+        except Exception:
+            ctx["spoken_delay_block"] = ""
+
+    # accumulate 合并明细块：batched wake 里看到窗口内多条消息。逐条时间标注
+    # （2026-10-30 语音合批）；无 at 的老条目（群消息存量）保持原样不带时间。
+    ctx["_merged_texts_block"] = ""
+    mc = payload.get("_merged_count", 1)
+    mt = payload.get("_merged_texts", [])
+    if isinstance(mc, int) and mc > 1 and isinstance(mt, list) and mt:
+        lines = [f"  之前合并的 {mc-1} 条消息（合并窗口内陆续到达）:"]
+        for item in mt:
+            if isinstance(item, dict):
+                item_at = str(item.get("at") or "").strip()
+                at_tag = ""
+                if item_at:
+                    try:
+                        from .clock import parse_iso as _pi_mt
+                        at_tag = f"{_pi_mt(item_at).strftime('%H:%M:%S')} "
+                    except Exception:
+                        at_tag = ""
+                sender = item.get("sender") or ""
+                text_i = str(item.get("text", ""))[:200]
+                body = f"{sender}：{text_i}" if sender else text_i
+                lines.append(f"    {at_tag}{body}")
+            elif isinstance(item, str):
+                lines.append(f"    {item[:200]}")
+        ctx["_merged_texts_block"] = "\n".join(lines)
+
+    # 多模态附件清单块：形如 [图片 feishu:img_v3_xxx (image/png)]
+    ctx["attachments_block"] = ""
+    atts = payload.get("attachments") or []
+    if isinstance(atts, list) and atts:
+        kind_emoji = {"image": "🖼️", "file": "📄", "audio": "🎙️", "video": "🎬"}
+        att_lines = ["  附件（调 sense_image(attachment_id) 或按需处理）:"]
+        for a in atts:
+            if not isinstance(a, dict):
+                continue
+            aid = a.get("attachment_id", "?")
+            kind = a.get("kind", "file")
+            mime = a.get("mime", "")
+            emoji = kind_emoji.get(kind, "📎")
+            att_lines.append(f"    {emoji} [{kind} {aid} ({mime})]")
+        ctx["attachments_block"] = "\n".join(att_lines)
+
+    # 提示层专用槽：payload["notes"]（模块随事件投递的提示数据）
+    ctx["notes_block"] = render_notes_block(payload)
+    return ctx
+
+
+def render_notes_block(payload: dict) -> str:
+    """payload["notes"] → 可读提示块（提示层专用，事件层模板绝不引用）。
+
+    notes 是模块随事件投递的提示数据（打断三件套/模式纪律/联系人备注等
+    临时语境）——只进提示通道，不落会话历史；同类型事件下次出现时旧提示
+    随旧轮自然消失。各段自带语义头，直接拼接。
+    """
+    notes = payload.get("notes")
+    if not isinstance(notes, dict):
+        return ""
+    frags = [str(v or "").strip() for v in notes.values()]
+    return "\n".join(f for f in frags if f)
+
+
+def _render_template(template: str, ctx: dict) -> str:
+    """SafeFormatter 渲染：缺失字段返回空串，布尔转是/否。
+
+    保证 LLM 看到的总是清理过的文本，不会出现裸 {xxx} 占位符。
     """
     import string
+    fmt = string.Formatter()
+    out_parts = []
+    for literal_text, field_name, format_spec, conversion in fmt.parse(template):
+        out_parts.append(literal_text or "")
+        if not field_name:
+            continue
+        val = ctx.get(field_name, "")
+        if val is None:
+            val = ""
+        if isinstance(val, bool):
+            val = "是" if val else "否"
+        out_parts.append(str(val))
+    return "".join(out_parts)
 
+
+def _resolve_event_template(reason: str, attr: str) -> str:
+    """解析某事件类型的某层模板（attr = prompt_template | note_template）。
+
+    用户改过的全局模板（event_templates_override.yaml）在注册表加载时已
+    折进 definition；实例级覆写（app.yaml prompts_override）渲染时读——
+    只覆盖事件层（prompt_template），提示层暂不开放实例覆写。
+    """
     from .event_registry import get_event_type
 
     definition = get_event_type(reason)
     template = ""
-    if definition and definition.prompt_template:
-        template = definition.prompt_template
-    # 实例级覆写 > 全局（2026-11-11 zhp：实例有生效时全局的不生效）。渲染时
-    # 读当前实例 app.yaml 的 prompts_override——不再 import 时折进全局注册表
-    # （那个时机没有正确实例上下文，多实例会串模板）。
-    try:
-        from .event_registry import get_instance_template_override
-        _inst_ov = get_instance_template_override(None, reason)
-        if _inst_ov.strip():
-            template = _inst_ov
-    except Exception:
-        pass
-    if pending_events and "{" in template:
-        for ev in pending_events:
-            if ev.get("kind") == reason:
-                payload = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
-                try:
-                    # 用 SafeFormatter：缺失字段返回空字符串而不是抛 KeyError
-                    # 特殊处理 _merged_texts_block:从 accumulate 合并的 batch
-                    # 渲染成" sender:text "可读块,让模型在一次 batched wake 里
-                    # 看到这 30s 窗口内的多条消息
-                    payload = dict(payload)  # copy 避免污染原 payload
-                    # 发言时刻延迟标注（2026-09-10 zhp 反馈）：消息事件积压时
-                    # （实例忙/停摆恢复），wake prompt 只有唤醒时刻，模型会把
-                    # 几小时前的发言当"刚发生"。payload["at"] 是入站时刻，
-                    # 延迟 >2min 渲染 spoken_delay_block 给模板使用。
-                    _at_raw = str(payload.get("at") or "").strip()
-                    if _at_raw and reason in ("message", "group_message"):
-                        try:
-                            from .clock import beijing_now_dt, parse_iso as _pi
-                            _delay_s = (beijing_now_dt() - _pi(_at_raw)).total_seconds()
-                            if _delay_s > 120:
-                                _mins = int(_delay_s // 60)
-                                _human = f"{_mins}分钟" if _mins < 60 else f"{_mins // 60}小时{_mins % 60}分"
-                                _st = _pi(_at_raw).strftime("%m-%d %H:%M")
-                                payload["spoken_delay_block"] = (
-                                    f"⏳ 该发言发生于 {_st}（{_human}前），非刚发生——回应时注意时序。"
-                                )
-                            else:
-                                payload["spoken_delay_block"] = ""
-                        except Exception:
-                            payload["spoken_delay_block"] = ""
-                    else:
-                        payload["spoken_delay_block"] = ""
-                    mc = payload.get("_merged_count", 1)
-                    mt = payload.get("_merged_texts", [])
-                    if isinstance(mc, int) and mc > 1 and isinstance(mt, list) and mt:
-                        lines = [
-                            f"  之前合并的 {mc-1} 条消息（合并窗口内陆续到达）:"
-                        ]
-                        for item in mt:
-                            if isinstance(item, dict):
-                                # 逐条时间标注（2026-10-30 语音合批）：合并的
-                                # 各条到达时刻可能差很多秒，模型需要时序语境。
-                                # 无 at 的老条目（群消息存量）保持原样不带时间。
-                                item_at = str(item.get("at") or "").strip()
-                                at_tag = ""
-                                if item_at:
-                                    try:
-                                        from .clock import parse_iso as _pi_mt
-                                        at_tag = f"{_pi_mt(item_at).strftime('%H:%M:%S')} "
-                                    except Exception:
-                                        at_tag = ""
-                                sender = item.get("sender") or ""
-                                text_i = item.get("text", "")[:200]
-                                body = f"{sender}：{text_i}" if sender else text_i
-                                lines.append(f"    {at_tag}{body}")
-                            elif isinstance(item, str):
-                                lines.append(f"    {item[:200]}")
-                        payload["_merged_texts_block"] = "\n".join(lines)
-                    # 多模态附件：attachments list 转成"附件清单"段提示模型用 sense_image
-                    #    形如 [图片 feishu:img_v3_xxx (image/png)] / [文件 feishu:file_v3_yyy]
-                    atts = payload.get("attachments") or []
-                    if isinstance(atts, list) and atts:
-                        kind_emoji = {"image": "🖼️", "file": "📄", "audio": "🎙️", "video": "🎬"}
-                        att_lines = [
-                            "  附件（调 sense_image(attachment_id) 或按需处理）:"
-                        ]
-                        for a in atts:
-                            if not isinstance(a, dict):
-                                continue
-                            aid = a.get("attachment_id", "?")
-                            kind = a.get("kind", "file")
-                            mime = a.get("mime", "")
-                            emoji = kind_emoji.get(kind, "📎")
-                            att_lines.append(f"    {emoji} [{kind} {aid} ({mime})]")
-                        payload["attachments_block"] = "\n".join(att_lines)
-                    else:
-                        payload["attachments_block"] = ""
-                    # 同窗口最近对话：所有带 chat_id 的窗口类唤醒都渲染
-                    # （模板裸占位，头部由 _window_context_block 负责，
-                    # 空则整段不出现）。判定按数据（chat_id）不按事件名——
-                    # 语音通道经统一入口落账后 perception_signal 同样带
-                    # chat_id/platform（2026-11-11 zhp：任何通道唤醒都要
-                    # sys 注入本通道近期聊天，复用同一读口不另起一套）。
-                    if str(payload.get("chat_id") or "").strip():
-                        payload["recent_context"] = _window_context_block(payload)
-                    else:
-                        payload["recent_context"] = ""
-                    # 用 SafeFormatter：缺失字段返回空字符串而不是抛 KeyError
-                    fmt = string.Formatter()
-                    out_parts = []
-                    for literal_text, field_name, format_spec, conversion in fmt.parse(template):
-                        out_parts.append(literal_text or "")
-                        if field_name is None:
-                            continue
-                        if not field_name:
-                            continue
-                        # 取值，缺失返回 ""
-                        val = payload.get(field_name, "")
-                        if val is None:
-                            val = ""
-                        if isinstance(val, bool):
-                            val = "是" if val else "否"
-                        out_parts.append(str(val))
-                    return "".join(out_parts)
-                except (KeyError, ValueError, IndexError):
-                    pass
-    # 无 payload 或异常：仍需清理掉未替换的 {xxx}，避免 LLM 看到裸模板
-    import re
-    return re.sub(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", "", template)
-
-    # Fallback: 事件类型未注册或无模板——给诚实的中性唤醒。不再借 birth 模板：
-    # "第一次醒来"会让任务/治理类唤醒的模型完全误判处境
-    # （2026-10-08 实测：todo_assigned 唤醒显示"第一次醒来"）。
-    if reason == "birth":
-        birth_def = get_event_type("birth")
-        if birth_def and birth_def.prompt_template:
-            return birth_def.prompt_template
-
-    return (
-        f"我醒了（唤醒原因：{reason}。先 sense_time 看时间，"
-        "sense_todos 看待办，然后继续推进。"
-    )
+    if definition:
+        template = getattr(definition, attr, "") or ""
+    if attr == "prompt_template":
+        try:
+            from .event_registry import get_instance_template_override
+            _inst_ov = get_instance_template_override(None, reason)
+            if _inst_ov.strip():
+                template = _inst_ov
+        except Exception:
+            pass
+    return template
 
 
-_MULTI_EVENT_HINT = (
-    "\n\n> `sense_event_detail(event_id)` 可查看其他未自动展开的事件详情，"
-    "查看后该事件标记已消费。可自行决定优先级与是否处理。"
+def _pick_event(reason: str, pending_events: list | None) -> dict | None:
+    """从本批事件里取该类型的第一条（单事件/短休息承接场景）。"""
+    for ev in (pending_events or []):
+        if ev.get("kind") == reason:
+            return ev
+    return None
+
+
+def render_event_facts(reason: str, pending_events: list | None = None,
+                       session_id: str | None = None) -> str:
+    """事件层渲染（2026-12-03 zhp 双通道拍板）：元数据+必要信息+完整环境。
+
+    结果随唤醒 user 消息逐字落会话历史——所以只放事件事实，不放行为引导
+    （引导走 render_event_note 提示层）。模板解析失败/无 payload 时清理掉
+    未替换占位符，保证 LLM 看到的总是清理过的文本。
+    """
+    template = _resolve_event_template(reason, "prompt_template")
+    if not template:
+        # 事件类型未注册或无模板——给诚实的中性唤醒。不再借 birth 模板：
+        # "第一次醒来"会让任务/治理类唤醒的模型完全误判处境
+        # （2026-10-08 实测：todo_assigned 唤醒显示"第一次醒来"）。
+        return (
+            f"我醒了（唤醒原因：{reason}。先 sense_status 看时间，"
+            "sense_todos 看待办，然后继续推进。"
+        )
+    ev = _pick_event(reason, pending_events)
+    if ev is None:
+        import re
+        return re.sub(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", "", template)
+    return _render_template(template, _event_render_ctx(reason, ev, session_id))
+
+
+def render_event_note(reason: str, pending_events: list | None = None,
+                      session_id: str | None = None) -> str:
+    """提示层渲染：per-kind 行为引导 + {notes_block}（随事件投递的临时数据）。
+
+    返回空串=该类型无提示。结果只进本轮注入（装配时现算），不落会话历史
+    ——同类型事件下次出现，旧提示随旧轮自然消失，跨类型互不去重。
+    提示层模板缺字段同样渲染空串（与事件层同一 SafeFormatter 纪律）。
+    """
+    template = _resolve_event_template(reason, "note_template")
+    if not template:
+        return ""
+    ev = _pick_event(reason, pending_events)
+    if ev is not None:
+        ctx = _event_render_ctx(reason, ev, session_id)
+    else:
+        ctx = {"notes_block": ""}
+    return _render_template(template, ctx).strip()
+
+
+_MULTI_EVENT_NOTE = (
+    "**一个一个做**：按优先级顺序调 `sense_event_detail(event_id)`——调用会消费该事件"
+    "并展示完整 payload 与随事件提示。处理完一件接着调下一件，不要批量拉取详情。"
+    "处理完清单，不需要每件结束 rest。如果中途因 rest 中断，未消费的事件会自动"
+    "在下次醒来时重新进入清单。"
 )
 
 
@@ -475,21 +507,20 @@ def _event_priority(ev: Dict[str, Any]) -> int:
 def _build_multi_event_base(
     pending_events: List[Dict[str, Any]],
 ) -> tuple[str, List[Dict[str, Any]]]:
-    """返回 (清单文本, 剩余事件) — 多事件清单只列标题，不内联详情。
+    """返回 (清单文本, 剩余事件) — 多事件清单=事件层（仅标题事实，不内联详情）。
 
     产品语义(与用户对齐过):
-    - 清单 = 仅"通知模型这一醒有哪些事在排队",**不展示任何详情、mental_context、prompt_template**
+    - 清单 = 仅"通知模型这一醒有哪些事在排队"，不展示任何详情
     - 清单单条格式: `[eid] [类型名] - [标题]`(标题来自 name/reason/text 一句话)
-    - 清单本身的展示**不消费**任何事件 → covered_event_ids = []
-    - 模型按优先级调 sense_event_detail(event_id) → 这一刻才消费 + 才看到完整 payload
-      (routine 的 1273 字 prompt_template、timer 的 reason+mental_context、message
-       的 sender+text 等)
-    - 一个一个做:"取一件 → 看详情 → 处理 → 下一件"的节奏,不要批量拉详情再处理
+    - 清单展示**不消费**任何事件 → covered_event_ids = []
+    - 模型按优先级调 sense_event_detail(event_id) → 这一刻才消费 + 看到完整
+      payload + 该事件的提示层（render_event_note）
+    - 消费节奏等行为引导不进清单（事件层只放事实）——走提示层 _MULTI_EVENT_NOTE
     - 如果中途 rest 了(忘了处理),未消费的事件保持 due,下次醒来自然进入新一轮清单
 
     历史 BUG: 旧版清单会把每条事件的 summary 截到 120 字内联,prompt 长度被噪音占满
     之外,还把"清单已展示"误等价于"事件已处理",触发 batch auto-consume——
-    结果 routine 的完整流程指引(prompt_template)被吞了,模型既看不到也调不出详情。
+    结果 routine 的完整流程指引被吞了,模型既看不到也调不出详情。
     """
     sorted_events = sorted(pending_events, key=_event_priority, reverse=True)
     if not sorted_events:
@@ -499,9 +530,7 @@ def _build_multi_event_base(
         # 注意：理论上不该走到这里——wake_digital_life 在 BUG B 修复后已经
         # event_id<=0 时不再启动 wake。这里只是兜底防御性输出。
         return (
-            "事件队列是空的，本轮没有需要我主动处理的事件。"
-            "如果刚发完消息发现什么都没发生，那是 wake 误触——我不需要处理任何事。"
-            "可以 `sense_time` 看看状态，或直接 `rest`。",
+            "事件队列是空的，本轮没有需要处理的事件。",
             [],
         )
 
@@ -516,13 +545,6 @@ def _build_multi_event_base(
         line = f"- [#{eid}] **{display}** (priority={priority}) — {title}" if title \
                else f"- [#{eid}] **{display}** (priority={priority})"
         lines.append(line)
-
-    lines.append(
-        "\n> **一个一个做**：按优先级顺序调 `sense_event_detail(event_id)`——调用会消费该事件并展示完整 payload"
-        "（含作息类的 skill 引导文本、闹钟的 mental_context、消息的发送人/正文等）。"
-        "**处理完一件接着调下一件，不要批量拉取详情**。处理完清单，不需要每件结束 rest。"
-        "如果中途因 rest 中断，未消费的事件会自动在下次醒来时重新进入清单。"
-    )
 
     return "\n".join(lines), sorted_events
 
@@ -563,17 +585,23 @@ def build_wake_prompt(
     pending_events: Optional[List[Dict[str, Any]]] = None,
     sleep_minutes: float = 0,
     status: str = "BLOCKED",
+    session_id: str | None = None,
 ) -> tuple[str, str, list, str]:
-    """构建唤醒 prompt，返回 (action_prompt, ref_context, covered_event_ids, task_prompt) 四元组。
+    """构建唤醒 prompt，返回 (action_prompt, ref_context, covered_event_ids, note_block) 四元组。
 
     action_prompt — 要立刻处理的事：
-      唤醒原因（从 event registry 模板解析）
+      唤醒原因（事件层渲染 render_event_facts：元数据+必要信息+完整环境，
+      随唤醒 user 消息落会话历史）
 
     ref_context — 参考材料：
-      今日目标 → 近期教训 → 实体触发记忆 → 活跃任务
+      近期教训 → 实体触发记忆 → 未消费库存
       其余上下文（规则/交接/草稿本/发送记录）模型按需通过 sense 工具查询。
 
-    task_prompt — 活跃任务上下文，作为独立 user message 注入（不走 _convert_user_to_tool）。
+    note_block — 提示层（2026-12-03 zhp 双通道拍板）：per-kind 行为引导 +
+      payload.notes 随带提示（打断三件套等）。装配时现算，不落会话历史；
+      同类型事件下次出现旧提示自然消失。单事件 → 该事件提示；多事件 →
+      合批引导（各事件提示随消费面下发）；无提示 → 空串。
+      （历史包袱 task_prompt 已随 task_board 退役删除，本槽位复用。）
 
     covered_event_ids — prompt 内联了完整内容的事件 ID 列表。
       调度层对此列表做 auto-consume，LLM 失败时回退。
@@ -613,8 +641,17 @@ def build_wake_prompt(
 
     if status == "BLOCKED" and not is_single_event:
         base, _multi_remaining = _build_multi_event_base(pending_events)
+        # 多事件：清单是事实层；消费节奏引导进提示层；各事件自身的提示
+        # 随 sense_event_detail 消费面下发（多事件合批也是事件模版族成员）。
+        note_block = _MULTI_EVENT_NOTE
+        if not pending_events:
+            note_block = (
+                "如果刚发完消息发现什么都没发生，那是 wake 误触——本轮没有要处理的事。"
+                "可以 `sense_status` 看看状态，或直接 `rest`。"
+            )
     else:
-        base = _resolve_event_prompt(reason, pending_events)
+        base = render_event_facts(reason, pending_events, session_id=session_id)
+        note_block = render_event_note(reason, pending_events, session_id=session_id)
 
     action_parts: list[str] = []
     ref_parts: list[str] = []
@@ -648,21 +685,11 @@ def build_wake_prompt(
     # 今日目标已移除 — DAILY.md 已退役(manage_daily → todo type=daily),
     # 今日计划就是待办面板里 type=daily 的 todo, 不再单独注入
 
-    # 自我迭代档案
-    if _policy_flag(policy, "include_self_review") and pending_events:
-        should_inject = reason == "initiative" or any(
-            (ev.get("payload") or {}).get("task_id", "") == "self_iteration"
-            for ev in pending_events
-        )
-        if should_inject:
-            try:
-                from domain.memory.memory.consciousness.runtime import read_self_knowledge
-                sk = read_self_knowledge()
-                if sk and sk.strip():
-                    ref_parts.append(_ref("\u4f60\u7684\u7cfb\u7edf\u8ba4\u77e5\u6863\u6848", sk))
-            except Exception:
-                pass
-
+    # 自我迭代档案注入已退役（2026-12-02 zhp：语义模糊——能力笔记归技能、
+    # 名字归身份配置、教训归认知库，整卷 SELF_KNOWLEDGE.md 注入是渠道正交
+    # 前的混装袋）。仍有价值的行为纪律已于当日迁入认知库（lesson 通道，
+    # chunk 17200/17201），经「近期教训」有界块照常注入；档案文件保留为
+    # 自省工作流的自用草稿，不再整卷进 payload。
     # 记忆上下文（近期教训始终注入，实体触发记忆按 policy 控制）
     try:
         events_text_parts = []
@@ -689,12 +716,6 @@ def build_wake_prompt(
     if extra:
         ref_parts.append(f"\n\n{extra}")
 
-    # 任务面板注入：历史上这里调 get_wake_context() 注入一份 "task_board"，
-    # scheduler.py 的 my_context 注入点也会调 render_my_board()——同一个内容
-    # 重复注入 2 次（wake 853 实测 my_context 675 字 + task_board 675 字完全一致）。
-    # 现在删掉这条注入，让 scheduler 的 my_context 是唯一来源。
-    task_prompt = ""
-
     action_parts.append("\n\u2500\u2500 /\u5f53\u4e0b\u4e8b\u4ef6 \u2500\u2500")
 
     # 计算 prompt 内联覆盖了哪些事件：
@@ -711,7 +732,8 @@ def build_wake_prompt(
     else:
         covered_event_ids = []
 
-    return "\n\n".join(action_parts), "\n\n".join(ref_parts), covered_event_ids, task_prompt
+    return "\n\n".join(action_parts), "\n\n".join(ref_parts), covered_event_ids, note_block
 
 
-__all__ = ["build_wake_prompt", "get_presented_memory_ids", "get_presented_event_ids"]
+__all__ = ["build_wake_prompt", "render_event_facts", "render_event_note",
+           "render_notes_block", "get_presented_memory_ids", "get_presented_event_ids"]

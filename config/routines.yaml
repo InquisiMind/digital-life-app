@@ -84,7 +84,7 @@ routines:
 
     整理完后追加 [整理] audit trail 到意识流。然后 rest 到明早。
 
-    ⚠ dream 是"内部 wake":不 express_to_human、不协作。
+    ⚠ dream 是"内部 wake":不 send_message、不协作。
     做不完的做到哪记到哪(写进 [整理] audit),下次 dream 接着做。
   recurrence: daily
   time: '23:00'

@@ -72,6 +72,7 @@
 | C5 壳资源清单 | Info.plist 权限/capabilities/版本 | 打包后自动验机脚本 |
 | C6 数据隔离 | 声纹/实例数据测试写副本不写生产 | 测试守卫：断言生产数据路径未变 |
 | C7 模块接入契约 | module.yaml 字段 + 运行时契约（三个环境变量、退出码、SIGTERM、网关回话）——《模块接入指南》docs/operations/modules/ | tests/test_module_install.py 装一个测试模块走一遍；deskop 从前端从目录装一遍 |
+| C8 富消息显示投影 | 消息记录 → MessageView 投影（format/attachments 键省略规则、附件视图 url 三级解析、提示行确定性求逆）——specs/007-rich-message-rendering/contracts/display-projection.md；页面渲染安全底线：附件地址只消费服务端投影 att.url、消息内容不成为可执行 HTML | tests/test_rich_message_endpoints.py（投影契约/Range/编码 id/vendor/打开守卫）+ tests/test_rich_message_record.py（账本契约）；页面改动跑 ui_e2e 门槛 ①（node --check） |
 
 ## 5. 工作方式约定（回答"怎么让你有这个思维"）
 

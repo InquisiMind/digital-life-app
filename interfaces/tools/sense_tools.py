@@ -10,8 +10,7 @@
     - sense_event_detail: 查看单个事件完整明细（查看后标记已消费）
 
   自我感知：
-    - sense_self: 意识残留 + 最近 session 摘要 + 自我认知档案
-    - sense_self_knowledge: 读自我认知档案
+    - sense_self: 意识残留 + 最近 session 摘要
     - sense_rules: 当前长期行为规则
     - sense_context: 交接上下文
     - sense_lessons: 经验教训
@@ -59,8 +58,8 @@ def _j(obj: Any) -> str:
 _EVENT_HINTS = {
     "message": {
         "label": "📩 新消息",
-        "description": "用户发来了消息",
-        "action_hint": "可以用 express_to_human 回复，或者继续当前任务稍后回复",
+        "description": "对方发来了消息",
+        "action_hint": "可以用 send_message 回复，或者继续当前任务稍后回复",
     },
     "initiative": {
         "label": "⚡ 主动探索",
@@ -255,6 +254,17 @@ def _handle_sense_event_detail(args: Dict[str, Any], **kwargs) -> str:
                 "auto_consumed_before_session": already_consumed,
                 "wake_prompt": type_def.prompt_template if type_def else "",
             }
+            # 提示层随消费下发（2026-12-03 zhp 双通道拍板：消费查看与事件触发
+            # 是同一语义——多事件合批时各事件的提示在此刻给）。渲染失败不阻断
+            # 消费；批量形态下 note 随 detail JSON 进各自事件块。
+            try:
+                from domain.lifecycle.heartbeat import render_event_note
+                _ev_note = render_event_note(
+                    kind, [match], session_id=kwargs.get("session_id"))
+            except Exception:
+                _ev_note = ""
+            if _ev_note:
+                detail["note"] = _ev_note
             if len(resolved) == 1 and not missing:
                 return _j(detail)  # 单事件：旧 JSON 结构原样返回（零破坏），早退
             # 拼接块：分隔头 + 明细 JSON，与 mid-session 多事件注入格式对齐
@@ -421,7 +431,7 @@ def _handle_sense_conversation(args: Dict[str, Any], **kwargs) -> str:
         # Return in chronological order
         dialog.reverse()
         # 模型已主动查看这些通道的历史 → 登记到 channel_views 账本，
-        # 供 express_to_human 发送前校验「目标通道是否看过」。
+        # 供 send_message 发送前校验「目标通道是否看过」。
         try:
             from domain.lifecycle.channel_views import mark_channel_viewed
             for d in dialog:
@@ -722,7 +732,7 @@ def _handle_sense_contacts(args: Dict[str, Any], **_) -> str:
 
     ID 语义（系统统一口径）：
       OC（oc_ 开头）= 窗口 ID：群窗口和私聊窗口都是它，回复消息填 chat_id 用 OC
-      OU（ou_ 开头）= 用户 ID：@ 人 / 识别"谁在说话"用 OU
+      OU（ou_ 开头）= 对方 ID：@ 人 / 识别"谁在说话"用 OU
       群还是私聊是窗口的 type 字段，不从 ID 前缀判断（私聊窗口也是 oc_ 开头）
     """
     query = (args.get("query") or "").strip()
@@ -789,7 +799,7 @@ def _handle_sense_contacts(args: Dict[str, Any], **_) -> str:
               "oc": ch.get("chat_id")} for ch in (list_chats(limit=30) or [])]
     summary_hint = (
         f"人 {len(out)} 个 / 窗口 {len(chats)} 个。"
-        "ID 语义：OC=窗口 ID（群/私聊都是它，回复填 chat_id 用）；OU=用户 ID（@人/识人用）。"
+        "ID 语义：OC=窗口 ID（群/私聊都是它，回复填 chat_id 用）；OU=对方 ID（@人/识人用）。"
         "群还是私聊看 chat_type 字段，不从 ID 前缀判断。"
         "传 query 参数可反查：OU→姓名 / OC→窗口名 / 名字→ID。"
     )
@@ -805,7 +815,7 @@ registry.register(
             "社交关系查询（人 + 窗口）。不传参 = 全量清单；传 query 可反查："
             "OU(ou_…)→姓名、OC(oc_…)→窗口名和类型、名字→ID。"
             "ID 语义：OC=窗口 ID（群/私聊都是 oc_ 开头，回复消息填 chat_id 用它）；"
-            "OU=用户 ID（@人、识别发言者）。群/私聊是窗口的类型字段，别从 ID 前缀猜。"
+            "OU=对方 ID（@人、识别发言者）。群/私聊是窗口的类型字段，别从 ID 前缀猜。"
         ),
         "parameters": {
             "type": "object",
@@ -910,9 +920,6 @@ registry.register(
 
 
 # ──────────────────────────────── check_memory_health ────────────────────────────────
-
-
-# ──────────────────────────────── sense_self_knowledge ────────────────────────────────
 
 
 # ──────────────────────────────── Memory governance (conceptual) ────────────────────────────────
@@ -1051,14 +1058,13 @@ registry.register(
 
 
 def _handle_write_file(args: Dict[str, Any], **_) -> str:
-    """通用文件写: 合并 manage_daily/goals/plan/work + update_context/scratchpad/self_knowledge + remember_him."""
+    """通用文件写: 合并 manage_daily/goals/plan/work + update_context/scratchpad + remember_him."""
     name = str(args.get("name") or "").strip().lower()
     mode = str(args.get("mode") or "append").strip().lower()
     text = str(args.get("text") or "")
     FILE_MAP = {
         "context": "CONTEXT.md",
         "scratchpad": "SCRATCHPAD.md",
-        "self_knowledge": "SELF_KNOWLEDGE.md",
         "diary": "DIARY.md",
         "him": "HIM.md",
     }
@@ -1090,7 +1096,7 @@ registry.register(
         "name": "write_file",
         "description": (
             "读写记忆文件。name 选: context(交接上下文), scratchpad(草稿), "
-            "self_knowledge(自我认知), diary(日记), him(用户记忆). "
+            "diary(日记), him(关于对方的记忆). "
             "mode: append(追加) / replace(覆盖) / read(只读)."
         ),
         "parameters": {
@@ -1098,7 +1104,7 @@ registry.register(
             "properties": {
                 "name": {
                     "type": "string",
-                    "enum": ["context", "scratchpad", "self_knowledge", "diary", "him"],
+                    "enum": ["context", "scratchpad", "diary", "him"],
                     "description": "目标文件",
                 },
                 "mode": {

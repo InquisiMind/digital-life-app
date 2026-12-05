@@ -3,7 +3,7 @@
 两态收条（2026-07 简化：去掉入站即刻的 ✅）:
   入站收到 → 仅登记 msg_id（不加表情）
   wake 启动 LLM → 给所有已登记 msg_id 加 🤔 (THINKING)
-  express_to_human 发送后 → 撤全部 🤔
+  send_message 发送后 → 撤全部 🤔
 
 历史背景：原为三态（入站 ✅ → 处理中 🤔 → 撤回）。但 ✅ 与 🤔 间隔过短
 （emit 到 wake 通常 <1s），用户视觉上是个无意义的闪烁。去掉第一个 ✅，
@@ -78,7 +78,7 @@ async def mark_all_processing(adapter=None) -> None:
 
 
 async def clear_all_reactions(adapter=None) -> None:
-    """撤掉所有活跃表情(✅ 或 🤔)。express_to_human 发送成功后调。"""
+    """撤掉所有活跃表情(✅ 或 🤔)。send_message 发送成功后调。"""
     ad = adapter or _ADAPTER
     if ad is None or not hasattr(ad, "remove_reaction"):
         return

@@ -331,7 +331,7 @@ class TestAlarmToEventPipeline:
             _cleanup_test_env(tmp)
 
     def test_awaiting_reply_cancel_and_reset_flow(self):
-        """Simulate express_to_human flow: cancel old awaiting_reply, set new one."""
+        """Simulate send_message flow: cancel old awaiting_reply, set new one."""
         tmp, db_path = _make_test_env("test-ar-flow")
         try:
             from domain.lifecycle.events import set_instance_context, reset_instance_context

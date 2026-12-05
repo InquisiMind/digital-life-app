@@ -31,6 +31,17 @@ single shared threshold:
 A wake is considered alive if *either* signal is recent enough. Only when both
 say "dead" does the caller roll back the affair — and the threshold is shared
 with the scheduler zombie-lock guard so the two never disagree.
+
+Witness rule (2026-12-05 僵尸会话案): heartbeat freshness alone is NOT liveness
+when signal 1 authoritatively says no wake is running **in this process**. If
+the turn began inside this process's lifetime (``last_turn_at >= _PROC_START``),
+the process watched it begin and the registry says it is gone — the turn ended
+here, so the heartbeat is a tombstone, not a pulse: judge dead immediately.
+The age threshold only applies to turns older than this process (cross-restart,
+registry lost). Before this rule, a turn that died silently (e.g. a BaseException
+escaping the wake runner, ``result_ok=None``) kept the affair ``RUNNING`` for up
+to ``STALE_RUNNING_SECONDS`` while every new input was knock-only injected into
+the dead session's signal pool — the "小满卡住" incident.
 """
 
 from __future__ import annotations
@@ -41,6 +52,10 @@ import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# 本进程起点（模块导入时刻；cron 首轮 tick 即导入，足够贴近进程启动）。
+# 见证规则（见 evaluate_wake_alive）用它区分「turn 结束于本进程」与「跨重启孤证」。
+_PROC_START = time.time()
 
 # Stale-RUNNING threshold, shared by cron tick, startup cleanup and (logically)
 # the scheduler zombie-lock guard so the three never drift into the old
@@ -106,6 +121,21 @@ def evaluate_wake_alive(
         logger.debug("evaluate_wake_alive: audit heartbeat lookup failed: %s", exc)
 
     if last_turn is not None:
+        # 见证规则（2026-12-05 僵尸会话案）：心跳新鲜 ≠ 活着。信号 1 已说明本
+        # 进程现在没有 wake 在跑；若这个 turn 又是本进程亲眼看着开始的
+        #（不早于进程起点），它只可能已在进程内结束——心跳是墓碑不是脉搏，
+        # 立即判死，不等满 30 分钟阈值（期间会话对一切新输入装死：turn 已亡
+        # 而 affair 仍 RUNNING，新输入全被 knock-only 注进无人消费的信号池）。
+        # 仅当 turn 早于本进程起点（跨重启、注册表已丢失）才退回按表龄推断。
+        if last_turn >= _PROC_START:
+            turn_age = now_ts - last_turn
+            return False, "turn_ended_in_process", {
+                "wake_in_progress": False,
+                "last_turn_at": last_turn,
+                "turn_age_s": round(turn_age, 1),
+                "threshold_s": threshold,
+                "proc_start": _PROC_START,
+            }
         turn_age = now_ts - last_turn
         if turn_age <= threshold:
             return True, "turn_heartbeat", {

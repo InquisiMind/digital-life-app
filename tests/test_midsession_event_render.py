@@ -8,7 +8,7 @@
 
 修复：``_render_signal_message`` 走 event_types.yaml 的 wake_prompt 模板，
 与 wake 启动同源；私聊含 ``对话：{chat_id}``、群含 ``群：{chat_name}（{chat_id}）``；
-回复时显式提示把 chat_id 传给 express_to_human。
+回复时显式提示把 chat_id 传给 send_message。
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def test_render_private_message_contains_chat_id_and_sender():
     """私聊（kind=message）渲染：含 `对话：{chat_id}` + sender + text。
 
     契约：chat_id 必须出现在文末，模型自己看就知道回哪里——
-    不需要硬塞『必须调用 express_to_human(chat_id=xxx)』这种具体调用教条。
+    不需要硬塞『必须调用 send_message(chat_id=xxx)』这种具体调用教条。
     """
     from infrastructure.ai.agent import _render_signal_message
 
@@ -45,7 +45,7 @@ def test_render_private_message_contains_chat_id_and_sender():
     assert "李明" in out
     assert "你能听见我吗？" in out
     # 契约 4：不硬塞具体调用方式——chat_id 给到就行，调用细节交给模型
-    assert 'express_to_human(chat_id=' not in out, (
+    assert 'send_message(chat_id=' not in out, (
         "不应硬塞具体调用语法；给到 chat_id 即可"
     )
 

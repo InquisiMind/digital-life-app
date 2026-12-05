@@ -141,7 +141,7 @@ def test_voice_cut_tool_stream_salvages_spoken_prefix():
     # express 参数流到"我帮你捋一遍哈。刚才那段讲的是"（11 字）被收声截断
     full = '{"text": "我帮你捋一遍哈。刚才那段讲的是'
     events = [
-        {"type": "tool_delta", "index": 0, "id": "c1", "name": "express_to_human", "args_frag": ch}
+        {"type": "tool_delta", "index": 0, "id": "c1", "name": "send_message", "args_frag": ch}
         for ch in full
     ]
     proto = _CutStream(events)
@@ -310,8 +310,8 @@ def test_prespeak_boundary_pushes_reply_delta_only():
          patch("infrastructure.config.get_app_instance_id", return_value="inst-d"), \
          patch.object(hub, "push_json_event", _capture), \
          patch("infrastructure.perception.voice_output.speak", spoken_ok):
-        agent._maybe_voice_early_speak(0, "express_to_human", '{"text": "你好。今天聊')
-        agent._maybe_voice_early_speak(0, "express_to_human", '得开心。')
+        agent._maybe_voice_early_speak(0, "send_message", '{"text": "你好。今天聊')
+        agent._maybe_voice_early_speak(0, "send_message", '得开心。')
     assert deltas == ["你好。", "今天聊得开心。"]   # 显示信号=句子边界全量
     assert spoken == []                             # 预播不发声（播报归 express 成功后）
 

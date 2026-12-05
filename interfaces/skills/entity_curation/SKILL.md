@@ -53,7 +53,7 @@ platforms: []
 | **持仓股** | 华能蒙电 / 红星发展 | ✅ 必建（买入价、止损线、操作历史、当前状态、可参考形态）|
 | **方法论** | 龙头断板后回封、ETF 趋势 | ✅ 必建（适用条件、淘汰信号、回测数据）|
 | **关键决策** | "5/27 卖华能蒙电" / "确认策略师/交易员分工" | ✅ 必建（决策依据 + 当时回看的角度）|
-| **系统组件** | express_to_human、task_todo_due | ⚠️ 应该入 `add_cognition` 不入 entity_profile |
+| **系统组件** | send_message、task_todo_due | ⚠️ 应该入 `add_cognition` 不入 entity_profile |
 | **流程事件** | afternoon_checkin、routine | ❌ 不建档，模式化的事情 |
 
 ### 步骤 4：为每个高价值实体写 profile

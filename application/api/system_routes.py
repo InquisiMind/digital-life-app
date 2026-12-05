@@ -123,6 +123,17 @@ def add_system_routes(app: web.Application) -> None:
     app.router.add_put(f"{SYSTEM_API_PREFIX}/mcp-servers/{{name}}", _handle_mcp_server_put)
     app.router.add_delete(f"{SYSTEM_API_PREFIX}/mcp-servers/{{name}}", _handle_mcp_server_delete)
     app.router.add_post(f"{SYSTEM_API_PREFIX}/mcp-servers/{{name}}/test", _handle_mcp_server_test)
+    # CLI 注册（local.yaml clis 段单一管理面；2026-12-02 CLI 接入管线：加 CLI=加配置零代码）
+    app.router.add_get(f"{SYSTEM_API_PREFIX}/clis", _handle_clis_list)
+    app.router.add_put(f"{SYSTEM_API_PREFIX}/clis/{{key}}", _handle_cli_put)
+    app.router.add_delete(f"{SYSTEM_API_PREFIX}/clis/{{key}}", _handle_cli_delete)
+    app.router.add_post(f"{SYSTEM_API_PREFIX}/clis/{{key}}/install", _handle_cli_install)
+    app.router.add_post(f"{SYSTEM_API_PREFIX}/clis/auto-register", _handle_cli_auto_register)
+    # 技能包外部源安装（技能 tab「从链接安装」）
+    app.router.add_post(f"{SYSTEM_API_PREFIX}/skills/install", _handle_skill_install)
+    # 飞书用户身份（Device Flow 授权引导；代替用户发消息等用户级 API 的闸门）
+    app.router.add_post(f"{SYSTEM_API_PREFIX}/lark/auth/start", _handle_lark_auth_start)
+    app.router.add_get(f"{SYSTEM_API_PREFIX}/lark/auth/status", _handle_lark_auth_status)
 
     app.router.add_get(f"{SYSTEM_API_PREFIX}/event-types", _handle_list_event_types)
     app.router.add_post(f"{SYSTEM_API_PREFIX}/event-types", _handle_create_event_type)
@@ -2091,7 +2102,10 @@ async def _handle_event_templates_list(request: web.Request) -> web.Response:
     items = []
     for d in list_event_types():
         factory = get_factory_prompt(d.type_id)
-        ov = overrides.get(d.type_id, "")
+        ov = (overrides.get(d.type_id) or {}).get("wake_prompt", "")
+        # 提示层同构暴露（2026-12-03 双通道）：note=行为引导，装配时现算不落历史
+        factory_note = get_factory_prompt(d.type_id, layer="note")
+        ov_note = (overrides.get(d.type_id) or {}).get("note", "")
         items.append({
             "type_id": d.type_id,
             "display_name": d.display_name,
@@ -2100,6 +2114,9 @@ async def _handle_event_templates_list(request: web.Request) -> web.Response:
             "prompt": ov or factory,
             "default_prompt": factory,
             "overridden": bool(ov),
+            "note": ov_note or factory_note,
+            "default_note": factory_note,
+            "note_overridden": bool(ov_note),
         })
     return web.json_response({"ok": True, "templates": items})
 
@@ -2107,7 +2124,8 @@ async def _handle_event_templates_list(request: web.Request) -> web.Response:
 async def _handle_event_template_put(request: web.Request) -> web.Response:
     """PUT /api/system/event-templates/{type_id} —— 保存全局模板覆写。
 
-    body {"prompt": str}；prompt 空 = 恢复出厂（删 overlay 键）。写后热生效。
+    body {"prompt": str, "note": str}（至少一个；双通道 2026-12-03）；
+    某层空 = 该层恢复出厂。写后热生效。
     """
     from domain.lifecycle.event_registry import set_user_template_override
     type_id = request.match_info["type_id"]
@@ -2116,11 +2134,17 @@ async def _handle_event_template_put(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"ok": False, "reason": "invalid JSON"}, status=400)
     prompt = data.get("prompt")
-    if prompt is None or not str(prompt).strip():
+    note = data.get("note")
+    if prompt is None and note is None:
+        return web.json_response({"ok": False, "reason": "prompt/note 至少一个"}, status=400)
+    if note is None and (prompt is None or not str(prompt).strip()):
         ok = set_user_template_override(type_id, "")
         return web.json_response({"ok": ok, "hint": "已恢复出厂模板" if ok else "未知事件类型"},
                                  status=200 if ok else 404)
-    if not set_user_template_override(type_id, str(prompt)):
+    if not set_user_template_override(
+            type_id,
+            None if prompt is None else str(prompt),
+            None if note is None else str(note)):
         return web.json_response({"ok": False, "reason": "未知事件类型"}, status=404)
     return web.json_response({"ok": True, "hint": "已保存 · 立即生效（无需重启）"})
 
@@ -2542,6 +2566,331 @@ def _reload_mcp_tools() -> dict[str, Any]:
     from interfaces.tools.mcp_tools import reload_mcp_tools
 
     return reload_mcp_tools()
+
+
+# ── CLI 注册（2026-12-02 CLI 接入管线：罗列目录 + 自定义，local.yaml clis 段）──
+
+# 推荐目录（罗列区静态清单）：installed 由 which 即时探测；install/setup 给人与 TA
+_CLI_CATALOG: list[dict[str, str]] = [
+    {"key": "lark", "name": "飞书 CLI", "emoji": "🐦", "desc": "飞书开放平台 2500+ API：IM/文档/日历/审批/多维表格",
+     "command": "lark-cli", "install": "npm install -g @larksuite/cli",
+     "setup": "lark-cli config init（App ID/Secret）· auth login 走用户身份"},
+    {"key": "gh", "name": "GitHub CLI", "emoji": "🐙", "desc": "GitHub 操作：PR/issue/release/仓库管理",
+     "command": "gh", "install": "brew install gh", "setup": "gh auth login"},
+    {"key": "pandoc", "name": "Pandoc", "emoji": "📄", "desc": "文档格式转换：md/html/docx/pdf/epub",
+     "command": "pandoc", "install": "brew install pandoc"},
+    {"key": "yt-dlp", "name": "yt-dlp", "emoji": "📹", "desc": "视频下载与元数据",
+     "command": "yt-dlp", "install": "brew install yt-dlp"},
+    {"key": "ffmpeg", "name": "FFmpeg", "emoji": "🎬", "desc": "音视频转码/剪辑/抽帧",
+     "command": "ffmpeg", "install": "brew install ffmpeg"},
+    {"key": "jq", "name": "jq", "emoji": "⚙️", "desc": "JSON 加工查询",
+     "command": "jq", "install": "brew install jq"},
+]
+
+
+def _read_clis() -> dict[str, dict[str, Any]]:
+    """读 local.yaml 的 clis 段（缺段返回空 dict）。"""
+    try:
+        path = _local_yaml_path()
+        if not path.exists():
+            return {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        clis = data.get("clis") or {}
+        return {str(k): v for k, v in clis.items() if isinstance(v, dict)}
+    except Exception:  # noqa: BLE001 — 配置损坏等同无自定义 CLI
+        return {}
+
+
+def _write_clis(clis: dict[str, dict[str, Any]]) -> None:
+    """全量读改写 local.yaml 的 clis 段（其余段落原样保留）。"""
+    path = _local_yaml_path()
+    data = {}
+    if path.exists():
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data["clis"] = clis
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def _cli_installed(cmd: str) -> bool:
+    """管理面（master）装态探测：PATH 不可赖，走公共解析（含常见 bin 扫描）。"""
+    from domain.capability.cli_index import resolve_cli_path
+
+    return bool(resolve_cli_path(cmd))
+
+
+async def _handle_clis_list(request: web.Request) -> web.Response:
+    """GET /api/system/clis —— 罗列目录（推荐+配置条目，installed 即时探测）。"""
+    configured = _read_clis()
+    items: list[dict[str, Any]] = []
+    seen_cmds: set[str] = set()
+    for key, cfg in configured.items():
+        cmd = str(cfg.get("command") or key)
+        seen_cmds.add(cmd)
+        items.append({
+            "key": key, "name": str(cfg.get("name") or key),
+            "desc": str(cfg.get("desc") or ""), "command": cmd,
+            "install": str(cfg.get("install") or ""),
+            "setup": str(cfg.get("setup") or ""),
+            "auth": str(cfg.get("auth") or ""),
+            "emoji": str(cfg.get("emoji") or ""),
+            "installed": _cli_installed(cmd), "source": "config",
+        })
+    for item in _CLI_CATALOG:
+        if item["command"] in seen_cmds:
+            continue
+        items.append({**item, "installed": _cli_installed(item["command"]),
+                      "source": "catalog"})
+    return web.json_response({"ok": True, "clis": items})
+
+
+async def _handle_cli_put(request: web.Request) -> web.Response:
+    """PUT /api/system/clis/{key} —— 新建/保存自定义 CLI 条目（下个 wake 进索引）。"""
+    import shutil as _sh
+
+    key = request.match_info["key"]
+    if not _MCP_NAME_RE.fullmatch(key):
+        return web.json_response(
+            {"ok": False, "reason": "标识需 2-32 位小写字母/数字/-_"}, status=400)
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "reason": "invalid JSON"}, status=400)
+    command = str(data.get("command") or "").strip()
+    desc = str(data.get("desc") or "").strip()
+    if not command or not desc:
+        return web.json_response(
+            {"ok": False, "reason": "command（可执行名）与 desc（给 TA 的说明）必填"}, status=400)
+    cfg: dict[str, Any] = {"command": command, "desc": desc}
+    for opt in ("install", "setup", "name"):
+        v = str(data.get(opt) or "").strip()
+        if v:
+            cfg[opt] = v
+    clis = _read_clis()
+    clis[key] = cfg
+    _write_clis(clis)
+    return web.json_response({
+        "ok": True, "key": key,
+        "installed": _cli_installed(command),
+        "hint": "下个 wake 进 TA 的 CLI 索引；装法/凭据引导在 sense_capabilities 可见。",
+    })
+
+
+async def _handle_cli_delete(request: web.Request) -> web.Response:
+    """DELETE /api/system/clis/{key} —— 移除自定义条目（本机 CLI 本体不动）。"""
+    key = request.match_info["key"]
+    clis = _read_clis()
+    if key not in clis:
+        return web.json_response({"ok": False, "reason": f"条目不存在: {key}"}, status=404)
+    del clis[key]
+    _write_clis(clis)
+    return web.json_response({"ok": True, "hint": "下个 wake 起从 TA 的索引消失；已装的本体不受影响。"})
+
+
+async def _handle_cli_auto_register(request: web.Request) -> web.Response:
+    """POST /api/system/clis/auto-register —— 给名字/安装命令，自动装+登记。
+
+    心智模型（2026-12-02 zhp 定案）：自定义 CLI 不该让用户当配置工程师——
+    ①裸命令名（jq）：已装=直接登记；未装=按 brew→npm 自动试装
+    ②安装命令（brew install pandoc / npm i -g @larksuite/cli）：跑装法→识别可执行名→登记
+    登记写 local.yaml clis 段（装法留档供换机重装），下个 wake 进 TA 索引。
+    命令来自用户本机设置页输入（登录态内自主行为），执行面与 /install 同一
+    cli_env 环境；目录内已有的命令不重复登记（返回目录条目即可）。
+    """
+    import asyncio
+    import re as _re
+    import shlex
+    import subprocess
+
+    from domain.capability.cli_index import cli_env, resolve_cli_path
+
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "reason": "invalid JSON"}, status=400)
+    raw = str(data.get("input") or "").strip()
+    forced_key = str(data.get("key") or "").strip()
+    if not raw:
+        return web.json_response({"ok": False, "reason": "填 CLI 名或安装命令"}, status=400)
+
+    async def _run(cmd: str, timeout: int = 600) -> tuple[bool, str, str]:
+        try:
+            parts = shlex.split(cmd)
+        except ValueError as exc:
+            return False, f"命令解析失败: {exc}", ""
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, parts,
+                capture_output=True, text=True, timeout=timeout, env=cli_env())
+        except subprocess.TimeoutExpired:
+            return False, f"安装超时（{timeout}s）", ""
+        except FileNotFoundError as exc:
+            return False, f"命令不可用: {exc}", ""
+        if proc.returncode != 0:
+            tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
+            return False, f"失败: {tail or '无输出'}", ""
+        return True, "", cmd
+
+    def _slug(n: str) -> str:
+        return _re.sub(r"[^a-z0-9_-]+", "-", n.lower()).strip("-")
+
+    used_cmd = ""
+    if " " in raw:
+        # 安装命令模式：跑装法 → 从参数里猜可执行名（去 flag/版本号/@scope 变体）
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "reason": f"命令解析失败: {exc}"}, status=400)
+        ok, msg, used = await _run(raw)
+        used_cmd = used
+        if not ok:
+            return web.json_response({"ok": False, "phase": "install", "reason": msg}, status=400)
+        skip = {"sudo", "brew", "npm", "pip3", "apt", "apt-get", "install", "add",
+                "i", "-g", "--global", "-y", "--yes", "-A", "--save", "--save-dev"}
+        cands: list[str] = []
+        for t in tokens:
+            if t.startswith("-") or t in skip:
+                continue
+            base = t.split("=")[0]
+            cands.append(base)
+            if "/" in base:
+                scope, _, pkg = base.rpartition("/")
+                cands.append(pkg)
+                cands.append(f"{scope.lstrip('@')}-{pkg}")
+        name = next((c for c in cands if resolve_cli_path(c)), "")
+        if not name:
+            return web.json_response({"ok": False, "phase": "resolve",
+                "reason": "装好了但没识别出可执行名——在终端确认命令名后，用「＋」填它"}, status=400)
+    else:
+        # 裸名模式：已装直接登记；未装按可用包管理器自动试装
+        if not _re.fullmatch(r"[A-Za-z0-9@/._-]+", raw):
+            return web.json_response({"ok": False, "reason": "名字含不支持的字符"}, status=400)
+        name = raw
+        if not resolve_cli_path(name):
+            ok, msg = False, ""
+            for mgr, fmt in (("brew", "brew install {n}"), ("npm", "npm install -g {n}")):
+                if not resolve_cli_path(mgr):
+                    continue
+                ok, msg, used_cmd = await _run(fmt.format(n=name))
+                if ok and resolve_cli_path(name):
+                    break
+                ok = False
+            if not resolve_cli_path(name):
+                reason = msg or "brew/npm 都不可用——本机暂无自动安装通道，请在终端手装后填名字"
+                return web.json_response({"ok": False, "phase": "install", "reason": reason}, status=400)
+
+    # 目录内已有的命令不重复登记
+    hit = next((c for c in _CLI_CATALOG if c["command"] == name), None)
+    if hit:
+        return web.json_response({"ok": True, "key": hit["key"], "name": name,
+            "installed": True, "used_cmd": "", "hint": "已在能力目录中，无需登记。"})
+
+    key = forced_key or _slug(name)
+    if not key:
+        return web.json_response({"ok": False, "reason": "命令需要是可执行名（字母数字）"}, status=400)
+    clis = _read_clis()
+    cfg = clis.get(key) or {}
+    cfg.setdefault("command", name)
+    if used_cmd:
+        cfg["install"] = used_cmd  # 装法留档：换机/重装时目录行「安装」按钮可复用
+    clis[key] = cfg
+    _write_clis(clis)
+    return web.json_response({"ok": True, "key": key, "name": name,
+        "installed": bool(resolve_cli_path(name)), "used_cmd": used_cmd,
+        "hint": "下个 wake 进 TA 的 CLI 索引。"})
+
+
+async def _handle_cli_install(request: web.Request) -> web.Response:
+    """POST /api/system/clis/{key}/install —— 能力链一键跑完（2026-12-02 最简交互）。
+
+    链：装本体（已装跳过）→ setup_cmd 非交互初始化（声明即跑，须幂等）→
+    auth=device_flow 且未授权 → 自动发起授权流程。命令来源受控：只执行
+    配置/目录里声明的内容，不接受请求体传命令。
+    返回 auth 段（status=url/user_code）时前端负责打开授权页并轮询徽章。
+    """
+    import asyncio
+    import shlex
+    import subprocess
+
+    from domain.capability.cli_index import cli_env
+
+    key = request.match_info["key"]
+    cfg = _read_clis().get(key) or next(
+        (c for c in _CLI_CATALOG if c["key"] == key), None)
+    if not cfg:
+        return web.json_response({"ok": False, "reason": f"条目不存在: {key}"}, status=404)
+    command = str(cfg.get("command") or key)
+    steps: list[str] = []
+
+    async def _run(label: str, cmd: str, timeout: int) -> tuple[bool, str]:
+        try:
+            parts = shlex.split(cmd)
+        except ValueError as exc:
+            return False, f"{label}命令解析失败: {exc}"
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, parts,
+                capture_output=True, text=True, timeout=timeout, env=cli_env())
+        except subprocess.TimeoutExpired:
+            return False, f"{label}超时（{timeout}s）"
+        except FileNotFoundError as exc:
+            return False, f"{label}不可用: {exc}"
+        if proc.returncode != 0:
+            tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
+            return False, f"{label}失败: {tail or '无输出'}"
+        return True, ""
+
+    # ① 装本体（已装跳过）
+    installed = _cli_installed(command)
+    install_cmd = str(cfg.get("install") or "").strip()
+    if not installed and install_cmd:
+        ok, msg = await _run("安装", install_cmd, 600)
+        if not ok:
+            return web.json_response({"ok": False, "phase": "install", "reason": msg}, status=400)
+        steps.append("install")
+        installed = _cli_installed(command)
+    # ② 非交互初始化（setup_cmd 可执行声明；setup 字段仍是给人看的引导文案）
+    setup_cmd = str(cfg.get("setup_cmd") or "").strip()
+    if setup_cmd and installed:
+        ok, msg = await _run("初始化", setup_cmd, 120)
+        if not ok:
+            return web.json_response({"ok": False, "phase": "setup", "reason": msg}, status=400)
+        steps.append("setup")
+    # ③ 授权（CLI 自带两段式授权约定：--no-wait --json / --device-code）
+    auth = None
+    if str(cfg.get("auth") or "") == "device_flow" and not _lark_user_authorized():
+        d = await _lark_flow_start()
+        if d.get("ok"):
+            auth = {"status": "pending", "url": d["url"], "user_code": d["user_code"]}
+            steps.append("auth")
+        else:
+            return web.json_response(
+                {"ok": False, "phase": "auth", "reason": d.get("reason", "发起失败")}, status=400)
+    return web.json_response({
+        "ok": True, "installed": installed, "steps": steps, "auth": auth,
+    })
+
+
+async def _handle_skill_install(request: web.Request) -> web.Response:
+    """POST /api/system/skills/install —— 从外部源装技能包（git 仓库/.md 直链/本地路径）。"""
+    import asyncio
+
+    from domain.capability import lifecycle
+
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "reason": "invalid JSON"}, status=400)
+    source = str(data.get("source") or "").strip()
+    scope = str(data.get("scope") or "shared").strip()
+    if not source:
+        return web.json_response({"ok": False, "reason": "source 必填"}, status=400)
+    result = await asyncio.to_thread(
+        lifecycle.install_skill_from_source,
+        source=source, scope=scope if scope in {"shared", "personal", "project"} else "shared",
+    )
+    return web.json_response(result, status=200 if result.get("ok") else 400)
 
 
 async def _handle_mcp_servers_list(request: web.Request) -> web.Response:
@@ -3171,3 +3520,128 @@ async def _handle_root_redirect(request: web.Request) -> web.Response:
 
 # ============ V6 微信全接管 (itchat Web 协议) ============
 
+# ── 飞书用户身份（Device Flow 授权；2026-12-02）───────────────────────────────
+# 授权后 lark-cli 拿 user_access_token（钥匙串存储），TA 即可以用户身份调
+# 飞书 API（如代用户发消息）。交互与电脑控制授权同款：产品内发起 → 跳授权
+# 页确认 → 回产品等状态自动变绿。
+
+_LARK_AUTH: dict[str, Any] = {
+    "status": "idle", "url": "", "user_code": "", "device_code": "",
+    "started_at": 0.0, "error": "",
+}
+
+
+def _lark_cli_bin() -> str:
+    from domain.capability.cli_index import resolve_cli_path
+
+    hit = resolve_cli_path("lark-cli")
+    if not hit:
+        raise FileNotFoundError("本机未找到 lark-cli（PATH 与常见安装位都扫过）")
+    return hit
+
+
+def _lark_user_authorized() -> bool:
+    """auth status 的 identities.user 在位 = 已拿用户身份。"""
+    import subprocess
+
+    try:
+        from domain.capability.cli_index import cli_env
+
+        proc = subprocess.run(
+            [_lark_cli_bin(), "auth", "status"],
+            capture_output=True, text=True, timeout=15, env=cli_env())
+        data = json.loads(proc.stdout or "{}")
+        user = (data.get("identities") or {}).get("user") or {}
+        return bool(user.get("available")) or user.get("status") == "ready"
+    except Exception:  # noqa: BLE001 — 未装/未配置都视为未授权
+        return False
+
+
+async def _lark_flow_start() -> dict[str, Any]:
+    """发起 Device Flow（540s 内 pending 复用同一流程）+ 后台线程等待确认。
+
+    返回 {"ok": True, url, user_code}；失败返回 {"ok": False, reason}。
+    FileNotFoundError/TimeoutExpired 直接上抛（调用方按需映射）。
+    供授权端点与 CLI 安装链（auth=device_flow）共用。
+    """
+    import asyncio
+    import subprocess
+    import time
+
+    if _LARK_AUTH["status"] == "pending" and time.time() - _LARK_AUTH["started_at"] < 540:
+        return {"ok": True, "url": _LARK_AUTH["url"], "user_code": _LARK_AUTH["user_code"]}
+    from domain.capability.cli_index import cli_env
+
+    bin_path = _lark_cli_bin()
+    proc = await asyncio.to_thread(
+        subprocess.run, [bin_path, "auth", "login", "--no-wait", "--json"],
+        capture_output=True, text=True, timeout=30, env=cli_env())
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-200:]
+        return {"ok": False, "reason": f"lark-cli 发起失败: {tail or '无输出'}"}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"ok": False, "reason": "device flow 发起失败"}
+    if not data.get("verification_url") or not data.get("device_code"):
+        return {"ok": False, "reason": "device flow 响应不完整"}
+    user_code = str(data.get("user_code") or "")
+    if not user_code:  # lark-cli 不单独给码时从授权 URL query 解出
+        from urllib.parse import parse_qs, urlparse
+
+        q = parse_qs(urlparse(data["verification_url"]).query)
+        user_code = (q.get("user_code") or [""])[0]
+    _LARK_AUTH.update({
+        "status": "pending", "url": data["verification_url"],
+        "user_code": user_code,
+        "device_code": data["device_code"], "started_at": time.time(), "error": ""})
+    _start_waiter(bin_path, data["device_code"])
+    return {"ok": True, "url": data["verification_url"], "user_code": user_code}
+
+
+def _start_waiter(bin_path: str, device_code: str) -> None:
+    """后台线程跑 --device-code 等用户确认（完成/过期回写 _LARK_AUTH）。"""
+    import subprocess
+    import threading
+
+    from domain.capability.cli_index import cli_env as _ce
+
+    def _wait() -> None:
+        try:
+            p = subprocess.run(
+                [bin_path, "auth", "login", "--device-code", device_code, "--json"],
+                capture_output=True, text=True, timeout=660, env=_ce())
+            if p.returncode == 0:
+                _LARK_AUTH["status"] = "done"
+            else:
+                _LARK_AUTH["status"] = "error"
+                _LARK_AUTH["error"] = ((p.stderr or "") + (p.stdout or "")).strip()[:300]
+        except Exception as exc:  # noqa: BLE001
+            _LARK_AUTH["status"] = "error"
+            _LARK_AUTH["error"] = str(exc)[:300]
+
+    threading.Thread(target=_wait, daemon=True).start()
+
+
+async def _handle_lark_auth_start(request: web.Request) -> web.Response:
+    """POST /api/system/lark/auth/start —— 发起 Device Flow 并后台等待确认。"""
+    try:
+        d = await _lark_flow_start()
+    except FileNotFoundError:
+        return web.json_response({"ok": False, "reason": "本机未安装 lark-cli（先在能力目录安装）"}, status=400)
+    except subprocess.TimeoutExpired:
+        return web.json_response({"ok": False, "reason": "发起超时，请重试"}, status=504)
+    return web.json_response({
+        "ok": True, "status": "pending", "url": d["url"],
+        "user_code": d["user_code"], "expires_in": 600})
+
+
+async def _handle_lark_auth_status(request: web.Request) -> web.Response:
+    """GET /api/system/lark/auth/status —— 流程状态 + 用户身份在位探测。"""
+    import time
+
+    st = {k: v for k, v in _LARK_AUTH.items() if k != "device_code" and k != "started_at"}
+    st["user_authorized"] = _lark_user_authorized()
+    if _LARK_AUTH["status"] == "pending":
+        st["expires_in"] = max(0, int(600 - (time.time() - _LARK_AUTH["started_at"])))
+    return web.json_response({"ok": True, **st})
