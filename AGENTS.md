@@ -59,6 +59,8 @@ Do not use legacy Hermes gateway commands for this repository.
 For active `full` or `lightweight` Spec Kit work, read the current feature plan
 after applying the Spec Kit gate. Do not load feature plans for ordinary tasks.
 
-Active feature plan: [specs/004-lifecycle-single-executor/plan.md](specs/004-lifecycle-single-executor/plan.md)
-(lifecycle single executor; branch `004-lifecycle-single-executor`; status: planning complete, ready to task-generate; 六刀：唤醒收权→出生热身→保活→回流总线→模块进程化→服务池化；搬家对账表 checklists/migration-inventory.md 是零丢失唯一账本)
+Active feature plan: [specs/007-rich-message-rendering/plan.md](specs/007-rich-message-rendering/plan.md)
+(rich message rendering; branch `007-rich-message-rendering`; status: tasks ready 2026-12-04 — tasks.md 60 tasks, MVP=切片A 修小满附件不可见 bug; implementation gated on T002（zhp 先提交/收起 14 个重叠文件或同意叠改）; 设计产物 research.md / data-model.md / contracts/ / quickstart.md / tasks.md 同目录)
+Queued (planning complete, not active): [specs/004-lifecycle-single-executor/plan.md](specs/004-lifecycle-single-executor/plan.md)
+(lifecycle single executor; branch `004-lifecycle-single-executor`; status: planning complete; 六刀：唤醒收权→出生热身→保活→回流总线→模块进程化→服务池化；搬家对账表 checklists/migration-inventory.md 是零丢失唯一账本)
 <!-- SPECKIT END -->

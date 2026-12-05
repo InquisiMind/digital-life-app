@@ -707,9 +707,72 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 .attic{width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;
   color:#fff;font-size:9.5px;font-weight:800;flex-shrink:0;letter-spacing:.4px}
 .attmeta{min-width:0;flex:1}
-.attname{font-size:12px;color:var(--text);font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.attsize{font-size:10px;color:var(--muted);margin-top:1px}
+/* name/size 各占一行（zhp 2026-12-05「有点丑」返工：此前 inline 流挤在一行
+   换行难看；块级 + 单行省略才是飞书/豆包的文件卡形态） */
+.attname{display:block;font-size:12px;color:var(--text);font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attsize{display:block;font-size:10px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .attcard:hover{border-color:color-mix(in srgb,var(--acc) 45%,transparent)}
+/* 007 切片A：视频/音频卡 + 图片放大层（US4/T036） */
+.attcard.vid{padding:0;overflow:hidden;display:block;max-width:260px;background:#000;border:0}
+.attcard.vid video{display:block;width:260px;max-height:170px;background:#000}
+.attcard.aud{flex-direction:column;align-items:stretch;gap:4px;max-width:260px}
+.attcard.aud audio{width:100%;height:32px}
+/* 图片直出（豆包式：图片即气泡内容，不套卡框——白框套图是「卡中卡」，zhp
+   2026-12-05「有点丑」返工；结构化视图用，存量正则路径仍走 .attcard.img） */
+a.attimg{display:block;width:230px;max-width:100%;text-decoration:none;border-radius:12px}
+a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radius:12px}
+/* 007 切片B/US1：markdown 排版（豆包式阅读形态——zhp「不要简陋」）。
+   white-space:normal 必须压掉 .bub 的 pre-wrap：innerHTML 里源码字面 \n
+   在 pre-wrap 下会渲染成额外空行（段落间双空行≈两个整行高，「漏风」实证） */
+.bub.md{line-height:1.65;white-space:normal}
+/* 短内容 markdown 也保住阅读量感（表格/代码不挤成一条）；上限仍走 .col 82% */
+.msg.agent .bub.md{min-width:min(400px,72vw)}
+/* US2/T029/T030：markdown 内联图片——本机直出（自然比例，非附件卡缩略框） */
+.bub.md a.md-inimg{display:inline-block;width:auto;max-width:100%;border-radius:10px}
+.bub.md a.md-inimg img{width:auto;height:auto;max-width:100%;max-height:300px;object-fit:contain;border-radius:10px}
+/* 外链折叠块（点击前零网络请求）：胶囊按钮观感 */
+.bub.md .md-imgfold{display:inline-flex;align-items:center;gap:5px;padding:5px 12px;border:1px solid var(--hairline);border-radius:999px;background:var(--surface2);color:var(--muted);font-size:12px;cursor:pointer;user-select:none}
+.bub.md .md-imgfold:hover{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 45%,transparent)}
+.bub.md .md-imgfold-ic{font-size:13px}
+/* 外图加载成功后的自然展示与失败占位 */
+.bub.md .md-extimg{display:block;max-width:100%;max-height:340px;border-radius:10px}
+.bub.md .md-imgph{display:inline-block;padding:4px 10px;border-radius:8px;background:var(--surface2);color:var(--muted);font-size:12px}
+/* 渲染层图片占位（_mdRender image 规则产 span 不产 img）：落形前零尺寸不可见 */
+.bub.md .md-imgslot{display:inline-block;width:0;height:0}
+.bub.md>*:first-child{margin-top:0}
+.bub.md>*:last-child{margin-bottom:0}
+.bub.md h1,.bub.md h2,.bub.md h3,.bub.md h4{margin:.7em 0 .35em;line-height:1.35}
+.bub.md h1{font-size:1.25em}
+.bub.md h2{font-size:1.15em}
+.bub.md h3{font-size:1.05em}
+.bub.md p{margin:.45em 0}
+.bub.md ul,.bub.md ol{margin:.45em 0;padding-left:1.35em}
+.bub.md li{margin:.2em 0}
+.bub.md blockquote{margin:.5em 0;padding:.15em .9em;border-left:3px solid color-mix(in srgb,var(--acc) 55%,transparent);color:var(--muted);background:color-mix(in srgb,var(--surface2) 60%,transparent);border-radius:0 8px 8px 0}
+.bub.md hr{border:0;border-top:1px solid var(--hairline);margin:.8em 0}
+.bub.md a{color:var(--acc);text-decoration:underline;text-underline-offset:2px}
+.bub.md table{border-collapse:collapse;margin:.55em 0;font-size:.92em;width:100%}
+.bub.md th,.bub.md td{border:1px solid var(--hairline);padding:4px 9px;text-align:left;vertical-align:top}
+.bub.md th{background:var(--surface2);font-weight:650}
+.bub.md code{font-family:ui-monospace,Menlo,monospace;font-size:.9em;background:var(--surface2);border:1px solid var(--hairline);border-radius:5px;padding:.08em .35em}
+.bub.md pre{position:relative;background:#0d1117;color:#e6edf3;border-radius:10px;padding:30px 12px 10px;margin:.55em 0;overflow:auto}
+.bub.md pre code{background:none;border:0;padding:0;color:inherit;font-size:12px;line-height:1.55;display:block;white-space:pre}
+.bub.md .md-codebar{position:absolute;top:0;left:0;right:0;height:26px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;background:rgba(255,255,255,.06)}
+.bub.md .md-lang{font-size:10px;color:#8b949e;letter-spacing:.4px;text-transform:uppercase}
+.bub.md .md-copy{font-size:10px;color:#c9d1d9;background:rgba(255,255,255,.1);border:0;border-radius:6px;padding:2px 8px;cursor:pointer}
+.bub.md .md-copy:hover{background:rgba(255,255,255,.2)}
+.bub.md .md-hold{opacity:.55}
+.lightbox{position:fixed;inset:0;z-index:900;display:none;align-items:center;justify-content:center;background:rgba(8,10,16,.88)}
+.lightbox.open{display:flex;animation:lbIn .18s ease}
+.lightbox.open img{animation:lbImg .2s ease}
+@keyframes lbIn{from{opacity:0}to{opacity:1}}
+@keyframes lbImg{from{opacity:0;transform:scale(.965)}to{opacity:1;transform:scale(1)}}
+.lightbox img{max-width:92vw;max-height:86vh;border-radius:12px}
+.lightbox .lb-x{position:absolute;top:14px;right:18px;font-size:26px;color:#fff;background:none;border:0;cursor:pointer}
+.lightbox .lb-prev,.lightbox .lb-next{position:absolute;top:50%;transform:translateY(-50%);font-size:30px;color:#fff;background:rgba(255,255,255,.12);border:0;border-radius:10px;width:44px;height:56px;cursor:pointer}
+.lightbox .lb-prev{left:16px}
+.lightbox .lb-next{right:16px}
+.lightbox .lb-name{position:absolute;bottom:16px;left:0;right:0;text-align:center;color:#fff;font-size:12px;opacity:.8}
 /* 安全档位 pill + 上拉菜单（2026-11-06 zhp：参考 ZCode 输入框权限选择器范式——
    高频切换面放输入框旁，系统设置卡保留为管理面） */
 #secWrap{position:relative;display:flex;align-items:center;flex-shrink:0;margin-left:2px}
@@ -1796,6 +1859,9 @@ svg.ic{width:14px;height:14px}
 .ckey{font-family:ui-monospace,Menlo,monospace;opacity:.75}
 </style>
 
+<!-- 007 切片A（T015）：页面渲染库本地副本——白名单路由 /app/vendor/ 提供，
+     离线可用（外链 CDN 违反 FR-027 零外呼底线）。切片B（US1）接 markdown 渲染 -->
+<script src="/app/vendor/markdown-it.min.js?v=14.1.1"></script>
 <script>
 /* ═══ 基础 ═══ */
 // JS 错误回传：webview 里看不见控制台，错误经图片请求落 nginx 日志（诊断用）
@@ -1962,9 +2028,9 @@ function _grpMsgEl(r){
   const isMe=!isMember;
   const who=isMe?"我":(sp||"成员");
   let el;
-  if(isMe)el=addUserMsg(r.text||"",ts,null,"tx");
-  else{el=addAgentMsg(ts);el.querySelector(".bub").textContent=r.text||"";
-    attachCards(el,r.text,null);}   // 附件行→附件卡（2026-11-10 群广播带附件后落账文本含附件行）
+  if(isMe)el=addUserMsg("",ts,null,"tx");
+  else el=addAgentMsg(ts);
+  renderMessageBody(el,r,null);   // 007 切片A/T039：群房与单聊同一显示规则（US5-7）——存量行走原 attachCards 路径
   /* 执行明细入口（2026-11-09 zhp：点消息跳那次唤醒的单条执行步——
      双键定位=时间戳定会话+文本前 20 字定单条，参考服务台深链）——
      只给群成员实例的消息出入口（主人发的没有执行明细） */
@@ -3514,7 +3580,7 @@ async function loadSessDetail(sid){
         inner+=`<div class="step st-recall fold" onclick="this.classList.toggle('exp')"><div class="k">联想</div><div class="x"><span class="prev">${esc(one.slice(0,90))}${one.length>90?"…":""}</span><span class="full">${_mdLite(res.slice(0,1200))}</span></div></div>`;
         return;
       }
-      if(c.name==="send_chat_message"||c.name==="express_to_human"){
+      if(c.name==="send_chat_message"||c.name==="send_message"){
         // 发言升格：默认解析后的可读正文，点击展开原始调用参数+返回（zhp 2026-11-06 两态）
         const failed=/"(sent|ok)":\s*false/.test(String(c.result||""));
         let body="",to="";
@@ -3599,7 +3665,7 @@ function turnInput(text,src){
 }
 /* 执行步内联渲染降噪（契约：specs/contracts/C1-page-components.md §1 组件表——对话组件=「消息气泡+内联执行步」；specs/contracts/C3-gap-analysis.md §2）
    内部名映射不裸奔、连续同名聚合、thinking 折叠、输出行替换不追加——细节全收在本 helper 块。 */
-const TOOL_LABELS={"__thinking__":"思考","rest":"休息/设闹钟","express_to_human":"说话"};
+const TOOL_LABELS={"__thinking__":"思考","rest":"休息/设闹钟","send_message":"说话"};
 function toolLabel(name){
   const n=String(name||"").trim();
   if(TOOL_LABELS[n])return TOOL_LABELS[n];                 // 已知内部工具映射为中文
@@ -3933,6 +3999,26 @@ let curReply=null,replyFullSet=false;   // agent_reply 全文已上屏标记（t
    tts_segment 降级为纯音频同步信号（seq 回报打断位置），不携带显示职责——
    双吐根除（此前 tts_segment+agent_reply 双源喂气泡，打断迟到段复活气泡）。 */
 let _postStop=false;   // stop_tts 后=true：迟到段不拼气泡（下一 agent_reply 复位）
+/* markdown 流式活口（007 切片B/T026）：首个带 format:"markdown" 的 delta 起，
+   本回复锁定 md 态——增量累计 + rAF 合并整体重渲染（格式后到即纠正）；
+   未闭合围栏扣尾（_mdSafePartial），agent_reply 全文到达走 renderMessageBody 收拢 */
+let _mdSrc=null,_mdRaf=0;
+function replyAddDeltaMd(t){
+  if(_mdSrc==null)_mdSrc="";
+  _mdSrc+=t;
+  if(!_mdRaf)_mdRaf=requestAnimationFrame(()=>{
+    _mdRaf=0;
+    if(_mdSrc==null)return;   // closeReply 已复位（stop/新回复），迟到帧丢弃
+    const rb=ensureReply();const bub=rb.querySelector(".bub");if(!bub)return;
+    bub.classList.add("md");
+    const p=_mdSafePartial(_mdSrc);
+    bub.innerHTML=_mdRender().render(p.html);
+    if(p.hold){const h=document.createElement("span");h.className="md-hold";h.textContent=p.hold;bub.appendChild(h);}
+    _mdSanitizeLinks(bub);_mdEnhance(bub);
+    _mdImages(bub,null);   // US2：流式段同样执行折叠/占位（外链零请求不分支别）
+    msgsEl.scrollTop=msgsEl.scrollHeight;
+  });
+}
 function ensureReply(){if(curReply)return curReply;curReply=addAgentMsg(null);return curReply;}
 function replyAddDelta(t){   // 单显示源活口：reply_delta 追加（模型输出句子边界）
   const rb=ensureReply();const s=document.createElement("span");s.textContent=t;
@@ -3943,7 +4029,7 @@ function markReplyCut(){   // 引擎收声（reply_cut）：当前回复气泡�
   if(bub.querySelector(".cutmark"))return;
   const m=document.createElement("span");m.className="cutmark";m.textContent=" …（被打断，后面的话没说）";
   bub.appendChild(m);msgsEl.scrollTop=msgsEl.scrollHeight;}
-function replySetText(t){
+function replySetText(t,fmt,atts){
   // 一次 express=一个气泡（2026-11-07 zhp"TTS 出来后那句话消失"根治）：TA 一轮
   // 多段回复是多次发送工具调用、多条 out 落库（411→412、422→423 实证），此前
   // 复用 curReply 直接覆盖文本——后一段把前一段从页面上抹掉（库里有、ws 会话
@@ -3953,11 +4039,16 @@ function replySetText(t){
   // agent_reply 全文后到——closeReply 只清指针不删 DOM，再 ensureReply
   // 追加新气泡=同文两份（实测：长回复一前一后夹着用户消息）。当前气泡
   // 文本已与全文一致 → 只立标记收拢，不新开。
+  // 007 切片A/T041：带格式/结构化附件的全文走统一渲染入口（同文判定带
+  // 附件条件——纯文本相同但事件带附件卡时必须重渲染）。
   const curBub=curReply&&curReply.querySelector(".bub");
-  if(curBub&&curBub.textContent===t){replyFullSet=true;return;}
+  const hasAtt=Array.isArray(atts)&&atts.length;
+  if(curBub&&curBub.textContent===t&&!hasAtt){replyFullSet=true;return;}
   closeReply();
-  const rb=ensureReply();rb.querySelector(".bub").textContent=t;replyFullSet=true;msgsEl.scrollTop=msgsEl.scrollHeight;}
-function closeReply(){curReply=null;replyFullSet=false;}
+  const rb=ensureReply();
+  renderMessageBody(rb,{text:t,format:fmt,attachments:atts},selId);
+  replyFullSet=true;msgsEl.scrollTop=msgsEl.scrollHeight;}
+function closeReply(){curReply=null;replyFullSet=false;_mdSrc=null;_mdRaf=0;}   // 007 T026：md 活口随回复闭合复位
 
 /* ═══ 采集（16k mono int16，全量上行；门控在服务端）═══ */
 const WORKLET_CODE=`class PcmSender extends AudioWorkletProcessor{constructor(){super();this._buf=new Int16Array(0)}
@@ -4219,15 +4310,21 @@ switch(m.type){
     vlog("evicted",(m.text||"").slice(0,120));wantSession=false;endSession(false,true);toast("语音会话已在另一个窗口开启，这边已断开");break;
   case "stopped":   // 壳侧会话收尾广播（引擎退出/连接死亡等非页面发起的结束）：复位 UI 防"值守中"僵尸（2026-11-08 实测：master 换届杀会话，页面徽标卡值守）——endSession 幂等，用户已停的场景重复复位无害
     if(running||wantSession){vlog("stopped","page-running-reset");endSession(false,true);}break;
-  case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;
+  case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text,m.format,m.attachments);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;   // 007 切片A：事件可带 format/attachments（壳桥 emit_raw 整包转发）
   case "turn_timing":{  // 链路七段耗时（后端每轮下发）：一眼看清慢在哪段
     const NAMES={asr:"转写",endpoint:"断句",event:"入队",consume:"调度",gen:"生成",synth:"合成",play:"起播"};
     const parts=Object.keys(NAMES).filter(k=>m[k]!=null&&m[k]>0).map(k=>`${NAMES[k]} ${m[k]}s`);
     break;}
-  case "reply_delta":{   // 单显示源活口（2026-11-09 zhp 模型）：气泡唯一活文本
+  case "reply_delta":{
     if(_postStop){turnOut(m.text);break;}   // stop 后迟到的 delta 不复活气泡
-    if(!replyFullSet){const rb=curReply&&curReply.querySelector(".bub");
-      if(!(rb&&rb.textContent.endsWith(m.text)))replyAddDelta(m.text);}
+    if(!replyFullSet){
+      if(m.format==="markdown"||_mdSrc!=null){   // 007 T026：md 活口锁定本回复，格式后到即纠正
+        replyAddDeltaMd(m.text);
+      }else{
+        const rb=curReply&&curReply.querySelector(".bub");
+        if(!(rb&&rb.textContent.endsWith(m.text)))replyAddDelta(m.text);
+      }
+    }
     turnOut(m.text);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;}
   case "tts_segment":{
     // 纯音频同步信号（2026-11-09 单显示源模型）：文本只进执行过程时间线，
@@ -4237,7 +4334,7 @@ switch(m.type){
   case "agent_step":{const tn=m.tool||m.name||m.step||"工具";
     const running=(m.phase==="start")||m.status==="running";   // 引擎发 phase=start/end；m.status 从不存在（旧读法让每步都被判"完成"）
     turnStep(null,tn,m.args_summary||m.summary||"",!running);
-    if(running)setActLine(tn==="__thinking__"?"思考中":(tn==="express_to_human"?"正在输入…":("调用 "+tn+"…")),true);
+    if(running)setActLine(tn==="__thinking__"?"思考中":(tn==="send_message"?"正在输入…":("调用 "+tn+"…")),true);
     else if(tn==="rest"){_restSeen=true;setBusyAnim(false);setActLine("休息了",false);}   // 判断结束进休息：常驻可见+律动落回柔和底（zhp：让人知道他行动完、在休息不输出）
     else setActLine(null,false);break;}
   case "thinking_delta":_restSeen=false;turnThinking(m.text);
@@ -4691,6 +4788,7 @@ async function tickHist(){
           if(it.direction==="in"&&it.meta&&it.meta.media==="text"){
             const el=addUserMsg(stripWhoPrefix(it.text,(it.sender_name||"").trim()),Date.parse(it.created_at),null,"tx");
             el.querySelector(".who").innerHTML=esc("我")+" · "+when(Date.parse(it.created_at));
+            renderMessageBody(el,it,selId);   // 007 切片A：统一入口（打字行也可能带结构化附件）
           }
           // 出生引导表单卡分支已随对话式引导退役（2026-11-11）：out 行由 ws 流照常渲染
         }
@@ -4706,11 +4804,11 @@ async function tickHist(){
             const isTx=(it.meta&&it.meta.media==="text")||sp==="用户"||!sp;   // 文字入口（meta.media=text 或 sender_name=用户/空）→ 青绿；语音=说话人名 → 蓝紫
             const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,isTx?"tx":"");
             el.querySelector(".who").innerHTML=esc(isTx?"我":sp)+" · "+when(Date.parse(it.created_at));   // 库里真实时间，不是渲染时刻
-            attachCards(el,it.text,selId);   // 附件行 → 附件卡
+            renderMessageBody(el,it,selId);   // 007 切片A：统一渲染入口
           }
           else if(it.direction==="out"){
             const el=addAgentMsg(Date.parse(it.created_at));
-            el.querySelector(".bub").textContent=it.text||"";   // 表单卡渲染已退役（2026-11-11），out 行一律按文本投影
+            renderMessageBody(el,it,selId);   // 007 切片A：统一入口（表单卡已退役；结构化附件=小满附件上窗的修复面）
           }
         }
         if(d.items&&d.items.length){const last=d.items[d.items.length-1];histChAfter=Math.max(histChAfter,int0(last.id));}
@@ -4726,7 +4824,8 @@ histChTimer=setTimeout(tickHist,2500);
 const _attFiles=[];   // [{file, url(本地预览), name, kind}]
 const _ATT_IMG_EXT=/\.(png|jpe?g|gif|webp|bmp)$/i;
 const _ATT_VIDEO_EXT=/\.(mp4|mov|webm|m4v|avi|mkv)$/i;   // 视频（2026-11-14 zhp：粘贴图片视频）
-function attKind(f){return _ATT_IMG_EXT.test(f.name)?"image":"file";}
+const _ATT_AUDIO_EXT=/\.(mp3|m4a|wav|opus|aac|ogg|flac)$/i;   // 音频（007 切片A US4）
+function attKind(f){return _ATT_IMG_EXT.test(f.name)?"image":_ATT_VIDEO_EXT.test(f.name)?"video":_ATT_AUDIO_EXT.test(f.name)?"audio":"file";}
 function addAttFiles(files){
   for(const f of files||[]){
     if(_attFiles.length>=8){addSysLine("一次最多 8 个附件");break;}
@@ -4815,6 +4914,232 @@ function attachCards(el,text,iid){   // 气泡里 [附件·图片/文件] 行 �
   cards.forEach(c=>{push(c.before);grid.insertAdjacentHTML("beforeend",_attCardHTML(c.kind,c.name,c.path,iid));});
   push(tail);
   if(grid.childNodes.length)bub.appendChild(grid);
+}
+
+/* ═══ 富消息统一渲染入口（007 切片A/T036·T040：显示=记录的投影，
+   specs/007-rich-message-rendering/contracts/display-projection.md）
+   五处入口（历史回放/更早批次/轮询两处/实时气泡/群房）共用：
+   - view.format 缺失且无 attachments 键 → 存量路径（attachCards 原正则，
+     FR-017 存量不变样）
+   - attachments 键存在 → 结构化附件卡（bug 修复面：小满发出的附件此前
+     从未上窗——回执 sent:true 而气泡只有提示行）
+   - format=markdown 分支随切片B（US1）接入；本切片先按纯文本显示
+   安全底线（US9）：附件地址只消费服务端投影的 att.url，页面绝不按
+   path 拼地址（FR-032 范围守卫在后端）；文本只走 textContent/esc，
+   消息内容永远不成为可执行 HTML。 */
+let _lbImgs=[],_lbIdx=0,_lbEl=null;
+/* ═══ markdown 渲染（007 切片B/US1：vendor markdown-it；html:false=消息内容
+   永不成为可执行 HTML——US9 底线；链接只放行 http(s)，点击交系统浏览器） */
+let _md=null;
+function _mdRender(){
+  if(_md)return _md;
+  const md=window.markdownit({html:false,linkify:true,breaks:true,typographer:false});
+  // US2（T030 教训）：图片一律不产 <img>——innerHTML 一落 DOM 浏览器立刻发请求
+  // （本机路径 404、外链泄流），先产占位 span，_mdImages 按双规则落形
+  md.renderer.rules.image=(tokens,idx)=>{
+    const t=tokens[idx];
+    const src=t.attrGet("src")||"";
+    const alt=(t.children||[]).reduce((s,c)=>s+(c.content||""),"")||t.attrGet("alt")||"";
+    return `<span class="md-imgslot" data-src="${md.utils.escapeHtml(src)}" data-alt="${md.utils.escapeHtml(alt)}"></span>`;
+  };
+  _md=md;
+  return _md;
+}
+function _mdSanitizeLinks(scope){
+  // FR-007/FR-031：http(s) 之外一律退化为纯文本（javascript:/data: 等不产出可点链接）
+  scope.querySelectorAll("a").forEach(a=>{
+    const href=a.getAttribute("href")||"";
+    if(/^https?:/i.test(href)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener");}
+    else a.replaceWith(document.createTextNode(a.textContent));
+  });
+}
+function _execCopy(t){
+  const ta=document.createElement("textarea");ta.value=t;
+  ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);
+  ta.select();try{document.execCommand("copy");}catch(_){  }ta.remove();
+}
+function _mdEnhance(scope){
+  // 链接点击拦截（FR-007）：壳内绝不开内嵌导航——TAURI 走系统浏览器，浏览器另开标签
+  scope.querySelectorAll("a[href]").forEach(a=>{
+    a.addEventListener("click",ev=>{
+      ev.preventDefault();
+      const url=a.getAttribute("href")||"";
+      if(TAURI_MODE){try{shellCall({cmd:"open_url",url});return;}catch(_){  }}
+      try{window.open(url,"_blank","noopener");}catch(_){  }
+    });
+  });
+  // 代码块：语言角标 + 复制按钮（FR-008；clipboard API 不可用退 execCommand）
+  scope.querySelectorAll("pre").forEach(pre=>{
+    if(pre.querySelector(".md-copy"))return;
+    const code=pre.querySelector("code");
+    const lang=(((code&&code.className)||"").match(/language-([\w#+-]+)/)||[])[1]||"代码";
+    const bar=document.createElement("div");bar.className="md-codebar";
+    bar.innerHTML=`<span class="md-lang">${esc(lang)}</span><button class="md-copy" type="button">复制</button>`;
+    pre.appendChild(bar);
+    bar.querySelector(".md-copy").addEventListener("click",ev=>{
+      ev.stopPropagation();
+      const txt=(code?code.textContent:pre.textContent)||"";
+      const b=ev.target;
+      const done=()=>{b.textContent="已复制";setTimeout(()=>{b.textContent="复制";},1500);};
+      if(navigator.clipboard&&navigator.clipboard.writeText)
+        navigator.clipboard.writeText(txt).then(done).catch(()=>{_execCopy(txt);done();});
+      else{_execCopy(txt);done();}
+    });
+  });
+}
+function _mdSafePartial(src){
+  // 流式未闭合围栏：扣住最后一个 ``` 起的尾巴不上屏（T024），全文到达时重渲染收拢
+  const n=(src.match(/```/g)||[]).length;
+  if(n%2===1){const i=src.lastIndexOf("```");return{html:src.slice(0,i),hold:src.slice(i)};}
+  return{html:src,hold:""};
+}
+function _mdImages(bub,atts){
+  // US2（T029/T030）：markdown 内联图片双规则（FR-010/FR-011）——
+  // 本机路径按 path 命中本条附件记录 → 附件 url 直出（可放大，返回清单给灯箱）；
+  // http(s) 外链 → 折叠块，不产 <img>（点击前零网络请求），点击才插入，
+  // 失败/非图退化为可点链接（沿用系统浏览器拦截）。未命中的本机路径 → 占位。
+  // 渲染层产出的是 .md-imgslot 占位（_mdRender 的 image 规则），不是 img。
+  const byPath={};
+  (Array.isArray(atts)?atts:[]).forEach(a=>{if(a&&a.path)byPath[String(a.path)]=a;});
+  const locals=[];
+  bub.querySelectorAll(".md-imgslot").forEach(slot=>{
+    const src=slot.getAttribute("data-src")||"",alt=slot.getAttribute("data-alt")||"";
+    if(/^https?:/i.test(src)){          // 外链：折叠（DOM 里没有 img → 零请求）
+      let host=src;
+      try{host=new URL(src).host;}catch(_){  }
+      const fold=document.createElement("span");fold.className="md-imgfold";
+      fold.innerHTML=`<span class="md-imgfold-ic">🖼</span><span>图片 · ${esc(host)} · 点击加载</span>`;
+      slot.replaceWith(fold);
+      fold.addEventListener("click",()=>{
+        const real=document.createElement("img");
+        real.alt=alt;real.className="md-extimg";
+        real.addEventListener("error",()=>{           // 失败/非图：退化可点链接
+          const a=document.createElement("a");
+          a.href=src;a.textContent="图片加载失败 · 打开来源链接";
+          a.addEventListener("click",ev=>{ev.preventDefault();
+            if(TAURI_MODE){try{shellCall({cmd:"open_url",url:src});return;}catch(_){  }}
+            try{window.open(src,"_blank","noopener");}catch(_){  }});
+          fold.replaceWith(a);
+        });
+        real.addEventListener("load",()=>fold.replaceWith(real),{once:true});
+        real.src=src;
+      });
+    }else{                               // 本机路径：按 path 命中附件 → url 直出
+      const hit=byPath[src];
+      if(hit&&hit.url){
+        locals.push({url:hit.url,name:hit.name||alt||"图片"});
+        const a=document.createElement("a");
+        a.className="attimg md-inimg";a.href=hit.url;
+        a.title=(hit.name||alt||"图片")+"（点击放大）";
+        const real=document.createElement("img");
+        real.src=hit.url;real.alt=alt||hit.name||"图片";real.loading="lazy";
+        a.appendChild(real);slot.replaceWith(a);
+      }else{
+        const ph=document.createElement("span");ph.className="md-imgph";
+        ph.textContent="无法显示的图片（未登记附件）";
+        slot.replaceWith(ph);
+      }
+    }
+  });
+  return locals;
+}
+function _fileCardHTML(name,url,sub){
+  const ext=(name.split(".").pop()||"").toLowerCase().slice(0,4)||"文件";
+  if(!url)return `<span class="attcard"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">文件已不在本地</span></span></span>`;
+  return `<a class="attcard" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(name)}（点击打开）"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">${esc(sub)}</span></span></a>`;
+}
+function _attViewHTML(a){
+  const u=a.url||"",kind=a.kind||"file",name=a.name||"文件";
+  if(kind==="image"){
+    if(!u)return _fileCardHTML(name,"","文件已不在本地");
+    // 图片直出（豆包式，不套卡框）；点击放大层在 renderMessageBody 绑
+    return `<a class="attimg" href="${esc(u)}" title="${esc(name)}（点击放大）"><img src="${esc(u)}" alt="${esc(name)}" loading="lazy"></a>`;
+  }
+  if(kind==="video"){
+    if(!u)return _fileCardHTML(name,"","文件已不在本地");
+    return `<span class="attcard vid" data-name="${esc(name)}" data-url="${esc(u)}"><video controls playsinline preload="metadata" src="${esc(u)}"></video></span>`;
+  }
+  if(kind==="audio"){
+    if(!u)return _fileCardHTML(name,"","文件已不在本地");
+    return `<span class="attcard aud"><audio controls preload="metadata" src="${esc(u)}"></audio><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">音频${a.size?" · "+_fmtSize(a.size):""}</span></span></span>`;
+  }
+  return _fileCardHTML(name,u,a.size?`文件 · ${_fmtSize(a.size)} · 点击打开`:"文件 · 点击打开");
+}
+function _lbOpen(list,idx){
+  if(!list.length)return;
+  _lbImgs=list;_lbIdx=idx;
+  if(!_lbEl){
+    _lbEl=document.createElement("div");_lbEl.className="lightbox";
+    _lbEl.innerHTML=`<button class="lb-x" title="关闭（Esc）">×</button><button class="lb-prev" title="上一张">‹</button><img alt=""><button class="lb-next" title="下一张">›</button><div class="lb-name"></div>`;
+    _lbEl.addEventListener("click",e=>{if(e.target===_lbEl||e.target.classList.contains("lb-x"))_lbClose();});
+    _lbEl.querySelector(".lb-prev").addEventListener("click",()=>{_lbIdx--;_lbPaint();});
+    _lbEl.querySelector(".lb-next").addEventListener("click",()=>{_lbIdx++;_lbPaint();});
+    document.body.appendChild(_lbEl);
+  }
+  document.addEventListener("keydown",_lbKey);
+  _lbEl.classList.add("open");
+  _lbPaint();
+}
+function _lbKey(e){if(e.key==="Escape")_lbClose();else if(e.key==="ArrowLeft"){_lbIdx--;_lbPaint();}else if(e.key==="ArrowRight"){_lbIdx++;_lbPaint();}}
+function _lbPaint(){
+  if(!_lbEl||!_lbImgs.length)return;
+  _lbIdx=((_lbIdx%_lbImgs.length)+_lbImgs.length)%_lbImgs.length;
+  const it=_lbImgs[_lbIdx];
+  _lbEl.querySelector("img").src=it.url;
+  _lbEl.querySelector(".lb-name").textContent=it.name||"";
+  const one=_lbImgs.length<2;
+  _lbEl.querySelector(".lb-prev").hidden=one;
+  _lbEl.querySelector(".lb-next").hidden=one;
+}
+function _lbClose(){if(_lbEl)_lbEl.classList.remove("open");document.removeEventListener("keydown",_lbKey);}
+function _videoFallback(span){
+  const name=span.dataset.name||"视频",url=span.dataset.url||"";
+  const wrap=document.createElement("span");
+  wrap.innerHTML=_fileCardHTML(name,url,"无法在窗口内播放 · 点击打开");
+  span.replaceWith(wrap.firstElementChild);
+}
+function renderMessageBody(el,view,iid){
+  const bub=el.querySelector(".bub");if(!bub||!view)return;
+  const text=String(view.text||"");
+  const atts=Array.isArray(view.attachments)?view.attachments:null;
+  const fmt=(view.format||"");
+  if(!fmt&&!atts){   // 存量行：原路径逐字保留（FR-017 存量不变样）
+    bub.textContent=text;attachCards(el,text,iid);return;
+  }
+  // markdown 分支（切片B/US1/T024）：排版渲染；html:false 底线在 _mdRender，
+  // 链接白名单+点击拦截在 _mdSanitizeLinks/_mdEnhance；全文展开不折叠（FR-009）
+  if(fmt==="markdown"){
+    bub.classList.add("md");
+    bub.innerHTML=_mdRender().render(text);
+    _mdSanitizeLinks(bub);_mdEnhance(bub);
+    const mdImgs=_mdImages(bub,atts);   // US2/T029/T030：内联图片直出/折叠
+    const inimgs=bub.querySelectorAll("a.md-inimg");
+    if(inimgs.length)inimgs.forEach((card,i)=>{
+      card.addEventListener("click",ev=>{ev.preventDefault();_lbOpen(mdImgs,i);});
+    });
+  }else{
+    bub.textContent=text;
+  }
+  if(atts&&atts.length){
+    const grid=document.createElement("div");grid.className="attgrid";
+    const imgs=[];
+    atts.forEach(a=>{
+      grid.insertAdjacentHTML("beforeend",_attViewHTML(a||{}));
+      if((a&&a.kind)==="image"&&a.url)imgs.push({url:a.url,name:a.name||""});
+    });
+    if(grid.childNodes.length)bub.appendChild(grid);
+    grid.querySelectorAll("a.attimg").forEach((card,i)=>{
+      card.addEventListener("click",ev=>{ev.preventDefault();_lbOpen(imgs,i);});
+    });
+    // 视频兜底（豆包同款）：编解码不支持时 error 立刻回退；某些容器不触发
+    // error 只停在无画面 → 8s 无元数据也回退成文件卡（可点开交给系统播放器）
+    grid.querySelectorAll(".attcard.vid").forEach(span=>{
+      const v=span.querySelector("video");if(!v)return;
+      const to=setTimeout(()=>_videoFallback(span),8000);
+      v.addEventListener("loadedmetadata",()=>clearTimeout(to),{once:true});
+      v.addEventListener("error",()=>{clearTimeout(to);_videoFallback(span);},{once:true});
+    });
+  }
 }
 
 async function sendText(){
@@ -4987,13 +5312,13 @@ function _histMsgEl(it){   // 单条历史→DOM（add*Msg 内部 append 到 msg
     const isTx=sp==="用户"||!sp;
     const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,isTx?"tx":"");
     el.querySelector(".who").innerHTML=esc(isTx?"我":sp)+" · "+when(Date.parse(it.created_at));   // 库里真实时间
-    attachCards(el,it.text,selId);   // 附件行 → 附件卡
+    renderMessageBody(el,it,selId);   // 007 切片A：统一渲染入口（存量行走原 attachCards 路径）
     return el;
   }
   if(it.direction==="out"){
     const el=addAgentMsg(Date.parse(it.created_at));
-    el.querySelector(".bub").textContent=it.text||"";   // 出生引导表单卡已退役（2026-11-11），out 行一律按文本渲染
-    attachCards(el,it.text,selId);return el;   // 附件行→附件卡（2026-11-10 agent 下行附件渲染补齐）
+    // 出生引导表单卡已退役（2026-11-11），out 行一律按文本渲染
+    renderMessageBody(el,it,selId);return el;   // 007 切片A：统一入口（存量正则/结构化附件——小满附件上窗的修复面）
   }
   return null;
 }

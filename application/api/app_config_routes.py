@@ -1618,20 +1618,20 @@ async def get_group_messages(request: web.Request) -> web.Response:
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             try:
-                # attachments_json：2026-11-10 起带附件列（老库无列时 PRAGMA 回退空串）
+                # attachments_json：2026-11-10 起带附件列；format：007 切片A 起
+                # 带格式列（老库无列时 PRAGMA 回退——键省略=存量路径）
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_log)").fetchall()}
-                att_sel = ", attachments_json" if "attachments_json" in cols else ""
+                sel = ["direction", "text", "sender_name", "created_at"]
+                if "attachments_json" in cols:
+                    sel.append("attachments_json")
+                if "format" in cols:
+                    sel.append("format")
                 cur = conn.execute(
-                    f"SELECT direction, text, sender_name, created_at{att_sel} FROM conversation_log "
+                    f"SELECT {', '.join(sel)} FROM conversation_log "
                     "WHERE conversation_id=? ORDER BY created_at DESC, id DESC LIMIT ?",
                     (chan, limit),
                 )
-                rows = [
-                    {"direction": r[0], "text": r[1], "sender_name": r[2],
-                     "created_at": r[3],
-                     **({"attachments_json": r[4]} if att_sel else {})}
-                    for r in cur.fetchall()
-                ]
+                rows = [dict(zip(sel, r)) for r in cur.fetchall()]
             finally:
                 conn.close()
             if rows:
@@ -1640,6 +1640,39 @@ async def get_group_messages(request: web.Request) -> web.Response:
         except Exception:  # noqa: BLE001 — 单成员库失败换下一个
             continue
     rows.reverse()  # 前端要时间正序
+    # 007 切片A（US5-7）：群房与单聊同一显示规则——投影成 MessageView
+    # （format/attachments 键省略规则、提示行确定性求逆与 channel_history
+    # 严格同构）。附件视图按「有完整流的那个成员」的 uploads 解析 url。
+    if rows:
+        import json as _json
+
+        from domain.messages.rich_content import attachment_views, strip_attachment_hint
+
+        _views: list[dict] = []
+        for r in rows:
+            try:
+                _atts = _json.loads(r.get("attachments_json") or "[]")
+                if not isinstance(_atts, list):
+                    _atts = []
+            except Exception:
+                _atts = []
+            _fmt = str(r.get("format") or "").strip()
+            _text = r.get("text") or ""
+            item = {
+                "direction": r.get("direction"),
+                "text": _text,
+                "sender_name": r.get("sender_name") or "",
+                "created_at": r.get("created_at") or "",
+            }
+            if _atts:
+                item["text"] = strip_attachment_hint(_text, _atts)
+                item["attachments"] = attachment_views(_atts, rows_member)
+            if _fmt:
+                item["format"] = _fmt
+                if "attachments" not in item:
+                    item["attachments"] = []   # format 非空的行 attachments 必有
+            _views.append(item)
+        rows = _views
     policies = {}
     try:
         from domain.app_groups import policy_for_member
@@ -1771,7 +1804,7 @@ async def post_group_messages(request: web.Request) -> web.Response:
             ctx = member_context(
                 group=group, channel=chan, sender_name=sender_name,
                 member_id=iid, text=text,
-                reply_how=(f"要在群里回应请用 express_to_human，channel={chan}"
+                reply_how=(f"要在群里回应请用 send_message，channel={chan}"
                            "（群里所有成员都能看到）"),
             )
             pol = policy_for_member(iid, gid)
@@ -2640,7 +2673,10 @@ async def get_instance_event_templates(request: web.Request) -> web.Response:
     for d in list_event_types():
         factory = get_factory_prompt(d.type_id)
         inst_ov = get_instance_template_override(iid, d.type_id)
-        g_ov = g_over.get(d.type_id, "")
+        g_ov = (g_over.get(d.type_id) or {}).get("wake_prompt", "")
+        # 提示层同构（2026-12-03 双通道；实例层 note 覆写暂无存储位，随全局）
+        factory_note = get_factory_prompt(d.type_id, layer="note")
+        g_note = (g_over.get(d.type_id) or {}).get("note", "")
         items.append({
             "type_id": d.type_id,
             "display_name": d.display_name,
@@ -2648,6 +2684,9 @@ async def get_instance_event_templates(request: web.Request) -> web.Response:
             "global_prompt": g_ov or factory,      # 全局层生效值
             "global_overridden": bool(g_ov),
             "instance_prompt": inst_ov,            # 空串 = 跟随全局
+            "note": g_note or factory_note,
+            "default_note": factory_note,
+            "note_overridden": bool(g_note),
         })
     return web.json_response({"ok": True, "templates": items})
 

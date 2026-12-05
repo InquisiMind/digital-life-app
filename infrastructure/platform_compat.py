@@ -42,6 +42,26 @@ _CREATE_NO_WINDOW = 0x8000000
 _KNOCK_LINE = b"KNOCK\n"
 
 
+def open_with_system_app(path: str) -> None:
+    """用系统默认应用打开本地文件（007 切片A：对话窗口「交给系统应用打开」）。
+
+    macOS=open / Linux=xdg-open / Windows=os.startfile——参数列表调用，
+    绝不经 shell（T037 安全契约；范围白名单校验在调用方：已登记附件或
+    本实例 uploads 内，FR-032）。fire-and-forget：打开失败静默（调用方
+    已先验证文件存在，这里不阻塞 UI 请求）。
+    """
+    p = str(path)
+    try:
+        if IS_WINDOWS:
+            os.startfile(p)  # type: ignore[attr-defined]  # noqa: S606 — 无 shell 参数
+        elif IS_MACOS:
+            subprocess.Popen(["open", p])
+        else:
+            subprocess.Popen(["xdg-open", p])
+    except Exception:
+        logger.debug("open_with_system_app failed: %s", p, exc_info=True)
+
+
 def pid_alive(pid: int) -> bool:
     """跨平台探活。Windows 上严禁用 os.kill(pid, 0)（那会杀掉目标）。
 

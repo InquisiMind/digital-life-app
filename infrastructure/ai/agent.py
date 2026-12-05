@@ -81,8 +81,8 @@ TOOL_CALLS_COMPACT_WHITELIST: frozenset[str] = frozenset({
     "wake_signal", "schedule", "workspace", "social_feed",
     "system_context", "sense_status", "sense_schedule",
     # ── 写操作 (agent 要回看"我做了什么") ──
-    "express_to_human", "rest", "add_cognition", "record_thought",
-    "update_cognition", "supersede_memory", "register_tool", "register_skill",
+    "send_message", "rest", "add_cognition", "record_thought",
+    "update_cognition", "register_tool", "register_skill",
 })
 
 
@@ -317,12 +317,17 @@ class AIAgent:
         task_id: str | None = None,
         is_continuation: bool = False,
         wake_reason: str | None = None,
+        note_block: str | None = None,
     ) -> dict[str, Any]:
         """Run one wake's conversation.
 
         ``is_continuation=True`` 改变 prompt 注入语义:
           - False(新 session): prompt 作为 role:user 消息进入 → 即"完整 wake prompt"，
             模型把它视为新一轮唤醒的事件叙述
+          - note_block: 提示层（2026-12-03 zhp 双通道拍板；同日二次拍板改独立块）
+            ——作为独立 round_note sys 块（_sys_tool_call 对）追加在事件消息
+            之后，绝不拼进事件消息体；纯内存不落库，下一轮从库重载历史时
+            自然消失。多事件合批的 note_block=合批引导；空串/None=无提示。
           - True(接续 session): prompt 走 mid-session 注入形式(sys_tool_call "wake_signal")，
             避免与上文 user message 重复形成"又是新事件"的语义——
             实测发现: continuation 用 user 形式让模型对同一消息/事件回复两次
@@ -372,7 +377,9 @@ class AIAgent:
             # tool_name 仍写 "wake_signal"：事件投递去重（count_event_deliveries）、
             # 巨石段切分锚点（_split_monolith_segment_by_gap）、前端「注入」章节
             # 标注都按它判别——新旧两种行共用一把钥匙。
-            messages.append({"role": "user", "content": prompt, "tool_name": "wake_signal"})
+            messages.append({"role": "user",
+                             "content": prompt,
+                             "tool_name": "wake_signal"})
             # 持久化接续唤醒的事件 prompt（2026-09-21 zero #736 前端黑箱）：
             # 此前只进内存 + audit 双写——前端会话流看不到，且下次重载历史时
             # 模型自己也丢掉这条触发事件（与 mid-session 2026-06-23 修复的
@@ -395,9 +402,13 @@ class AIAgent:
                     logger.debug("Failed to dual-write continuation wake_signal", exc_info=True)
             # （GLM ≥1 user message 的占位逻辑随 user 化消亡：本条即 user。）
         else:
-            # 新 session: 走标准 wake 路径, action_prompt 直接作为 role:user
+            # 新 session: 走标准 wake 路径, action_prompt 直接作为 role:user。
             messages.append({"role": "user", "content": prompt})
             self._append_message(session_id, "user", prompt)
+        # 提示层独立 sys 块（2026-12-03 zhp 二次拍板：不拼事件消息体）——
+        # 与 chat_stream / sys_nudge 同构的块注入，纯内存不落库，落库恒为
+        # 纯事件层 prompt。
+        self._attach_round_note(messages, note_block)
         # 暂存本 wake prompt 的字面文本（⑤图片直传）：_chat 在 POST 前
         # 按型号支持度把图挂到 prompt 旁。两条路径都在用——新会话 prompt
         # 就是 user 消息；续接会话 prompt 在 wake_signal tool 消息里
@@ -424,13 +435,15 @@ class AIAgent:
 
         # 防瞎忙："仅调 instrument 类工具（sense_* / record_thought / sense_schedule 之类）
         # 连续 N 轮没有 action 类工具调用 → 注入提示要求 rest。
-        # 防止 LLM 在没真正工作时反复 sense_time → record_thought → ...
+        # 防止 LLM 在没真正工作时反复 sense_status → record_thought → ...
         SENSE_ONLY_TOOLS = {
-            "sense_time", "sense_event_queue",
-            "sense_schedule", "sense_todos", "sense_scratchpad",
-            "sense_entity", "sense_memory", "sense_daily",
-            "sense_wake_reason", "sense_users", "sense_memory", "sense_conversation",
-            "record_thought", "record_lesson",
+            "sense_status", "sense_event_queue", "sense_event_detail",
+            "sense_schedule", "sense_todos", "sense_file",
+            "sense_image", "sense_media", "sense_conversation",
+            "sense_contacts", "sense_capabilities", "sense_audio",
+            "sense_my_tools", "sense_my_projects", "sense_social_feed",
+            "recall_memory", "search_history", "recall_tool_result",
+            "record_thought",
         }
         MAX_SENSE_ONLY_ROUNDS = 10
         sense_only_streak = 0
@@ -482,6 +495,14 @@ class AIAgent:
                     "CHAT_PREEMPTED streak=%d — 取消在飞调用，重拼新事件重新请求",
                     self._preempt_streak,
                 )
+                # 合并重投（2026-12-02 zhp 定案）：被取消 wake 的源事件与信号池
+                # 里同类同窗的新事件合并为一条——旧问题不丢、模板只渲染一次、
+                # 零新增等待（合并在取消点完成，不缓冲不计时）。合并件写回信号
+                # 池，下一轮 _chat 软注入自然拾取。
+                try:
+                    self._merge_preempt_events()
+                except Exception:
+                    logger.debug("preempt merge failed", exc_info=True)
                 # 在飞调用作废=这次唤醒还没有任何一次完成的调用：速答标记复位，
                 # 重拼后的首答仍是速答（「事件首轮不思考」对抢占路径同样成立）。
                 self._first_call_depth_pending = _depth_pending
@@ -503,7 +524,12 @@ class AIAgent:
             # 这取代了原来 _reasoning_history + inject_into_messages 的拷回逻辑——
             # 后者用扁平 list zip 配对 assistant msg 会错位、误把别的 reasoning 挂到不相干
             # 的 message 上，已被实证导致重复发消息 bug（wake-1973）。
-            msg_dict: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": tool_calls or None}
+            # assistant 消息只在确有 tool_calls 时携带该键——显式 null/[] 会被
+            # DeepSeek 判为"tool_calls 未应答"直接 400（2026-12-05 实案）；出站
+            # 咽喉另有 sanitize_messages_for_wire 兜存量脏行，两层是同一不变式
+            msg_dict: dict[str, Any] = {"role": "assistant", "content": content}
+            if tool_calls:
+                msg_dict["tool_calls"] = tool_calls
             if reasoning:
                 msg_dict["reasoning_content"] = reasoning
             messages.append(msg_dict)
@@ -666,7 +692,7 @@ class AIAgent:
                     nudge = (
                         "⚠️ 我是打算休息了么？这一轮我没有调用任何工具——纯文本独白在"
                         " Digital Life 里谁都看不到，等于什么都没做。必须二选一，现在就调用：\n"
-                        "- 要调用工具：对客户/团队说话用 send_chat_message（或 express_to_human），"
+                        "- 要调用工具：对客户/团队说话用 send_chat_message（或 send_message），"
                         "记录用 record_thought，有事就调对应的工具去做；\n"
                         "- 或者调用 `rest` 工具休息（带 mental_context 给未来的自己留话）。"
                     )
@@ -701,7 +727,7 @@ class AIAgent:
                         f"⚠️ 我已连续 {MAX_SENSE_ONLY_ROUNDS} 轮只调用了观测/记录类工具，没有任何实质动作。"
                         "我正在原地打转。**现在必须**：(1) 调 rest() 休息；"
                         "或 (2) 调一个真正有副作用的工具（execute_code / terminal / "
-                        "express_to_human / task / todo 等）。"
+                        "send_message / task / todo 等）。"
                         "**不要再调 sense_*/record_thought**。"
                     )
                     messages.append({"role": "user", "content": warning})
@@ -718,7 +744,7 @@ class AIAgent:
             )
 
             # ── 并行：memory 召回预查（与 tool dispatch 同时跑）──
-            # tool 执行（terminal/express_to_human 等）可能耗时数秒。
+            # tool 执行（terminal/send_message 等）可能耗时数秒。
             # 在这段时间里并行做 entity_recall 扫描，下轮 _chat 时就有现成结果。
             # 只有非 rest 场景才做——rest 后没必要召回。
             _recall_prefetch = None
@@ -757,7 +783,7 @@ class AIAgent:
                 arguments = self._parse_arguments(function.get("arguments"))
                 # 工具面即闸：面外工具不分派。只从清单里藏不够——模型仍可点名
                 # 调用且 dispatch 照样执行（2026-10-13 svc-657a5b078201：服务 PM
-                # 面外调 express_to_human 无 chat_id 被拦截→"未送达"）。面外调用
+                # 面外调 send_message 无 chat_id 被拦截→"未送达"）。面外调用
                 # 返回引导性错误，让模型下一轮改走工具面内的正道。
                 _face = getattr(self, "_payload_face", None)
                 if _face is not None and name and name not in _face:
@@ -781,7 +807,7 @@ class AIAgent:
                     # 语音提前播报对账：流式阶段已按句 TTS 的前缀长度交给
                     # _send_voice_local（只播剩余尾巴；日志/会话记录仍全文）
                     _prespeak = getattr(self, "_voice_prespeak_chars", 0)
-                    if _prespeak > 0 and name == "express_to_human":
+                    if _prespeak > 0 and name == "send_message":
                         try:
                             from domain.lifecycle.runtime_context import (
                                 reset_voice_prespeak_offset, set_voice_prespeak_offset,
@@ -945,7 +971,7 @@ class AIAgent:
           （按 index 累积 id/name/arguments 片段）全部归位到 message。
         - usage 从末尾 usage chunk 取（请求带 stream_options.include_usage；
           端点不给则计 0，_record_token_usage 对缺失 usage 已有容忍）。
-        - 语音唤醒时对第一个工具调用（express_to_human）做 text 参数的
+        - 语音唤醒时对第一个工具调用（send_message）做 text 参数的
           按句提前 TTS（_maybe_voice_early_speak）。
         """
         stream_payload = self._protocol.stream_request_payload(payload)
@@ -1133,12 +1159,14 @@ class AIAgent:
         except Exception:
             pass
 
-    def _notify_voice_reply_delta(self, text: str) -> None:
+    def _notify_voice_reply_delta(self, text: str, fmt: str = "") -> None:
         """显示节点单源（2026-11-09 zhp"前端输出仅从显示节点吐"）：模型输出
         内容的句子边界推显示信号——气泡文本唯一活源（另一源=express 派发的
         agent_reply 全文收拢）。TTS 段落只管音频，不再携带显示职责 → 双吐
         根除（此前 tts_segment+agent_reply 双源喂气泡，打断迟到段复活气泡）。
         零侵入：非语音平台/推送失败不影响 prespeak 主链路。
+        007 US1/T022：事件可携带 format（markdown 增量前端按 md 渲染）；
+        缺省不带键=旧前端按纯文本处理。
         """
         try:
             from domain.lifecycle.runtime_context import get_current_event_platform
@@ -1148,21 +1176,24 @@ class AIAgent:
             from infrastructure.config import get_app_instance_id
             from infrastructure.perception.web_voice import get_web_voice_hub
 
+            ev: dict = {"type": "reply_delta", "text": text}
+            if fmt and fmt != "text":
+                ev["format"] = fmt
             get_web_voice_hub().push_json_event(
-                get_app_instance_id() or "", {"type": "reply_delta", "text": text}
+                get_app_instance_id() or "", ev
             )
         except Exception:
             pass
 
     def _maybe_voice_early_speak(self, tool_index: int, name: str, args_fragment: str) -> None:
-        """语音唤醒时，express_to_human 的 text 参数按句提前推显示。
+        """语音唤醒时，send_message 的 text 参数按句提前推显示。
 
         只处理第一个工具调用（语音回复场景它就是 express）；句子边界由
         TextFieldSentenceStream 判定。2026-11-10 zhp 拍板"发送成功才播放"
         后本函数不再 TTS（播报统一收口到 express 执行成功后的 speak()），
         只保留 reply_delta 显示流与回复起点标记（打断纪元基线）。
         """
-        if tool_index != 0 or name != "express_to_human":
+        if tool_index != 0 or name != "send_message":
             return
         try:
             from domain.lifecycle.runtime_context import get_current_event_platform
@@ -1190,15 +1221,29 @@ class AIAgent:
 
             if self._voice_sentence_stream is None:
                 self._voice_sentence_stream = TextFieldSentenceStream()
+                self._voice_reply_fmt = ""   # 007 US1/T022：format 嗅探定格（找到即不再变）
                 # 回复起点标记（2026-11-09 zhp 需求2）：此后所有段携带此刻=
                 # 同一回复归属——用户提交后 armed 的新回复放行，提交前的旧
                 # 回复尾巴作废（收货点裁决）。
                 from infrastructure.perception.voice_output import mark_agent_reply_start
 
                 mark_agent_reply_start()
-                logger.info("voice early-speak armed (express_to_human streaming)")
+                logger.info("voice early-speak armed (send_message streaming)")
             stream = self._voice_sentence_stream
             stream.feed(args_fragment)
+            # format 嗅探（007 US1/T022）：只在 "text": 之前的原始前缀里找
+            # "format":"…"——schema 里 format 先于 text 流出（T020），正文里
+            # 出现 "format" 字样不会误判（那在 "text": 之后）。找到即定格。
+            import re as _re
+
+            if not getattr(self, "_voice_reply_fmt", ""):
+                _args = stream.raw_args
+                _tpos = _args.find('"text"')
+                _head = _args[:_tpos] if _tpos >= 0 else _args
+                _fm = _re.search(r'"format"\s*:\s*"(\w+)"', _head)
+                if _fm:
+                    self._voice_reply_fmt = _fm.group(1).lower()
+            _fmt = getattr(self, "_voice_reply_fmt", "") or ""
             # 目标甄别（2026-10-30 多消息重复播放事故）：args 里出现非语音
             # 目标（chat_id=oc_xxx / channel=feishu:* 等）→ 立即缴械不再提前播。
             # 语音会话只播语音回复；发飞书的消息走飞书（模型偶尔会"语音可能
@@ -1220,8 +1265,10 @@ class AIAgent:
             # 预播 + seq=6/7 重试全量 = 播两次）；给群里派活（app:group 纯文本
             # 通道）也因参数 text 先于 channel 流出被误念。播报统一收口到
             # express 执行成功后的 speak()，首帧延时换正确性。
-            for sentence in stream.pop_sentences():
-                self._notify_voice_reply_delta(sentence)
+            # markdown 增量保留空白（T021：剥了空行/缩进，表格与代码块就碎）；
+            # 纯文本分支逐行不变（strip=True 旧行为）
+            for sentence in stream.pop_sentences(strip=(_fmt != "markdown")):
+                self._notify_voice_reply_delta(sentence, _fmt)
         except Exception:
             logger.debug("voice early-speak skipped", exc_info=True)
 
@@ -1350,7 +1397,7 @@ class AIAgent:
         # ── 流式（2026-10-28 落地）───────────────────────────────────────────
         # provider 声明 supports_stream 且未被 env 关闭 → SSE 流式消费：
         #   1) read 超时从"整次生成"退化为"chunk 间隔"（360s 长生成不再怕超时）
-        #   2) 语音唤醒时 express_to_human 的 text 参数边生成边按句提前 TTS
+        #   2) 语音唤醒时 send_message 的 text 参数边生成边按句提前 TTS
         #      （_maybe_voice_early_speak / infrastructure/ai/tool_stream.py）
         # 消费端把 SSE 组装回与非流式完全同构的响应 dict，下游零改动。
         self._voice_prespeak_chars = 0
@@ -1463,6 +1510,20 @@ class AIAgent:
                                 while not self._cancel_event.wait(0.2):
                                     if _call_done.is_set():
                                         return
+                                    # 跨进程抢占标记（事件层在 master 落文件，
+                                    # 注册表在本进程收不到 fire）：0.2s 轮询顺带
+                                    # stat，mtime 晚于本调用起点=新抢占 → 断流。
+                                    try:
+                                        from domain.lifecycle.session_events import (
+                                            peek_preempt_mark,
+                                        )
+
+                                        if peek_preempt_mark(
+                                            self.instance_id, _call_start
+                                        ):
+                                            break
+                                    except Exception:
+                                        pass
                                 nonlocal _preempt_abort
                                 _preempt_abort = True
                                 _force_close_client(client)
@@ -1805,6 +1866,27 @@ class AIAgent:
                 "content": content,
             },
         )
+
+    def _attach_round_note(self, messages: list[dict[str, Any]],
+                           note_block: str | None) -> None:
+        """把提示层作为独立 round_note sys 块追加到内存消息（当轮限定，不落库）。
+
+        双通道纪律（2026-12-03 zhp）：事件消息体恒为纯事件层；提示层整块
+        独立注入——块形式与 chat_stream / sys_nudge 同构（_sys_tool_call 对，
+        2026-12-03 二次拍板「要一个 sys 块」），纯内存不持久化，下一轮从库
+        重载历史自然消失。多事件合批的 note_block=合批引导，同样整块注入。
+        """
+        content = _round_note_content(note_block)
+        if not content:
+            return
+        assistant_msg, tool_msg = self._sys_tool_call("round_note", content)
+        messages.append(assistant_msg)
+        messages.append(tool_msg)
+        if self.audit_ctx is not None:
+            try:
+                self.audit_ctx.slow_ctx("round_note", content)
+            except Exception:
+                logger.debug("Failed to dual-write round_note to audit", exc_info=True)
 
     def _enabled_tool_names(self) -> list[str]:
         # 可见 = 默认名单 ∪ 通行证池——装配唯一评估点收敛在引擎（2026-10-16）。
@@ -2575,8 +2657,8 @@ class AIAgent:
         精简设计（每条 ~70-110 chars，含 preview；旧版 182-196 chars）：
         - 单行紧凑格式 ``{CMP} name=X id=Y pv="…" → recall_tool_result(ID)``
         - preview 固定保留 ``content[:40]``：实战发现不同 tool 的头部都有用 ——
-          ``terminal`` 是 zsh 错误或命令输出，``sense_entity`` 是 entity 名+summary，
-          ``express_to_human`` 是 sent 状态。短到 40 chars 不显著拖 token，但让模型
+          ``terminal`` 是 zsh 错误或命令输出，``sense_file`` 是文件名+正文头，
+          ``send_message`` 是 sent 状态。短到 40 chars 不显著拖 token，但让模型
           能不调 recall 就粗判"这条工具结果的语义"，避免老去拉原文。
         - tid 仅出现一次（旧版末尾 recall 重复了一次 tool_call_id）。
         - 全 ASCII + 单行、无中文前缀。
@@ -2641,7 +2723,7 @@ class AIAgent:
             # path 取最后有意义的一段 (如 values_append)
             path_tail = path.rstrip("/").split("/")[-1] if path else ""
             hint = f"{method} {path_tail}".strip()
-        elif name in ("recall_memory", "recall_cognition_by_key", "search_history"):
+        elif name in ("recall_memory", "search_history"):
             query_fields = []
             for k in ("query", "subject", "predicate", "keyword"):
                 if args.get(k): query_fields.append(f"{k}={_short(args[k], 25)}")
@@ -2975,6 +3057,77 @@ class AIAgent:
         )
         return True
 
+    def _merge_preempt_events(self) -> bool:
+        """抢占取消时合并同类事件（2026-12-02 zhp 定案）。
+
+        LLM 思考阶段被抢占 = 取消在飞调用重拼。此时被取消 wake 的源事件尚未
+        得到回答，若信号池里已有同类同窗的新事件，把「旧事件 + 新事件」合并
+        为一条重新投递：复用防抖合批的 accumulate 形态（_merged_texts，渲染
+        侧 wake_prompt 的 _merged_texts_block 天然支持），主字段取最新一条。
+        合并件替换池中散件，经软注入进入重拼请求——零延迟（合并在取消点
+        发生，不引入窗口等待）。非同类/不同窗/缺源事件一律不合并（照旧）。
+        """
+        from domain.lifecycle import session_events as _se
+
+        old = getattr(self, "_wake_source_event", None)
+        if not old:
+            return False
+        old_payload = old.get("payload") or {}
+        old_chat = str(old_payload.get("chat_id") or "")
+        old_kind = str(old.get("kind") or "")
+        if not old_chat or not old_kind:
+            return False
+        iid = self.instance_id or ""
+        pool = _se.peek_signalled_events(instance_id=iid)
+        kin = [
+            e for e in pool
+            if str(e.get("kind") or "") == old_kind
+            and str((e.get("payload") or {}).get("chat_id") or "") == old_chat
+            and e.get("event_id") is not None
+        ]
+        if not kin:
+            return False
+
+        def _content_of(p: dict) -> str:
+            for k in ("transcript", "text", "summary"):
+                v = str(p.get(k) or "").strip()
+                if v:
+                    return v
+            return ""
+
+        # accumulate 形态：_merged_texts 收旧主行 + 新主行；主字段=最新一条
+        texts = [t for t in (old_payload.get("_merged_texts") or []) if isinstance(t, dict)]
+        main_old = _content_of(old_payload)
+        old_sender = str(old_payload.get("sender_name") or old_payload.get("sender_id") or "")
+        if main_old and not any(t.get("text") == main_old for t in texts):
+            texts.append({"sender": old_sender, "text": main_old[:200],
+                          "at": str(old_payload.get("at") or "")})
+        newest = kin[-1]
+        newest_payload = newest.get("payload") or {}
+        for e in kin:
+            p = e.get("payload") or {}
+            t = _content_of(p)
+            if t:
+                texts.append({"sender": str(p.get("sender_name") or p.get("sender_id") or ""),
+                              "text": t[:200], "at": str(p.get("at") or "")})
+        merged_payload = dict(newest_payload)
+        merged_payload["_merged_texts"] = texts
+        # 计数口径与 events.py accumulate 对齐：原始条数累计（旧计数+新到条数）
+        merged_payload["_merged_count"] = (
+            int(old_payload.get("_merged_count") or 1) + len(kin)
+        )
+        merged = dict(newest)
+        merged["payload"] = merged_payload
+
+        _se.consume_signalled_events_by_ids(
+            {e.get("event_id") for e in kin}, instance_id=iid)
+        _se.signal_new_events([merged], instance_id=iid)
+        logger.info(
+            "PREEMPT_MERGED kind=%s chat=%s folded=%d texts=%d",
+            old_kind, old_chat, len(kin), len(texts),
+        )
+        return True
+
     def _inject_signalled_events(self, messages: list[dict[str, Any]]) -> None:
         """Notify the model when new events arrive mid-session (RUNNING state).
 
@@ -3150,6 +3303,7 @@ class AIAgent:
         返回投递失败的事件列表，调用方只标记成功者。
         """
         failed: list[dict] = []
+        seen_notes: set[str] = set()  # 同一轮注入内同类型提示去重（zhp 双通道拍板）
 
         for ev in events:
             eid = ev.get("event_id")
@@ -3174,7 +3328,7 @@ class AIAgent:
                 except Exception:
                     logger.debug("count_event_deliveries failed for %s", eid, exc_info=True)
 
-            content = _render_signal_message(ev)
+            content = _render_signal_message(ev, session_id=self.session_id)
             # 同窗口上下文不再在此追加：_resolve_event_prompt 的 {recent_context}
             # 模板块（heartbeat._window_context_block，2026-10-10 统一读口）已在
             # 渲染体内附带；旧的双重追加已移除（见 test_midsession_window_context）。
@@ -3252,7 +3406,17 @@ class AIAgent:
                         len(img_msg["content"]), self.model)
             except Exception:
                 logger.debug("screen_frame image inline failed", exc_info=True)
+            try:
+                from domain.lifecycle.heartbeat import render_event_note
+                _ev_kind = str(ev.get("kind") or "")
+                _ev_note = render_event_note(_ev_kind, [ev], session_id=self.session_id)
+            except Exception:
+                _ev_note = ""
             messages.append(user_msg)
+            if _ev_note and _ev_note not in seen_notes:
+                seen_notes.add(_ev_note)
+                # 提示层独立 sys 块（同 wake 路径）：跟在各自事件消息之后
+                self._attach_round_note(messages, _ev_note)
             if self.audit_ctx is not None:
                 try:
                     self.audit_ctx.recall("wake_signal", content)
@@ -3688,6 +3852,7 @@ _AUTO_CONSUME_SIGNAL_KINDS: frozenset[str] = frozenset({
     "message",
     "group_message",
     "perception_signal",  # feature 003：感知信号已是结构化理解，直接展示
+    "voice_note",  # 环境语音（2026-12-03 语音 lane）：同为转写成品，直接展示
     "screen_frame",  # 视觉直达（2026-11-14）：截图帧事件，图在紧随的临时 user 消息
 })
 
@@ -3836,7 +4001,18 @@ def _sanitize_payload_messages(messages: list[dict[str, Any]]) -> None:
         )
 
 
-def _render_signal_message(ev: dict[str, Any]) -> str:
+def _round_note_content(note_block: str | None) -> str:
+    """渲染提示层 sys 块正文（空提示返回空串）。"""
+    note = str(note_block or "").strip()
+    if not note:
+        return ""
+    return ("## ── 本轮提示 · 只在本轮唤醒内可见，不会留存 ──\n"
+            f"{note}\n"
+            "## ── /本轮提示 ──")
+
+
+def _render_signal_message(ev: dict[str, Any],
+                           session_id: str | None = None) -> str:
     """渲染 mid-session 注入的消息事件为 wake_signal 提示文本（模块级 helper，便于测试）。
 
     与 ``domain.lifecycle.heartbeat._resolve_event_prompt`` 同源——message /
@@ -3854,8 +4030,9 @@ def _render_signal_message(ev: dict[str, Any]) -> str:
     rendered_body = ""
     if kind in _AUTO_CONSUME_SIGNAL_KINDS:
         try:
-            from domain.lifecycle.heartbeat import _resolve_event_prompt
-            rendered_body = _resolve_event_prompt(kind, [ev]).strip()
+            from domain.lifecycle.heartbeat import render_event_facts
+            rendered_body = render_event_facts(
+                kind, [ev], session_id=session_id).strip()
         except Exception:
             rendered_body = ""
 
@@ -3873,7 +4050,7 @@ def _render_signal_message(ev: dict[str, Any]) -> str:
 
     # 3. 信号头 + 当前时间 + 自动已读提示。chat_id 已经在 yaml 模板渲染的正文里
     # （私聊：「对话：{chat_id}」，群：「群：{chat_name}（{chat_id}）」），
-    # 不再额外硬塞「必须 express_to_human(chat_id=xxx)」之类的具体调用方式——
+    # 不再额外硬塞「必须 send_message(chat_id=xxx)」之类的具体调用方式——
     # 模型看到 chat_id 就知道回哪里，参数细节交给模型按工具 schema 自己决定。
     try:
         from domain.lifecycle import clock as _clk_mid

@@ -832,6 +832,8 @@ fn handle_shell_ctl(h: &tauri::AppHandle, payload: &str) {
         #[serde(default)]
         target: String,
         #[serde(default)]
+        url: String,
+        #[serde(default)]
         req: String,
     }
     let parsed: Option<Ctl> = serde_json::from_str(payload).ok();
@@ -903,6 +905,28 @@ fn handle_shell_ctl(h: &tauri::AppHandle, payload: &str) {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = &c.target;
+                ack(false, serde_json::json!({"err": "macOS only"}));
+            }
+        }
+        // 打开外部链接（系统默认浏览器；WebView 内 window.open 无效——
+        // 2026-12-02 飞书用户授权引导实锤，与 open_system_settings 同机制）
+        "open_url" => {
+            #[cfg(target_os = "macos")]
+            {
+                use tauri_plugin_shell::ShellExt;
+                let url = c.url.trim().to_string();
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    ack(false, serde_json::json!({"err": "url 需 http(s)"}));
+                } else {
+                    match h.shell().open(url.as_str(), None) {
+                        Ok(_) => ack(true, serde_json::json!({})),
+                        Err(e) => ack(false, serde_json::json!({"err": e.to_string()})),
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = &c.url;
                 ack(false, serde_json::json!({"err": "macOS only"}));
             }
         }

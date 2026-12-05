@@ -1,7 +1,7 @@
 """工具调用参数的流式增量解析（语音提前播报用）。
 
 背景（2026-10-28 zhp 提议）：工具调用通常要等模型输出完整 JSON 才能解析执行；
-语音对话里 express_to_human 的 ``text`` 参数边生成边可用——在流式 SSE 上增量
+语音对话里 send_message 的 ``text`` 参数边生成边可用——在流式 SSE 上增量
 解码出"已完成的前缀"，按句子边界提前喂 TTS，首句发声时间 ≈ 模型写出首句的
 时刻，而不是整个响应结束。
 
@@ -93,7 +93,14 @@ class TextFieldSentenceStream:
     def feed(self, fragment: str) -> None:
         self._args += fragment
 
-    def pop_sentences(self) -> list[str]:
+    def pop_sentences(self, strip: bool = True) -> list[str]:
+        """吐出已完成的 text 前缀句子。
+
+        strip=True（缺省）：句子首尾空白剥掉（TTS 口语形态，旧行为）。
+        strip=False（007 US1/T021）：保留空白原样吐——markdown 增量
+        依赖空行/缩进（表格、代码块、段落边界），剥了排版就碎；emitted_chars
+        记账不受影响（按原始前缀长度推进，与 prespeak 切片严格对齐）。
+        """
         prefix = safe_text_prefix(self._args)
         if prefix is None:
             return []
@@ -115,7 +122,7 @@ class TextFieldSentenceStream:
                     break
             if cut <= 0:
                 break
-            sentence = self._pending[:cut].strip()
+            sentence = self._pending[:cut].strip() if strip else self._pending[:cut]
             self._pending = self._pending[cut:]
             # offset 记账按原始前缀长度推进（含 strip 掉的空白），
             # 与 _send_voice_local 的 text[offset:] 切片严格对齐

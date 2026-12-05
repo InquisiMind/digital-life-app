@@ -47,3 +47,19 @@ tests-ui/bootstrap.sh
   `--local-asr` 免网免凭据档。
 - 待扩：设置页 iframe（settings.html）冒烟、群聊/多实例切换流、
   截图基线 diff（防 CSS 回归）。
+
+## 5. 富消息渲染门（007 切片A，2026-12-05 已落地：`--rich`）
+
+种子三行（存量带附件=既有 bug 修复面 / 新格式视频行 / 纯存量文本行）直写
+隔离引擎的实例库，页面断言：结构化附件卡上窗、提示行剥净、缩略图真加载
+（raw 端点 200）、视频回退文件卡、放大层开/关、**真实发送链**（setInputFiles
+→ sendText → 上传落账 → 投影出卡）+ dark 主题截图。投影侧契约由 pytest
+富消息三件套锁定；两处改动须一起过：
+
+| 层 | 门 | 命令 |
+|---|---|---|
+| 投影契约 | pytest 富消息三件套全绿 | `pytest tests/test_rich_message_{record,endpoints,channels}.py` |
+| 页面渲染 | ① node --check + ⑤富消息门 | `tests-ui/ui_e2e.py --rich` |
+
+产物截图：`artifacts/rich-cards.png`（light）、`rich-cards-dark.png`（dark）、
+`rich-lightbox.png`、`rich-sent.png`。

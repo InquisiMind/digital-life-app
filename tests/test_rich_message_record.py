@@ -1,0 +1,193 @@
+"""富消息记录契约（007 切片A）：format 列、全文入库、附件入账、提示行求逆。
+
+契约：specs/007-rich-message-rendering/{data-model.md §1–§4, contracts/send-message-format.md §2}
+背景：小满经 send_message(attachments=…) 发出的附件在单聊窗口不可见——写入侧
+2026-11-10 已接（attachments_json），读取侧从未接（channel_history 不带）；
+本切片补读取侧，同时账本记录升级为「正文全文 + format + 附件清单」。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+
+@pytest.fixture()
+def one_instance(tmp_path, monkeypatch):
+    """tmp project root + 单实例 + 注册表（与 test_channel_projection_meta 同款）。"""
+    import infrastructure.config as ic
+
+    root = tmp_path
+    d = root / "apps" / "i-a" / "data"
+    d.mkdir(parents=True)
+    (d / "state.db").touch()
+    reg = root / "var" / "instances.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({
+        "i-a": {"display_name": "甲", "created_at": "2026-12-05T10:00:00"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(ic, "get_project_root", lambda: root, raising=False)
+    return root
+
+
+def _read_rows(platform="voice", limit=10):
+    import infrastructure.config as ic
+    import domain.lifecycle.conversation_log as cl
+
+    token = ic.set_current_instance_id("i-a")
+    try:
+        return cl.read_conversation(platform=platform, limit=limit, offset=0)
+    finally:
+        ic.reset_current_instance_id(token)
+
+
+def test_format_column_created_and_default_text(one_instance):
+    """新写入缺省 format="text"；读回带 format 键。"""
+    import domain.lifecycle.conversation_log as cl
+    import infrastructure.config as ic
+
+    token = ic.set_current_instance_id("i-a")
+    try:
+        cl.log_conversation(platform="voice", conversation_id="customer:zhp_voice",
+                            chat_type="dm", direction="out", text="你好", sender_name="甲")
+    finally:
+        ic.reset_current_instance_id(token)
+    rows = _read_rows()
+    assert rows and rows[0]["format"] == "text", f"缺省 format 应为 text：{rows[0].get('format')!r}"
+
+
+def test_legacy_row_keeps_empty_format(one_instance):
+    """存量行（改造前写入，无 format 值）读出 format==''——显示按纯文本的判据。"""
+    import domain.lifecycle.conversation_log as cl
+    import infrastructure.config as ic
+
+    token = ic.set_current_instance_id("i-a")
+    try:
+        conn = cl._ensure_table()
+        conn.execute(
+            "INSERT INTO conversation_log (platform, conversation_id, chat_type, direction,"
+            " text, sender_name, created_at, meta_json, attachments_json)"
+            " VALUES ('voice','customer:zhp_voice','dm','out','旧消息','甲','2026-01-01T00:00:00','','[]')")
+        conn.commit()
+        conn.close()
+    finally:
+        ic.reset_current_instance_id(token)
+    rows = _read_rows()
+    legacy = [r for r in rows if r["text"] == "旧消息"]
+    assert legacy and legacy[0]["format"] == "", f"存量行 format 应为空串：{legacy[0].get('format')!r}"
+
+
+def test_format_column_migration_idempotent(one_instance):
+    """_ensure_table 重复调用不炸、列恰一（老库 ALTER 幂等）。"""
+    import domain.lifecycle.conversation_log as cl
+    import infrastructure.config as ic
+
+    token = ic.set_current_instance_id("i-a")
+    try:
+        cl._ensure_table()
+        cl._ensure_table()
+        conn = cl._ensure_table()
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(conversation_log)").fetchall()]
+        conn.close()
+    finally:
+        ic.reset_current_instance_id(token)
+    assert cols.count("format") == 1, f"format 列应恰一：{cols}"
+
+
+def test_inbound_attachments_persisted_and_hint_in_text(one_instance):
+    """入站附件：账本 attachments_json 非空 + 正文仍带提示行（模型感知投影不变）。"""
+    import domain.lifecycle.conversation_log as cl
+
+    att = {"path": "/tmp/x.png", "name": "x.png", "kind": "image",
+           "attachment_id": "local:t1"}
+    res = cl.submit_voice_channel_message(
+        instance_id="i-a", text="看看这个", media="text",
+        sender_id="zhp", sender_name="对方", attachments=[att],
+    )
+    assert res["inserted"] is True
+    rows = _read_rows()
+    row = next(r for r in rows if "看看这个" in str(r.get("text") or ""))
+    atts = json.loads(row.get("attachments_json") or "[]")
+    assert atts and atts[0]["attachment_id"] == "local:t1", f"入站附件未落账：{atts}"
+    assert "[附件·图片]" in row["text"], f"提示行丢失（模型感知投影必须不变）：{row['text']!r}"
+
+
+def test_strip_attachment_hint_inverse(one_instance):
+    """strip_attachment_hint 是 compose 的确定性求逆：只剥尾部、剥出原始正文。"""
+    from domain.messages import rich_content as rc
+
+    atts = [{"path": "/tmp/x.png", "name": "x.png", "kind": "image",
+             "attachment_id": "local:t1"}]
+    original = "看看这个"
+    composed = original + "\n" + rc.compose_attachment_hint(atts)
+    assert rc.strip_attachment_hint(composed, atts) == original
+    # 无提示行的正文原样返回
+    assert rc.strip_attachment_hint(original, atts) == original
+    # 空附件原样返回
+    assert rc.strip_attachment_hint(composed, []) == composed
+
+
+def test_full_text_stored_no_write_truncation(one_instance):
+    """写入侧不再截 2000：3000 字正文全文入库（FR-019）。"""
+    import domain.lifecycle.conversation_log as cl
+
+    long_text = "长" * 3000
+    cl.submit_voice_channel_message(
+        instance_id="i-a", text=long_text, media="text",
+        sender_id="zhp", sender_name="对方",
+    )
+    rows = _read_rows()
+    row = next(r for r in rows if str(r.get("text") or "").startswith("长长长"))
+    assert len(row["text"]) >= 3000, f"出站/入站正文被截断：len={len(row['text'])}"
+
+
+def test_normalize_format_cases():
+    """格式归一：大小写/空白不敏感；非法取值回 text 且带回执提示（FR-005）。"""
+    from domain.messages import rich_content as rc
+
+    assert rc.normalize_format(None) == ("text", None)
+    assert rc.normalize_format("") == ("text", None)
+    assert rc.normalize_format("text") == ("text", None)
+    assert rc.normalize_format(" Markdown ") == ("markdown", None)
+    fmt, note = rc.normalize_format("html")
+    assert fmt == "text" and "html" in (note or "")
+
+
+def test_attachment_views_url_resolution(monkeypatch, tmp_path):
+    """附件视图 url 三级解析：登记件→raw 端点；uploads 内→uploads 端点；其余→空。"""
+    import infrastructure.config as ic
+    from domain.messages import rich_content as rc
+
+    root = tmp_path
+    monkeypatch.setattr(ic, "get_project_root", lambda: root, raising=False)
+    up = root / "apps" / "i-a" / "uploads" / "20261205"
+    up.mkdir(parents=True)
+    f = up / "x.mp4"
+    f.write_bytes(b"vvvv")
+    views = rc.attachment_views([
+        {"attachment_id": "upload:20261205/x.mp4", "name": "x.mp4",
+         "path": str(f), "kind": "video", "size": 4},
+        {"attachment_id": "", "name": "y.png", "path": str(up / "y.png"),
+         "kind": "image", "size": 0},
+        {"attachment_id": "", "name": "z.txt", "path": "/etc/hosts",
+         "kind": "file", "size": 0},
+    ], "i-a")
+    v0, v1, v2 = views
+    assert v0["url"] == "/api/app/attachments/upload%3A20261205%2Fx.mp4/raw", v0["url"]
+    assert v1["url"].startswith("/internal/voice/uploads?instance=i-a&p=")
+    assert "y.png" in v1["url"]
+    assert v2["url"] == "", "越界路径的 url 必须为空串（卡片不可点）"
+
+
+def test_local_image_paths_skips_fences_and_remote():
+    """Markdown 本机图片提取：围栏内的图片语法不取；http(s) 不取。"""
+    from domain.messages import rich_content as rc
+
+    md = (
+        "看这张 ![本地图](/Users/me/a.png)\n\n"
+        "```python\n# ![代码里的不算](/tmp/no.png)\n```\n\n"
+        "![外链](https://example.com/b.png) ![协议外的](data:image/png;base64,xx)"
+    )
+    paths = rc.local_image_paths(md)
+    assert paths == ["/Users/me/a.png"], paths

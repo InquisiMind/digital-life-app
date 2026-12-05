@@ -47,6 +47,43 @@ def ext_from_mime(mime: str) -> str:
     return _MIME_EXT.get((mime or "").lower(), "bin")
 
 
+# ── 扩展名 → MIME 映射（007 切片A：上传/登记/回显三处的类型判定收口；
+# 此前各处手写图片扩展名集合，视频/音频无法登记）──
+_EXT_MIME = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp",
+    "opus": "audio/opus", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+    "wav": "audio/wav", "amr": "audio/amr", "aac": "audio/aac",
+    "ogg": "audio/ogg", "flac": "audio/flac",
+    "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
+    "m4v": "video/x-m4v", "avi": "video/x-msvideo", "mkv": "video/x-matroska",
+    "pdf": "application/pdf",
+    "md": "text/markdown", "txt": "text/plain", "csv": "text/csv",
+    "json": "application/json",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+def mime_from_ext(ext: str) -> str:
+    """扩展名 → MIME（点号可有可无，大小写不敏感）；未知 application/octet-stream。"""
+    return _EXT_MIME.get((ext or "").lower().lstrip("."), "application/octet-stream")
+
+
+def kind_from_ext(ext: str) -> str:
+    """扩展名 → 附件大类（image / video / audio / file），与 Attachment.kind 同词汇。"""
+    m = mime_from_ext(ext)
+    if m.startswith("image/"):
+        return "image"
+    if m.startswith("video/"):
+        return "video"
+    if m.startswith("audio/"):
+        return "audio"
+    return "file"
+
+
 def attachments_dir(instance_id: str | None = None) -> Path:
     """附件存储目录：``apps/<id>/data/attachments/``。自动创建。"""
     iid = instance_id or get_app_instance_id() or ""
@@ -318,4 +355,6 @@ __all__ = [
     "list_recent_attachments",
     "save_bytes_as_attachment",
     "ext_from_mime",
+    "mime_from_ext",
+    "kind_from_ext",
 ]

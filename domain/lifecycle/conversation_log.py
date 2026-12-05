@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
-from pathlib import Path
 import json
 import sqlite3
 
@@ -82,6 +81,7 @@ def record_voice_inbound(
     sender_name: str = "对方",
     attachments: list[dict] | None = None,
     meta_json: str = "",
+    format: str = "text",
 ) -> bool:
     """语音通道入站统一账务入口（2026-11-05 zhp 通道抽象：入口必须唯一，
     落账不随调用方分叉）。一件管三本账：
@@ -166,9 +166,14 @@ def record_voice_inbound(
                 conversation_id=chat,
                 chat_type=ctype,
                 direction="in",
-                text=text[:2000],
+                # 全文入库（007 切片A FR-019）：写入侧不再截 2000——模型回看
+                # 的裁剪移到读取侧（scheduler._fetch_stream_msgs 只对 voice/app
+                # 行截），显示投影拿到的也是全文。
+                text=text,
                 sender_name=display_name,
                 meta_json=meta_json,
+                attachments=attachments or None,
+                format=format or "text",
             )
             return True
         finally:
@@ -234,8 +239,10 @@ def submit_voice_channel_message(
     sender_name: str = "对方",
     extra_payload: dict | None = None,
     attachments: list[dict] | None = None,
+    format: str = "text",
     emit: bool = True,
     meta_json: str = "",
+    lane: "Lane | None" = None,
 ) -> dict:
     """语音通道统一消息入口（2026-11-05 zhp 通道抽象终态）：落入通道、
     由通道触发事件。入口（ws 麦 ASR 切分 / 对话框文字）只带内容与 media
@@ -253,9 +260,13 @@ def submit_voice_channel_message(
     emit：False=只落账不投递事件（2026-11-06 zhp 群响应策略：不查看/
     未被艾特的成员消息照进账本——房间可见——但不唤醒）。
 
+    lane：语音投递分级（2026-12-03 zhp 语音 lane，fast/normal）。由调用方
+    （会话状态拥有方，带对话惯性事实）判定后透传给投递点选事件 kind；
+    缺省 None=投递点冷状态兜底判定。通道不理解其语义，只透传。
+
     Returns:
-        {"inserted": bool, "event_id": int}——inserted=False 为重复消息
-        （或落账失败），调用方不应下发 event_sent。
+        {"inserted": bool, "event_id": int, "lane": str|None}——inserted=False
+        为重复消息（或落账失败），调用方不应下发 event_sent。
     """
     if media == "text" and not (channel_id or "").strip():
         # 单聊文字输入 → 打断残局作废（2026-11-09 zhp"下一事件非语音→打断
@@ -273,21 +284,20 @@ def submit_voice_channel_message(
             pass
     atts = [a for a in (attachments or [])
             if isinstance(a, dict) and str(a.get("path") or "").strip()]
-    text_out = text
-    if atts:
-        lines = []
-        for a in atts:
-            aid = str(a.get("attachment_id") or "").strip()
-            tip = f"（attachment_id={aid}，调 sense_image 可查看）" if aid else ""
-            lines.append(f"[附件·{'图片' if a.get('kind') == 'image' else '文件'}] "
-                         f"{a.get('name') or Path(a['path']).name}{tip} → {a['path']}")
-        text_out = (text + "\n" if text else "") + "\n".join(lines)
+    # 提示行拼装收口到 rich_content（007 切片A：显示投影用其确定性求逆
+    # strip_attachment_hint 剥行，模型感知投影逐字不变——compose 与求逆
+    # 必须同源，否则要么吞正文要么留尾巴）
+    from domain.messages.rich_content import compose_attachment_hint
+
+    _hint = compose_attachment_hint(atts)
+    text_out = ((text + "\n") if (text and _hint) else text) + _hint
     inserted = record_voice_inbound(
         instance_id=instance_id, text=text_out, channel_id=channel_id,
         speaker_label=speaker_label,
         sender_id=sender_id, sender_name=sender_name,
         attachments=atts,
         meta_json=meta_json,
+        format=format or "text",
     )
     if not inserted:
         return {"inserted": False, "event_id": 0}
@@ -354,8 +364,10 @@ def submit_voice_channel_message(
                     voice_extra.update(extra_payload)
                 event_id = emit_segment_to_instance(
                     instance_id, text, "", None, extra_payload=voice_extra,
+                    lane=lane,
                 ) or 0
-                return {"inserted": True, "event_id": event_id}
+                return {"inserted": True, "event_id": event_id,
+                        "lane": lane.value if lane is not None else None}
             payload.update({
                 "text": text_out,
                 "media": "image" if any(a.get("kind") == "image" for a in atts) else "text",
@@ -363,6 +375,10 @@ def submit_voice_channel_message(
                 # 注入侧 {recent_context} 按 platform 读通道历史
                 "platform": "voice",
             })
+            # format 非缺省才带（007 契约 §4：群事件 payload 带 format；
+            # 旧前端按缺省 text 处理，键省略即兼容）
+            if (format or "text") != "text":
+                payload["format"] = format
             if atts:
                 payload["attachments"] = [
                     {"path": a["path"], "name": a.get("name") or "", "kind": a.get("kind") or "file"}
@@ -453,7 +469,8 @@ def _ensure_table() -> sqlite3.Connection:
             sender_name TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             meta_json TEXT NOT NULL DEFAULT '',
-            attachments_json TEXT NOT NULL DEFAULT '[]'
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            format TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_conv_lookup
             ON conversation_log(platform, conversation_id, created_at);
@@ -469,6 +486,11 @@ def _ensure_table() -> sqlite3.Connection:
         # 附件账本（2026-11-10 zhp：聊天窗口图片/文档/视频渲染——发送侧群广播
         # 带附件登记、读取侧端点带出，前端气泡渲染消费）
         conn.execute("ALTER TABLE conversation_log ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+    if "format" not in cols:
+        # 消息格式列（007 切片A，2026-12-05）：''=存量行（显示按纯文本、键
+        # 省略，FR-017 存量不变样）；text/markdown=作者契约格式。只加列不
+        # 回填——存量内容没有可靠依据判断作者意图。
+        conn.execute("ALTER TABLE conversation_log ADD COLUMN format TEXT NOT NULL DEFAULT ''")
     conn.commit()
     return conn
 
@@ -483,6 +505,7 @@ def log_conversation(
     sender_name: str = "",
     meta_json: str = "",
     attachments: list[dict] | None = None,
+    format: str = "text",
 ) -> None:
     """写入一条对话记录。
 
@@ -491,10 +514,13 @@ def log_conversation(
         conversation_id: 平台内唯一 ID（飞书 oc_xxx、微信 wx_xxx）
         chat_type: 'dm' | 'group' | 'inter_instance'
         direction: 'in' | 'out'
-        text: 消息文本
+        text: 消息文本（007 切片A 起存全文，FR-019；读取侧按平台裁剪）
         sender_name: 发送者名称（人类消息时有效）
         meta_json: 结构化附加元数据（JSON 字符串，如静默唤醒折叠渲染的
                    silent_meta——回放渲染与实时下行同构，2026-11-07）
+        attachments: 附件清单（2026-11-10 附件账本）
+        format: 作者契约格式（007 切片A：'text' | 'markdown'；显示投影按
+                data-model §3 键省略规则消费）
     """
     # 毫秒精度（2026-11-18 zhp：对话流要毫秒时间戳）——只本表用 ms，不动
     # 全局 now_iso（事件 ID/去重/比较面仍秒级，避免字符串形态外溢）。
@@ -503,10 +529,11 @@ def log_conversation(
     try:
         conn = _ensure_table()
         conn.execute(
-            "INSERT INTO conversation_log (platform, conversation_id, chat_type, direction, text, sender_name, created_at, meta_json, attachments_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversation_log (platform, conversation_id, chat_type, direction, text, sender_name, created_at, meta_json, attachments_json, format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (platform, conversation_id, chat_type, direction, text.strip(), sender_name, now,
-             meta_json or "", json.dumps(attachments or [], ensure_ascii=False)),
+             meta_json or "", json.dumps(attachments or [], ensure_ascii=False),
+             (format or "").strip() or "text"),
         )
         conn.commit()
     except Exception as e:
@@ -606,6 +633,30 @@ def read_recent_sent_from_db(limit: int = 5) -> str:
         text = r["text"][:200]
         lines.append(f"{ts} | {text}")
     return "\n".join(lines)
+
+
+# ── 语音事件投递水位（2026-12-03 zhp：流水不含当前）──────────────────
+# 静默期收集随唤醒事件整块送达（事件消息=当前内容的唯一载体），同一批
+# 行不由 chat_stream 流水在「本 wake」重复携带。一次性消费：T0 首次拉取
+# 即取走水位，后续 wake 里这批行回归历史身份照常引导。
+# 进程内账本（重启清零→重启后首个 wake 的流水可能多带一批旧行，可容忍）。
+_STREAM_DELIVERED: dict[str, float] = {}
+
+
+def mark_stream_delivered(chat_id: str, before_ts: float) -> None:
+    """登记某会话的一批行已随事件投递（before_ts=本批最早行时刻）。
+
+    本 wake 内 chat_stream 拉取排除 created_at >= before_ts 的行——单一
+    来源：当前内容归事件消息独占，流水只带真历史。
+    """
+    if chat_id and before_ts > 0:
+        prev = _STREAM_DELIVERED.get(chat_id, 0.0)
+        _STREAM_DELIVERED[chat_id] = max(prev, before_ts)
+
+
+def pop_stream_delivered(chat_id: str) -> float:
+    """取走该会话的投递水位（epoch 秒，0=无登记；取走即清——只管本 wake）。"""
+    return _STREAM_DELIVERED.pop(chat_id or "", 0.0)
 
 
 def read_window_context(

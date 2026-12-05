@@ -199,9 +199,249 @@ def ui_smoke(page, base: str) -> None:
     check(True, "②双主题截图（home-light/dark.png）→ 人工审美自查")
 
 
+# ── ⑤富消息（007 切片A，2026-12-05）：种子行 + 结构化附件卡 + 放大层 + 真实上传链 ──
+def _seed_png_bytes() -> bytes:
+    """2×2 红点 PNG（纯标准库合成，无外呼）。"""
+    import struct
+    import zlib
+
+    def chunk(t: bytes, d: bytes) -> bytes:
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00\xff\x30\x00" * 2))
+            + chunk(b"IEND", b""))
+
+
+def seed_rich_rows(root: Path) -> None:
+    """模板实例库落三行种子（引擎起后、开页前直写 state.db）。
+
+    模板带多个实例、页面自动选中的不一定是哪个——**每个实例库都落同一份**，
+    断言按文本定位、与实例无关。
+
+    A 存量行带附件——既有 bug 修复面：attachments_json 有账、正文含提示行，
+      投影必须带出结构化卡且剥提示行；attachments 表同步登记（raw 端点寻址）。
+    B 新格式视频行——uploads 端点 url；假 mp4 头 → 页面应回退文件卡。
+    C 纯存量文本行——原路径判据（键省略、正则卡）。
+    """
+    for app_dir in sorted((root / "apps").iterdir()):
+        if not app_dir.is_dir():
+            continue
+        _seed_one(app_dir)
+
+
+def _seed_one(app_dir: Path) -> None:
+    iid = app_dir.name
+    up = app_dir / "uploads" / "seed"
+    up.mkdir(parents=True, exist_ok=True)
+    png, mp4 = up / "seed-g.png", up / "seed-clip.mp4"
+    # 真实图片（仓库图标 1024²）——审美自查需要真实观感，2×2 点阵看不出效果
+    shutil.copy(REPO / "mac-app/icon_1024.png", png)
+    mp4.write_bytes(b"\x00\x00\x00\x20ftypmp42isomiso2avc1mp41")
+    db = app_dir / "data" / "state.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    import sqlite3
+    conn = sqlite3.connect(str(db))
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform TEXT NOT NULL DEFAULT 'voice',
+            conversation_id TEXT NOT NULL,
+            chat_type TEXT NOT NULL DEFAULT 'dm',
+            direction TEXT NOT NULL,
+            text TEXT NOT NULL,
+            sender_name TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            meta_json TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            format TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS attachments (
+            attachment_id TEXT PRIMARY KEY,
+            instance_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            local_path TEXT NOT NULL,
+            sha256 TEXT,
+            size_bytes INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE(source, source_key));
+    """)
+    # 提示行=compose_attachment_hint 的逐字形态（剥行求逆按它对账）
+    hint = f"[附件·图片] seed-g.png（attachment_id=local:seedabc，调 sense_image 可查看） → {png}"
+    att = [{"attachment_id": "local:seedabc", "name": "seed-g.png",
+            "path": str(png), "kind": "image", "size": png.stat().st_size}]
+    conn.execute(
+        "INSERT INTO attachments (attachment_id, instance_id, source, source_key,"
+        " mime, local_path, sha256, size_bytes, created_at)"
+        " VALUES ('local:seedabc', ?, 'local', 'seedabc', 'image/png', ?, 'seedsha', ?,"
+        " '2026-12-05T10:00:00')",
+        (iid, str(png), png.stat().st_size))
+    # US2/T031：markdown 内联本机图的登记行（path 与行 E 源码逐字一致，前端按 path 对表）
+    att_img = [{"attachment_id": "local:seedimg", "name": "seed-g.png",
+                "path": str(png), "kind": "image", "size": png.stat().st_size}]
+    conn.execute(
+        "INSERT INTO attachments (attachment_id, instance_id, source, source_key,"
+        " mime, local_path, sha256, size_bytes, created_at)"
+        " VALUES ('local:seedimg', ?, 'local', 'seedimg', 'image/png', ?, 'seedsha2', ?,"
+        " '2026-12-05T10:00:04')",
+        (iid, str(png), png.stat().st_size))
+    rows = [
+        ("out", "看看这张\n" + hint, "小满", "2026-12-05T10:00:00",
+         json.dumps(att, ensure_ascii=False), ""),
+        ("out", "这条带视频", "小满", "2026-12-05T10:00:01",
+         json.dumps([{"attachment_id": "", "name": "seed-clip.mp4", "path": str(mp4),
+                      "kind": "video", "size": mp4.stat().st_size}], ensure_ascii=False),
+         "text"),
+        ("in", "打字来的普通一行", "对方", "2026-12-05T10:00:02", "[]", ""),
+        # D 行（007 切片B/US1）：markdown 行——标题/表格/代码/链接/坏链齐上，
+        # 坏链 javascript: 必须退化成纯文本（FR-031：内容永不可执行）
+        ("out", "# 周报\n\n要点：\n\n- 附件已传\n- 数据见下表\n\n"
+                "| 项 | 值 |\n|---|---|\n| A | 1 |\n| B | 2 |\n\n"
+                "```python\nprint(\"hello\")\n```\n\n"
+                "[好链](https://example.com) 和 [坏链](javascript:alert(1))",
+         "小满", "2026-12-05T10:00:03", "[]", "markdown"),
+        # E 行（007 US2/T031）：markdown 内联图片三态——本机已登记（直出）、
+        # 外链（折叠，点击前零请求；.invalid 永不解析→点击后退化链接）、
+        # 未登记本机路径（占位）
+        ("out", f"图片三态\n\n![本地图]({png})\n\n"
+                "![外链图](https://e2e-invalid.invalid/cat.png)\n\n"
+                "![幽灵图](/nonexistent/ghost.png)",
+         "小满", "2026-12-05T10:00:04",
+         json.dumps(att_img, ensure_ascii=False), "markdown"),
+    ]
+    for direction, text, sender, ts, atts, fmt in rows:
+        conn.execute(
+            "INSERT INTO conversation_log (platform, conversation_id, chat_type,"
+            " direction, text, sender_name, created_at, meta_json, attachments_json, format)"
+            " VALUES ('voice', 'customer:zhp_voice', 'dm', ?, ?, ?, ?, '', ?, ?)",
+            (direction, text, sender, ts, atts, fmt))
+    conn.commit()
+    conn.close()
+
+
+def rich_gate(page, base: str) -> None:
+    """⑤富消息门：存量不变样 + 结构化附件卡（bug 面）+ 放大层 + 真实上传发送链。"""
+    page.goto(f"{base}/app?t={int(time.time())}", wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    # A 行：图片卡出现（等投影，别硬睡）；提示行剥净；缩略图真加载
+    try:
+        page.wait_for_selector("a.attimg img", timeout=12000, state="visible")
+        a_ok = True
+    except Exception:
+        a_ok = False
+    check(a_ok, "⑤A 存量行带附件出图片卡（既有 bug 修复面）")
+    if a_ok:
+        bub = page.locator(".msg.agent .bub", has_text="看看这张").first
+        check((bub.text_content() or "").strip() == "看看这张", "⑤A 行提示行剥净（显示=投影 FR-016）")
+        check(page.locator("a.attimg img").first.evaluate("i=>i.naturalWidth>0") is True,
+              "⑤图片缩略图真实加载（raw 端点 200）")
+    # B 行：视频附件上窗（假 mp4 → error/超时回退文件卡，两种形态都算上窗）
+    check(page.locator(".bub", has_text="seed-clip.mp4").count() >= 1,
+          "⑤B 视频附件上窗（内嵌播放器或回退文件卡）")
+    # C 行：纯存量文本原样
+    check(page.locator(".bub", has_text="打字来的普通一行").count() >= 1,
+          "⑤C 纯存量文本行原样渲染（FR-017）")
+    # D 行（007 切片B/US1）：markdown 排版渲染——标题/表格/代码+复制/链接白名单
+    try:
+        page.wait_for_selector(".bub.md h1", timeout=8000, state="visible")
+        md_ok = True
+    except Exception:
+        md_ok = False
+    check(md_ok, "⑤D markdown 行按排版渲染（h1 出现）")
+    if md_ok:
+        md_bub = page.locator(".bub.md", has_text="周报").first
+        check(md_bub.locator("table").count() >= 1, "⑤D 表格成表（th/td 结构）")
+        check(md_bub.locator("table th").first.text_content().strip() == "项",
+              "⑤D 表头正确（不是竖线文本）")
+        check(md_bub.locator("pre code").count() >= 1, "⑤D 代码块渲染")
+        check(md_bub.locator("pre .md-copy").count() >= 1, "⑤D 代码块带复制按钮")
+        check(md_bub.locator("a[href='https://example.com']").count() == 1,
+              "⑤D http 链接保留（新窗口打开属性）")
+        check(md_bub.locator("a[href^='javascript']").count() == 0
+              and "坏链" in (md_bub.text_content() or ""),
+              "⑤D javascript: 链接退化成纯文本（FR-031 内容永不可执行）")
+        # 点击 http 链接不得在 shell 里打开（TAURI 拦截/新窗）——只验证不崩页
+        md_bub.locator("a[href='https://example.com']").click()
+        page.wait_for_timeout(300)
+    # E 行（US2/T031）：markdown 内联图片三态 + 外链点击前零网络请求（FR-011）
+    try:
+        page.wait_for_selector("a.md-inimg img", timeout=8000, state="visible")
+        img_ok = True
+    except Exception:
+        img_ok = False
+    check(img_ok, "⑤E markdown 本机图按附件 url 直出")
+    if img_ok:
+        e_bub = page.locator(".bub.md", has_text="图片三态").first
+        check(e_bub.locator("a.md-inimg").count() == 1
+              and "/api/app/attachments/" in
+              (e_bub.locator("a.md-inimg img").first.get_attribute("src") or ""),
+              "⑤E 内联图寻址走附件 raw 端点（不落本机路径）")
+        check(e_bub.locator(".md-imgph").count() == 1,
+              "⑤E 未登记本机图落占位（src 不进 DOM）")
+        fold = e_bub.locator(".md-imgfold")
+        check(fold.count() == 1
+              and e_bub.locator("img[src*='e2e-invalid']").count() == 0,
+              "⑤E 外链图折叠块（DOM 无 img src）")
+        before = page.evaluate(
+            "performance.getEntriesByType('resource')"
+            ".filter(r=>r.name.includes('e2e-invalid')).length")
+        check(before == 0, "⑤E 点击前外链零网络请求（FR-011）")
+        fold.first.click()
+        try:
+            page.wait_for_selector(".bub :text('图片加载失败')", timeout=12000)
+            deg_ok = True
+        except Exception:
+            deg_ok = False
+        check(deg_ok, "⑤E 外图加载失败退化为可点链接（.invalid 永不解析）")
+        page.screenshot(path=str(ARTIFACTS / "rich-images.png"), full_page=True)
+    page.screenshot(path=str(ARTIFACTS / "rich-markdown.png"), full_page=True)
+    # 消息滚动在 #msgs 容器内，full_page 够不着——滚到顶拍附件卡全家福
+    page.eval_on_selector("#msgs", "el=>el.scrollTop=0")
+    page.wait_for_timeout(400)
+    page.screenshot(path=str(ARTIFACTS / "rich-cards.png"), full_page=True)
+    page.eval_on_selector("#msgs", "el=>el.scrollTop=99999")
+    page.wait_for_timeout(300)
+    # 放大层：点击开 → Esc 关
+    if a_ok:
+        page.locator("a.attimg").first.click()
+        page.wait_for_timeout(400)
+        check(page.locator(".lightbox.open").is_visible(), "⑤图片放大层打开")
+        page.screenshot(path=str(ARTIFACTS / "rich-lightbox.png"))
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        check(not page.locator(".lightbox.open").is_visible(), "⑤Esc 关闭放大层")
+    # 真实发送链：用户路径 setInputFiles → sendText → 上传落账 → 投影出卡。
+    # 等待锚=刚发那句话的气泡（种子卡会抢先满足 .attcard.img，不能拿它当信号）
+    up_png = ARTIFACTS / "_rich-upload.png"
+    shutil.copy(REPO / "mac-app/icon_1024.png", up_png)
+    page.locator("#attInput").set_input_files(str(up_png))
+    page.wait_for_timeout(300)
+    page.fill("#textIn", "这是我刚发的图")
+    page.locator("#sendBtn").click()
+    try:
+        page.wait_for_selector(".bub:has-text('这是我刚发的图')", timeout=15000)
+        up_ok = page.locator(".msg.me:has-text('这是我刚发的图') a.attimg").count() >= 1
+    except Exception:
+        up_ok = False
+    check(up_ok, "⑤上传→消息→窗口出卡（真实发送链）")
+    page.screenshot(path=str(ARTIFACTS / "rich-sent.png"), full_page=True)
+    # dark 主题附件卡证据（zhp 常用暗色；CSS 走主题变量，截图实证不靠推理）
+    page.evaluate("fetch('/api/employee/config',{method:'PATCH',"
+                  "headers:{'Content-Type':'application/json'},"
+                  "body:JSON.stringify({'appearance.theme':'dark'})})")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    check(page.locator("a.attimg").first.is_visible(), "⑤dark 主题附件卡渲染")
+    page.screenshot(path=str(ARTIFACTS / "rich-cards-dark.png"), full_page=True)
+    page.evaluate("fetch('/api/employee/config',{method:'PATCH',"
+                  "headers:{'Content-Type':'application/json'},"
+                  "body:JSON.stringify({'appearance.theme':''})})")
+
+
 def voice_chain(page, base: str, wav: Path, port: int) -> None:
     """④端到端：假麦克风播真实录音 → 断句 → 对话流落账。"""
-
     iid = "6f307170-b126-48d5-b549-663545a2c061"
 
     def history_count() -> int:
@@ -242,6 +482,7 @@ def voice_chain(page, base: str, wav: Path, port: int) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--voice", action="store_true", help="追加④语音链（网络+凭据）")
+    ap.add_argument("--rich", action="store_true", help="追加⑤富消息门（007 切片A；需隔离引擎）")
     ap.add_argument("--with-creds", action="store_true", help="注入真实 root 豆包凭据")
     ap.add_argument("--attach", help="附着已有引擎 URL（如 http://127.0.0.1:8765），只读冒烟")
     ap.add_argument("--wav", help="④假麦克风音源（默认取真实 root 最新录音）")
@@ -256,10 +497,23 @@ def main() -> int:
     engine: IsolatedEngine | None = None
     if args.attach:
         base, port = args.attach.rstrip("/"), int(args.attach.rsplit(":", 1)[1])
+        if args.rich:
+            print("❌ --rich 需要隔离引擎（种子落临时 root），与 --attach 互斥")
+            return 1
     else:
-        engine = IsolatedEngine(with_creds=args.voice)   # 语音链必带凭据（否则凭据闸必失败）
-        base, port = f"http://127.0.0.1:{engine.port}", engine.port
-        print(f"隔离引擎 → {base}（root={engine.tmp}）")
+        # 引擎起后任何一步失败都必须收引擎（2026-12-05 教训：种子 SQL 挂在
+        # stop 之前 → 孤儿 master 占全局单例锁，后续健康探针全超时）
+        try:
+            engine = IsolatedEngine(with_creds=args.voice)   # 语音链必带凭据（否则凭据闸必失败）
+            base, port = f"http://127.0.0.1:{engine.port}", engine.port
+            print(f"隔离引擎 → {base}（root={engine.tmp}）")
+            if args.rich:
+                seed_rich_rows(engine.tmp)   # 开页前落种子（引擎起后直写 state.db 安全：读侧每请求新连接）
+        except Exception:
+            if engine:
+                engine.stop()
+                shutil.rmtree(engine.tmp, ignore_errors=True)
+            raise
 
     errors: list[str] = []
     try:
@@ -285,6 +539,8 @@ def main() -> int:
                     if m.type == "error" and "Failed to load resource" not in m.text else None)
             try:
                 ui_smoke(page, base)
+                if args.rich:
+                    rich_gate(page, base)
                 if args.voice:
                     voice_chain(page, base, wav, port)   # type: ignore[name-defined]
             finally:

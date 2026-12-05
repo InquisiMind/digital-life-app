@@ -99,3 +99,53 @@ def test_projection_exposes_media_marker(monkeypatch):
     items = {it["id"]: it for it in d["items"]}
     assert items[1]["meta"].get("media") == "text"
     assert items[2]["meta"] == {}, f"语音行 meta 应为空：{items[2]['meta']}"
+
+
+def test_projection_meta_untouched_by_rich_keys(monkeypatch):
+    """007 切片A：带 format/attachments 的新投影不得动 meta 语义（media/silent）。"""
+    import application.api.voice_ws_routes as vwr
+
+    rows = [
+        {"id": 10, "direction": "in", "text": "打字+附件", "sender_name": "对方",
+         "created_at": "2026-12-05T10:00:00", "meta": {"media": "text"},
+         "conversation_id": "customer:zhp_voice", "format": "text",
+         "attachments_json": json.dumps([
+             {"attachment_id": "local:x", "name": "a.png",
+              "path": "/tmp/a.png", "kind": "image", "size": 1}])},
+        {"id": 11, "direction": "in", "text": "静默注入", "sender_name": "对方",
+         "created_at": "2026-12-05T10:01:00",
+         "meta": {"omitted": True, "background": ["行"]},
+         "conversation_id": "customer:zhp_voice", "format": "text",
+         "attachments_json": "[]"},
+    ]
+    monkeypatch.setattr(
+        "domain.lifecycle.conversation_log.read_conversation",
+        lambda **kw: rows, raising=False)
+
+    async def _run() -> dict:
+        app = web.Application()
+        app.router.add_get("/internal/voice/channel_history",
+                           vwr._handle_voice_channel_history)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = 18000 + (id(rows) % 1000)
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        await site.start()
+        try:
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.get(
+                    f"http://127.0.0.1:{port}/internal/voice/channel_history"
+                    "?instance=i-a&after=0",
+                ) as resp:
+                    assert resp.status == 200
+                    return await resp.json()
+        finally:
+            await runner.cleanup()
+
+    d = asyncio.run(_run())
+    items = {it["id"]: it for it in d["items"]}
+    assert items[10]["meta"] == {"media": "text"}
+    assert items[10]["attachments"], "结构化附件必须带出（bug 修复面）"
+    assert items[11]["meta"].get("silent", {}).get("omitted") is True
+    assert items[11]["attachments"] == [], "format 非空的行 attachments 必有（可为空列表）"

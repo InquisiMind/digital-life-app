@@ -15,7 +15,7 @@
   {"type": "agent_step", "name", "phase", "args", "result"}  执行步骤（思考/工具起止）
   {"type": "thinking_delta", "text": ...}          LLM 思考流式增量（攒批下发）
   {"type": "thinking_end", "text": ...}            一轮思考结束（全文）
-  {"type": "agent_reply", "text": ...}             express_to_human 回复全文
+  {"type": "agent_reply", "text", "format"?, "attachments"?}  send_message 回复全文（007 切片A：可携带格式与结构化附件视图，缺省不带键=旧前端按纯文本处理）
   {"type": "tts_segment", "text": ...}             一段 TTS 文字标签（紧随 WAV 二进制帧）
   {"type": "stop_tts"}                             通知停播（打断）
   {"type": "barge_in", "partial", ...}             检测到真人打断
@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 from pathlib import Path
@@ -51,6 +52,9 @@ _SETTINGS_PAGE_PATH = (
 _GUIDE_PAGE_PATH = (
     Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "guide.html"
 )
+# 007 切片A（T015）：app-shell 页面渲染库的本地副本目录（无构建单文件页面
+# 的 vendor 资产经白名单路由提供，副本随仓库、离线可用）
+_APP_VENDOR_DIR = Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "vendor"
 
 
 def _default_web_voice_instance() -> str:
@@ -107,6 +111,32 @@ async def _handle_guide_page(_: web.Request) -> web.StreamResponse:
     if not _GUIDE_PAGE_PATH.exists():
         return web.Response(status=404, text="guide page missing")
     return web.FileResponse(_GUIDE_PAGE_PATH, headers={"Cache-Control": "no-store"})
+
+
+# ── app-shell vendor 静态资产（007 切片A T015）────────────────────────
+
+_VENDOR_WHITELIST = {
+    # 白名单文件名 → (仓库内文件名, MIME)。白名单外一律 404（不暴露目录）。
+    "markdown-it.min.js": ("markdown-it.min.js", "text/javascript; charset=utf-8"),
+}
+
+
+async def _handle_app_vendor_asset(request: web.Request) -> web.Response:
+    """GET /app/vendor/{name} —— app-shell 本地静态资产白名单路由。
+
+    app-shell 是无构建单文件页面（/app 整文件提供，没有静态目录路由）；
+    页面渲染库的本地副本经此白名单提供，长缓存（内容随版本走，版本参数
+    在引用 URL 上做失效）。"""
+    entry = _VENDOR_WHITELIST.get(request.match_info.get("name") or "")
+    if entry is None:
+        return web.Response(status=404, text="vendor asset not found")
+    path = _APP_VENDOR_DIR / entry[0]
+    if not path.is_file():
+        return web.Response(status=404, text="vendor asset missing")
+    return web.FileResponse(path, headers={
+        "Content-Type": entry[1],
+        "Cache-Control": "public, max-age=86400",
+    })
 
 
 # 活跃语音 WS 登记（2026-11-06 退出慢根治：SIGTERM 后 aiohttp runner.cleanup()
@@ -581,6 +611,7 @@ async def _handle_voice_message(request: web.Request) -> web.Response:
 _UPLOAD_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",           # 图片
     ".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv",            # 视频（2026-11-14 zhp：粘贴/上传视频）
+    ".mp3", ".m4a", ".wav", ".opus", ".aac", ".ogg", ".flac",   # 音频（007 切片A US4：语音附件窗口内播放）
     ".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv", ".json",
     ".py", ".js", ".ts", ".html", ".css", ".yaml", ".yml", ".toml",
 }
@@ -617,7 +648,9 @@ def _sanitize_attachments(raw, instance_id: str) -> list[dict]:
         out.append({
             "path": str(p),
             "name": str(item.get("name") or p.name)[:120],
-            "kind": "image" if item.get("kind") == "image" else "file",
+            # 四类透传（007 切片A）：上传端点已按 kind_from_ext 判定，
+            # 这里只做词汇白名单，非法值兜回 file
+            "kind": item.get("kind") if item.get("kind") in ("image", "video", "audio", "file") else "file",
             "attachment_id": str(item.get("attachment_id") or "")[:64],
         })
     return out
@@ -677,47 +710,62 @@ async def _handle_voice_upload(request: web.Request) -> web.Response:
     from infrastructure.config import get_project_root
 
     rel = str(_P(get_project_root()).joinpath("apps", instance_id, "uploads", day, target.name))
-    kind = "image" if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"} else "file"
+    # 007 切片A（US4/T034）：kind 判定收口 attachments.kind_from_ext；且所有
+    # 类型都登记附件账本（此前只有图片登记）——agent 的 attachments 上行、
+    # 窗口附件视图寻址（FR-032 只按登记结果读取）都依赖登记记录。登记失败
+    # 不阻塞消息（宁无卡不丢文）。
+    from infrastructure.persistence.instance.attachments import kind_from_ext, mime_from_ext
+
+    kind = kind_from_ext(ext)
     attachment_id = ""
-    if kind == "image":
-        # 图片即登记 attachment（既有 sense_image 体系）：agent 收到消息就能
-        # 直接 sense_image(attachment_id) 看，不用先 register_attachment。
-        try:
-            import hashlib as _hash
+    try:
+        import hashlib as _hash
 
-            from infrastructure.config import get_app_instance_id
-            from infrastructure.persistence.instance.attachments import (
-                attachments_dir, ext_from_mime, register_attachment,
-            )
+        from infrastructure.config import get_app_instance_id
+        from infrastructure.persistence.instance.attachments import (
+            attachments_dir, ext_from_mime, register_attachment,
+        )
 
-            iid_now = get_app_instance_id() or instance_id
-            sha = _hash.sha256(data).hexdigest()
-            dest = attachments_dir(iid_now) / f"{sha[:16]}.{ext_from_mime('image/' + ext.lstrip('.'))}"
-            if not dest.exists():
-                import shutil as _sh
+        # 登记实例=本次上传的窗口实例（query 显式点名）优先——裸上下文里
+        # get_app_instance_id() 会兜底成注册表第一实例（跨库写错桶的老坑），
+        # 这里 query 才是权威。
+        iid_now = instance_id or get_app_instance_id()
+        mime = mime_from_ext(ext)
+        sha = _hash.sha256(data).hexdigest()
+        dest_ext = ext_from_mime(mime)
+        if dest_ext == "bin":
+            dest_ext = ext.lstrip(".") or "bin"   # 映射表外的扩展名保留原名
+        dest = attachments_dir(iid_now) / f"{sha[:16]}.{dest_ext}"
+        if not dest.exists():
+            import shutil as _sh
 
-                _sh.copy2(target, dest)
-            att = register_attachment(
-                instance_id=iid_now, source="upload",
-                source_key=f"{day}/{target.name}", mime="image/" + ext.lstrip("."),
-                local_path=str(dest), size_bytes=len(data), sha256=sha,
-            )
-            attachment_id = att.attachment_id
-        except Exception:
-            logger.warning("upload 登记附件失败（非阻塞）", exc_info=True)
+            _sh.copy2(target, dest)
+        att = register_attachment(
+            instance_id=iid_now, source="upload",
+            source_key=f"{day}/{target.name}", mime=mime,
+            local_path=str(dest), size_bytes=len(data), sha256=sha,
+        )
+        attachment_id = att.attachment_id
+    except Exception:
+        logger.warning("upload 登记附件失败（非阻塞）", exc_info=True)
     return web.json_response({
         "ok": True, "path": rel, "name": safe_name, "kind": kind,
         "size": len(data), "attachment_id": attachment_id,
     })
 
 
-async def _handle_voice_upload_read(request: web.Request) -> web.Response:
+async def _handle_voice_upload_read(request: web.Request) -> web.StreamResponse:
     """GET /internal/voice/uploads?instance=&p= —— 只读回显（历史气泡预览）。
 
     p 为绝对路径（或 uploads 内相对路径），白名单同上：必须落在该实例
     uploads/ 内，越界 403。
+    007 切片A（US4/T035）：整读改 FileResponse——视频/音频能拖进度条的
+    前提是 Range 分段读取（aiohttp FileResponse 原生 206/416），整读会把
+    大文件一次性拉进内存再整体下发。
     """
     from pathlib import Path
+
+    from infrastructure.persistence.instance.attachments import mime_from_ext
 
     instance_id = (request.query.get("instance") or "").strip() or _default_web_voice_instance()
     if not instance_id:
@@ -730,12 +778,66 @@ async def _handle_voice_upload_read(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "路径越界"}, status=403)
     if not p.is_file():
         return web.json_response({"ok": False, "error": "not found"}, status=404)
-    ctype = {
-        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
-        ".pdf": "application/pdf", ".md": "text/markdown", ".txt": "text/plain",
-    }.get(p.suffix.lower(), "application/octet-stream")
-    return web.Response(body=p.read_bytes(), content_type=ctype)
+    return web.FileResponse(p, headers={
+        "Content-Type": mime_from_ext(p.suffix.lower()),
+    })
+
+
+async def _handle_voice_attachment_open(request: web.Request) -> web.Response:
+    """POST /internal/voice/attachment_open —— 交给系统默认应用打开（007 US4/T037）。
+
+    body: {"instance"?, "attachment_id"? | "path"?}。范围=已登记附件（get_attachment
+    自动跨实例寻址）或本实例 uploads/ 内路径（FR-032）；越界 403、缺失 404。
+    打开走 platform_compat.open_with_system_app（参数列表，不经 shell；macOS
+   =open / Linux=xdg-open / Windows=os.startfile，平台分支只在兼容层）。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "body 必须是 JSON"}, status=400)
+    from pathlib import Path as _P
+
+    from infrastructure.config import (
+        get_project_root, reset_current_instance_id, set_current_instance_id,
+    )
+    from infrastructure.persistence.instance.attachments import get_attachment
+    from infrastructure.platform_compat import open_with_system_app
+
+    instance_id = str(body.get("instance") or "").strip() or _default_web_voice_instance()
+    aid = str(body.get("attachment_id") or "").strip()
+    raw_path = str(body.get("path") or "").strip()
+    target = ""
+    if aid:
+        # 先落请求实例的上下文再寻址（master 裸上下文里 get_app_instance_id
+        # 会兜底成注册表首实例）；get_attachment 内部仍有跨实例扫描兜底。
+        _tok = set_current_instance_id(instance_id) if instance_id else None
+        try:
+            att = get_attachment(aid)
+        finally:
+            if _tok is not None:
+                reset_current_instance_id(_tok)
+        if att is None:
+            return web.json_response(
+                {"ok": False, "error": f"附件未登记: {aid[:40]}"}, status=404)
+        target = att.local_path
+    elif raw_path:
+        if not instance_id:
+            return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+        try:
+            p = _P(raw_path).expanduser().resolve()
+            root = (_P(get_project_root()) / "apps" / instance_id / "uploads").resolve()
+            p.relative_to(root)
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "路径越界（只允许本实例 uploads 内或已登记附件）"},
+                status=403)
+        target = str(p)
+    else:
+        return web.json_response({"ok": False, "error": "attachment_id 或 path 必填"}, status=400)
+    if not _P(target).is_file():
+        return web.json_response({"ok": False, "error": "文件已不在本地"}, status=404)
+    open_with_system_app(target)
+    return web.json_response({"ok": True, "path": target})
 
 
 async def _handle_voice_eval(request: web.Request) -> web.Response:
@@ -979,17 +1081,42 @@ async def _handle_voice_channel_history(request: web.Request) -> web.Response:
             _rest = {k: v for k, v in _m.items() if k != "media" and k != "card"}
             if _rest:
                 _meta_out["silent"] = _rest
-        items.append({
+        # ── 007 切片A：结构化投影（显示=记录的投影，FR-016）──────────────
+        # format：''=存量行 → 键省略（前端走原路径，FR-017 存量不变样）。
+        # attachments：账本 attachments_json 非空就带出——不论 format 是否为
+        # 空。2026-11-10 起小满发出的附件一直落在存量行里，而读取侧从未带出
+        # （zhp 2026-12-04 确认的既有 bug：回执 sent:true、窗口却无卡）。
+        # 正文剥提示行只在带结构化附件时做（strip_attachment_hint 确定性求
+        # 逆，不模糊正则）；模型读的账本 text 不受影响（FR-018）。
+        _fmt = str(r.get("format") or "").strip()
+        try:
+            _atts = json.loads(r.get("attachments_json") or "[]")
+            if not isinstance(_atts, list):
+                _atts = []
+        except Exception:
+            _atts = []
+        _text = r.get("text") or ""
+        item: dict = {
             "id": r.get("id"),
             "direction": r.get("direction"),
-            "text": r.get("text"),
+            "text": _text,
             "sender_name": _clean_sender(r.get("sender_name")),
             "created_at": r.get("created_at"),
             # meta 带出来源（media=text=打字）与静默注入折叠（silent）：
             # 前端 tickHist 会话中分支据此只渲染文字行（语音行由 ws 实时
             # 上屏，重复渲染即"跳"）；无 meta 的存量行={} 退回旧式整段渲染
             "meta": _meta_out,
-        })
+        }
+        if _atts:
+            from domain.messages.rich_content import attachment_views, strip_attachment_hint
+
+            item["text"] = strip_attachment_hint(_text, _atts)
+            item["attachments"] = attachment_views(_atts, instance_id)
+        if _fmt:
+            item["format"] = _fmt
+            if "attachments" not in item:
+                item["attachments"] = []   # format 非空的行 attachments 必有（可为空列表）
+        items.append(item)
     # read_conversation 按 created_at DESC（最新在前）——投影必须按 id 升序出：
     # ① 前端顺序渲染=时间线正挂；② after 游标取 items 末条=最新 id，增量才不
     # 重复回放（2026-11-05 zhp 实测：倒序投影导致旧消息在下+每轮重复渲染"一直跳"）
@@ -1077,6 +1204,7 @@ def add_voice_ws_routes(app: web.Application) -> None:
     app.router.add_get("/voice", _handle_voice_page)
     app.router.add_get("/voice/panel", _handle_voice_panel_page)
     app.router.add_get("/app", _handle_app_shell_page)
+    app.router.add_get("/app/vendor/{name}", _handle_app_vendor_asset)
     app.router.add_get("/settings", _handle_settings_page)
     app.router.add_get("/guide", _handle_guide_page)
     app.router.add_get("/internal/voice/local_models", _handle_local_models)
@@ -1095,6 +1223,7 @@ def add_voice_ws_routes(app: web.Application) -> None:
     app.router.add_post("/internal/voice/message", _handle_voice_message)
     app.router.add_post("/internal/voice/upload", _handle_voice_upload)
     app.router.add_get("/internal/voice/uploads", _handle_voice_upload_read)
+    app.router.add_post("/internal/voice/attachment_open", _handle_voice_attachment_open)
     app.router.add_post("/internal/voice/push_tts", _handle_voice_push_tts)
     app.router.add_post("/internal/voice/push_event", _handle_voice_push_event)
     app.router.add_post("/internal/voice/session_control", _handle_voice_session_control)

@@ -2,7 +2,7 @@
 
 工具分类：
   通信类：
-    - express_to_human: 发送消息给用户（飞书 API 直连）
+    - send_message: 发送消息给用户（飞书 API 直连）
     - rest: 进入休息（WaitIntent + BLOCKED；设闹钟或无闹钟静眠等外部事件）
 
   记忆类：
@@ -11,7 +11,6 @@
     - remember_him: 记录关于用户的观察
     - update_scratchpad: 更新草稿本（append/replace）
     - add_lesson: 记录经验教训
-    - update_self_knowledge: 更新自我认知档案
 
   管理类：
     - manage_work: 工作看板 CRUD
@@ -21,7 +20,7 @@
     - update_rules: 长期行为规则
     - update_context: 交接上下文
 
-express_to_human 发送拦截：
+send_message 发送拦截：
   调用前会经过 communication.check_before_send() 检查是否有未读消息。
   如果被拦截 → 返回完整消息上下文，让模型看到新消息后重新决定回复内容。
 """
@@ -57,7 +56,6 @@ from domain.memory.memory.consciousness.runtime import (
     update_context as _update_context,
     add_lesson as _add_lesson,
     append_insight as _append_insight,
-    update_self_knowledge as _update_self_knowledge,
 )
 
 from interfaces.tools.registry import registry
@@ -71,7 +69,7 @@ def _j(obj: Any) -> str:
 
 
 def _list_contact_candidates() -> list[dict]:
-    """列出可用联系人/群的 channel 候选——express_to_human 报错时返回给模型。"""
+    """列出可用联系人/群的 channel 候选——send_message 报错时返回给模型。"""
     out = []
     try:
         from domain.contacts import list_contacts as _lc
@@ -189,7 +187,7 @@ def _guess_target_windows(*, small: int = 6, top: int = 5) -> dict:
 def _get_runtime_channel_prefix() -> str:
     """返回当前事件来源的平台前缀（feishu / wechat / 默认 feishu）。
 
-    用于 express_to_human 合成默认 channel 字符串——决定走飞书还是微信发送路径。
+    用于 send_message 合成默认 channel 字符串——决定走飞书还是微信发送路径。
     优先级：runtime_context ContextVar > _REPLY_CONTEXT 全局 dict > 默认 feishu。
     （_REPLY_CONTEXT 用于跨线程可见；to_thread 里 set 的 ContextVar 主线程看不到）
 
@@ -355,14 +353,14 @@ def _explain_feishu_send_failure(resp: dict, channel: str, receive_id: str) -> s
     return raw
 
 
-# ──────────────────────────────── express_to_human ────────────────────────────────
+# ──────────────────────────────── send_message ────────────────────────────────
 
 # 全局变量：存储群聊回复上下文（备用）
 # 多实例隔离的回复上下文：每个 instance 维护自己的 group/dm chat_id
 _REPLY_CONTEXT: dict[str, dict[str, str]] = {}  # instance_id -> {group, dm, platform, wechat_context_token}
 
 # 全局 mirror —— 任何线程可读可写，不依赖 ContextVar 跨线程语义
-# handler._route_to_life (子线程) 写，express_to_human (agent 主线程) 读
+# handler._route_to_life (子线程) 写，send_message (agent 主线程) 读
 _CURRENT_INSTANCE_ID: str = ""
 
 
@@ -411,36 +409,43 @@ def _get_dm_reply_chat_id() -> str:
     return (_REPLY_CONTEXT.get(iid) or {}).get("dm") or _DM_REPLY_CHAT_ID
 
 
-def _handle_express_to_human(args: Dict[str, Any], **context) -> str:
-    """把消息发给对方 — 数字生命唯一的对外表达通道（支持多通道扇出）。
+def _handle_send_message(args: Dict[str, Any], **context) -> str:
+    """把消息发给对方 — 数字生命唯一的对外表达通道。
 
-    channels 参数（list）时：同一 text 依次发到多个通道（如语音说一句 +
-    飞书留文字版）。任何一路被发送前拦截（未读消息/未看通道）→ 全部中止
-    （拦截语义是"回复过时，重写"，继续发没有意义）；普通发送失败不影响
-    其他通道。单 channel（字符串/缺省）走原路径，行为不变。
+    channel 参数（字符串或数组）：同一 text 依次发到目标通道；传数组即
+    多通道扇出（如语音说一句 + 飞书留文字版）。任何一路被发送前拦截
+    （未读消息/未看通道）→ 全部中止（拦截语义是"回复过时，重写"，
+    继续发没有意义）；普通发送失败不影响其他通道。
 
     发送流程（每一路）：
       1. 发送前拦截（communication.check_before_send）— 检查未读消息
-      2. Channel 解析 — 群聊/私聊上下文 → 飞书 chat_id
-      3. 飞书 API 直连发送（获取 tenant_access_token → POST 消息）
-      4. 发送成功 → 记录到 SENT_LOG + 设置 awaiting_reply 闹钟
-
-    Channel 解析优先级：群聊上下文 > 私聊上下文 > 当前事件 chat
+      2. 通道直发（飞书 API 直连 / 语音合成 / 群广播）
+      3. 发送成功 → 记录到 SENT_LOG + 设置 awaiting_reply 闹钟
     """
-    raw_channels = args.get("channels")
-    if isinstance(raw_channels, str):
-        raw_channels = [raw_channels]
-    if not isinstance(raw_channels, list) or not raw_channels:
-        # 单通道原路径（channel/chat_id 参数或上下文兜底）
-        return _express_one(args, args.get("channel") or "", **context)
+    raw_targets = args.get("channel")
+    if isinstance(raw_targets, str):
+        targets = [raw_targets.strip()] if raw_targets.strip() else []
+    elif isinstance(raw_targets, list):
+        targets = [str(c or "").strip() for c in raw_targets if str(c or "").strip()]
+    else:
+        targets = []
+    # format 归一在扇出之前做一次（007 契约 §2）：非法取值回 text 并带
+    # format_note；归一值写回 args，各通道分支拿到的就是干净值
+    from domain.messages.rich_content import normalize_format
+
+    _fmt, _fmt_note = normalize_format(args.get("format"))
+    args = dict(args)
+    args["format"] = _fmt
+    if len(targets) <= 1:
+        # 单通道原路径（空 channel → 走失败-附候选清单路径）
+        return _express_one(args, targets[0] if targets else "", **context)
 
     # 多通道扇出：依次发；拦截即全部中止（拦截有事件消费副作用）
     results: list[dict] = []
-    for i, ch in enumerate(raw_channels):
+    for i, ch in enumerate(targets):
         per_args = dict(args)
-        per_args["channel"] = str(ch or "").strip()
-        per_args.pop("chat_id", None)  # channel 已显式给出，不让 chat_id 抢优先级
-        out = _express_one(per_args, per_args["channel"], **context)
+        per_args["channel"] = ch
+        out = _express_one(per_args, ch, **context)
         try:
             parsed = json.loads(out) if isinstance(out, str) else dict(out)
         except Exception:
@@ -449,7 +454,7 @@ def _handle_express_to_human(args: Dict[str, Any], **context) -> str:
         if parsed.get("sent") is False and (
             parsed.get("recent_chat_log") or parsed.get("result_summary")
         ):
-            parsed.setdefault("aborted_channels", raw_channels[i + 1:])
+            parsed.setdefault("aborted_channels", targets[i + 1:])
             return _j(parsed)
         results.append(parsed)
 
@@ -457,6 +462,8 @@ def _handle_express_to_human(args: Dict[str, Any], **context) -> str:
     return _j({
         "sent": bool(ok),
         "multi": True,
+        "format": _fmt,
+        **({"format_note": _fmt_note} if _fmt_note else {}),
         "results": results,
         "result_summary": (
             f"已发送到 {len(ok)}/{len(results)} 个通道"
@@ -529,7 +536,7 @@ def _resolve_secret_for_env_app_id(app_id: str) -> str:
 
 
 # ──────────────────────── 附件发送（飞书文件消息，2026-09-22 zhp 拍板） ────────────────────────
-# express_to_human 的 attachments 参数底层实现：文本发完后逐个上传本地文件
+# send_message 的 attachments 参数底层实现：文本发完后逐个上传本地文件
 # (im/v1/files) + 发 file 消息。通道能力差异（微信/语音不支持附件）在
 # _express_one 分支层报错给 agent，不进这里。
 
@@ -655,20 +662,61 @@ def _send_feishu_file_messages(
     return results
 
 
+def _md_attach_merge(text: str, fmt: str, attach_files: list) -> list:
+    """R-MarkdownImages（007 US2/T028）：markdown 源码里的本机图片并入附件清单
+    （按 path 去重，围栏内/http(s) 不取——local_image_paths 管）。只语音/群两路
+    生效（T028 契约）；飞书走 image_key 内联（T047），不在此合并以免双发。"""
+    if (fmt or "text") != "markdown" or not text:
+        return attach_files
+    try:
+        from domain.messages.rich_content import local_image_paths
+
+        seen = {str(p) for p in attach_files}
+        merged = list(attach_files)
+        for p in local_image_paths(text):
+            if p and p not in seen:
+                seen.add(p)
+                merged.append(p)
+        return merged
+    except Exception:
+        logger.debug("markdown local-image pickup failed", exc_info=True)
+        return attach_files
+
+
+def _with_format_note(out: str, note: str | None) -> str:
+    """回执注入 format_note（007 契约 §2：非法取值归 text 时必须说实话）。"""
+    if not note:
+        return out
+    try:
+        d = json.loads(out) if isinstance(out, str) else dict(out)
+    except Exception:
+        return out
+    if isinstance(d, dict):
+        d["format_note"] = note
+        return _j(d)
+    return out
+
+
 def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
-    """单通道发送（原 _handle_express_to_human 主体）。"""
-    logger.info("express_to_human CALLED: text=%s, channel=%s, chat_id=%s, mentions=%s",
-                args.get("text", "")[:50], channel, args.get("chat_id", ""),
-                args.get("mention_user_ids", []))
+    """单通道发送（原 _handle_send_message 主体）。"""
+    logger.info("send_message CALLED: text=%s, channel=%s",
+                args.get("text", "")[:50], channel)
     # 显式 import os（函数顶部）；之前在 try 内 import, line 465 提前调 os.getenv 触发
     # UnboundLocalError。把 import 移到这里，所有 os 用法都被绑定。
     import os
     text = (args.get("text") or "").strip()
     # attachments：本地文件附件路径列表（飞书通道支持；微信/语音不支持会报错给 agent）
     _attach_files = _normalize_attachment_list(args.get("attachments"))
+    # format（007 切片A 作者契约）：归一收口 rich_content。T020（schema 参数
+    # 暴露）随 US1，但群/语音分支先吃归一值——内部接线不欠账。
+    from domain.messages.rich_content import normalize_format
+
+    _fmt, _fmt_note = normalize_format(args.get("format"))
     # channel 优先取扇出层传入的值（多通道时每轮不同），args 里的作 fallback
-    channel = (channel or args.get("channel") or "").strip()
-    chat_id_arg = (args.get("chat_id") or "").strip()
+    channel = channel or args.get("channel") or ""
+    if isinstance(channel, list):
+        channel = channel[0] if channel else ""
+    channel = channel.strip()
     # ⚠ awaiting_reply 参数解析
     # 模型用 wait_reply 显式表达意图: "auto" / "none" / 数字分钟数
     # 三种值:
@@ -686,27 +734,8 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
         except ValueError:
             wait_minutes = -1  # 解析失败 fallback to auto
 
-    # mention_user_ids：模型可在消息里 @ 其他 user/bot（飞书群聊场景）
-    raw_mentions = args.get("mention_user_ids") or []
-    if isinstance(raw_mentions, str):
-        raw_mentions = [raw_mentions]
+    # mention 名单：模型在 text 里写 "@名字"，下面自动 @ 转换按 contacts 解析回填
     mention_user_ids: list[str] = []
-    invalid_mentions: list[str] = []
-    for m in raw_mentions:
-        ms = str(m or "").strip()
-        if not ms.startswith("ou_"):
-            continue
-        # 校验 ou 在 contacts 表里 — 模型可能 hallucinate 不存在的 ou_xxx
-        # （飞书会渲染 "@" 没有名字 = raw "@" 残留）
-        try:
-            from domain.contacts import lookup_name
-            if lookup_name("feishu", ms):
-                mention_user_ids.append(ms)
-            else:
-                invalid_mentions.append(ms)
-                logger.warning("mention_user_ids 含未注册的 ou_%s，跳过", ms[:16])
-        except Exception:
-            mention_user_ids.append(ms)  # 查询失败 fallback：保留原值
 
     # 自动 @ 转换：扫 text 里的 "@<displayName>"，按 contacts 表里 kind=human/bot
     # 的 contact name 匹配 → 替换为 <at user_id="ou_xxx"></at> 标签
@@ -763,44 +792,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
         if _id:
             channel = f"feishu:{_parts[1]}:" + _resolve_chat_id(_id)
 
-    # chat_id 填的是通道 ID 而非窗口 ID（2026-11-10 实证：小满被禁声闸劫持后
-    # 重试"换成明确语音通道再发"，把 customer:zhp_voice 填进 chat_id——聊天
-    # ID 分支不认它，包上 feishu:dm: 前缀打飞书报 invalid open_id）。通道形
-    # 参数按通道理解；channel 已显式给值时以 channel 为准（与多通道扇出层
-    # "channel 已显式给出，不让 chat_id 抢优先级"同一语义，此处补齐单通道路径）。
-    if chat_id_arg and chat_id_arg.split(":", 1)[0] in (
-        "customer", "app", "voice", "feishu", "lark", "wechat",
-    ):
-        if not channel:
-            channel = chat_id_arg
-        elif chat_id_arg != channel:
-            logger.info("express: channel=%s 显式优先，忽略 chat_id=%s", channel, chat_id_arg)
-        chat_id_arg = ""
-
-    if chat_id_arg.startswith("app:group:"):
-        # 群通道 ID 本身就是 channel（2026-11-06 群=通道：ID 自带语义，
-        # 不再拼 <平台>:<kind>: 前缀——实测 platform=voice 的 wake 会合成
-        # "voice:dm:app:group:*" 法兰肯通道撞进语音路径 TTS 出声）
-        channel = chat_id_arg
-        chat_id_arg = ""
-    elif chat_id_arg and not channel:
-        # 模型可能传 prompt 显示的短码（如 oc_5ff7967bf5…），还原为完整 ID
-        chat_id_arg = _resolve_chat_id(chat_id_arg)
-        # kind 由 ID 前缀派生（取代旧版按 wake_reason 推断）：
-        #   ou_ → dm（私聊对方 open_id）
-        #   oc_ → group（群/会话 chat_id）
-        #   on_ → dm（union_id，少见，按私聊处理）
-        # 显式 kind 参数仍尊重（向后兼容），否则按 ID 前缀判断。
-        explicit_kind = (args.get("kind") or "").strip().lower()
-        if explicit_kind in ("group", "dm"):
-            kind_str = explicit_kind
-        elif chat_id_arg.startswith("oc_"):
-            kind_str = "group"
-        else:
-            kind_str = "dm"  # ou_/on_/其他都按私聊
-        _pf = _get_runtime_channel_prefix()
-        channel = f"{_pf}:{kind_str}:{chat_id_arg}"
-    elif not channel:
+    if not channel:
         # ── chat_id/channel 必填制（2026-09-24 定稿，三起误发事故根治；
         # 2026-11-10 zhp 二次收紧："为空的时候，甚至应该发送失败"——语音
         # 唤醒兜底、voice:default 等全部隐式解析通道一并取消，没有任何
@@ -845,7 +837,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
             wait_minutes = 5  # 私聊 或 群聊@真人 → 等5min
         else:
             wait_minutes = 0  # 群聊没@真人 → 不等
-        logger.info("express_to_human: awaiting_reply auto → %dmin (dm=%s, @human=%s)",
+        logger.info("send_message: awaiting_reply auto → %dmin (dm=%s, @human=%s)",
                      wait_minutes, is_dm, mentioned_specific)
 
     # ── 发送前校验（通道已 100% 确定，此刻执行顺序：先未读消息，再目标通道是否查看过）──
@@ -868,10 +860,24 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
     # 复刻单聊通道逻辑：自己账本记 out；其余成员经通道统一入口
     # submit_voice_channel_message 广播（落账 chat_type=group + message 事件唤醒）。
     if channel.startswith("app:group:"):
-        return _send_app_group(channel, text, _attach_files)
+        return _with_format_note(
+            _send_app_group(channel, text,
+                            _md_attach_merge(text, _fmt, _attach_files), fmt=_fmt),
+            _fmt_note)
 
     # ── WeChat (ClawBot) 发送路径 —— 按 channel 前缀分发 ──
     if channel.startswith("wechat:"):
+        # R-WeChat（007 契约 §4/T049）：markdown 在读凭证与 context_token
+        # 之前直接拒绝——不联网、不碰密钥，回执明确"不送达"
+        if _fmt != "text":
+            return _j({
+                "sent": False,
+                "channel": channel,
+                "format": _fmt,
+                "not_sent_reason": "format_unsupported",
+                "error": "wechat 通道只支持纯文本（format=text），Markdown 不会送达。"
+                         "请去掉 format=markdown 后重发。",
+            })
         _out = _send_wechat_clawbot(channel, text, context, mention_user_ids)
         if _attach_files:
             _out = _json_inject(_out, "attachments_error",
@@ -887,8 +893,11 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
     if is_voice_channel(channel):
         # 附件与群聊/飞书一致（2026-11-10 zhp：通道差异工具内化，agent 无感）——
         # 登记账本+落账 attachments_json→对话窗口附件卡；TTS 只念文字。
-        return _send_voice_local(channel, text, context, mention_user_ids,
-                                 attach_files=list(_attach_files))
+        return _with_format_note(
+            _send_voice_local(channel, text, context, mention_user_ids,
+                              attach_files=_md_attach_merge(text, _fmt, _attach_files),
+                              fmt=_fmt),
+            _fmt_note)
 
     
 # Send via feishu direct API (primary path)
@@ -943,7 +952,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                 or ""
             )
         if app_id and app_secret:
-            logger.info("express_to_human: using feishu credentials app_id=%s (instance=%s)",
+            logger.info("send_message: using feishu credentials app_id=%s (instance=%s)",
                         app_id[:12], _get_instance_id_for_context()[:8])
             _token_url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
             _msg_url = "https://open.feishu.cn/open-apis/im/v1/messages"
@@ -987,7 +996,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                     except Exception as exc:
                         # 单段异常：记录但不中断，继续后续段（保留已发段）
                         logger.warning(
-                            "express_to_human feishu: segment %d/%d exception: %s",
+                            "send_message feishu: segment %d/%d exception: %s",
                             idx + 1, len(segments), exc,
                         )
                         ok, e = False, str(exc)
@@ -999,6 +1008,155 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                     if idx < len(segments) - 1:
                         await asyncio_mod.sleep(0.2)
                 return sent_count > 0, first_err, sent_count, len(segments)
+
+            FEISHU_MD_MAX_BYTES = 29 * 1024
+            # 富文本 30KB 请求体上限（官方 create 页原文「卡片消息、富文本消息
+            # 请求体最大不能超过 30 KB」），留 ~1KB 给 JSON 包装与转义余量
+
+            async def _feishu_upload_image(c, token, path: str) -> str:
+                """本机图片 → im/v1/images 换 image_key（007 US7/T047）。
+
+                image_type 固定 message（飞书枚举）；缺文件/上传失败返回 ""，
+                由调用方退化为文字占位（路径对飞书读者无意义）。"""
+                from pathlib import Path as _Path
+
+                try:
+                    p = _Path(path).expanduser()
+                    if not p.is_file():
+                        return ""
+                    r = await c.post(
+                        "https://open.feishu.cn/open-apis/im/v1/images",
+                        headers={"Authorization": f"Bearer {token}"},
+                        data={"image_type": "message"},
+                        files={"image": (p.name, p.read_bytes(),
+                                         "application/octet-stream")},
+                    )
+                    rd = r.json()
+                    return (rd.get("data") or {}).get("image_key") or ""
+                except Exception:
+                    logger.debug("feishu image upload failed: %s", path,
+                                 exc_info=True)
+                    return ""
+
+            async def _send_feishu_markdown(c, token):
+                """R-Feishu（007 US7/T047）：markdown → post + 单 ``md`` 段投影。
+
+                本机图传 im/v1/images 换 image_key 后内联；外部图退化为链接
+                （FR-027：外图不上传不内嵌）；按块切 30KB（围栏外空行切，
+                单块超限报错不切）；沿用 _send_segments_in_loop 部分成功语义。
+                账本/群聚合仍记原始 md（image_key 是飞书内部句柄，不外泄）。
+                text 路径一字不动（R-TextUnchanged——本函数只在 fmt=markdown 进入）。
+                """
+                import asyncio as _aio
+                import re as _re_md
+                from domain.contacts import lookup_chat, lookup_name
+                from interfaces.ingress.markdown_post import (
+                    build_markdown_post,
+                    external_images_to_links,
+                    split_markdown_blocks,
+                )
+
+                nonlocal target_chat, send_text, real_chat_type
+
+                # ── 目标判定（与 text 路径同源规则，含 dm:oc_ → 群重写）──
+                _gctx = _get_group_reply_chat_id()
+                _is_group = (
+                    _channel_has_prefix(channel, "group:")
+                    or (bool(_gctx) and _channel_has_raw_suffix(channel, f"{_gctx}"))
+                )
+                if not _is_group and _channel_has_prefix(channel, "dm:"):
+                    _tail = _strip_feishu_prefix(channel, kind="dm:").strip()
+                    if _tail.startswith("oc_"):
+                        _is_group = True
+                if _is_group:
+                    target_chat = (_strip_feishu_prefix(channel, kind="group:").strip()
+                                   if _channel_has_prefix(channel, "group:") else _gctx)
+                    try:
+                        _reg = lookup_chat(target_chat) or {}
+                        real_chat_type = _reg.get("type") or (
+                            "group" if target_chat == (_gctx or "") else "dm")
+                    except Exception:
+                        real_chat_type = "group" if target_chat == (_gctx or "") else "dm"
+                    _receive_type = "chat_id"
+                else:
+                    target_chat = FEISHU_CHAT_ID
+                    _rid = ""
+                    if _channel_has_prefix(channel, "dm:"):
+                        _rid = _strip_feishu_prefix(channel, kind="dm:").strip()
+                    elif target_chat:
+                        _rid = target_chat
+                    if not _rid:
+                        return False, (
+                            "私聊发送需要 ou_xxx(open_id) 或 oc_xxx(chat_id)，但我没填且无 DM 上下文。"
+                            "用 sense_contacts 查看联系人拿到 ou_xxx 后，"
+                            "调 send_message(text, channel='feishu:dm:ou_xxx') 再发。"
+                        ), 0, 0
+                    target_chat = _rid
+                    _receive_type = _feishu_receive_id_type(_rid)
+                    real_chat_type = "dm"
+
+                # ── md 源准备 ──
+                md_src = text
+                if _is_group:
+                    # mention 前缀与 text 路径同规则（text 里已有的 ou_ 不重复 @）
+                    _ats = set(_re_md.findall(
+                        r'<at user_id="(ou_[a-zA-Z0-9_-]+)"></at>', text))
+                    _prep = [ou for ou in mention_user_ids if ou not in _ats]
+                    if _prep:
+                        md_src = " ".join(
+                            f'<at user_id="{ou}"></at>' for ou in _prep) + " " + md_src
+                    # md 标签的 @ 语法是 <at id="ou_xxx">（官方 markdown 组件示例）
+                    md_src = _re_md.sub(
+                        r'<at user_id="(ou_[a-zA-Z0-9_-]+)"></at>',
+                        r'<at id="\1"></at>', md_src)
+                else:
+                    # 私聊剥 <at>（沿用 text 路径语义：命中显示名，否则删干净）
+                    def _strip_md_at(m):
+                        n = lookup_name("feishu", m.group(1))
+                        return f"@{n}" if n else ""
+                    md_src = _re_md.sub(
+                        r'<at (?:user_)?id="(ou_[a-zA-Z0-9_-]+)"></at>',
+                        _strip_md_at, md_src)
+
+                # 本机图 → image_key 内联；传失败的退化为文字占位
+                from domain.messages.rich_content import local_image_paths
+
+                for p in local_image_paths(md_src):
+                    key = await _feishu_upload_image(c, token, p)
+                    if key:
+                        md_src = md_src.replace(f"]({p})", f"]({key})")
+                    else:
+                        md_src = _re_md.sub(
+                            r"!\[([^\]]*)\]\(" + _re_md.escape(p) + r"\)",
+                            lambda m: f"[图片：{m.group(1) or '未命名'}（上传失败）]",
+                            md_src)
+                md_src = external_images_to_links(md_src)
+
+                send_text = text   # 账本/群聚合用原始 md（image_key 不外泄）
+
+                segs = split_markdown_blocks(md_src, FEISHU_MD_MAX_BYTES)
+                if any(len(s.encode("utf-8")) > FEISHU_MD_MAX_BYTES for s in segs):
+                    return False, ("有一段含不可切块（如超长代码块），超过飞书富文本 30KB 上限；"
+                                   "请把这一段拆成多条消息或精简后重发。"), 0, 0
+
+                async def _post_md(seg: str) -> tuple[bool, str | None]:
+                    r = await c.post(
+                        _msg_url,
+                        headers={"Authorization": f"Bearer {token}"},
+                        params={"receive_id_type": _receive_type},
+                        json={
+                            "receive_id": target_chat,
+                            "msg_type": "post",
+                            "content": json.dumps(
+                                build_markdown_post(seg), ensure_ascii=False),
+                        },
+                    )
+                    rd = r.json()
+                    if rd.get("code") == 0:
+                        return True, None
+                    return False, _explain_feishu_send_failure(rd, channel, target_chat)
+
+                return await _send_segments_in_loop(segs, _post_md, _aio)
 
             async def _send_feishu_direct():
                 """发送飞书消息。超长文本自动分段循环发送。
@@ -1028,11 +1186,15 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                         # 打进日志——此前这里只留 "failed to get token"，响应体被
                         # 整个丢弃（9/18 间歇故障排查因此多花一小时）。
                         logger.warning(
-                            "express_to_human: token fetch failed app_id=%s (instance=%s) "
+                            "send_message: token fetch failed app_id=%s (instance=%s) "
                             "http_status=%s feishu_code=%s feishu_msg=%s",
                             app_id[:12], _get_instance_id_for_context()[:8],
                             tr.status_code, _tb.get("code"), _tb.get("msg"))
                         return False, "failed to get token", 0, 0
+                    if (_fmt or "text") == "markdown":
+                        # R-Feishu（007 US7/T047）：markdown 走 post+md 段投影；
+                        # text 路径一字不动（R-TextUnchanged）
+                        return await _send_feishu_markdown(c, token)
                     # 由 channel 决定发送目标（channel 前缀 feishu: 或历史遗留 lark: 均识别）：
                     #   - <pf>:group:<chat_id> 或 <pf>:<group_chat_id>（_GROUP_REPLY_CHAT_ID 命中）→ 群聊
                     #   - <pf>:dm:<open_id (ou_)>                                  → 私聊（按 open_id）
@@ -1136,7 +1298,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                             return False, (
                                 "私聊发送需要 ou_xxx(open_id) 或 oc_xxx(chat_id)，但我没填且无 DM 上下文。"
                                 "用 sense_contacts 查看联系人拿到 ou_xxx 后，"
-                                "调 express_to_human(text, chat_id='ou_xxx') 再发。"
+                                "调 send_message(text, chat_id='ou_xxx') 再发。"
                             ), 0, 0
                         routed_type = _feishu_receive_id_type(routed_id)
                         # DM path: strip 私聊不支持的 <at> 标签，避免显示多余 "@"
@@ -1192,11 +1354,11 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                     # 部分送达：保留已成功段，但把首失败原因透出给模型
                     if result[1] and seg_sent < seg_total:
                         err = f"部分送达 {seg_sent}/{seg_total} 段：{result[1]}"
-                        logger.warning("express_to_human: partial send %d/%d: %s",
+                        logger.warning("send_message: partial send %d/%d: %s",
                                        seg_sent, seg_total, result[1])
                     else:
                         err = None
-                    logger.info("express_to_human: sent OK (segments=%d/%d)",
+                    logger.info("send_message: sent OK (segments=%d/%d)",
                                 seg_sent, seg_total)
                     # Fan-out 到群消息聚合库 + fan-out 给其他实例事件。
                     # ⚠️ 必须用 real_chat_type=='group'（与 conversation_log 写入同源），
@@ -1237,7 +1399,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                             # 升级到 warning 之前是 debug——历史上 fan_out 静默失败过
                             # （sibling 没收到消息、模型误以为已通知）。
                             logger.warning(
-                                "express_to_human: group fan-out failed: %s", exc,
+                                "send_message: group fan-out failed: %s", exc,
                                 exc_info=True,
                             )
                     # ── 附件发送（文本成功后；target/routed_id 由闭包 nonlocal 暴露）──
@@ -1248,7 +1410,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                                 app_id, app_secret, _attach_target, _attach_files)
                             _ok_n = sum(1 for r in _attach_results if r.get("ok"))
                             logger.info(
-                                "express_to_human: attachments %d/%d sent → %s",
+                                "send_message: attachments %d/%d sent → %s",
                                 _ok_n, len(_attach_results), _attach_target[:16])
                         else:
                             _attach_results = [
@@ -1258,7 +1420,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                 elif isinstance(result, tuple) and len(result) == 4:
                     err = result[1] or "feishu direct send failed"
                     segments_sent, segments_total = result[2], result[3]
-                    logger.warning("express_to_human: send failed: %s", err)
+                    logger.warning("send_message: send failed: %s", err)
                 else:
                     # 兜底：旧式 2 元组或异常形态（防御性，正常不会到这）
                     if isinstance(result, tuple) and result[0]:
@@ -1266,13 +1428,13 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                         err = None
                     elif isinstance(result, tuple):
                         err = result[1] if len(result) > 1 else "feishu direct send failed"
-                        logger.warning("express_to_human: send failed: %s", err)
+                        logger.warning("send_message: send failed: %s", err)
         else:
             err = "no FEISHU_APP_ID/SECRET in env"
-            logger.warning("express_to_human: %s", err)
+            logger.warning("send_message: %s", err)
     except Exception as e2:
         err = f"feishu send error: {e2}"
-        logger.warning("express_to_human: send exception: %s", e2)
+        logger.warning("send_message: send exception: %s", e2)
 
     # 发送成功 → 记录到对话日志 + 排队"等回复"事件
     if sent:
@@ -1383,7 +1545,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                                 and ev.get("consumed_at") in (None, "")):
                             should_set_new = False
                             logger.info(
-                                "express_to_human: channel=%s 仍在 awaiting_reply(event_id=%s) "
+                                "send_message: channel=%s 仍在 awaiting_reply(event_id=%s) "
                                 "— 不重复设新 timer(沿用原 await 队列)",
                                 channel, ev.get("event_id"),
                             )
@@ -1402,9 +1564,9 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                         },
                     )
         except Exception as exc:
-            # awaiting_reply 的设立是 express_to_human 的关键副作用，失败必须有日志
+            # awaiting_reply 的设立是 send_message 的关键副作用，失败必须有日志
             # —— 历史上这里是 `except: pass`，曾把 ImportError 静默吞掉一周才被发现。
-            logger.warning("express_to_human: set awaiting_reply failed: %s", exc, exc_info=True)
+            logger.warning("send_message: set awaiting_reply failed: %s", exc, exc_info=True)
 
     try:
         from domain.todos import record_session_human_reply
@@ -1457,83 +1619,61 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
 
 
 registry.register(
-    name="express_to_human",
+    name="send_message",
     toolset="actions",
     schema={
-        "name": "express_to_human",
+        "name": "send_message",
         "description": (
-            "向人类用户表达——可以是回应、分享、求助、状态同步或关心。"
-            "这是'表达'，不是'回复'——我有权选择说什么、何时说、对谁说。\n\n"
-            "参数：\n"
-            "- text: 必填。要说的话。\n"
-            "- chat_id: 目标对话 ID。**服务型运行体：留空 = 发给本项目客户**（网页服务窗口），"
-            "不需要任何飞书 ID——直接说人话即可。实例型才是飞书 OC（oc_xxx，留空会报错并附窗口清单）。"
-            "可在一个 turn 内多次调用实现多发。\n"
-            "- channels: 多通道数组（如语音+飞书同时发）。同一句话说一次即可，不用调两次。\n"
-            "- kind: 'group' 或 'dm'。**默认按当前 wake 推断**，仅在我需要跨类型（如把私聊内容转告到群里）时显式指定。\n"
-            "- attachments: 本地文件附件路径列表（飞书通道支持；微信/语音不支持会报错，文本不受影响）。\n\n"
-            "我不需要每次都回复。可以沉默做事、可以用工具后再表达、可以等到信息齐全再统一同步。\n\n"
-            "**说人话（发消息的形态）**：像微信聊天，不像群发邮件——一条消息 1-3 句，一次汇报拆 2-4 条"
-            "连续发出（每条一次调用）；结论先行，细节收进文档后在消息里点名文档名（客户会在交付物里看到）。"
-            "避免一次性粘贴大段报告正文。"
+            "发消息——回应、分享、求助、状态同步、关心，发给对方的通道"
+            "（人类或另一个 agent 同理，通道决定对象）。这是'表达'不是'回复'："
+            "我有权选择说什么、何时说、对谁说；没话可以沉默做事，信息齐全再统一同步。\n"
+            "形态：像微信聊天，不像群发邮件——一条 1-3 句，一次汇报拆 2-4 条连发；"
+            "结论先行，细节收进文档后在消息里点名文档名，别粘贴大段正文。\n"
+            "输出格式 format（默认 text）：text 像说话，语音通道会朗读；markdown 只显示"
+            "不朗读，适合对比表格、代码块、步骤清单、带链接的资料。"
+            "各通道：桌面窗口、应用群、飞书支持 text/markdown 和附件；微信只收 text——"
+            "发 markdown 会直接报错、不送达，也不支持附件。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "要说的话"},
+                "format": {
+                    "type": "string",
+                    "default": "text",
+                    "description": (
+                        "输出格式。'text'（默认）：纯文本，语音通道会朗读。"
+                        "'markdown'：只显示不朗读——支持表格、代码块、列表、链接、图片；"
+                        "语音通道收到 markdown 只上屏不出声，需要口头说明时另发一条 text。"
+                        "微信通道不支持 markdown（直接报错、不送达）。"
+                    ),
+                },
+                "text": {
+                    "type": "string",
+                    "description": "要说的话。@某人直接在文本里写 @名字（如 @张三），系统自动解析",
+                },
                 "channel": {
-                    "type": "string",
+                    "type": ["string", "array"],
                     "description": (
-                        "目标通道 ID（唯一目标参数，必填）：壳/语音对话 customer:*_voice、"
-                        "内部群 app:group:<gid>、飞书私聊 feishu:dm:ou_xxx、飞书群 feishu:group:oc_xxx。"
-                        "留空或 default 直接发送失败（附候选清单），不会自动猜目标。"
-                    ),
-                },
-                "chat_id": {
-                    "type": "string",
-                    "description": "（兼容旧习惯）飞书窗口 ID oc_/ou_ 或通道 ID；channel 已给时本参数被忽略。",
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["group", "dm"],
-                    "description": "（兼容旧习惯）仅在裸 chat_id=oc_/ou_ 时区分群/私聊；channel 已给时无效。",
-                },
-                "channels": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "（多通道）一次发多个目标，同一 text 依次发送。"
-                        "如语音+文字双发：['customer:zhp_voice', 'feishu:dm:ou_xxx']（技术细节语音读不了时配飞书留文字版）。"
-                        "任一目标被拦截会中止剩余通道。"
-                    ),
-                },
-                "mention_user_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "（可选）@ 的 user open_id 列表（ou_xxx）。"
-                        "用于群聊里主动 @ 其他用户或 bot。text 里不需要写 @xxx；"
-                        "系统会自动在消息前缀加 <at> 标签。"
-                        "另一简单用法：text 里直接写 '@displayName'（如 '@zero'），系统自动转 <at> 标签。"
+                        "目标通道 ID（必填，取自上下文/联系人/日程里给的 ID），"
+                        "传数组=一次发多个（如语音+飞书留文字版），任一被拦截则中止剩余。"
+                        "留空直接发送失败（附候选清单），不会自动猜目标。"
                     ),
                 },
                 "attachments": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "（可选）随消息发送的本地文件附件路径列表（绝对路径）。"
-                        "支持 md/txt/csv/xlsx/pdf/doc/png/jpg/mp3 等（≤30MB/个）。"
-                        "正文发完后逐个上传并以文件消息发出——适合'短正文+详情附件'的汇报形态。"
-                        "通道支持：飞书✓；微信/语音✗（不支持时该通道会返回 attachments_error，"
-                        "文本照发，agent 自行改走飞书通道补发附件）。"
+                        "（可选）附件本地路径列表（绝对路径）。"
+                        "支持 md/txt/csv/xlsx/pdf/doc/png/jpg/mp3/mp4 等，单个 ≤30MB；"
+                        "不支持附件的通道文本照发。视频/音频也会在桌面窗口内显示。"
                     ),
                 },
                 "wait_reply": {
                     "type": "string",
                     "description": (
-                        "发出消息后是否等待真人回复。awaiting_reply 闹钟到期没收到回复会叫醒我做别的。\n"
+                        "发出消息后是否等对方回复。awaiting_reply 闹钟到期没收到回复会叫醒我做别的。\n"
                         "可选值:\n"
-                        "  - 'auto' (默认): 系统自动判断——私聊等5min; 群聊@了真人等5min; 群聊没@真人不等。\n"
+                        "  - 'auto' (默认): 系统自动判断——私聊等5min; 群聊@了对方等5min; 群聊没@对方不等。\n"
                         "  - 'none': 明确不等(通知/同步/闲聊类消息)。\n"
                         "  - 数字(1-15): 明确等N分钟。\n"
                         "判断规则: 我发消息是否期待对方回应?\n"
@@ -1545,7 +1685,7 @@ registry.register(
             "required": ["text"],
         },
     },
-    handler=_handle_express_to_human,
+    handler=_handle_send_message,
     check_fn=lambda: True,
     emoji="💬",
     host_only=True,  # 服务没有"对人的嘴"：web 部署无飞书凭据必败诱发重试（2026-10-13 事故）
@@ -1580,7 +1720,7 @@ def _handle_record_thought(args: Dict[str, Any], **_) -> str:
             "ok": False,
             "note": (
                 f"本轮已记录 {_THOUGHT_CALL_COUNT} 次思绪，够了。"
-                f"请现在决定：rest() 休息，或 express_to_human() 联系用户。"
+                f"请现在决定：rest() 休息，或 send_message() 联系用户。"
             ),
             "calls_this_session": _THOUGHT_CALL_COUNT,
         })
@@ -1788,9 +1928,6 @@ def _build_rule_payload(args: Dict[str, Any], entities: Any) -> dict | None:
 # ──────────────────────────────── add_insight ─────────────────────────────────────────
 # 之前 INSIGHTS.md 是 record_thought(kind != status) 内部副带写,模型不知道这回事,
 # 没有专门写入入口。补 add_insight 让模型显式记灵感/质疑/卡点/警告。
-
-
-# ──────────────────────────────── update_self_knowledge ────────────────────────────────
 
 
 # ──────────────────────────────── search_history ────────────────────────────────
@@ -2117,7 +2254,7 @@ def _build_pre_rest_card() -> str:
                 parts.append(
                     f"  - 🔖 {len(in_progress)} 条干过一半（{names}…）：睡前给它们各追加一条"
                     "进度 `todo_note`（做到哪/下一步是什么），再在 mental_context 里留给明天的"
-                    "自己——今晚复盘时才接得上"
+                    "自己（整条重写留言：过时的删、仍有效的留、新情况补上）——今晚复盘时才接得上"
                 )
             for t in overdue_in_progress[:3]:  # 最多列 3 条
                 tid = t.get("id", "?")
@@ -2274,26 +2411,17 @@ def _mark_pre_rest_card_shown(**kwargs) -> None:
 
 
 def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
-    """rest — 设闹钟（或静眠）+ 结束 session。
+    """rest 工具 handler（实现层注释；模型契约在 schema 描述，勿在此复制）。
 
-    三种语义（2026-09-30 起无参静眠为一等公民）：
-
-      rest(until='2026-06-15T15:00:00+08:00', mental_context='...')
-          设新闹钟 → BLOCKED → 等到点 wakeup
-      rest(reuse=42, mental_context='补充...')
-          复用现有 timer 闘钟 #42（不新建）→ BLOCKED → 等原 fire_at wakeup
-      rest()  → 首次返提示卡；再次无参（或 confirm=true）→ 静眠：
-          不设闹钟，WaitIntent(EVENT)，等新消息/任务指派/日程闹钟唤醒。
-          无事可等或阻塞在别人身上时用——不必硬给自己编一个时间。
-
-    重叠检测（核心机制）：
-      until=X 但 ±10min 内已有 timer → 报错提示 "和 #X 重叠" + ID。
-      模型看到 ID 就调 rest(reuse=X) 复用即可。
-
-    这套语义=人设闘钟的样子：
-      「我想设下午 3 点」→ rest(until=15:00)
-      「发现已经设过 3 点」→ rest(reuse=<刚提示的 id>)
-      「没别的事了」→ rest() ×2 静眠，来事了自然醒
+    机制要点：
+      - until/hours 新建闹钟；reuse 复用现有 timer（±10min 重叠检测会提示 id）
+      - 首次调用返睡前提示卡（per-session 一次，rearm_pre_rest_card 重设闸）；
+        再次任意调用或 confirm=true 真睡
+      - 静眠 = 不设闹钟，WaitIntent(EVENT) 等外部事件
+      - mental_context 落在闹钟 payload，写入方式由 mental_mode 决定
+        （replace=整条替换 / append=忠实拼接，不带留言零写盘）
+      - 返回 _BLOCK_SENTINEL JSON；affair_id + wake_at 是 revoke_rest 依赖字段
+        （test_rest_boundary_message_retention 锁定该契约）
     """
     from datetime import timedelta, datetime
     from domain.lifecycle import clock as _clock
@@ -2309,6 +2437,13 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
     reuse_raw = args.get("reuse")
     reason = (args.get("reason") or "").strip() or "休息"
     mental = (args.get("mental_context") or "").strip()
+    # 留言双动词（2026-12-03 zhp 场景推演定稿，与 update_scratchpad 的 mode
+    # 同构）：replace=整条重写（默认）/ append=在上一条后追加补充。
+    # 旧实现无动词、强制 concat——「追加」成为唯一动作、覆写不可达，才会
+    # 每醒膨胀一段（#171 七段实锤）。非法值回落 replace。
+    mental_mode = (args.get("mental_mode") or "replace").strip().lower()
+    if mental_mode not in ("replace", "append"):
+        mental_mode = "replace"
     # 提示卡展示逻辑：每次苏醒至多展示一次（闸随唤醒 rearm，见 rearm_pre_rest_card）。
     # 第一次调 rest（不管 until / reuse / 都重叠场景）→ 返回提示卡 + mark shown
     # 第二次调（任意参数 / 甚至不带 confirm）→ 直接真睡
@@ -2384,28 +2519,37 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                 "message": (
                     f"⏸️ 预览：将复用 timer 闹钟 #{reuse_id}（{target_fire_at}）休息。"
                     "看完提示卡决定要不要补 todo/project 的事，处理完再调 rest 任意参数进入休息。"
+                    "带留言时用 mental_mode 选：replace（默认）=整条重写上面那条"
+                    "（像重写便签：过时的删、有效的留、新的补）；append=在旧留言后追加补充。"
                 ),
             })
-        # 合并 mental_context（如果模型传了 mental_context）
+        # 留言写盘（2026-12-03 zhp 场景推演定稿）：replace=原样存储（整条
+        # 替换）；append=忠实拼接在上一条后（旧留言仍有效的补充场景）。
+        # 框架按所选动词机械执行，永不背自动留言原文。
         import json as _j_reuse
         try:
             existing_payload = _j_reuse.loads(target_alarm.get("payload_json") or "{}") or {}
         except Exception:
             existing_payload = {}
         previous_mental = (existing_payload.get("mental_context") or "").strip()
-        new_mental = previous_mental
+        # 写回闹钟 payload (直接 UPDATE, 不 cancel+rebuild)
         if mental:
-            new_mental = (previous_mental + ("\n\n" if previous_mental else "") + mental).strip()
-            # 把合并后的 mental_context 写回闹钟 payload (直接 UPDATE, 不 cancel+rebuild)
             new_payload = dict(existing_payload)
-            new_payload["mental_context"] = new_mental
+            new_payload["mental_context"] = (
+                mental if mental_mode == "replace"
+                else (previous_mental + ("\n\n" if previous_mental else "") + mental).strip()
+            )
             try:
                 from domain.lifecycle.alarms import update_alarm_payload
                 update_alarm_payload(reuse_id, new_payload)
             except Exception as exc:
-                logger.warning("rest: reuse merge mental_context failed: %s", exc)
+                logger.warning("rest: reuse mental_context update failed: %s", exc)
 
         # 标 BLOCKED + 设 WaitIntent 复用 fire_at
+        effective_mental = (
+            mental if mental_mode == "replace"
+            else (previous_mental + ("\n\n" if previous_mental else "") + mental).strip()
+        ) if mental else previous_mental
         aid = get_current_affair()
         if aid:
             existing_affair = get_affair(aid)
@@ -2427,8 +2571,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "reused_alarm_id": reuse_id,
             "fire_at": target_fire_at,
             "existing_reason": existing_payload.get("reason", ""),
-            "previous_mental_context": previous_mental,
-            "merged_mental_context": new_mental if mental else None,
+            "mental_context": effective_mental,
             "message": f"复用 timer 闹钟 #{reuse_id}（{target_fire_at}），已结束 session",
             "pre_rest_card": _build_pre_rest_card() or None,
         })
@@ -2658,33 +2801,11 @@ registry.register(
     schema={
         "name": "rest",
         "description": (
-            "休息 — 设闹钟或静眠 + 结束 session。⚠️ 调用本工具前，先把待办状态修正到位：本次醒里做完的事要勾掉/更新，新出现的后续事项要补成待办——休息是收尾动作，不是逃避整理的出口。之后走两步式：\n"
-            "\n"
-            "## 创建新闹钟(默认)\n"
-            "  rest(until='<ISO8601 时间>')\n"
-            "  第一次调 → 返睡前提示卡(待办 / 灵感 / 闹钟清单)，看一眼处理完。\n"
-            "  第二次调同样参数 → 真睡，session 结束，BLOCKED。\n"
-            "\n"
-            "## 复用现有闹钟(overlap 场景)\n"
-            "  rest(reuse=<id>)，其中的 id 来自当前 wake 注入的「📅 日程」段里\n"
-            "  标注的 (#{id})。例如 `21:20 → 晚间复盘 (#NNN)` 就 reuse=NNN。\n"
-            "  ⚠️ **不要凭记忆传 reuse id** — 上次 wake 看到的 id 可能已触发。\n"
-            "  只用本次 wake 注入的日程清单里标注的 id，或先调 sense_schedule\n"
-            "  查当前 pending 闹钟。21:00 选择或 reuse 不确定时，直接 rest(until=…) 新建更简单。\n"
-            "\n"
-            "## 静眠(不设闹钟)\n"
-            "  rest() → 第一次返睡前提示卡。\n"
-            "  再次 rest()（或 rest(confirm=true)）→ 真睡，**不设闹钟**：\n"
-            "  有新消息、任务指派或日程闹钟时会自然唤醒。\n"
-            "  无事可等、或唯一阻塞是等别人回复时选这个——不必每次硬给\n"
-            "  自己设一个时间，没事的时候可以不设闹钟。\n"
-            "\n"
-            "## mental_context\n"
-            "  给未来自己的留言(做到哪/下一步/卡点)。reuse 时会追加到原备注后。\n"
-            "\n"
-            "## 醒来\n"
-            "  设了 until 的：到点唤醒；期间有新事件（消息/任务指派）也会提前唤醒。\n"
-            "  静眠的：外部事件(消息/任务/闹钟)到来即醒。"
+            "休息——设闹钟或静眠 + 结束 session（闹钟走 until/reuse 参数，详见参数说明）。"
+            "收尾动作：睡前先把待办状态修正到位（做完的勾掉、新后续补成待办），再休息。"
+            "两步式：首次调用返回睡前提示卡（待办/灵感/闹钟清单），处理完再次调用"
+            "（或 confirm=true）才真睡。设了闹钟到点醒（期间新消息/任务指派会提前醒）；"
+            "静眠等新消息/任务/闹钟自然醒。"
         ),
         "parameters": {
             "type": "object",
@@ -2695,10 +2816,21 @@ registry.register(
                 },
                 "reuse": {
                     "type": "integer",
-                    "description": "复用现有 timer 闹钟的 id（从 sense_schedule / 重复报错提示获得）。和 until 二选一；都不填则静眠。",
+                    "description": "复用现有闹钟 id：只用本次 wake 日程段标注的 #N，或 sense_schedule / 复用报错提示里查到的——别凭记忆传（上次看到的可能已触发）。和 until 二选一；都不填则静眠。",
                 },
                 "hours": {"type": "number", "description": "（兼容）睡多少小时，until 优先"},
                 "mental_context": {"type": "string", "description": "给未来自己的留言"},
+                "mental_mode": {
+                    "type": "string",
+                    "enum": ["replace", "append"],
+                    "default": "replace",
+                    "description": (
+                        "留言写入方式（与 update_scratchpad 的 mode 同构）："
+                        "replace=整条重写上一条留言（默认——留言是当前状态便签）；"
+                        "append=在上一条后追加补充（旧留言仍有效时用）。"
+                        "不带 mental_context 时本参数无效。"
+                    ),
+                },
                 "reason": {"type": "string", "description": "为何休息（简短说明，内部记录）"},
                 "confirm": {
                     "type": "boolean",
@@ -2722,49 +2854,56 @@ registry.register(
 __all__ = []
 
 
-# ── 语音输出（express_to_human 的 voice 路径）──────────────────────────
+# ── 语音输出（send_message 的 voice 路径）──────────────────────────
 
 
-# ── 群聊通道发送（express_to_human 的 app:group:* 路径）──────────────
+# ── 群聊通道发送（send_message 的 app:group:* 路径）──────────────
 # 2026-11-06 zhp 定稿：群=通道，复刻单聊通道逻辑。群目录=domain/app_groups
 # （data/groups.json）；消息账本=各成员实例 state.db（conversation_id=
 # app:group:<gid>, chat_type=group 由通道 ID 派生，不单传类型）。
 # 发送=自己记 out + 其他成员经通道统一入口广播，无本分支私货。
 
-def _register_local_attachments(iid: str, files: list) -> list[dict]:
+def _register_local_attachments(iid: str, files: list) -> tuple[list[dict], list[str]]:
     """本地文件→附件账本登记（群聊/语音通道共用，2026-11-10 附件一致性）。
 
-    返回 [{attachment_id, name, path, kind}]（与单聊上行 submit 透传结构同构，
-    另含 attachment_id 便于账本寻址）。文件不存在/登记失败的项跳过。"""
+    返回 (atts, failed)：atts=[{attachment_id, name, path, kind, size}]（与
+    单聊上行 submit 透传结构同构，另含 attachment_id 便于账本寻址）；failed=
+    登记失败的文件路径点名（007 切片A：不再静默跳过——「模型以为发到了、
+    窗口却没有」的 bug 面之一，回执必须能说实话）。kind 判定收口到
+    attachments.kind_from_ext（此前手写图片/视频集合，音频/文档登记不了）。
+    ⚠ 2026-12-05 实锤：本函数引用的 _P 曾是别函数的局部导入——NameError
+    被吞、登记静默全空，agent 发附件从 2026-11-10 起一个都没进过账本。"""
     import hashlib as _hashlib
+    from pathlib import Path as _P
 
-    from infrastructure.persistence.instance.attachments import register_attachment
+    from infrastructure.persistence.instance.attachments import (
+        kind_from_ext, mime_from_ext, register_attachment,
+    )
 
-    _IMG = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}
-    _VID = {"mp4", "mov", "webm", "avi"}
     atts: list[dict] = []
+    failed: list[str] = []
     for f in files or []:
         try:
             fp = _P(f).expanduser()
             if not fp.is_file():
+                failed.append(str(f))
                 continue
             ext = fp.suffix.lower().lstrip(".")
-            mime = ("image/" + ("jpeg" if ext == "jpg" else ext)) if ext in _IMG else (
-                "video/" + ext if ext in _VID else
-                "application/pdf" if ext == "pdf" else "application/octet-stream")
+            mime = mime_from_ext(ext)
             sha = _hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
             att = register_attachment(
                 instance_id=iid, source="local", source_key=sha,
                 mime=mime, local_path=str(fp), size_bytes=fp.stat().st_size, sha256=sha)
             atts.append({"attachment_id": att.attachment_id, "name": fp.name,
-                         "path": str(fp),
-                         "kind": "image" if ext in _IMG else ("video" if ext in _VID else "file")})
+                         "path": str(fp), "kind": kind_from_ext(ext),
+                         "size": fp.stat().st_size})
         except Exception:
             logger.debug("attach register failed: %s", f, exc_info=True)
-    return atts
+            failed.append(str(f))
+    return atts, failed
 
 
-def _send_app_group(channel: str, text: str, attach_files: list) -> str:
+def _send_app_group(channel: str, text: str, attach_files: list, fmt: str = "text") -> str:
     from domain.app_groups import (
         get_group,
         list_groups,
@@ -2800,20 +2939,25 @@ def _send_app_group(channel: str, text: str, attach_files: list) -> str:
     my_name = (get_instance_display_name(me) if me else "").strip() or "agent"
 
     # 附件登记（2026-11-10 zhp：通道差异工具内化——群聊不再丢附件，agent 调用
-    # 无感：attachments=本地路径，工具内部登记→账本 attachments_json→前端渲染）
-    atts: list[dict] = _register_local_attachments(me, attach_files) if attach_files else []
+    # 无感：attachments=本地路径，工具内部登记→账本 attachments_json→前端渲染）。
+    # 007 切片A：failed 点名带回执——不再静默跳过缺失文件。
+    atts: list[dict] = []
+    _attach_failed: list[str] = []
+    if attach_files:
+        atts, _attach_failed = _register_local_attachments(me, attach_files)
 
-    # 自己账本记 out（群房视图以任一成员库为完整流；附件随行→气泡渲染）
+    # 自己账本记 out（群房视图以任一成员库为完整流；附件随行→气泡渲染）。
+    # 全文入库（007 FR-019）——截断曾把超过 2000 字的群发正文无声砍掉。
     try:
         log_conversation(platform="app", conversation_id=channel, chat_type="group",
-                         direction="out", text=text[:2000], sender_name=my_name,
-                         attachments=atts or None)
+                         direction="out", text=text, sender_name=my_name,
+                         attachments=atts or None, format=fmt or "text")
     except Exception:
         logger.debug("group own log failed", exc_info=True)
 
     # 其他成员广播（落账 in + 按各成员响应策略决定是否投递事件唤醒；
     # zhp 2026-11-06：全部查看=每条自动触发（窗口=emit 防抖合批）、
-    # 被艾特查看=默认、不查看=只进账本不唤醒）。附件暂不支持：提示进正文。
+    # 被艾特查看=默认、不查看=只进账本不唤醒）。format 随通道统一入口透传。
     delivered, failed = [], []
     for iid in members:
         if iid == me:
@@ -2822,7 +2966,7 @@ def _send_app_group(channel: str, text: str, attach_files: list) -> str:
             ctx = member_context(
                 group=group, channel=channel, sender_name=my_name,
                 member_id=iid, text=text,
-                reply_how=(f"要在群里回应请用 express_to_human，channel={channel}"
+                reply_how=(f"要在群里回应请用 send_message，channel={channel}"
                            "（群里所有成员都能看到）"),
             )
             pol = policy_for_member(iid, group.get("gid") or "")
@@ -2832,6 +2976,7 @@ def _send_app_group(channel: str, text: str, attach_files: list) -> str:
                 sender_id=me or "agent", sender_name=my_name,
                 extra_payload=ctx,
                 attachments=atts or None,
+                format=fmt or "text",
                 emit=do_emit,
             )
             (delivered if r.get("inserted") else failed).append(
@@ -2840,10 +2985,14 @@ def _send_app_group(channel: str, text: str, attach_files: list) -> str:
             logger.debug("group broadcast to %s failed", iid, exc_info=True)
             failed.append(get_instance_display_name(iid))
 
+    # 注记只说真话（007 切片A，zhp 2026-12-04 确认的既有 bug 面）：群通道
+    # 早已支持附件，旧文案「暂不支持已丢弃」是谎报；只有登记失败的文件
+    # （缺失/读不到）才真的没随发。
     _attach_note = ""
-    if attach_files:
-        _attach_note = ("附件未随发（群通道暂不支持），已丢弃: "
-                        + "; ".join(attach_files) + "。如需分享请把文件路径写进消息正文。")
+    if _attach_failed:
+        _attach_note = ("部分附件未能随发（登记失败或文件缺失，已丢弃）: "
+                        + "; ".join(_attach_failed)
+                        + "。如需分享请把文件路径写进消息正文。")
 
     # 发送成功 → 撤收条（与飞书/语音路径一致）
     if delivered:
@@ -2856,6 +3005,7 @@ def _send_app_group(channel: str, text: str, attach_files: list) -> str:
     return _j({
         "sent": True,
         "channel": channel,
+        "format": fmt or "text",
         "group_name": group.get("name") or "",
         "delivered": delivered,
         "failed": failed,
@@ -2873,6 +3023,7 @@ def _send_voice_local(
     context: dict,
     mention_user_ids: list,
     attach_files: list | None = None,
+    fmt: str = "text",
 ) -> str:
     """语音输出通道：用 edge-tts 本地播放文本。
 
@@ -2898,63 +3049,92 @@ def _send_voice_local(
     # +default 标记拦截已把隐式/模糊目标全部挡在解析层），闸失去存在意义；
     # 群会话里要对群说话走 app:group: 通道分支（_send_app_group 纯文本）。
 
-    # TTS 播放
+    # TTS 播放。R-Speech（007 契约 §4）：只有 format=text 进 speak()——
+    # markdown 不合成、不取提前播报偏移、不登记回声基准；照常上屏（agent_reply
+    # 事件）、落账（全文+format+附件）、回执 sent:true（sent 语义=已投递）。
     sent = False
     err = None
+    speaker_off = False
+    from infrastructure.config import get_app_instance_id as _voice_gai
+
+    iid = _voice_gai() or ""
+    _is_md = (fmt or "text") == "markdown"
+    if _is_md:
+        sent = True
     try:
-        from infrastructure.config import get_app_instance_id
-        from infrastructure.perception.voice_output import speak, is_tts_enabled, get_tts_voice, get_tts_rate
-
-        iid = get_app_instance_id() or ""
-        speaker_off = not is_tts_enabled(iid)
-        if speaker_off:
-            # 对方扬声器没开（右上角喇叭被关，2026-11-09 zhp 语义拍板）：
-            # **只发文字**——TTS 跳过，但落账/前端文字下发照走。此前整段
-            # tool_error 返回，"只发文字"是假的：文字也没发、模型还当发送
-            # 失败重试（18:26 两次 express 重复调用实证）。
-            sent = True
+        if _is_md:
+            pass   # 不合成（上方已置 sent=True）
         else:
-            from infrastructure.perception.web_voice import web_tts_rate, web_tts_voice
+            from infrastructure.perception.voice_output import speak, is_tts_enabled, get_tts_voice, get_tts_rate
 
-            voice = web_tts_voice(iid) or get_tts_voice(iid)
-            rate = web_tts_rate()
-            # 语音提前播报（2026-10-28 流式）：流式阶段已按句 TTS 过前 N 个字符，
-            # 这里只播剩余尾巴；conversation_log 仍记全文。前缀为空/越界视为未提前播。
-            prespeak = 0
-            try:
-                from domain.lifecycle.runtime_context import get_voice_prespeak_offset
-
-                prespeak = get_voice_prespeak_offset()
-            except Exception:
-                prespeak = 0
-            speak_text = text[prespeak:] if prespeak > 0 else text
-            # 长文守卫（2026-11-01 zhp："不能只在飞书发"——语音通道可直发文字）：
-            # 控制台把全文渲染成可复制卡片，语音只念首句+提示，不整段念几分钟。
-            if len(speak_text) > 800:
-                import re as _re
-
-                _m = _re.match(r"^[^。！？\n]{0,60}[。！？]?", speak_text)
-                spoken = (_m.group(0) if _m and _m.group(0).strip() else speak_text[:60]) \
-                    + "——详细内容我发在对话窗口里。"
-                sent = bool(speak(spoken, voice=voice, rate=rate)) or prespeak > 0
+            speaker_off = not is_tts_enabled(iid)
+            if speaker_off:
+                # 对方扬声器没开（右上角喇叭被关，2026-11-09 zhp 语义拍板）：
+                # **只发文字**——TTS 跳过，但落账/前端文字下发照走。此前整段
+                # tool_error 返回，"只发文字"是假的：文字也没发、模型还当发送
+                # 失败重试（18:26 两次 express 重复调用实证）。
+                sent = True
             else:
-                # 尾巴为空（整句已提前播完）→ 不再调 TTS；prespeak>0 保证日志仍记全文
-                sent = (bool(speak(speak_text, voice=voice, rate=rate)) if speak_text.strip() else False) or prespeak > 0
+                from infrastructure.perception.web_voice import web_tts_rate, web_tts_voice
+
+                voice = web_tts_voice(iid) or get_tts_voice(iid)
+                rate = web_tts_rate()
+                # 语音提前播报（2026-10-28 流式）：流式阶段已按句 TTS 过前 N 个字符，
+                # 这里只播剩余尾巴；conversation_log 仍记全文。前缀为空/越界视为未提前播。
+                prespeak = 0
+                try:
+                    from domain.lifecycle.runtime_context import get_voice_prespeak_offset
+
+                    prespeak = get_voice_prespeak_offset()
+                except Exception:
+                    prespeak = 0
+                speak_text = text[prespeak:] if prespeak > 0 else text
+                # 长文守卫（2026-11-01 zhp："不能只在飞书发"——语音通道可直发文字）：
+                # 控制台把全文渲染成可复制卡片，语音只念首句+提示，不整段念几分钟。
+                if len(speak_text) > 800:
+                    import re as _re
+
+                    _m = _re.match(r"^[^。！？\n]{0,60}[。！？]?", speak_text)
+                    spoken = (_m.group(0) if _m and _m.group(0).strip() else speak_text[:60]) \
+                        + "——详细内容我发在对话窗口里。"
+                    sent = bool(speak(spoken, voice=voice, rate=rate)) or prespeak > 0
+                else:
+                    # 尾巴为空（整句已提前播完）→ 不再调 TTS；prespeak>0 保证日志仍记全文
+                    sent = (bool(speak(speak_text, voice=voice, rate=rate)) if speak_text.strip() else False) or prespeak > 0
     except FileNotFoundError:
         err = "/usr/bin/say not found（仅支持 macOS）"
     except Exception as exc:
         err = f"voice TTS error: {exc}"
+
+    # 附件登记先于事件下发（007 切片A）：活窗事件要带结构化附件视图，而
+    # 视图依赖登记出的 attachment_id。failed 点名带回执（不再静默跳过）。
+    _voice_atts: list[dict] = []
+    _attach_failed_voice: list[str] = []
+    if sent and attach_files:
+        try:
+            from infrastructure.config import get_app_instance_id as _gai
+
+            _voice_atts, _attach_failed_voice = _register_local_attachments(
+                _gai() or "", attach_files)
+        except Exception:
+            logger.debug("voice attach register failed", exc_info=True)
 
     # 网页语音会话在听：回复文字下发前端（打断时音频停了文字还在）+
     # 作为 barge-in 的 partial 比对基准。关喇叭（speaker_off）同样下发——
     # 喇叭关=只闭嘴，文字照达（2026-11-09 zhp 语义）。
     # ⚠ 2026-11-05 zhp：只在真说出去（sent）才推——播报失败时前端照渲染
     # =「发送失败也渲染进对话框」，模型重试成功后再渲染一次=双重气泡。
+    # 007 切片A：事件带 format 与结构化附件视图——此前 shell 事件只有 text
+    # （活窗 tickHist 跳过 out 行），附件卡片要重开窗口才出现。
     if sent:
         try:
+            from domain.messages.rich_content import attachment_views
             from infrastructure.perception.web_voice import get_web_voice_hub
 
-            get_web_voice_hub().notify_agent_voice_reply(iid, text)
+            get_web_voice_hub().notify_agent_voice_reply(
+                iid, text, format=fmt or "text",
+                attachments=(attachment_views(_voice_atts, iid)
+                             if _voice_atts else None))
         except Exception:
             pass
 
@@ -2980,32 +3160,33 @@ def _send_voice_local(
             if not out_sender:
                 out_sender = "我"
 
-            # 附件登记（2026-11-10 与群聊/飞书一致）：账本+落账 attachments_json
-            # →对话窗口附件卡渲染；TTS 只念文字。
-            from infrastructure.config import get_app_instance_id as _gai
-            _voice_atts = _register_local_attachments(_gai() or "", attach_files) if attach_files else []
             log_conversation(
                 platform="voice",
                 conversation_id=_voice_channel,
                 chat_type="dm",
                 direction="out",
-                text=text[:2000],  # 截断防 prompt 膨胀
+                # 全文入库（007 切片A FR-019）：写入侧不再截 2000——朗读侧
+                # 裁剪在 TTS/prespeak，模型回看裁剪在读取侧（scheduler）。
+                text=text,
                 sender_name=out_sender,
                 attachments=_voice_atts or None,
+                format=fmt or "text",
             )
             # 回声比对基准与落账同源登记（2026-11-05 zhp 根治"回声闸失效"：
             # 通道化后 note_agent_reply 无人调用 → _agent_recent_text 窗口空
             # → coverage=0.00 → 文本闸/声纹闸全放行，回声递增句成串落账）。
             # prespeak 流式增量照旧，此处补全文登记，重复无害。
-            try:
-                from infrastructure.config import get_app_instance_id
-                from infrastructure.perception.web_voice import get_web_voice_hub
+            # markdown 不登记（R-Speech：没说出去的话不做打断比对基准）。
+            if not _is_md:
+                try:
+                    from infrastructure.config import get_app_instance_id
+                    from infrastructure.perception.web_voice import get_web_voice_hub
 
-                _sess = get_web_voice_hub()._session
-                if _sess is not None and _sess.instance_id == (get_app_instance_id() or ""):
-                    _sess.note_agent_reply(text[:2000])
-            except Exception as note_exc:
-                logger.debug("echo window note failed: %s", note_exc)
+                    _sess = get_web_voice_hub()._session
+                    if _sess is not None and _sess.instance_id == (get_app_instance_id() or ""):
+                        _sess.note_agent_reply(text[:2000])
+                except Exception as note_exc:
+                    logger.debug("echo window note failed: %s", note_exc)
         except Exception as exc:
             logger.debug("voice conversation_log failed: %s", exc)
 
@@ -3016,26 +3197,30 @@ def _send_voice_local(
         except Exception:
             pass
 
-    if speaker_off:
+    if _is_md:
+        note = "排版内容已显示在对话窗口（未朗读）。需要口头说明时另发一条 text。"
+    elif speaker_off:
         note = ("对方扬声器没开（喇叭被关），这条只发了文字——用户听不到语音。"
                 "之后回复继续用文字，除非用户重新打开喇叭。")
     else:
         note = "已通过语音播放。" if sent else f"语音播放失败（{err}）。"
-    if sent and not speaker_off:
-        note += " 这是语音通道——用户在听我说，不是在读。URL、文件路径、代码等技术细节不适合语音，如需发送请另用飞书。"
 
     return _j({
         "sent": sent,
         "channel": channel,
+        "format": fmt or "text",
         "text_length": len(text),
         "error": err,
         "note": note,
+        "attachments_error": ("部分附件未能随发（登记失败或文件缺失，已丢弃）: "
+                              + "; ".join(_attach_failed_voice))
+        if _attach_failed_voice else None,
         "segments_sent": 1 if sent else 0,
         "segments_total": 1,
     })
 
 
-# ── WeChat ClawBot 发送（express_to_human 的 wechat 路径）──────────────
+# ── WeChat ClawBot 发送（send_message 的 wechat 路径）──────────────
 
 def _send_wechat_clawbot(
     channel: str,
@@ -3158,7 +3343,7 @@ def _send_wechat_clawbot(
             except Exception as exc:
                 # 单段失败：记录但不中断，继续发后续段（保留已发段）
                 logger.warning(
-                    "express_to_human wechat: segment %d/%d send failed: %s",
+                    "send_message wechat: segment %d/%d send failed: %s",
                     idx + 1, len(segments), exc,
                 )
                 if first_err is None:
@@ -3172,7 +3357,7 @@ def _send_wechat_clawbot(
                     if first_err is None:
                         first_err = f"ClawBot API returned: {result}"
                     logger.warning(
-                        "express_to_human wechat: segment %d/%d rejected: %s",
+                        "send_message wechat: segment %d/%d rejected: %s",
                         idx + 1, len(segments), result,
                     )
             # ClawBot 限速比飞书紧，段间稍等；末段无需 sleep
@@ -3181,7 +3366,7 @@ def _send_wechat_clawbot(
 
         if sent_count > 0:
             logger.info(
-                "express_to_human wechat: sent %d/%d segments OK (target=%s)",
+                "send_message wechat: sent %d/%d segments OK (target=%s)",
                 sent_count, len(segments), target_id[:20],
             )
             # 记录到 conversation_log：只记第一段，避免一条回复拆成 N 条污染对话史检索。
@@ -3219,7 +3404,7 @@ def _send_wechat_clawbot(
                 "error": first_err or "ClawBot send failed",
             }, ensure_ascii=False)
     except Exception as exc:
-        logger.error("express_to_human wechat send failed: %s", exc)
+        logger.error("send_message wechat send failed: %s", exc)
         return json.dumps({
             "sent": False,
             "channel": channel,

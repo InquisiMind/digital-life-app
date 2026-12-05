@@ -1,7 +1,7 @@
 """会话已查看通道账本。
 
 记录「某个 session 在本次唤醒生命周期中实际查看过哪些通道（chat_id）的历史」。
-express_to_human 发送消息前会查这本账：目标通道若未查看，先拦截并补历史。
+send_message 发送消息前会查这本账：目标通道若未查看，先拦截并补历史。
 
 信息来源（任一发生即登记）：
   1. scheduler 注入 chat_stream —— wake 入口系统自动给模型看的近 N 条流水
@@ -57,7 +57,7 @@ def has_viewed_channel(chat_id: str, *, session_id: str = "") -> bool:
     """查账：本 session 是否查看过通道 chat_id 的历史。
 
     chat_id 或 session_id 解析为空时返回 True（放行）——
-    无法判定目标时不应阻塞发送（空目标另有 express_to_human 的拒绝逻辑兜底）。
+    无法判定目标时不应阻塞发送（空目标另有 send_message 的拒绝逻辑兜底）。
     """
     if not chat_id:
         return True
