@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ class Backend(Protocol):
     def wait_idle(self, *, timeout_s: float) -> float | None: ...
     def click(self, point: Point, *, expect_pid: int, expect_roles: tuple[str, ...] | None = None) -> tuple[bool, str]: ...
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None: ...
+    def post_text(self, pid: int, text: str) -> None: ...
 
 
 class Writes(Protocol):
@@ -55,6 +57,7 @@ class Writes(Protocol):
 
     def set_value(self, element: Any, text: str) -> None: ...
     def set_focused(self, element: Any, focused: bool = True) -> None: ...
+    def read_value(self, element: Any) -> str: ...
     def find_titled(self, title: str) -> list[tuple[str, Any]]: ...
 
 
@@ -97,6 +100,9 @@ class MacBackend:
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None:
         self._keys.post(pid, key, mods)
 
+    def post_text(self, pid: int, text: str) -> None:
+        self._keys.post_text(pid, text)
+
 
 class MacWrites:
     """真机上的无障碍写操作。"""
@@ -113,6 +119,11 @@ class MacWrites:
         from desktop_operator import axact
 
         axact.set_focused(element, focused)
+
+    def read_value(self, element: Any) -> str:
+        from desktop_operator import axact
+
+        return axact.text_attr(element, "AXValue") or ""
 
     def find_titled(self, title: str) -> list[tuple[str, Any]]:
         from desktop_operator import axact
@@ -135,7 +146,8 @@ class WeChatDriver:
     def __init__(self, perceiver: Perceiver, backend: Backend, writes: Writes, *, policy: ChatPolicy, quota: Quota,
                  stop: StopToken, send_log: SendLog, foreground: ForegroundPolicy, send_policy: SendPolicy,
                  tracer: Tracer | None = None, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 rng_factory: Callable[[], random.Random] | None = None) -> None:
         self.perceiver = perceiver
         self.backend = backend
         self.writes = writes
@@ -148,6 +160,7 @@ class WeChatDriver:
         self.tracer = tracer
         self._sleep = sleep
         self._clock = clock
+        self._rng_factory = rng_factory or random.Random
         self._prev_chat: str | None = None
         self._prev_front: int | None = None
         self._pinned: str | None = None
@@ -370,18 +383,20 @@ class WeChatDriver:
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if (state.value or "").strip():
                 raise DraftConflict("输入框里有没发出去的草稿，不覆盖")
+            if "\n" in text or "\r" in text:
+                raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
             element = idx.get(SELECTORS["input"])
-            self.writes.set_value(element, text)
+            if not state.input_focused:
+                self.writes.set_focused(element)
+                self._sleep(0.15)
+            self.quota.acquire(name)
+            self._type_like_human(element, text)
+            steps.append("write")
             self._sleep(0.2)
             state = self._observe()[1]
             if (state.value or "") != text or not same_chat(state.chat_name, name):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
-            steps.append("write")
-            if not state.input_focused:
-                self.writes.set_focused(element)
-                self._sleep(0.15)
-            self.quota.acquire(name)
             self.backend.post_key(self.pid, "return")
             cleared = self._wait_input_empty(timeout_s=2.5)
             if not cleared and self.send_policy.fallback_command_return:
@@ -440,10 +455,32 @@ class WeChatDriver:
         return (real[-1].text or "", real[-1].role) if real else None
 
     def _clear_input(self, *, expected: str) -> None:
-        """只清掉我们自己写进去的那段字。输入框里的内容和它不一样时说明是别人的，不动。"""
+        """只清掉我们自己弄进去的字：框里是它的全文，或是打字中途留下的前缀。别的内容不动。"""
         idx, state = self._observe()
-        if state.value == expected:
+        value = state.value or ""
+        if value == expected or (value and expected.startswith(value)):
             self.writes.set_value(idx.get(SELECTORS["input"]), "")
+
+    def _type_like_human(self, element: Any, text: str) -> None:
+        """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
+
+        首选真按键（定向投给微信进程）；读回对不上就改成分段写值，一次发送里自愈。
+        急停在段与段之间生效：喊停时框里留下的是已打的前缀，由 send 的异常路径清掉。
+        """
+        from desktop_operator.human_typing import Typist
+
+        typist = Typist(
+            set_field=lambda value: self.writes.set_value(element, value),
+            read_value=lambda: self.writes.read_value(element),
+            type_chunk=lambda chunk: self.backend.post_text(self.pid, chunk),
+            delete_chars=lambda n: self._post_delete_keys(n),
+            sleep=self._sleep, check=self.stop.check, rng=self._rng_factory(),
+        )
+        typist.type_text(text)
+
+    def _post_delete_keys(self, n: int) -> None:
+        for _ in range(n):
+            self.backend.post_key(self.pid, "delete")
 
     def read_tail(self, name: str, *, limit: int = 10, keep_open: bool = True, pixels: bool = True) -> dict[str, Any]:
         """读 name 末尾的几条消息。会先把这个会话打开（会清掉它的未读）。

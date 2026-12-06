@@ -45,7 +45,7 @@ def register(mcp, remote: Remote) -> None:
     @mcp.tool()
     def wechat_send_message(
         chat: Annotated[str, chat],
-        text: Annotated[str, Field(description="消息全文")],
+        text: Annotated[str, Field(description="消息全文，一条完整消息；不能带换行（发送是模拟人打字，换行会被当成发送键）")],
         client_msg_id: Annotated[str | None, Field(description="调用方生成的去重编号；同一个编号只发一次")] = None,
         keep_open: Annotated[bool, Field(description="发完是否让这个会话开着；之后一段时间没操作会自动切回用户原来开着的会话")] = True,
     ) -> dict[str, Any]:

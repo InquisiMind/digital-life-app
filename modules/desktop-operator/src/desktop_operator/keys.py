@@ -66,6 +66,21 @@ class SystemKeys:
         self._sleep(hold_s)
         Quartz.CGEventPostToPid(pid, up)
 
+    def post_text(self, pid: int, text: str, *, hold_s: float = 0.05) -> None:
+        """把一段文字当成一次字符键投给目标进程：不经剪贴板、不经输入法，别的应用收不到。
+
+        应用认不认这种事件各不相同（微信 4.2.0 待真机核实），调用方要读回核实，
+        没落上去就走别的路（human_typing.Typist 自带这条退路）。
+        """
+        import Quartz
+
+        for key_down in (True, False):
+            event = Quartz.CGEventCreateKeyboardEvent(None, 0, key_down)
+            Quartz.CGEventKeyboardSetUnicodeString(event, len(text), text)
+            Quartz.CGEventPostToPid(pid, event)
+            if key_down:
+                self._sleep(hold_s)
+
 
 def send(key_sink: Callable[..., None], pid: int, key: str, mods: Iterable[str] = ()) -> None:
     """把按键发出去，并把系统的失败转成带原因的错误。"""

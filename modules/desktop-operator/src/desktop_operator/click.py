@@ -76,6 +76,10 @@ def system_clicker(front_pid: Callable[[], int | None]) -> Clicker:
 
 
 def centre(box: tuple[float, float, float, float]) -> Point:
+    from desktop_operator.errors import OperatorError
+
+    if not box:
+        raise OperatorError("控件还没有位置信息（窗口可能被隐藏、最小化或不在当前桌面）", code="no_frame")
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
 

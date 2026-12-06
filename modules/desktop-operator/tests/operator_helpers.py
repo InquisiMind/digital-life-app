@@ -48,10 +48,12 @@ class World:
 
     def __init__(self, *, current: str = OTHER_CHAT, front: int = OTHER_PID, visible: list[str] | None = None,
                  chats: dict[str, list[tuple[str, str]]] | None = None, input_value: str = "", search_results: bool = True,
+                 keystrokes_work: bool = True,
                  user_busy: bool = False, return_sends: bool = True) -> None:
         self.current = current
         self.front = front
         self.input = input_value
+        self.keystrokes_work = keystrokes_work   # False = 这个"微信"不认投给它的字符键（测写值回落）
         self.search = ""
         self.focused: str | None = "input"
         self.visible = visible if visible is not None else [FTS, OTHER_CHAT]
@@ -240,6 +242,13 @@ class FakeBackend:
         self.world.keys.append((key, tuple(mods)))
         if key == "return" and self.world.focused == "input" and self.world.input and self.world.return_sends:
             self.world.send_now()
+        elif key == "delete" and self.world.focused == "input" and self.world.input:
+            self.world.input = self.world.input[:-1]
+
+    def post_text(self, pid: int, text: str) -> None:
+        """模拟"微信收到定向投来的字符键"：认就落进输入框，不认就当没收到。"""
+        if self.world.keystrokes_work and self.world.focused == "input":
+            self.world.input += text
 
 
 class FakeWrites:
@@ -255,6 +264,11 @@ class FakeWrites:
     def set_focused(self, element: Any, focused: bool = True) -> None:
         if focused:
             self.world.focused = "input" if (element.identifier or "") == "chat_input_field" else "search"
+
+    def read_value(self, element: Any) -> str:
+        if (element.identifier or "") == "chat_input_field":
+            return self.world.input
+        return ""
 
     def find_titled(self, title: str) -> list[tuple[str, Any]]:
         return [("", el) for el in self.world.tree().children[3].children if el.title == title and el.frame and el.frame[1] == 235.0]

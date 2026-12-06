@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBackend, FakeWrites, World, make_perceiver
 
@@ -159,7 +161,7 @@ def test_when_return_does_not_send_the_state_is_failed_and_our_text_is_cleared(t
     driver, _, send_log, _ = build(world, tmp_path)
     result = driver.send_text(FTS, "发不出去")
     assert result.state == "failed" and "没有清空" in result.reason and result.steps[-1] == "verify"
-    assert world.input == "" and [k for k, _ in world.keys] == ["return", "return"]
+    assert world.input == "" and [k for k, _ in world.keys if k == "return"] == ["return", "return"]
     assert world.keys[1][1] == ("cmd",)
     assert send_log._log.read()[0]["state"] == "failed"
 
@@ -178,18 +180,16 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
     """写入和读回之间用户切了会话：读回对不上，不按键，也不动别人会话里的输入框。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
-    writes = driver.writes
-    original = writes.set_value
+    backend = driver.backend
 
-    def switch_after_write(element, text) -> None:
-        original(element, text)
+    def switch_after_typing(_pid: int, _text: str) -> None:
         world.current = OTHER_CHAT
         world.input = ""
 
-    writes.set_value = switch_after_write  # type: ignore[method-assign]
+    backend.post_text = switch_after_typing  # type: ignore[method-assign]
     with pytest.raises(VerificationFailed):
         driver.send_text(FTS, "你好")
-    assert world.keys == [] and world.input == "" and world.current == OTHER_CHAT
+    assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
 
 
 def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
@@ -198,6 +198,52 @@ def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
 
     with pytest.raises(OperatorError):
         driver.send_text(FTS, "   ")
+
+
+def test_when_keystrokes_do_not_land_it_still_sends_by_setting_the_value(tmp_path) -> None:
+    """微信不认投给它的字符键：第一次读回对不上就换分段写值，一次发送里自愈。"""
+    world = World(current=FTS, keystrokes_work=False)
+    driver, _, _, _ = build(world, tmp_path)
+    driver._rng_factory = lambda: random.Random(5)
+    result = driver.send_text(FTS, "换条路也要送到")
+    assert result.state == "sent" and world.input == ""
+    assert "delete" not in [k for k, _ in world.keys]  # 写值的路不按删除键
+
+
+def test_emergency_stop_during_typing_leaves_nothing_behind(tmp_path) -> None:
+    """急停在段与段之间生效：已打的前缀被清掉，一个键都没按。"""
+    import random as _random
+
+    from desktop_operator.errors import OperatorError
+
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    driver._rng_factory = lambda: _random.Random(11)
+    calls = {"n": 0}
+    real_check = driver.stop.check
+
+    def check() -> None:
+        calls["n"] += 1
+        if calls["n"] > 1:  # 第一段落框之后就喊停
+            real_check()
+            raise OperatorError("急停中", code="stopped")
+
+    driver.stop.check = check  # type: ignore[method-assign]
+    with pytest.raises(OperatorError):
+        driver.send_text(FTS, "打了一半被急停喊停的一段测试文字")
+    assert world.input == ""  # 前缀清掉了
+    assert not any(key == "return" for key, _ in world.keys)  # 没按过发送
+
+
+def test_a_message_with_a_newline_is_refused_before_anything_is_typed(tmp_path) -> None:
+    """逐段输入会把回车当成发送：带换行的文字直接拒收，一个字都不动。"""
+    from desktop_operator.errors import OperatorError
+
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(OperatorError):
+        driver.send_text(FTS, "第一行\n第二行")
+    assert world.input == "" and world.keys == []
 
 
 # ---- 打开、读、恢复 ----------------------------------------------------------------------------

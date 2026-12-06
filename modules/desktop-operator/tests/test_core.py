@@ -72,6 +72,11 @@ def test_clicker_does_not_post_when_a_guard_fails() -> None:
     clicker._front_pid = lambda: 2  # type: ignore[method-assign]
     assert clicker.click((1.0, 2.0), expect_pid=2, expect_roles=("AXButton",)) == (True, "") and posted == [(1.0, 2.0)]
     assert click.centre((10.0, 20.0, 30.0, 60.0)) == (20.0, 40.0)
+    from desktop_operator.errors import OperatorError
+
+    with pytest.raises(OperatorError) as exc:  # 窗口被隐藏/最小化时读不到位置：报业务错误，不再炸成类型错误
+        click.centre(None)  # type: ignore[arg-type]
+    assert exc.value.code == "no_frame"
 
 
 # ---- 用户停手 ------------------------------------------------------------------------------
