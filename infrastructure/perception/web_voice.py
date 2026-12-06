@@ -38,6 +38,7 @@ from typing import Any, Callable
 
 from domain.lifecycle.conversation_log import resolve_bound_voice_channel
 from infrastructure.perception.config import PerceptionConfig
+from infrastructure.perception.voice.shadow import FactsShadow
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +414,11 @@ class WebVoiceSession:
 
     _next_token = 0
 
+    # 事实层影子（2026-12-06 语音栈重构 B1，临时；B6 随旧核心删除）。类级缺省
+    # 让未经 __init__ 的测试替身自然跳过所有钩子。
+    _shadow: FactsShadow | None = None
+    _shadow_broken = False
+
     # 能量门控的说话态余晖（秒）：人声过门槛后这么久内的静音帧照常喂 ASR
     # （断句需要句尾静音），持续安静超时才回拦截态挡杂音
     SPEAK_HOLD_S = 8.0
@@ -705,6 +711,7 @@ class WebVoiceSession:
         # （下发排序已退役 2026-11-09：保序职责搬到 voice_output 发送端 outbox，
         # master 收到即有序，收货点只做判定）
         # 云端流按需开/断（2026-11-08 省计费刀）：流 None=静音断流态
+        self._shadow = FactsShadow()   # 事实层影子（B1 临时钩子，只记录不判定）
         self._stream_lock = threading.Lock()   # 流换血（重开赋值/断流摘除/stop 收尾）互斥
         self._stream_creating = False          # 重开/断流线程在飞（唯一在飞闸）
         self._stopped = False                  # stop() 落定（防 stop 与重开竞态复活流）
@@ -901,6 +908,19 @@ class WebVoiceSession:
     def set_binary_push(self, fn: Callable[[bytes], None]) -> None:
         """注入二进制下行通道（routes 层提供，音频走 WS binary 帧）。"""
         self._push_binary = fn
+
+    def _facts_hook(self, method: str, *args: Any) -> None:
+        """事实层影子钩子（B1 临时）：只记录、不参与判定。
+
+        影子自身出错只停影子（置 _shadow_broken），语音主链不受影响。
+        """
+        if self._shadow is None or self._shadow_broken:
+            return
+        try:
+            getattr(self._shadow, method)(*args)
+        except Exception:
+            self._shadow_broken = True
+            logger.warning("voice facts shadow disabled after error", exc_info=True)
 
     def user_speaking_window(self) -> bool:
         """抢话窗口：VAD 门开+声纹非明确旁人（本人/判不了都算）+本轮未提交。
@@ -1106,6 +1126,7 @@ class WebVoiceSession:
             # 整体静默，回声句全漏成事件。下发即置窗（每段刷新）：近似
             # "播出中"，让已有覆盖率门在壳模式复活。
             self._last_tts_sent_at = time.time()
+            self._facts_hook("segment_sent", seq, text)   # 事实层影子（B1 临时钩子）
             # ── 自动静默基准=「他说完了」锚（2026-11-11 zhp：以 TTS 播完/
             # 打断为时机，非模型吐字时刻）──每段下发时把锚刷到「现在+本段
             # 时长+1s 壳缓冲余量」。合成发送与播放大体同速（outbox 串行、
@@ -1503,6 +1524,12 @@ class WebVoiceSession:
         # 杂音都进不了 ASR；人声后 SPEAK_HOLD_S 内全量放行（含句尾静音，
         # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
         vad_speech = self._vad.feed(pcm)
+        if self._shadow is not None and not self._shadow_broken:
+            # 事实层影子（B1 临时钩子）：人声帧入账 + "在播"近似对账，只记录不判定
+            self._facts_hook(
+                "frame", len(pcm), vad_speech,
+                self._tts_echo_suspect(), is_tts_active(self.instance_id),
+            )
         # ── 降噪剥离判据（zhp 规则：剥离为空不投递）──────────────────
         # 只在睡着期（流缺位）裁决开流；对话中零干预。shadow 只记分歧
         # （原始 VAD 说有人声、剥离后没有=幽灵）；enforce 剥离空不开流。
@@ -2044,6 +2071,7 @@ class WebVoiceSession:
         if stream is not None:
             stream.finish()
         self._flush_pending(force=True)
+        self._facts_hook("report", "stop")   # 事实层影子（B1 临时钩子）：会话对账总账
         summary = {
             "instance_id": self.instance_id,
             "seconds": round(time.time() - self.started_at, 1),
@@ -2069,10 +2097,14 @@ class WebVoiceSession:
         # 短句「我想看一」对任意播报文本都撞 0.75 被误杀，播报中字幕开不
         # 出来（「无法正常转写」主诉）；逐字包含才是残段的无歧义签名。
         _t0 = (text or "").strip()
+        _t0_is_echo = bool(_t0) and _echo_residue_hit(
+            _t0, self._recent_echo_window(), min_len=6
+        )
+        self._facts_hook("partial", _t0, _t0_is_echo)   # 事实层影子（B1 临时钩子）
         if (
             _t0
             and self._tts_echo_suspect()
-            and _echo_residue_hit(_t0, self._recent_echo_window(), min_len=6)
+            and _t0_is_echo
         ):
             logger.info("partial dropped (echo residue during playback): %r", _t0[:24])
             return
@@ -2677,6 +2709,7 @@ class WebVoiceSession:
     def note_browser_playback(self, started: bool) -> None:
         """浏览器音频播放起止回报 → 精确维护 TTS 标记（闸门/打断的基准）。"""
         self._last_playback_signal_at = time.time()
+        self._facts_hook("playback", started)   # 事实层影子（B1 临时钩子）
         # ── 链路计时锚点⑦：实际起播（浏览器从静到播的跳变）→ 即刻收表出分解 ──
         if started and self._turn_timing is not None and "push" in self._turn_timing \
                 and "play" not in self._turn_timing:
@@ -2906,6 +2939,7 @@ class WebVoiceSession:
         声纹门禁在最前（2026-10-29 zhp：办公环境同事说话不该到 agent 那里）：
         已注册声纹时，本句音频与注册声纹比对——不是你说的话 → 标灰丢弃全链路短路。
         """
+        self._facts_hook("sentence", text, bg_ms, ed_ms)   # 事实层影子（B1 临时钩子）
         if self._enroll_left > 0:
             self._enroll_absorb(text, bg_ms, ed_ms)
             return   # 注册模式：句子只入档，绝不进队列/不投递（agent 零打扰）
