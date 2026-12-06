@@ -43,6 +43,10 @@ def _hub_with_session() -> tuple[WebVoiceHub, MagicMock]:
     session.push_tts_audio.return_value = True
     session.user_speaking_window.return_value = False   # 判定③（抢话抑制）不拦
     session._last_submit_ts = 0.0                        # 判定④（旧尾巴作废）不拦
+    # 排序冻结（2026-12-05）读的两个字段必须给真值：MagicMock 的自动属性
+    # 是真值（冻结分支恒进）且不能与 float 比较，裁决会当场 TypeError
+    session._held_tts = []
+    session._last_vad_speech_at = 0.0
     hub._session = session
     return hub, session
 

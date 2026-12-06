@@ -57,10 +57,6 @@ class PerceptionConfig:
     asr_hotwords: tuple[str, ...] = field(default_factory=tuple)
     # 热词表 ID（火山豆包 boosting table，流式握手注入；空=不传）
     stream_asr_hotword_id: str = ""
-    # 实时增量转写（录音中按停顿切段后台转写，停止后只等尾段 → 低延迟）
-    live_transcribe: bool = True
-    live_min_segment_seconds: float = 1.5  # 攒够多少秒语音才派发一段 ASR（3.0s 太大，短句易卡 buffer）
-    live_silence_frames: int = 32          # 停顿判定（帧 × 32ms ≈ 1.0s，0.8s 太短易截断）
     # 额外传递给视觉模型的 task 提示（可选）
     vision_task_hint: str = ""
     # ASR 提供商：glm（默认，智谱 glm-asr HTTP API）
@@ -243,9 +239,6 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
         asr_provider=asr_provider,
         stream_asr_provider=(str(stream_cfg.get("provider") or "").strip() or "volc_sauc"),
         stream_asr_pace_mode=str(stream_cfg.get("pace_mode") or "").strip().lower(),
-        live_transcribe=bool(perc_cfg.get("live_transcribe", True)),
-        live_min_segment_seconds=float(perc_cfg.get("live_min_segment_seconds", 1.5)),
-        live_silence_frames=int(perc_cfg.get("live_silence_frames", 32)),
         silent_open=bool(perc_cfg.get("silent_open", True)),
         barge_in_scope=(str(perc_cfg.get("barge_in_scope") or "user").strip().lower()),
     )

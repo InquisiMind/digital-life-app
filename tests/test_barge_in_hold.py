@@ -64,6 +64,10 @@ def test_user_speaking_holds_tts_and_records_text():
     B 修（2026-11-10 zhp"迟放好过吞"）：窗口判定后还要看近 1.5s 有无真
     人声帧（_last_vad_speech_at）——单帧误报把窗口开着但无下文=残烟，
     直接放行，不再"扣住即永久吞"（11:23:59 实证整条回复扣死）。
+
+    保序铁律（2026-12-05，22:49:44 实锤 seq=6 插队已押的 3/4/5）：押有段=
+    出口冻结，后到段一律排队尾——残烟散了也不插队，只有队列清空后残烟
+    放行才生效。此前本测试仍按"押段后残烟即放行"断言，自那次改动起常红。
     """
     s = _GateSession()
     hub = _hub_with(s)
@@ -76,9 +80,14 @@ def test_user_speaking_holds_tts_and_records_text():
     assert s._pushed == []            # 不出声
     assert s.drain_interrupted_tts() == "被扣的话"   # 文本进打断记账
     assert s._held_tts and s._held_tts[0][1] == "被扣的话"   # 扣住待放（非吞）
-    # 窗口残烟：门还开着但 2s+ 无真人声帧（单帧误报后无下文）→ 放行
+    # 保序铁律：押有段期间，残烟已散的后到段照旧排队尾（不插队）
     s._last_vad_speech_at = time.time() - 5
-    assert hub.push_tts_audio("iid-h", b"w", "残烟放行", 2, 0.0) is True
+    assert hub.push_tts_audio("iid-h", b"w", "排队尾", 2, 0.0) is False
+    assert [h[1] for h in s._held_tts] == ["被扣的话", "排队尾"]
+    assert s.drain_interrupted_tts() == ""   # 残烟期（近 1.5s 无真人声帧）不记打断文本
+    # 队列清空（补播之后）→ 窗口残烟：门还开着但 2s+ 无真人声帧 → 放行
+    s.drain_held_tts()
+    assert hub.push_tts_audio("iid-h", b"w", "残烟放行", 3, 0.0) is True
     # 提交即关窗（17:58 错位根修）：flush 封口后，余晖期门虽开、段照放
     s._vad_speech_started_at = 0.0
     s.note_submit()

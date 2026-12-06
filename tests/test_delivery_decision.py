@@ -45,6 +45,8 @@ class _DecisionSession(WebVoiceSession):
         self._last_gate_open_at = now
         self._last_asr_activity_at = now
         self._utterance_open = False
+        # 区间账本恢复禁手窗（2026-12-03）：0 = 无禁手窗，ASR 停吐兜底不受限
+        self._retranscribe_until = 0.0
 
 
 def test_empty_queue_holds():

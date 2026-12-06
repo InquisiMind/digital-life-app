@@ -78,6 +78,8 @@ def test_clear_watermark_gate_blocks_web_push(monkeypatch):
     class _Sess:
         instance_id = "inst-a"
         _last_submit_ts = 0.0
+        _held_tts = []            # 排序冻结（2026-12-05）读：空队列 = 出口不冻结
+        _last_vad_speech_at = 0.0
 
         def user_speaking_window(self):
             return False
