@@ -834,7 +834,9 @@ async def run_master_gateway() -> None:
             pass
 
     # 启动 HTTP server
-    app = web.Application()
+    # body 上限放宽（2026-12-06）：默认 1MB 会拒掉 24k 音色长段 TTS 的 b64
+    # 推送（100 字分块 24k 采样可超 1MB）→ 整段音频 500 丢弃无声。
+    app = web.Application(client_max_size=16 * 1024 * 1024)
     app["feishu_adapters"] = []  # master 不持有 adapter
 
     from application.api.employee_console_routes import register
@@ -1209,7 +1211,9 @@ async def run_gateway() -> None:
         adapters.append(feishu)
         logger.info("Feishu ingress adapter for %s started", bot["label"])
 
-    app = web.Application()
+    # body 上限放宽（2026-12-06）：默认 1MB 会拒掉 24k 音色长段 TTS 的 b64
+    # 推送（100 字分块 24k 采样可超 1MB）→ 整段音频 500 丢弃无声。
+    app = web.Application(client_max_size=16 * 1024 * 1024)
     app["feishu_adapters"] = list(adapters)
     from application.api.employee_console_routes import register
     register(app, adapter=None)

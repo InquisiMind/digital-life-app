@@ -457,3 +457,34 @@ def test_doubao_synth_no_section_id_omits_field(monkeypatch):
     first = fake.sent[0]
     body = json.loads(first[8:8 + int.from_bytes(first[4:8], "big")])
     assert "section_id" not in body["req_params"]
+
+
+def test_stop_playback_drains_stale_queued_chunks(monkeypatch):
+    """打断即撤队（2026-12-05 zhp 模型实锤）：stop_playback 当下清空
+    _tts_queue 里 reply_ts<水位的本实例 stale 段——同 section 合成串行锁
+    下，7 块旧回复串行白烧 ≈8s、下一短句排链尾（「文字早出声迟到 8s」
+    主诉）。水位后的新回应段与别实例段保序放行；在飞段不可撤由收货点
+    兜底。"""
+    from types import SimpleNamespace
+
+    import infrastructure.perception.web_voice as wv
+
+    stale = (1, "旧段一", "doubao:x", "+0%", "iid-q", 100.0, "sec")
+    stale2 = (2, "旧段二", "doubao:x", "+0%", "iid-q", 100.5, "sec")
+    fresh = (3, "新回应段", "doubao:x", "+0%", "iid-q", 200.0, "sec")
+    other = (4, "别实例段", "doubao:x", "+0%", "iid-r", 100.0, "sec")
+    for it in (stale, stale2, fresh, other):
+        vo._tts_queue.put(it)
+    hub = SimpleNamespace(
+        drop_tts_from=lambda iid, ts: 150.0,
+        stop_web_tts=lambda iid: False,
+    )
+    monkeypatch.setattr(wv, "get_web_voice_hub", lambda: hub)
+    assert vo.stop_playback(instance_id="iid-q") is False   # 页面无播=无打断可见态
+    kept = []
+    while True:
+        try:
+            kept.append(vo._tts_queue.get_nowait())
+        except Exception:
+            break
+    assert kept == [fresh, other]        # stale 两块当场弃尸；新回应+别实例保序

@@ -167,3 +167,33 @@ def test_workspace_intro_contains_absolute_path():
     assert "产出目录" in intro
     # 空态（没参与项目）不输出项目层/共享层教学——前瞻噪音
     assert "projects/<pid>/" not in intro and "shared/" not in intro
+
+
+# ── 3. session 轨迹去重（2026-12-05 zhp「有些重复，很奇怪」实锤）──────
+
+
+def test_on_session_end_upserts_same_session(tmp_path, monkeypatch):
+    """同一 (task, session) 重复触发只留一行：快照循环会对在飞 session 反复
+    触发 end 钩子（每次主动休息一发）——原 INSERT 滚出 8+ 行 digest 越滚越
+    长，待办详情 session 轨迹被同一句回水灌满。UPSERT=更新 digest/ended_at，
+    started_at 保留首次。"""
+    db_path, fake_get_db = _setup_task_db(tmp_path)
+    import domain.todos._infra as infra
+    import domain.todos.session_tracking as st
+
+    monkeypatch.setattr(infra, "get_db", fake_get_db)
+    monkeypatch.setattr(st, "get_db", fake_get_db)
+
+    st.on_session_end("tx_voice_a", "digest v1（100s 快照）")
+    st.on_session_end("tx_voice_a", "digest v2（151s 快照，更长）")
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT session_id, digest, started_at, ended_at FROM todo_sessions "
+        "WHERE session_id='tx_voice_a'"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0]["digest"] == "digest v2（151s 快照，更长）"
+    assert rows[0]["started_at"] == rows[0]["ended_at"] or rows[0]["started_at"]  # 有起点

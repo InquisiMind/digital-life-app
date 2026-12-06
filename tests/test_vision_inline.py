@@ -435,3 +435,92 @@ def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
     payload2 = {"messages": [{"role": "user", "content": "早前轮次"}]}
     AIAgent._apply_follow_frame(stub, payload2)
     assert len(payload2["messages"]) == 1
+
+
+# ── 视觉跟随 TTL 自动收起（2026-12-06 zhp「没有自动关闭的设计」）──────────
+
+def _follow_cfg(tmp_path, monkeypatch, vision: dict):
+    """实例 app.yaml 指向 tmp 并预写 vision 段，返回配置文件路径。"""
+    import yaml as _yaml
+
+    import infrastructure.config as ic
+
+    cfg = tmp_path / "app.yaml"
+    cfg.write_text(_yaml.safe_dump({"vision": vision}), encoding="utf-8")
+    monkeypatch.setattr(ic, "get_instance_config_path",
+                        lambda iid: str(cfg), raising=False)
+    return cfg
+
+
+def test_follow_ttl_auto_closes_after_idle(monkeypatch, tmp_path):
+    """follow 开+上次取帧超 TTL → follow_mode 就地写回关闭并返回关态。"""
+    import time as _time
+
+    import yaml as _yaml
+
+    from infrastructure.ai import vision_inline as vi
+
+    cfg = _follow_cfg(tmp_path, monkeypatch, {
+        "follow": True,
+        "follow_source": "desktop",
+        "follow_last_used": _time.time() - 3600,   # 1 小时前，> 缺省 30min
+    })
+    assert vi.follow_mode("i1") == (False, "desktop")
+    on_disk = _yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert on_disk["vision"]["follow"] is False    # 配置已写回关闭
+
+
+def test_follow_ttl_fresh_usage_stays_on(monkeypatch, tmp_path):
+    """TTL 窗口内（刚取过帧/存量补记）保持开启；存量无时间戳补记当下。"""
+    import time as _time
+
+    import yaml as _yaml
+
+    from infrastructure.ai import vision_inline as vi
+
+    cfg = _follow_cfg(tmp_path, monkeypatch, {
+        "follow": True, "follow_last_used": _time.time() - 60,
+    })
+    assert vi.follow_mode("i1") == (True, "desktop")
+    assert _yaml.safe_load(cfg.read_text(encoding="utf-8"))["vision"]["follow"] is True
+
+    # 存量 flag（无时间戳，升级前开的）→ 补记当下，给一个完整窗口，不误杀
+    cfg2 = _follow_cfg(tmp_path, monkeypatch, {"follow": True})
+    assert vi.follow_mode("i2") == (True, "desktop")
+    assert _yaml.safe_load(cfg2.read_text(encoding="utf-8"))["vision"]["follow_last_used"] > 0
+
+
+def test_follow_ttl_zero_opts_out(monkeypatch, tmp_path):
+    """follow_ttl_min=0 显式 opt-out：永不自动收起。"""
+    import time as _time
+
+    import yaml as _yaml
+
+    from infrastructure.ai import vision_inline as vi
+
+    cfg = _follow_cfg(tmp_path, monkeypatch, {
+        "follow": True, "follow_ttl_min": 0,
+        "follow_last_used": _time.time() - 86400 * 30,
+    })
+    assert vi.follow_mode("i1") == (True, "desktop")
+    assert _yaml.safe_load(cfg.read_text(encoding="utf-8"))["vision"]["follow"] is True
+
+
+def test_set_follow_mode_stamps_ttl(monkeypatch, tmp_path):
+    """开启写 follow_last_used；返回文案说清自动收起。"""
+    import time as _time
+
+    import yaml as _yaml
+
+    from infrastructure.ai import vision_inline as vi
+
+    vi.register_follow_source("desktop", lambda iid: {"path": "", "name": ""})
+    try:
+        cfg = _follow_cfg(tmp_path, monkeypatch, {})
+        ok, msg = vi.set_follow_mode("i1", True)
+        assert ok and "自动收起" in msg
+        v = _yaml.safe_load(cfg.read_text(encoding="utf-8"))["vision"]
+        assert v["follow"] is True
+        assert _time.time() - v["follow_last_used"] < 10
+    finally:
+        vi._FOLLOW_SOURCES.pop("desktop", None)

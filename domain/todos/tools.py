@@ -51,30 +51,6 @@ def _discipline_hint(tasks: list[dict] | None = None) -> str:
         return ""
 
 
-def _task_session_trail(task_id: str) -> list[dict]:
-    """待办↔session 轨迹（todo_sessions 表，session 收权钩子写入）。
-
-    2026-12-01 zhp 五点定稿⑥：待办维度记忆追踪——每条待办关联哪些
-    wake/session、各自干了什么（digest），就是这条待办的进度信息，
-    详情的一部分。查失败返回空（绝不影响工具主流程）。
-    """
-    try:
-        from ._infra import get_db
-
-        db = get_db()
-        try:
-            rows = db.execute(
-                "SELECT session_id, digest, started_at, ended_at FROM todo_sessions "
-                "WHERE task_id=? ORDER BY started_at DESC LIMIT 20",
-                (task_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            db.close()
-    except Exception:
-        return []
-
-
 def register_task_tools(
     *,
     registry: Any | None = None,
@@ -143,7 +119,10 @@ def register_task_tools(
             result = get_task(task_id)
             if not result:
                 return _j({"ok": False, "reason": f"待办 {task_id} 不存在"})
-            result["session_trail"] = _task_session_trail(task_id)
+            # session 轨迹退出工具结果（2026-12-05 zhp 拍板）：绑定粒度无相关
+            # 性校验（on_session_end 取「最新 in_progress」就挂，主动休息/reset
+            # 全挂上来）+ agent 要 session 历史可自行检索——塞详情只灌上下文
+            # （单条 tool result 18KB 实锤）。表保留：完成门禁/执行上下文内部用。
             return _j(result)
 
         if action == "update":
@@ -179,8 +158,6 @@ def register_task_tools(
             result = update_task(task_id, status="in_progress")
             if result["ok"]:
                 detail = get_task(task_id)
-                if detail is not None:
-                    detail["session_trail"] = _task_session_trail(task_id)
                 result["task_detail"] = detail
                 # 开工时刻注入方法论全文（2026-12-03 按需注入改制：T0 只留
                 # 指针，开工那一刻才是方法论的生效时刻）

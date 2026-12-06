@@ -136,6 +136,17 @@ def _read_api_key(iid: str) -> str:
     return os.getenv("LLM_API_KEY", "") or os.getenv("GLM_API_KEY", "")
 
 
+def _merge_deep(base: dict, over: dict) -> dict:
+    """两级来源的递归合并：over 单键优先，dict 值逐层下沉不整体替换。"""
+    out = dict(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge_deep(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
 def load_config(instance_id: str | None = None) -> PerceptionConfig:
     """加载感知配置。
 
@@ -176,7 +187,14 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
     except Exception:
         logger.debug("read system perception failed", exc_info=True)
         sys_perc = {}
-    perc_cfg = {**(sys_perc if isinstance(sys_perc, dict) else {}), **(app_cfg.get("perception") or {})}
+    # 实例 app.yaml perception 覆盖系统级段——但按**深合并**而非整体替换：
+    # 浅合并会把系统段（local.yaml perception.stream_asr.pace_mode/
+    # hotword_id 等）被实例只声明 provider 就整体吞掉（12-05 节拍闸配置
+    # 空转实锤）。实例级键仍单键优先，系统级字段自然下沉兜底。
+    perc_cfg = _merge_deep(
+        sys_perc if isinstance(sys_perc, dict) else {},
+        app_cfg.get("perception") or {},
+    )
 
     base_url = (
         (perc_cfg.get("base_url") or "").strip()

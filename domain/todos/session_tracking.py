@@ -110,10 +110,26 @@ def on_session_end(session_id: str, digest: str) -> None:
             return
 
         now = now_iso()
-        db.execute(
-            "INSERT INTO todo_sessions (task_id, session_id, digest, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
-            (task_id, session_id, digest, now, now),
-        )
+        # UPSERT（2026-12-05 去重，zhp「有些重复，很奇怪」实锤）：快照循环
+        # 会对同一在飞 session 反复触发本钩子（每次主动休息/周期快照一发）
+        # ——原 INSERT 每次 twin 一行，同 session_id 滚出 8+ 行、digest 越
+        # 滚越长，待办详情的 session 轨迹被同一句回水的快照灌满。一
+        # (task_id, session_id) 只留一行：重复触发=更新 digest 与 ended_at
+        # （started_at 保留首次=会话真实起点）。
+        cur = db.execute(
+            "SELECT id FROM todo_sessions WHERE task_id=? AND session_id=? ORDER BY id DESC LIMIT 1",
+            (task_id, session_id),
+        ).fetchone()
+        if cur:
+            db.execute(
+                "UPDATE todo_sessions SET digest=?, ended_at=? WHERE id=?",
+                (digest, now, cur["id"]),
+            )
+        else:
+            db.execute(
+                "INSERT INTO todo_sessions (task_id, session_id, digest, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+                (task_id, session_id, digest, now, now),
+            )
         db.commit()
         # task_reminder re-arm 已停用（2026-06-17）：每次 session 结束
         # 如果没调过执行工具就 force emit → 死循环风暴（6-14 实测 1h emit

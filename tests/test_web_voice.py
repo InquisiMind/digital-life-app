@@ -2328,3 +2328,88 @@ def test_ns_gate_exempt_during_playback(cfg, monkeypatch):
         for _ in range(24):
             session.feed_pcm(_gate_pcm(100))   # 播报中真话：原始VAD喊人声
     assert session._vad_true_run_ms > 0        # 原始 Silero 站住，不压制
+
+
+def test_speaker_check_abstains_during_playback(cfg, marker):
+    """播报期识别弃权（2026-12-05 声纹失准止损）：_tts_echo_suspect 窗内
+    identify 结果结构性不可信——不认身份（label 不落档案名）、不置 matched、
+    不刷新命中基准；窗外同一样本照常识别（对照）。"""
+    from types import SimpleNamespace
+
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    prof = SimpleNamespace(speaker_id="spk_2", label="李明", role="user")
+    with patch.object(
+        session, "_slice_sentence_pcm", lambda b, e: b"\x00" * 32000
+    ), patch(
+        "infrastructure.perception.voiceprint.embed", return_value=b"\x01" * 768
+    ), patch(
+        "infrastructure.perception.speaker_registry.get_speaker_registry",
+        return_value=SimpleNamespace(
+            identify=lambda emb: (prof, 0.7), note_agent_interaction=lambda sid: None
+        ),
+    ):
+        # ① 播报窗内：即使 identify 高置信命中（0.7），也弃权
+        with patch.object(session, "_tts_echo_suspect", return_value=True):
+            session._on_sentence("播报中传来的一句。")
+        assert session._current_speaker_label == "未知说话人"   # 不打档案标签
+        assert session._voiceprint_matched is False             # 不认身份
+        assert session._utt_matched_id == ""                    # 标注归属不落档
+        assert session._last_user_hit_at == 0.0                 # 命中基准不被动
+        # ② 窗外对照：同一样本照常识别为本人
+        with patch.object(web_voice, "is_tts_active", return_value=False):
+            session._on_sentence("安静期的同一副嗓子。")
+        assert session._current_speaker_label == "李明"
+        assert session._voiceprint_matched is True
+
+
+def test_held_release_due_cap_forces_playback(cfg):
+    """扣住硬上限（2026-12-06「未播放」实弹）：quiet 条件被背景源灌死时，
+    最老扣住段超 cap 强制放行；cap=0 禁用上限回退纯 quiet 语义。"""
+    import time as _time
+
+    session = _make_session(cfg, [])
+    stale = (b"w", "旧段", 1, 0.0, _time.time() - 30)
+    session._held_tts = [stale]
+    session._last_vad_speech_at = _time.time()          # VAD 全程"有人声"（解说）
+    session._last_partial_new_at = _time.time()         # partial 也在途
+    assert session._held_release_due() is True          # cap 兜底放行
+    session._tts_hold_cap_s = 0.0                       # 0=禁用上限
+    assert session._held_release_due() is False         # 回退纯 quiet 语义
+
+
+def test_barge_voiceprint_abstains_during_playback(cfg):
+    """播报期打断资格弃权（2026-12-06 打断不敏感根修）：_tts_echo_suspect
+    窗内 2s 环被 TTS 回声主导，identify 命中 agent_tts 会给 False 拒打断——
+    弃权=None=保守放行（12-05 拍板）。窗外同音频照常判。"""
+    from types import SimpleNamespace as _NS
+    import numpy as _np
+
+    session = _make_session(cfg, [])
+    session._barge_scope = "user"
+    session.attention = "user"
+    with patch.object(
+        session, "_tts_echo_suspect", return_value=True
+    ):
+        assert session._speaker_is_user_now() is None    # 弃权=放行打断
+    with patch.object(web_voice, "is_tts_active", return_value=False), patch(
+        "infrastructure.perception.voiceprint.embed",
+        return_value=_np.ones(192, dtype=_np.float32),
+    ), patch(
+        "infrastructure.perception.speaker_registry.get_speaker_registry",
+    ) as _reg, patch.object(
+        session, "_vp_degraded", return_value=False
+    ):
+        _reg.return_value = _NS(identify=lambda emb: (None, 0.0))
+        assert session._speaker_is_user_now() is None    # 窗外：无匹配=None（失效带兜底）
+
+
+def test_barge_voiceprint_off_returns_none(cfg, monkeypatch):
+    """声纹总开关关（2026-12-06 zhp「全部标未知说话人，声纹暂时撤掉」）：
+    barge 资格闸退场返回 None（打断只认 onset+文本闸，不查身份）。"""
+    import infrastructure.perception.web_voice as wv_mod
+
+    monkeypatch.setattr(wv_mod, "_VP_DISABLED_CACHE", True)
+    session = _make_session(cfg, [])
+    session._barge_scope = "user"
+    assert session._speaker_is_user_now() is None

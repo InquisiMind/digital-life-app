@@ -1600,12 +1600,41 @@ def stop_playback(grace_seconds: float = 2.0, instance_id: str = "") -> bool:
 
     # ① 清空水位：此后交回的合成产物（synth_begin 早于水位）在 master
     #    收货点丢弃。worker 无需实时知晓——判定单点在收货，观察迟到无害。
+    _wm = 0.0
     try:
         from infrastructure.perception.web_voice import get_web_voice_hub
 
-        get_web_voice_hub().drop_tts_from(iid, time.time())
+        _wm = get_web_voice_hub().drop_tts_from(iid, time.time())
+        if not isinstance(_wm, (int, float)):   # 测试替身/兼容壳层返回非数值时按无水位
+            _wm = 0.0
     except Exception:
         pass
+
+    # ⓪ 排队即撤（2026-12-05 zhp 模型实锤）：打断决定当下生效——还在
+    #    _tts_queue 里没开合成的旧段当场丢弃。此前只设水位等合成回来再丢，
+    #    而同 section 合成全程串行锁（会话级 section 防抽卡），打断后新回
+    #    应段排在整个 stale 链尾：679 字旧回复 7 块 ×1.2s ≈8s，下一短句
+    #    文字早出声迟到 8s 的主诉。按 reply_ts<水位过滤——打断到清队之间
+    #    入队的新回应段放行；在飞段（≤3，已被线程取走）不可撤，收货点兜底。
+    if _wm > 0 and iid:
+        _drained = 0
+        _kept: list[tuple] = []
+        while True:
+            try:
+                _item = _tts_queue.get_nowait()
+            except Exception:
+                break
+            if _item[4] == iid and _item[5] < _wm:
+                _drained += 1
+                continue
+            _kept.append(_item)
+        for _it in _kept:
+            _tts_queue.put(_it)
+        if _drained:
+            logger.info(
+                "tts queue drained on interrupt: dropped %d stale queued chunk(s) iid=%s",
+                _drained, iid[:8],
+            )
 
     # ② 停页面当前播 + 页面队列全清（stop_tts 必须无条件发，2026-10-28
     #    打断失灵主因：挂在本地判定分支里 → 浏览器永远收不到停播指令）。
@@ -1782,11 +1811,26 @@ def get_tts_voice(instance_id: str | None = None) -> str:
     不再引擎兜底默认声——没选过音色的实例保持无声，而不是莫名用
     Reed/豆包默认音色开口。speak() 对空音色按「只发文字」处理。
     """
-    return (
+    return _normalize_tts_voice(
         _get_perc_field(instance_id, "tts_voice")
         or _system_tts_voice()
         or ""
     )
+
+
+def _normalize_tts_voice(voice: str) -> str:
+    """裸豆包音色 ID 补引擎前缀（2026-12-06 实弹「换音色不生效」）。
+
+    合成路由只认 doubao:/say:/vits: 前缀（_synthesize_engine 分发）；
+    设置页音色库写入的是裸 ID（实锤：zh_female_qingchezizi_uranus_bigtts
+    落盘 local.yaml perception.tts_voice 无前缀）→ 不匹配任何引擎 →
+    落回旧链=换了没生效。读取口统一归一，写侧漏前缀也能响对音色。"""
+    v = (voice or "").strip()
+    if not v or ":" in v:
+        return v
+    if v.startswith(("zh_female", "zh_male", "BV", "female", "male")) or "_bigtts" in v:
+        return f"doubao:{v}"
+    return v
 
 
 def _system_tts_voice() -> str:

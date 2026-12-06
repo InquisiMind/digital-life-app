@@ -189,7 +189,9 @@ def test_interrupt_words_override(cfg):
 def test_echo_residue_partial_dropped_at_entry(cfg):
     """播报中回声残段入口闸（2026-12-05「回声很明显」实证）：NS 门播报豁免
     后 AEC 残段直达 ASR，与回声窗口近逐字重叠（≥0.5）的 partial 入口即弃
-    ——不显字幕、不喂断句草稿；真人抢话（覆盖率低）照常过。"""
+    ——不显字幕、不喂断句草稿；真人抢话（覆盖率低）照常过。
+    长度下限（11:35 实弹「无法正常转写」主诉）：真声短碎片（「嗯，我肯定」
+    「问题」）必然撞播报文本同词 → coverage 虚高，<6 字不判放行。"""
     pushed: list[dict] = []
     s = _make_session(cfg, pushed)
     s.note_agent_reply("小满正在播报一段很长的内容，涉及今天下午的日程安排。")
@@ -198,7 +200,16 @@ def test_echo_residue_partial_dropped_at_entry(cfg):
     ):
         s._on_partial("很长的内容，涉及今天下午的")   # 播报原文片段=回声残段
         assert not any(m.get("type") == "partial" for m in pushed)   # 不显字幕
+        s._on_partial("嗯，我肯定")                   # 真声开头短碎片：放行
+        s._on_partial("问题")                          # 播报文本里也有的词：放行
         s._on_partial("我插一句完全不同的话")          # 真人抢话：照常过
+        # 11:48 实弹回归：真声句与播报文本高字符重叠（虚词中文 coverage 虚
+        # 高 0.67-0.75）但非逐字——必须放行（裸 coverage 判据误杀主诉）
+        s._on_partial("我想看一下我这边的转写正不正常")
+        assert any(
+            m.get("type") == "partial" and "转写正不正常" in (m.get("text") or "")
+            for m in pushed
+        )
     assert any(m.get("type") == "partial" for m in pushed)
 
 

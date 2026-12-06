@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,17 @@ MATCH_THRESHOLD = 0.55
 # 同人相似度从 0.6-0.8 塌到 0.3x、全员 UNKNOWN。锚点集保留离散高置信样本，
 # 从机制上杜绝冲刷。
 ANCHOR_UPDATE_SIM = 0.60
+# 在线锚点自适应缺省冻结（2026-12-05 zhp 声纹失准止损）：identify 命中
+# ≥0.60 也不再自动平均进锚点——「换新去旧」把播报混音/背景段的"高置信"
+# 命中一并收了进去，spk_1 八锚点两两相似度实测均值仅 0.21（分布摊成散点，
+# 真人 0.41-0.46 与背景 0.37-0.49 在任何单一阈值上都切不开）。冻结=档案
+# 回归报名态，只认人显式给的样本（absorb/enroll 不受影响）。
+# VP_ANCHOR_AUTO_UPDATE=1 可临时恢复旧行为观测。
+ANCHOR_AUTO_UPDATE = os.getenv("VP_ANCHOR_AUTO_UPDATE", "").strip().lower() in (
+    "1",
+    "true",
+    "on",
+)
 # 自动成为 user 需要的最少"触发过 agent 回应"句数
 AUTO_USER_MIN_SENTENCES = 2
 
@@ -251,7 +263,9 @@ class SpeakerRegistry:
             if best is not None and best_sim >= best.effective_threshold(MATCH_THRESHOLD):
                 # 锚点收纳门槛：低置信命中只计数/刷新 last_seen，不动锚点集
                 # ——带噪句子不再把档案拖向"平均噪声"（2026-11-02 漂移根因）
-                if best_sim >= ANCHOR_UPDATE_SIM:
+                # 高置信命中同样冻结（2026-12-05 ANCHOR_AUTO_UPDATE 缺省关）：
+                # 在线平均正是锚点摊宽的来路，显式标注/报名之外一律只读。
+                if ANCHOR_AUTO_UPDATE and best_sim >= ANCHOR_UPDATE_SIM:
                     best.update(embedding)
                     self._save()
                 else:

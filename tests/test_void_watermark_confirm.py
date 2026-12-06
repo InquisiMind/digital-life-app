@@ -80,6 +80,12 @@ def _session(raw_text: str = "", *, live: bool = True) -> WebVoiceSession:
     s._void_reply_ts = 0.0
     s._last_submit_ts = 0.0
     s._gate_open = False
+    # 区间账本四件套（12-03 落库的 flush 消费水位推进所需；本夹具绕过
+    # __init__，新属性在此补位）
+    s._consumed_abs_hi = 0
+    s._asr_heard_abs = 0
+    s._pcm_dropped = 0
+    s._pcm_ring = []
     s._vad_is_user = None
     s._held_tts = []
     s._log_stuck_if_any = lambda: None

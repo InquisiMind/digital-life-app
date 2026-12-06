@@ -107,3 +107,29 @@ class TestAttentionGate:
         reg.enroll_user(_vec(1), label="李明")
         prof, sim = reg.identify(_vec(1))
         assert prof.role == "user" and sim >= sr.MATCH_THRESHOLD
+
+
+class TestAnchorFreeze:
+    """在线锚点冻结（2026-12-05 声纹失准止损）：identify 命中一律只读，
+    档案只认显式给的样本（absorb/enroll）。VP_ANCHOR_AUTO_UPDATE=1 恢复旧行为。"""
+
+    def test_high_confidence_hit_does_not_update(self, reg, monkeypatch):
+        """sim≥0.60 的命中也冻结：锚点零变化，只计数。"""
+        monkeypatch.setattr(sr, "ANCHOR_AUTO_UPDATE", False)
+        p = reg.enroll_user(_vec(1), label="李明")
+        before = [a.copy() for a in p.anchors]
+        before_centroid = p.centroid.copy()
+        prof, sim = reg.identify(_vec(1, jitter=0.01))
+        assert prof is p and sim >= sr.ANCHOR_UPDATE_SIM
+        assert np.array_equal(p.anchors[0], before[0])
+        assert np.array_equal(p.centroid, before_centroid)
+        assert p.count == 2                              # 句数照计
+
+    def test_env_flag_restores_online_update(self, reg, monkeypatch):
+        """VP_ANCHOR_AUTO_UPDATE=1：恢复在线收纳（换新去旧旧行为）。"""
+        monkeypatch.setattr(sr, "ANCHOR_AUTO_UPDATE", True)
+        p = reg.enroll_user(_vec(1), label="李明")
+        before = [a.copy() for a in p.anchors]
+        prof, sim = reg.identify(_vec(1, jitter=0.01))
+        assert prof is p and sim >= sr.ANCHOR_UPDATE_SIM
+        assert not np.array_equal(p.anchors[0], before[0])   # 锚点被拉动（旧行为）

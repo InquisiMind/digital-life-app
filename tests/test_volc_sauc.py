@@ -435,3 +435,25 @@ def test_pace_mode_plumbed_from_yaml(monkeypatch, tmp_path):
     assert stream._pace_mode == "enforce"
     stream2 = VolcSaucStream(app_id="a", access_key="k", pace_mode="off")
     assert stream2._pace_mode == "off"
+
+
+def test_perception_stream_asr_deep_merge_not_swallowed():
+    """实例 app.yaml 只声明 stream_asr.provider 不得吞掉系统级字段
+    （12-05 实锤：浅合并令 local.yaml perception.stream_asr.pace_mode
+    空转——实例段整体替换吃掉系统 pace_mode/hotword_id）。深合并后
+    两键共存；实例显式改键仍单键优先（off 可下达到实例）。"""
+    from infrastructure.perception.config import _merge_deep
+
+    sys_perc = {
+        "stream_asr": {
+            "provider": "volc_sauc",
+            "pace_mode": "enforce",
+            "hotword_id": "hw1",
+        }
+    }
+    merged = _merge_deep(sys_perc, {"stream_asr": {"provider": "volc_sauc"}})
+    assert merged["stream_asr"]["pace_mode"] == "enforce"
+    assert merged["stream_asr"]["hotword_id"] == "hw1"
+    assert merged["stream_asr"]["provider"] == "volc_sauc"
+    merged2 = _merge_deep(sys_perc, {"stream_asr": {"pace_mode": "off"}})
+    assert merged2["stream_asr"]["pace_mode"] == "off"

@@ -527,6 +527,17 @@ async def _handle_voice_push_tts(request: web.Request) -> web.Response:
         ok = get_web_voice_hub().push_tts_audio(iid, audio, text, seq, t0, reply_ts)
         return web.json_response({"ok": bool(ok)})
     except Exception as exc:
+        # 观测（2026-12-06）：此前 500 只回 body 不落日志——段被静默丢弃只能
+        # 靠 HTTP access 行倒推（实弹：10:11:06 一段长音频 500 无声无息）。
+        import logging as _log
+
+        _log.getLogger(__name__).warning(
+            "push_tts failed (audio_b64_len=%s iid=%s text=%r): %s",
+            len(str(data.get("audio_b64") or "")) if isinstance(data, dict) else "?",
+            data.get("instance") if isinstance(data, dict) else "?",
+            (data.get("text") or "")[:24] if isinstance(data, dict) else "?",
+            exc,
+        )
         return web.json_response({"ok": False, "reason": str(exc)}, status=500)
 
 

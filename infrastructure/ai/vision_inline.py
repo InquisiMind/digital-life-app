@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import logging
 import mimetypes
+import time
 from pathlib import Path
 from typing import Any
 
@@ -202,21 +203,82 @@ def get_follow_frame(source: str, instance_id: str) -> dict[str, Any] | None:
     return None
 
 
-def follow_mode(instance_id: str) -> tuple[bool, str]:
-    """读实例视觉跟随状态 → (enabled, source)。缺省关/desktop。"""
+def _load_follow_cfg(instance_id: str):
+    """读实例配置 → (路径, 整 cfg, vision 段)。读不到 → (None, {}, {})。"""
     try:
         import yaml
 
         from infrastructure.config import get_instance_config_path
         p = get_instance_config_path(instance_id)
         if not p or not Path(p).exists():
-            return False, "desktop"
+            return None, {}, {}
         cfg = yaml.safe_load(Path(p).read_text(encoding="utf-8")) or {}
-        v = cfg.get("vision") or {}
-        source = str(v.get("follow_source") or "desktop").strip() or "desktop"
-        return bool(v.get("follow")), source
+        return Path(p), cfg, cfg.setdefault("vision", {})
     except Exception:
+        return None, {}, {}
+
+
+def _save_follow_cfg(path, cfg) -> bool:
+    try:
+        import yaml
+
+        path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False),
+                        encoding="utf-8")
+        return True
+    except Exception:
+        logger.debug("follow cfg write failed", exc_info=True)
+        return False
+
+
+# 跟随自动收起的缺省 TTL（2026-12-06 zhp「没有自动关闭的设计，agent 一直开着」）
+_FOLLOW_TTL_MIN_DEFAULT = 30.0
+
+
+def _follow_ttl_s(v: dict[str, Any]) -> float:
+    """跟随自动收起 TTL（秒）。follow_ttl_min 显式 0 = 永不过期（opt-out）。"""
+    raw = v.get("follow_ttl_min")
+    if raw is None:
+        return _FOLLOW_TTL_MIN_DEFAULT * 60.0
+    try:
+        return max(float(raw), 0.0) * 60.0
+    except (TypeError, ValueError):
+        return _FOLLOW_TTL_MIN_DEFAULT * 60.0
+
+
+def follow_mode(instance_id: str) -> tuple[bool, str]:
+    """读实例视觉跟随状态 → (enabled, source)。缺省关/desktop。
+
+    TTL 自动收起（2026-12-06）：follow 开着但距最近一次真正取帧超过
+    follow_ttl_min（缺省 30 分钟）→ 就地写回关闭。对话停止=跟随使命结束，
+    不依赖生命周期钩子；每次成功取帧会刷新计时（滚动会话窗）。
+    存量 flag 无时间戳 → 补记当下（从现在起给一个完整 TTL 窗口）。
+    """
+    path, cfg, v = _load_follow_cfg(instance_id)
+    if path is None:
         return False, "desktop"
+    source = str(v.get("follow_source") or "desktop").strip() or "desktop"
+    if not v.get("follow"):
+        return False, source
+    now = time.time()
+    try:
+        last = float(v.get("follow_last_used") or 0.0)
+    except (TypeError, ValueError):
+        last = 0.0
+    ttl_s = _follow_ttl_s(v)
+    if ttl_s > 0 and now - last > ttl_s:
+        if last <= 0:
+            # 存量开关（升级前开的）无时间戳：补记当下，给一个完整窗口
+            v["follow_last_used"] = now
+            _save_follow_cfg(path, cfg)
+        else:
+            v["follow"] = False
+            _save_follow_cfg(path, cfg)
+            logger.info(
+                "vision follow auto-closed (idle %.0fmin > ttl %.0fmin) iid=%s",
+                (now - last) / 60.0, ttl_s / 60.0, instance_id,
+            )
+            return False, source
+    return True, source
 
 
 def set_follow_mode(instance_id: str, enabled: bool,
@@ -225,36 +287,32 @@ def set_follow_mode(instance_id: str, enabled: bool,
 
     Returns:
         (ok, 提示文案)。"""
-    try:
-        import yaml
-
-        from infrastructure.config import get_instance_config_path
-        p = get_instance_config_path(instance_id)
-        if not p:
-            return False, "找不到实例配置"
-        p = Path(p)
-        if source is not None:
-            src = source.strip().lower()
-            if src not in _FOLLOW_SOURCES:
-                names = "/".join(follow_source_names()) or "（无已注册源）"
-                return False, f"没有 {source} 这个视觉源（可用：{names}）"
-        cfg = {}
-        if p.exists():
-            cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        v = cfg.setdefault("vision", {})
-        v["follow"] = bool(enabled)
-        if source is not None:
-            v["follow_source"] = source.strip().lower()
-        elif not v.get("follow_source"):
-            v["follow_source"] = "desktop"
-        p.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False),
-                     encoding="utf-8")
-        src = str(v.get("follow_source"))
-        msg = (f"视觉跟随已开启（源：{src}）——此后每轮思考都自动带上{src}的实时画面。"
-               if enabled else "视觉跟随已关闭。")
-        return True, msg
-    except Exception as exc:
-        return False, f"写入失败：{exc}"
+    path, cfg, v = _load_follow_cfg(instance_id)
+    if path is None:
+        return False, "找不到实例配置"
+    if source is not None:
+        src = source.strip().lower()
+        if src not in _FOLLOW_SOURCES:
+            names = "/".join(follow_source_names()) or "（无已注册源）"
+            return False, f"没有 {source} 这个视觉源（可用：{names}）"
+    v["follow"] = bool(enabled)
+    if source is not None:
+        v["follow_source"] = source.strip().lower()
+    elif not v.get("follow_source"):
+        v["follow_source"] = "desktop"
+    ttl_s = _follow_ttl_s(v)
+    if enabled:
+        v["follow_last_used"] = time.time()
+    if not _save_follow_cfg(path, cfg):
+        return False, "写入失败"
+    src = str(v.get("follow_source"))
+    ttl_note = (
+        f"对话停止约 {ttl_s / 60.0:.0f} 分钟后自动收起" if ttl_s > 0 else "不会自动收起（follow_ttl_min=0）"
+    )
+    msg = (f"视觉跟随已开启（源：{src}）——此后每轮思考都自动带上{src}的实时画面，"
+           f"{ttl_note}。"
+           if enabled else "视觉跟随已关闭。")
+    return True, msg
 
 
 def build_follow_frame_message(instance_id: str, model: str,
@@ -269,6 +327,13 @@ def build_follow_frame_message(instance_id: str, model: str,
     parts, hints = load_image_parts([frame])
     if not parts:
         return None
+    # 真取到帧=跟随在被真实使用：刷新 TTL 计时（滚动会话窗，2026-12-06）。
+    # 只在有对话语境的交互轮被调用（agent 咽喉已挡后台唤醒）→ 计时随
+    # 对话滚动、随停止自然过期。
+    path, cfg, v = _load_follow_cfg(instance_id)
+    if path is not None and v.get("follow"):
+        v["follow_last_used"] = time.time()
+        _save_follow_cfg(path, cfg)
     text = label or f"（视觉跟随 · {source} 实时画面）"
     if hints:
         text += "\n" + "\n".join(hints)

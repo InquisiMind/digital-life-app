@@ -422,6 +422,11 @@ class WebVoiceSession:
     # 主动 finish；下个人声命中再重开（preroll 补句头）。10s>句间自然停顿
     # （3~5s 不断流免重开握手），也 >说完落句（definite ~1s 到）的安全线。
     STREAM_IDLE_CLOSE_S = 10.0
+    # 抢话扣住硬上限（2026-12-06 zhp「未播放」实弹落地）：扣住超此时长强制
+    # 补播。背景源（游戏解说）持续人声把 hold 判定灌满——23:58 实测扣 43s
+    # 才等来换气，10:33 起 release_ready 也永难满足=段无限滞留界面全「未播
+    # 放」。宁可限量盖、不可无限哑。TTS_HOLD_CAP_S 环境变量可调，0=禁用上限。
+    TTS_HOLD_CAP_S_DEFAULT = 8.0
     _REPLAY_MARGIN_B = 38400   # 重开回放往人声锚前多喂的字节（1.2s×32B/ms，盖 VAD 触发延迟）
 
     # TTS 下发→播完的回声活动窗（2026-11-05 壳模式播放回报缺失的近似）：
@@ -684,6 +689,10 @@ class WebVoiceSession:
         self._stuck_ban_used = False   # 本回合禁手已用过（definite 到/带锚重开复位）
         self._vad_true_run_ms: float = 0.0    # 连续 VAD 人声帧累计毫秒（开口武装去抖材料）
         self._held_tts: list[tuple[bytes, str, int, float, float]] = []  # 抢话扣住待放的 TTS（wav,text,seq,reply_ts,held_at；有界，停嘴补播）
+        try:   # 扣住硬上限档位（TTS_HOLD_CAP_S，0=禁用；2026-12-06 见 TTS_HOLD_CAP_S_DEFAULT 注）
+            self._tts_hold_cap_s = float(os.getenv("TTS_HOLD_CAP_S", "") or self.TTS_HOLD_CAP_S_DEFAULT)
+        except ValueError:
+            self._tts_hold_cap_s = self.TTS_HOLD_CAP_S_DEFAULT
         self._playback_stopped_at: tuple[int, str, float] | None = None   # 壳回报的打断位置
         self._last_submit_ts = 0.0   # 最近一次用户话提交时刻
         # 旧回复作废水位（2026-11-09 zhp"整段未播"根修）：armed（回复开始生成）
@@ -925,6 +934,30 @@ class WebVoiceSession:
         if time.time() - self._last_partial_new_at <= 2.0:
             return False
         return not self._buf.pending_content()
+
+    def _held_release_due(self) -> bool:
+        """补播触发判定（2026-12-06 抢话抑制环溢止损）。
+
+        两条放行路：
+        - quiet：停嘴 2s + 转写收口（原语义，正常对话主路）。
+        - cap：最老扣住段时长撞硬上限 → 强制放行。扣住本来是"别盖过说话
+          人"，无限扣=变成吞（界面全「未播放」）。代际仍由补播口两道水位
+          闸逐段过滤，坏代际照丢。
+        """
+        if not self._held_tts:
+            return False
+        cap = getattr(self, "_tts_hold_cap_s", 0.0)
+        if cap <= 0:
+            return (
+                time.time() - self._last_vad_speech_at > 2.0
+                and self._held_release_ready()
+            )
+        if time.time() - self._held_tts[0][4] > cap:
+            return True
+        return (
+            time.time() - self._last_vad_speech_at > 2.0
+            and self._held_release_ready()
+        )
 
     def hold_tts_audio(self, wav_bytes: bytes, text: str, seq: int,
                        reply_ts: float = 0.0) -> None:
@@ -1463,7 +1496,7 @@ class WebVoiceSession:
         # 扣住 TTS 补播（2026-11-10 zhp B"迟放好过吞"）：连续 2s 无真声=窗口
         # 残烟散尽，把抢话期扣住的段按序补播。VAD 缺席时 _last_vad_speech_at
         # 恒 0 → 差值巨大 → 空队列检查直过，无副作用。
-        if self._held_tts and time.time() - self._last_vad_speech_at > 2.0 and self._held_release_ready():
+        if self._held_tts and self._held_release_due():
             self._release_held_tts()
         # ── PCM 门控（2026-10-30 zhp："说完了很久不转写完成"根治）──
         # VAD 优先（业界标准声学层）：silero 帧级判人声——键盘/空调/人声频
@@ -1747,6 +1780,15 @@ class WebVoiceSession:
                     if zero_abs is not None:
                         self._note_stream_zero(zero_abs, conn=stream)
                     self._stream = stream
+                    # 重开观测（2026-12-05「播报中无法转写」11:35 死窗排障）：
+                    # 开流是静默动作，死窗归因缺一手信息——开流时刻+回放时长
+                    # 一条到底。回放 0s=睡着期开流却没带上断流缝音频（链路病）。
+                    logger.info(
+                        "voice-asr stream reopened: replay=%.1fs since_fail=%.1fs",
+                        (len(self._pcm_ring) - max(zero_abs - self._pcm_dropped, 0)
+                         if zero_abs is not None else 0.0) / 32000.0,
+                        time.time() - getattr(self, "_last_reopen_fail_at", 0.0),
+                    )
                     # 发布后立即排水（仍在锁内）：回放窗口期间到达、落在
                     # preroll 里的活帧按序补喂——门开着也没人冲预滚，缺排水
                     # 这段话就从流里消失（ASR 断文）
@@ -2019,16 +2061,18 @@ class WebVoiceSession:
         if self._enroll_left > 0:
             return   # 注册模式：转写只入档，草稿/打断链路全部不走
         # ── 播报中回声残段入口闸（2026-12-05 自打断+回声明显实证）──────
-        # NS 门播报豁免后 AEC 残段直达 ASR；partial 与回声窗口近逐字重叠
-        # （≥0.5，比打断侧 imm_cov 紧——真人抢话哪怕含重叠词也远低于此，
-        # 10:36 实测 0.17-0.33）= 自己声音的转写残片，入口即弃：不显字幕、
-        # 不喂断句草稿、不触发打断。句级同声纹硬杀仍作后备。
+        # NS 门播报豁免后 AEC 残段直达 ASR；与回声窗口**逐字包含**（或近逐
+        # 字 ≥0.85 且 ≥10 字，见 _echo_residue_hit）的 partial=自己播报的转
+        # 写残片，入口即弃：不显字幕、不喂断句草稿、不触发打断。句级同声
+        # 纹硬杀仍作后备。
+        # 11:48 实弹改制：裸 coverage（≥0.5）对虚词中文系统性虚高——真人
+        # 短句「我想看一」对任意播报文本都撞 0.75 被误杀，播报中字幕开不
+        # 出来（「无法正常转写」主诉）；逐字包含才是残段的无歧义签名。
         _t0 = (text or "").strip()
         if (
             _t0
             and self._tts_echo_suspect()
-            and _text_coverage(_t0, self._recent_echo_window())
-            >= 0.5
+            and _echo_residue_hit(_t0, self._recent_echo_window(), min_len=6)
         ):
             logger.info("partial dropped (echo residue during playback): %r", _t0[:24])
             return
@@ -2174,6 +2218,20 @@ class WebVoiceSession:
         保守放行。"""
         if getattr(self, "_barge_scope", "user") == "anyone":
             return None   # 任何人可打断：声纹层不设限（None=保守放行，覆盖率回声防线仍在）
+        if (os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg()
+                or getattr(self, "_vp_force_off", False)):
+            return None   # 声纹关（2026-12-06 zhp「全部标未知说话人」）：资格闸退场，打断只认 onset+文本闸
+        # 播报期声纹弃权（2026-12-06「打断不敏感」根修）：partial 级打断资格
+        # 拿最近 2s 环提声纹，播报窗内环被 TTS 回声主导 → identify 稳定命中
+        # agent_tts（background，非关注集合）→ False=「不是用户」→ 打断被拒
+        # （音色越响判得越死，10:36 换云端音色后 partial 级打断归零实弹）。
+        # 与主识别路径同原则：污染窗识别结构性不可信，弃权=None=保守放行
+        # （12-05 拍板「None 保守放行=打断放行」；旁人防线在 ≥3 字非回声
+        # onset 与文本层，回声在声学层消）。
+        if self._tts_echo_suspect():
+            self._barge_vp_at = time.time()
+            self._barge_vp_user = None
+            return None
         now = time.time()
         if now - self._barge_vp_at < 0.6:
             return self._barge_vp_user
@@ -2814,18 +2872,23 @@ class WebVoiceSession:
         # 层是唯一活着的判据——「地点」coverage=0.50 钻过 0.6 线 → 停播 seq=12
         # +注入假事件（「未知说话人：地点」）双伤害。已确认本人（matched）不吃
         # 这档：重录声纹后真人短引述（"比亚迪"）不受影响。
-        _imm_cov = float(self._sens.get("imm_cov", 0.35))
         _imm_len = int(self._sens.get("imm_len", 6))
+        # 判据改制（2026-12-05 11:48 实弹）：coverage 阈值（严格档 0.35/
+        # 旧线 0.6）对虚词中文系统性虚高——真人「我想看一」撞 0.75 被杀、
+        # 整句只剩「好」。两档统一换 _echo_residue_hit：逐字包含（严格档
+        # min_len=1 保住「地点」类原文残段；主档 min_len=6）或近逐字兜底。
         if (
             _live
             and not getattr(self, "_voiceprint_matched", False)
             and len(text) < _imm_len
-            and coverage >= _imm_cov
+            and _echo_residue_hit(text, self._recent_echo_window(), min_len=1)
         ):
             _drop = True
         else:
             _gate_on = (len(text) >= 6) or _tts_recent
-            _drop = _gate_on and coverage >= float(self._sens.get("echo_cov", 0.6))
+            _drop = _gate_on and _echo_residue_hit(
+                text, self._recent_echo_window(), min_len=6
+            )
         if not _drop:
             self._last_echo_gate_text = ""   # 真人句过闸：熔断基准清空
             return False
@@ -2912,6 +2975,19 @@ class WebVoiceSession:
                     # 只有"库里没有的声音"才回头做 TTS 回声硬杀。
                     registry = get_speaker_registry(self.instance_id)
                     profile, sim = registry.identify(emb)  # 自动注册已关：无匹配→profile=None
+                    # 播报期识别弃权（2026-12-05 zhp 声纹失准止损）：播报活跃
+                    # 窗内 2s 环被 TTS+环境混音污染，identify 结果结构性不可信
+                    # （背景源 sim 0.37-0.49 与真人 0.41-0.46 分布重叠骑线）
+                    # ——不认身份、不打标签、不刷新命中基准（污染段冒充命中
+                    # 会把失效带基准一起带偏，解说洪流标"浩普"即此路径）。
+                    # TTS 回声硬杀与注意力门按未知声音照常裁决；打断资格走
+                    # partial 级 onset（≥3 字非回声即断），不依赖此处。
+                    if self._tts_echo_suspect():
+                        logger.info(
+                            "web-voice speaker check abstained (playback window): sim=%.2f",
+                            sim,
+                        )
+                        profile = None
                     # 命中门槛 0.45（2026-11-01 交接 P2b：本人 25 样本仍不命中）：
                     # 注册表 MATCH_THRESHOLD=0.55 对"注册样本 vs 实时麦克风句"跨
                     # 通道相似度偏严。实测间隔宽阔（真人自比 ≈0.6-0.77 / TTS 对
@@ -4531,6 +4607,33 @@ _END_PHRASES_SUFFIX = ("好了", "就这样", "说完了", "可以了", "你说�
                        "轮到你了", "开始吧", "问吧", "就这些")
 
 
+def _norm_echo_text(s: str) -> str:
+    """剥标点/空白后的回声比对域：RTASR 意译主要丢标点，剥掉即对齐。"""
+    return "".join(ch for ch in (s or "") if ch.isalnum())
+
+
+def _echo_residue_hit(text: str, recent: str, min_len: int = 6) -> bool:
+    """真回声残段判据（2026-12-05 11:48 实弹改制）：剥标点后逐字包含，
+    或近逐字重集（≥0.85 且 ≥10 字）。
+
+    为什么裸 coverage 阈值退役：字符重集重叠对虚词中文系统性虚高——真人句
+    「我想看一」（4 字全虚词）对任意 400 字播报文本都撞 0.75，句级闸直接
+    误杀（实弹：整句只剩「好」入账）。逐字包含=真残段的唯一无歧义签名
+    （残响就是播报文案的片段，意译差异主要是标点）；重集 0.85+ 且 10 字
+    以上留作改序残响兜底。min_len 是包含判据的长度资格——真声短插话
+    （好/嗯/对）哪怕撞上窗口同字也不该判死，宁可放过极短真残段。
+    """
+    t = _norm_echo_text(text)
+    if len(t) < min_len:
+        return False
+    w = _norm_echo_text((recent or "")[-400:])
+    if not w:
+        return False
+    if t in w:
+        return True
+    return len(t) >= 10 and _text_coverage(text, recent) >= 0.85
+
+
 def _text_coverage(partial: str, recent: str) -> float:
     """回声得分：partial 与播报文本的"字符重集重叠"（意译容忍）。
 
@@ -4835,10 +4938,14 @@ class WebVoiceHub:
             logger.info("web tts 放行（窗口残烟已散）seq=%s: %r", seq, text[:24])
         return bool(session.push_tts_audio(wav_bytes, text, seq))
 
-    def drop_tts_from(self, instance_id: str, ts: float) -> None:
-        """设清空水位（统一清空动作 stop_playback 的裁决材料写入点）。"""
+    def drop_tts_from(self, instance_id: str, ts: float) -> float:
+        """设清空水位（统一清空动作 stop_playback 的裁决材料写入点）。
+
+        返回生效水位值——stop_playback 的「排队即撤」用同一条线过滤
+        _tts_queue（打断决定当下生效，不等合成回来再丢）。"""
         if instance_id:
             self._drop_until[instance_id] = ts
+        return ts if instance_id else 0.0
 
     def note_user_submit(self, instance_id: str) -> None:
         """用户话提交（打字路径；语音成句走 session.note_submit）。
