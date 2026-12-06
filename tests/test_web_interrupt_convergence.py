@@ -175,13 +175,16 @@ def test_stop_command_zero_gate_under_onset(cfg):
 
 
 def test_interrupt_words_override(cfg):
-    """interrupt_words 非空=完全接管；空=内置表。definite 级哨兵同源。"""
+    """interrupt_words 非空=完全接管；空=内置表。definite 级哨兵同源。
+
+    配置走真实路径：hub → session.apply_settings（2026-12-06 B3 修复前这里
+    读的是会话上不存在的 settings 属性，异常被吞、恒回落内置表——配了从不生效）。"""
     pushed: list[dict] = []
     s = _make_session(cfg, pushed)
-    s.settings = {"interrupt_words": ["好"]}   # 真会话在 start 后装载；测试直挂
+    s.apply_settings({"interrupt_words": ["好"]})
     assert s._interrupt_triggered("你好吗") is True          # 配置含即触发
     assert s._interrupt_triggered("等一下") is False         # 接管后内置词失效
-    s.settings["interrupt_words"] = []
+    s.apply_settings({"interrupt_words": []})
     assert s._interrupt_triggered("等一下") is True          # 回落内置表
     assert s._interrupt_triggered("你好吗") is False
 

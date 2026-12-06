@@ -11,7 +11,9 @@
   时刻（at）：墙钟秒，可注入（测试用假时钟）——只用于超时类窗口
     （"静默多久了""播完多久了"）。
 
-边界：区间与文本记录都有界（环形 deque），另有不截断的单调计数器供推算。
+边界：区间与文本记录都有界（环形 deque）。"已下发未开播的段"逐段记账
+（队列被清空时整批销账），不用计数器相减推算——推算在停播后会留下永远
+对不上的账。
 """
 from __future__ import annotations
 
@@ -21,6 +23,10 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 BYTES_PER_MS = 32  # 16000 Hz × 16 bit 单声道
+
+# 回声比对的原文窗口：最近起播的这么多个段。转写比声音晚约 1s 到达，
+# 一条回声可能跨段（上一段的尾巴 + 这一段的开头）。
+STARTED_TEXT_SEGMENTS = 4
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,7 @@ class VoiceFacts:
         *,
         max_spans: int = 4000,
         max_texts: int = 300,
+        max_started: int = STARTED_TEXT_SEGMENTS,
     ) -> None:
         self._clock = clock
         self.pos = 0                      # 采集位置：最近一帧写完后的环绝对位
@@ -71,13 +78,15 @@ class VoiceFacts:
         self.partials: deque[tuple[float, str]] = deque(maxlen=max_texts)
         self.sentences: deque[tuple[float, str, int, int]] = deque(maxlen=max_texts)
         self.submissions: deque[tuple[float, str]] = deque(maxlen=max_texts)
+        # 播放器按下发顺序起播：已下发未开播的段逐段排队，起播即出队
+        self._unstarted: deque[SentSegment] = deque()
+        self.started: deque[str] = deque(maxlen=max_started)   # 最近起播的段文本
+        self._current: SentSegment | None = None               # 正在播的段
         self._voice_open: Span | None = None
         self._playback_open: Span | None = None
         self._last_playback_end_at: float | None = None
         self._last_voice_end_at: float | None = None
-        # 单调计数器（不受 deque 截断影响）：推算"已下发未开播"的段数
-        self.sent_count = 0
-        self.playback_start_count = 0
+        self._last_transcript_at: float | None = None
 
     # ── 记录 ──────────────────────────────────────────────────────────────
 
@@ -101,8 +110,9 @@ class VoiceFacts:
     def note_playback(self, started: bool) -> Span | None:
         """播放器上报：一段语音开始出声 / 本段播完或被打断。
 
-        返回本次被关闭的播放区间（started=True 或没有进行中的区间时为 None）。
-        上一次的结束上报丢失时（播放器中途换段），新开始先把旧区间按现在封口。
+        起播 = 队首的未开播段出队（播放器按序播）；返回本次被关闭的播放
+        区间（started=True 或没有进行中的区间时为 None）。上一次的结束
+        上报丢失时（播放器中途换段），新开始先把旧区间按现在封口。
         """
         at = self._clock()
         if started:
@@ -110,34 +120,42 @@ class VoiceFacts:
                 self._seal(self._playback_open, self.playback, at)
             self._playback_open = Span(self.pos, at)
             self.playback.append(self._playback_open)
-            self.playback_start_count += 1
+            self._current = self._unstarted.popleft() if self._unstarted else None
+            if self._current is not None and self._current.text:
+                self.started.append(self._current.text)
             return None
         if self._playback_open is None:
             return None
         closed = self._seal(self._playback_open, self.playback, at)
         self._playback_open = None
+        self._current = None
         self._last_playback_end_at = at
         return closed
 
     def note_segment_sent(self, seq: int, text: str, duration_s: float = 0.0) -> None:
-        """一段语音下发给播放器。"""
-        self.sent.append(
-            SentSegment(int(seq), (text or "").strip(), self._clock(), self.pos,
-                        float(duration_s))
-        )
-        self.sent_count += 1
+        """一段语音下发给播放器（排进待播队列）。"""
+        seg = SentSegment(int(seq), (text or "").strip(), self._clock(), self.pos,
+                          float(duration_s))
+        self.sent.append(seg)
+        self._unstarted.append(seg)
+
+    def note_queue_cleared(self) -> None:
+        """播放队列被清空（停播 / 打断 / 关闭）：未开播的段全部作废。"""
+        self._unstarted.clear()
 
     def note_partial(self, text: str) -> None:
         """转写流吐出一条增量字幕（流级累积全量）。"""
         t = (text or "").strip()
         if t:
             self.partials.append((self._clock(), t))
+            self._last_transcript_at = self._clock()
 
     def note_sentence(self, text: str, bg_ms: int = 0, ed_ms: int = 0) -> None:
         """转写流确认一句话（含流内起止毫秒）。"""
         t = (text or "").strip()
         if t:
             self.sentences.append((self._clock(), t, int(bg_ms), int(ed_ms)))
+            self._last_transcript_at = self._clock()
 
     def note_submission(self, text: str) -> None:
         """一段对方的话成句提交（交给 agent）。"""
@@ -160,9 +178,14 @@ class VoiceFacts:
         return self._last_playback_end_at
 
     @property
+    def current_segment(self) -> SentSegment | None:
+        """播放器正在播的段（以起播上报为准；没在播 = None）。"""
+        return self._current
+
+    @property
     def pending_segments(self) -> int:
-        """已下发但还没开播的段数（按上报次数推算，下界 0）。"""
-        return max(0, self.sent_count - self.playback_start_count)
+        """已下发但还没开播的段数。"""
+        return len(self._unstarted)
 
     def since_playback_end(self) -> float | None:
         """最近一次播放结束至今的秒数。正在出声或本会话从未播过 = None。"""
@@ -176,9 +199,19 @@ class VoiceFacts:
             return None
         return max(0.0, self._clock() - self._last_voice_end_at)
 
-    def agent_text(self, limit: int = 2400) -> str:
-        """已下发段的文本串联——扬声器收回来的只可能是这些话。"""
-        return "\n".join(seg.text for seg in self.sent if seg.text)[-limit:]
+    def since_transcript(self) -> float | None:
+        """最近一条转写（增量或成句）到达至今的秒数。从未有过 = None。"""
+        if self._last_transcript_at is None:
+            return None
+        return max(0.0, self._clock() - self._last_transcript_at)
+
+    def played_text(self) -> str:
+        """已起播的段的文本串联——扬声器收回来的只可能是这些话。
+
+        还没出声的段不算（下发 ≠ 出声）；只留最近几段，早先播完的文字
+        不会被当成回声的原文。
+        """
+        return "\n".join(self.started)
 
     def snapshot(self) -> dict[str, object]:
         """当前状态的紧凑投影（日志/调试用）。"""
@@ -189,6 +222,7 @@ class VoiceFacts:
             "pending_segments": self.pending_segments,
             "since_playback_end": self.since_playback_end(),
             "since_voice_end": self.since_voice_end(),
+            "since_transcript": self.since_transcript(),
         }
 
     # ── 内部 ──────────────────────────────────────────────────────────────

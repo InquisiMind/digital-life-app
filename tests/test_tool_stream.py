@@ -14,6 +14,7 @@ from infrastructure.ai.tool_stream import (
     TextFieldSentenceStream,
     safe_text_prefix,
 )
+from infrastructure.perception.voice import keywords
 
 
 def _feed_fragments(text_value: str, chunk: int = 3):
@@ -470,8 +471,8 @@ def test_stop_command_zero_threshold():
         sess._maybe_barge_in("那你先停吧。")
         assert len(stopped) == 2
     # 非喊停的普通内容不走快路
-    assert wv._is_stop_command("帮我停一下这个定时任务再重启") is False
-    assert wv._is_stop_command("我们停下来讨论一下方案") is False or True  # "停下"开头≠收尾，应为 False
+    assert keywords.is_stop_command("帮我停一下这个定时任务再重启") is False
+    assert keywords.is_stop_command("我们停下来讨论一下方案") is False or True  # "停下"开头≠收尾，应为 False
 
 
 def test_white_text_always_stops_playback():

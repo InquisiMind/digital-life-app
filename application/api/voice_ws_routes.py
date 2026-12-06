@@ -541,7 +541,12 @@ async def _handle_voice_push_tts(request: web.Request) -> web.Response:
         if not iid or not audio:
             return web.json_response({"ok": False, "reason": "instance/audio required"}, status=400)
         from infrastructure.perception.web_voice import get_web_voice_hub
-        ok = get_web_voice_hub().push_tts_audio(iid, audio, text, seq, t0, reply_ts)
+        # 收货裁决下线程（2026-12-06 语音栈重构 B3）：插话失败门在"听到声音
+        # 但还没转出字"时最多等 1 秒再判——不能把这 1 秒堵在事件循环上
+        # （PCM 上行、播放回报、转写下行都走它）。
+        ok = await asyncio.to_thread(
+            get_web_voice_hub().push_tts_audio, iid, audio, text, seq, t0, reply_ts,
+        )
         return web.json_response({"ok": bool(ok)})
     except Exception as exc:
         # 观测（2026-12-06）：此前 500 只回 body 不落日志——段被静默丢弃只能

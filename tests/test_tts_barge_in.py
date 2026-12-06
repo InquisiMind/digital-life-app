@@ -47,6 +47,9 @@ def _hub_with_session() -> tuple[WebVoiceHub, MagicMock]:
     # 是真值（冻结分支恒进）且不能与 float 比较，裁决会当场 TypeError
     session._held_tts = []
     session._last_vad_speech_at = 0.0
+    # 判定门（2026-12-06 B3）：替身必须声明不是 floor 模式——MagicMock 的
+    # 自动属性是真值，收货裁决会被插话失败门接走
+    session.floor_active = False
     hub._session = session
     return hub, session
 
