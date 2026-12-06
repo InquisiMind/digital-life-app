@@ -30,6 +30,7 @@ pub fn log_voice_pub(line: &str) {
 pub fn start_session(
     _app: tauri::AppHandle,
     _instance: String,
+    _mode: &str,
 ) -> Result<(), String> {
     Err("native voice session is macOS-only in this build; use the in-page microphone".into())
 }

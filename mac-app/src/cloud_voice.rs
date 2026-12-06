@@ -1270,11 +1270,36 @@ where
 
 // ────────────────────────── 会话控制 ───────────────────────────
 
-pub fn start_session(app: AppHandle, instance: String) -> Result<(), String> {
+/// 开场收音意图 → 静默标志。mode 与握手 URL 的 mode= 是同一套词
+/// （dialog / silent / persist，引擎 voice_ws_routes 只认这三个）。
+/// 新开会话由页面交意图——用户点击是唯一事实源：壳重新启动后进程内的标志
+/// 归零，页面记住的聆听/值守只能靠它带回来（2026-11-11「重启之后保持之前
+/// 的状态」此前只覆盖引擎重连；整个壳重启、静音下直接选聆听/值守，都开成对话）。
+fn start_intent(mode: &str) -> (bool, bool) {
+    match mode {
+        "persist" => (true, true), // 值守：叫名字应一声，应完继续守
+        "silent" => (true, false), // 聆听：只听不答，唤醒词命中才回对话
+        _ => (false, false),       // 对话（没带、带错都按对话）
+    }
+}
+
+/// 静默标志 → 握手的 mode 参数（start_intent 的逆）：断线重连开新会话时带上
+fn mode_param(silent: bool, persist: bool) -> Option<&'static str> {
+    match (silent, persist) {
+        (true, true) => Some("persist"),
+        (true, false) => Some("silent"),
+        (false, _) => None,
+    }
+}
+
+pub fn start_session(app: AppHandle, instance: String, mode: &str) -> Result<(), String> {
     if RUNNING.load(Ordering::SeqCst) {
         return Ok(()); // 已在会话中
     }
     *INSTANCE.lock().unwrap() = instance.clone();
+    let (silent, persist) = start_intent(mode);
+    SILENT_ON.store(silent, Ordering::SeqCst);
+    SILENT_PERSIST.store(persist, Ordering::SeqCst);
     RUNNING.store(true, Ordering::SeqCst);
     MIC_MUTED.store(false, Ordering::SeqCst); // 新会话静音态干净复位
     std::thread::spawn(move || {
@@ -1338,16 +1363,15 @@ pub fn stop_session(app: AppHandle) {
 async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sender<Clip>) -> bool {
     let port = api_port();
     // ws scheme：tokio-tungstenite 只认 ws://（http:// 会报 URL scheme not supported）
-    // 静默态还原（2026-11-11 zhp「重启之后保持之前的状态」）：引擎重启后壳
-    // 自动重连开的是新会话，不带 mode=引擎默认对话——静默值守被打散。带上
-    // 重连前状态（用户主动停已在 stop_session 清零，不会带出陈旧意图）
+    // 静默态还原（2026-11-11 zhp「重启之后保持之前的状态」）：不带 mode=引擎默认
+    // 对话——静默值守被打散。标志的来路有两处：新开会话由页面经 voice_start 交
+    // 意图（start_intent），之后引擎下行的 silent_enter / silent_exit 刷新；重连
+    // 时原样带回（用户主动停已在 stop_session 清零，不会带出陈旧意图）
+    let mode = mode_param(SILENT_ON.load(Ordering::SeqCst), SILENT_PERSIST.load(Ordering::SeqCst));
     let mut url = format!("ws://127.0.0.1:{port}/internal/voice/ws?instance={instance}");
-    if SILENT_ON.load(Ordering::SeqCst) {
-        url.push_str(if SILENT_PERSIST.load(Ordering::SeqCst) {
-            "&mode=persist"
-        } else {
-            "&mode=silent"
-        });
+    if let Some(mode) = mode {
+        url.push_str("&mode=");
+        url.push_str(mode);
     }
     // 自定义 http::Request 时 tungstenite 原样使用，握手头必须自己带全
     // （IntoClientRequest for Request = Ok(self)，缺 key 会被服务端拒）
@@ -1379,7 +1403,7 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
         }
     };
     WS_CONNECTED_TICK.fetch_add(1, Ordering::SeqCst);
-    log_voice(&format!("ws 已连接 instance={instance}"));
+    log_voice(&format!("ws 已连接 instance={instance} mode={}", mode.unwrap_or("dialog")));
     eprintln!("{} voice-ws 已连接 instance={instance}", tmark());
     // 就绪信号归属（2026-11-08 zhp“点聆听 0.3s 秒死”根治）：hello 事件只认
     // 【服务端】hello（start_session 完成后才发）。此前这里连接即发本地 hello，
@@ -2037,5 +2061,26 @@ mod session_loop_tests {
         assert!(seen.iter().all(|m| m == "bin:1024"), "下行应全到处理方: {}…", seen[0]);
         let lags = lags.lock().unwrap().clone();
         assert_eq!(lags.len(), N, "每帧麦克风各报一次滞留");
+    }
+}
+
+#[cfg(test)]
+mod session_control_tests {
+    //! 开场意图与握手 mode= 的往返（2026-12-06 壳重启丢值守判案）
+    use super::*;
+
+    #[test]
+    fn start_intent_covers_every_mode_and_round_trips() {
+        assert_eq!(start_intent("dialog"), (false, false));
+        assert_eq!(start_intent("silent"), (true, false));
+        assert_eq!(start_intent("persist"), (true, true));
+        // 没带 / 带错：对话，绝不悄悄进值守
+        assert_eq!(start_intent(""), (false, false));
+        assert_eq!(start_intent("Persistent"), (false, false));
+        for mode in ["silent", "persist"] {
+            let (silent, persist) = start_intent(mode);
+            assert_eq!(mode_param(silent, persist), Some(mode), "{mode} 重连时原样带回");
+        }
+        assert_eq!(mode_param(false, false), None, "对话不带 mode");
     }
 }

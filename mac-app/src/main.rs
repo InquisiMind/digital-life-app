@@ -835,6 +835,9 @@ fn handle_shell_ctl(h: &tauri::AppHandle, payload: &str) {
         url: String,
         #[serde(default)]
         req: String,
+        /// 开场收音意图（voice_start 用）：dialog / silent / persist，与握手 mode= 同一套词
+        #[serde(default)]
+        mode: String,
     }
     let parsed: Option<Ctl> = serde_json::from_str(payload).ok();
     let Some(c) = parsed else { return };
@@ -852,7 +855,7 @@ fn handle_shell_ctl(h: &tauri::AppHandle, payload: &str) {
         let _ = h.emit("shell-ack", serde_json::Value::Object(m));
     };
     match c.cmd.as_str() {
-        "voice_start" => match cloud_voice::start_session(h.clone(), c.instance) {
+        "voice_start" => match cloud_voice::start_session(h.clone(), c.instance, &c.mode) {
             Ok(()) => ack(true, serde_json::json!({})),
             Err(e) => ack(false, serde_json::json!({"err": e})),
         },

@@ -4494,10 +4494,15 @@ async function startSession(){
   $("micBtn").disabled=true;
   if(TAURI_MODE){
     try{
-      const ack=await shellCall({cmd:"voice_start",instance:selId});
+      /* 开场意图随启动交给壳（壳拼握手 URL 带 mode=）——与浏览器路径 connectWS
+         同一个式子：新开会话=待生效的 _pending（刚点的 / 上次记住的）。此前壳模式
+         不传，hello 一到就把意图清掉：壳重启后聆听/值守丢成对话，静音下直接选
+         聆听/值守也开成对话（2026-12-06 判案）。 */
+      const mode=_pendingSilent?(_pendingPersist?"persist":"silent"):"dialog";
+      const ack=await shellCall({cmd:"voice_start",instance:selId,mode});
       if(!ack){vlog("start bridge-timeout","instance="+selId);addSysLine("启动失败：壳未响应（事件桥超时），请重试");$("micBtn").disabled=false;return;}   /* 桥死假成功根治（2026-11-08）：此前 null 会跳过错误分支当作已启动 */
       if(!ack.ok){vlog("start err",(ack.err||"").slice(0,120));addSysLine("启动失败："+(ack.err||"未知"));$("micBtn").disabled=false;return;}
-      vlog("start ok","instance="+selId);
+      vlog("start ok","instance="+selId+" mode="+mode);
       voiceBoundInst=selId;voiceBoundName=selName||(instances.find(i=>i.id===selId)||{}).display_name||"";
       $("micBtn").disabled=false;return;
     }catch(e){vlog("start exc",String(e).slice(0,120));addSysLine("启动失败："+e);$("micBtn").disabled=false;return;}
@@ -4604,7 +4609,7 @@ async function recPopPick(act){
       }
     }
     if(!(await switchVoiceTo()))return;
-    _pendingSilent=true;startSession();return;         // 未开启：开会话，hello 后自动进静默
+    _pendingSilent=true;startSession();return;         // 未开启：带聆听意图开会话（意图经 voice_start 的 mode 随握手生效）
   }
   if(act==="stop"){
     if(running){
@@ -6186,16 +6191,17 @@ if(TAURI_MODE&&window.__TAURI__&&window.__TAURI__.app){
   window.__TAURI__.app.getVersion().then(v=>{const el=$("appVer");if(el)el.textContent="v"+v;}).catch(()=>{const el=$("appVer");if(el)el.textContent="";});
 }else{const el=$("appVer");if(el)el.textContent="web";}
 
-/* 收音状态恢复（2026-11-06 zhp"状态保留"）：上次退出是聆听/静默值守，
-   下次打开自动恢复；上次静音则保持静音（无隐私问题）。仅壳模式自动开
-   （网页模式受浏览器手势限制）；恢复"聆听"需显式退静默（覆盖 silent_open
-   的开麦默认值守）。setSilent 走 HTTP session_control，失败自动回滚 UI。 */
+/* 收音状态恢复（2026-11-06 zhp"状态保留"）：上次是聆听/静默值守/对话，
+   下次打开原样带进新会话；上次静音则保持静音（无隐私问题）。仅壳模式自动开
+   （网页模式受浏览器手势限制）。运行中切换收音状态走 setSilent（HTTP
+   session_control，失败自动回滚 UI）。 */
 async function restoreVoiceMode(){
   if(!TAURI_MODE)return;
   const mode=localStorage.getItem("dl_voice_mode")||"off";
   if(mode==="off"||!selId)return;
-  /* 意图随握手（2026-11-09 根修配套）：恢复态作为 _pending 传给 connectWS，
-     会话建立即进对应静默态——删两段式 setSilent 重试（11-06 版竞态根）。
+  /* 意图随握手（2026-11-09 根修配套）：恢复态作为 _pending 传给 startSession
+     ——浏览器=connectWS 的握手 URL，壳=voice_start 的 mode——会话建立即进对应
+     静默态，不走两段式 setSilent 重试（11-06 版竞态根）。
      listen=对话：pending 全 false → mode=dialog。 */
   if(mode==="silent"){_pendingSilent=true;_pendingPersist=false;}
   else if(mode==="silent_persist"){_pendingSilent=true;_pendingPersist=true;}
