@@ -615,13 +615,20 @@ class WebVoiceSession:
         if self._gates == "legacy" or self._core is None or self._core_broken:
             return None
         try:
+            before = self._core.holder
             result = getattr(self._core, method)(*args, **kwargs)
+            after = self._core.holder
         except Exception:
             self._core_broken = True
             logger.warning("voice core disabled after error (falling back to legacy gates)",
                            exc_info=True)
             return None
         self._facts_hook("observe", method, result, **kwargs)
+        # 发言权交接留痕（floor 模式）：谁→谁、由哪件事触发。判「她这时候为什么
+        # 不说话 / 为什么被打断」时，这是时间线上唯一的依据——此前只有打断和
+        # 让位两种结果有日志，交接本身没有（2026-12-06 日志清点）。
+        if self._gates == "floor" and after is not before:
+            logger.info("voice floor: %s -> %s (%s)", before.value, after.value, method)
         return result
 
     @property
@@ -698,12 +705,17 @@ class WebVoiceSession:
             self._yield_tts(text, "stale reply tail", seq)
             return False
         decision = self._core_event("speak_decision")
-        if decision is speak_gate.Decision.WAIT:
+        waited = decision is speak_gate.Decision.WAIT
+        if waited:
             self._core_event("wait_for_other", self._core.params.play_wait_s)
             decision = self._core_event("speak_decision")
             # 等满了还是"听到声音没出字"：等不到就播（起播等待的上限就在这里）
         if decision is None:
             return None
+        if waited:
+            # 留痕记实际结果：等到了字且对方拿着发言权=让位，其余=播
+            logger.info("web tts wait (voice without transcript) seq=%s -> %s",
+                        seq, "YIELD" if decision is speak_gate.Decision.YIELD else "PLAY")
         if decision is speak_gate.Decision.YIELD:
             self._yield_tts(text, "other holds the floor", seq)
             self._void_reply_ts = max(self._void_reply_ts, time.time())
@@ -1451,6 +1463,10 @@ class WebVoiceSession:
             if time.time() - idle_anchor <= voice_settings.STREAM_IDLE_CLOSE_S:
                 return
             self._facts_hook("compare_stream_close")   # shadow：旧规则关流这一刻新规则同不同意
+        # 关流留痕：开流有 reopened 一行，关流此前只在 debug——「什么时候、按哪套
+        # 规则关的」在正式日志里查不到（2026-12-06 日志清点）
+        logger.info("voice-asr stream closing (idle, %s)",
+                    "floor gate" if self.floor_active else "legacy rule")
         self._kick_idle_close()
 
     def _kick_reopen(self) -> None:
@@ -3632,6 +3648,9 @@ class WebVoiceSession:
         if "45000002" in message or "No audio was received" in message:
             logger.debug("web-voice asr empty-audio (suppressed): %s", message[:80])
             return
+        # 引擎自己留一份：此前只推给页面，正式日志里只有页面回传的副本——页面不在
+        # 就查无此事（2026-12-06 23:16 云端 55000000 内部错误，判案时才发现）
+        logger.warning("voice-asr error: %s", message[:300])
         self._push({"type": "asr_error", "message": message})
 
     # ── 内部 ────────────────────────────────────────────────────────────────
@@ -3749,7 +3768,10 @@ class WebVoiceSession:
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})
-        logger.info("web-voice silent period enter: %s", reason or "by tool")
+        # persist 是两档的分界（一次性=唤醒词命中即回对话 / 长期=应完继续守）：
+        # 判「她当时在哪一档」全靠这一行（2026-12-06 取证时翻了页面本地存储才查实）
+        logger.info("web-voice silent period enter: %s (persist=%s)",
+                    reason or "by tool", self._silent_persist)
 
     def end_silent_period(self, *, trigger: str = "") -> None:
         """结束静默期并（若有收集）汇总成一个事件触发。"""

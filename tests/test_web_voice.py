@@ -2409,3 +2409,37 @@ def test_barge_voiceprint_off_returns_none(cfg, monkeypatch):
     session = _make_session(cfg, [])
     session._barge_scope = "user"
     assert session._speaker_is_user_now() is None
+
+
+# ── 日志留痕（2026-12-06 语音链路日志清点）──────────────────────────────────
+
+
+def test_silent_period_enter_log_carries_the_standby_flavor(cfg, marker, caplog):
+    """进值守的日志带档位：一次性（唤醒词命中即回对话）/ 长期（应完继续守）。"""
+    s = _make_session(cfg, [])
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        s.enter_silent_period(minutes=0, reason="人类手动设置", persist=True)
+        s.end_silent_period(trigger="x")
+        s.enter_silent_period(minutes=0, reason="自动静默：模型 180s 未说话")
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("web-voice silent period enter:")]
+    assert lines == [
+        "web-voice silent period enter: 人类手动设置 (persist=True)",
+        "web-voice silent period enter: 自动静默：模型 180s 未说话 (persist=False)",
+    ]
+
+
+def test_stream_error_is_logged_by_the_engine(cfg, marker, caplog):
+    """云端转写出错：引擎自己留一份 WARNING，不只推给页面；空音频错误照旧不吵。"""
+    pushed: list[dict] = []
+    s = _make_session(cfg, pushed)
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        s._on_stream_error('sauc code=55000000: {"error":"internal error"}')
+        s._on_stream_error("sauc code=45000002: No audio was received")
+    engine_warnings = [r.getMessage() for r in caplog.records
+                       if r.levelno == logging.WARNING
+                       and r.name == "infrastructure.perception.web_voice"]
+    assert engine_warnings == [
+        'voice-asr error: sauc code=55000000: {"error":"internal error"}']
+    assert [m for m in pushed if m.get("type") == "asr_error"] == [
+        {"type": "asr_error", "message": 'sauc code=55000000: {"error":"internal error"}'}]

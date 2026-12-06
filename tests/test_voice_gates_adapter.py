@@ -13,6 +13,7 @@ hub.push_tts_audio）。声纹关闭（线上现状），动作出口换成记�
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -616,6 +617,66 @@ def test_unknown_mode_falls_back_to_shadow(cfg, caplog):
     s = _make(cfg, pushed, gates="bogus")
     assert s.gates_mode == "shadow" and s._shadow is not None
     assert "unknown mode" in caplog.text
+
+
+# ── 日志留痕：判「她为什么这时候不说话 / 被打断」的依据 ────────────────────
+
+
+def test_floor_handovers_are_logged_with_their_trigger(cfg, no_emit, caplog):
+    """发言权每次交接一行：谁→谁、由哪件事触发；没交接不留痕。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        s._on_partial("嗯")                       # 不满 3 字：没人拿到发言权
+        s._on_partial("我想问一下")                # 对方拿到
+        s._on_sentence("我想问一下。", 0, 900)
+        s._flush_pending(force=True)              # 提交：归还
+    assert s._core.holder is Holder.NOBODY
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("voice floor:")]
+    assert lines == [
+        "voice floor: nobody -> other (transcript)",
+        "voice floor: other -> nobody (other_done)",
+    ]
+
+
+def test_floor_handovers_are_not_logged_outside_floor_mode(cfg, stops, caplog):
+    """shadow / legacy：核心只对账，不往日志里写交接。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed, gates="shadow")
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        s._on_partial("我想问一下")
+        s._core_event("other_done")
+    assert s._core.holder is Holder.NOBODY       # 核心确实跟到了交接
+    assert not [r for r in caplog.records if r.getMessage().startswith("voice floor:")]
+
+
+def test_floor_play_wait_outcome_is_logged(cfg, caplog):
+    """起播等待的结果留痕：等到了字让位 / 等不到就播。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    hub = _hub(s)
+    s._core.configure(play_wait_s=0.2)
+    s._core_event("frame", 3200, True)            # 听到声音，没出字
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is True
+    assert "web tts wait (voice without transcript) seq=1 -> PLAY" in caplog.text
+
+
+def test_idle_stream_close_is_logged_with_its_rule(cfg, monkeypatch, caplog):
+    """云端流关闭留痕：关的那一刻、按哪套规则。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    monkeypatch.setattr(s, "_kick_idle_close", MagicMock())
+    s._cloud_lazy = True
+    s._stream = object()
+    s._core.configure(stream_idle_s=0.25)
+    s._core_event("frame", 3200, True)
+    s._core_event("frame", 3200, False)
+    time.sleep(0.35)
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        s._maybe_idle_close_stream()              # 人声与转写都安静满 idle
+    assert "voice-asr stream closing (idle, floor gate)" in caplog.text
 
 
 def test_shadow_mode_behaves_exactly_like_legacy(cfg, marker, stops):
