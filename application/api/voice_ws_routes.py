@@ -518,6 +518,7 @@ async def _handle_voice_history(request: web.Request) -> web.Response:
 
 async def _handle_voice_push_tts(request: web.Request) -> web.Response:
     """worker 进程跨进程推 TTS（音频+段文本）→ master hub 收货裁决 → ws 会话。"""
+    data = None   # 请求体读不出来时，下面的失败记账也要能走（2026-12-07：此前 data 未赋值，日志语句自己先崩，那一行反而丢了）
     try:
         import base64 as _b64
         data = await request.json()

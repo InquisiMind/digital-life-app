@@ -1083,3 +1083,20 @@ def test_push_tts_route_reports_hub_errors(cfg, monkeypatch, caplog):
         resp = _run(voice_ws_routes._handle_voice_push_tts(req))
     assert resp.status == 500 and "hub boom" in json.loads(resp.text)["reason"]
     assert "push_tts failed" in caplog.text      # 段被丢不再无声无息
+
+
+def test_push_tts_route_survives_a_body_that_is_not_json(cfg, monkeypatch, caplog):
+    """请求体不是 JSON（2026-12-06 10:30 实弹：空体探针）→ 失败分支自己不能再
+    崩一次。此前记账语句引用了没赋值的 data，结果是 500 之外还丢了那一行。"""
+    import json
+
+    from application.api import voice_ws_routes
+
+    class _BadReq:
+        async def json(self):
+            raise json.JSONDecodeError("Expecting value: line 1 column 1 (char 0)", "", 0)
+
+    with caplog.at_level("WARNING"):
+        resp = _run(voice_ws_routes._handle_voice_push_tts(_BadReq()))
+    assert resp.status == 500 and "Expecting value" in json.loads(resp.text)["reason"]
+    assert "push_tts failed (audio_b64_len=? iid=? text='?')" in caplog.text   # 记账走到底，字段记 ?
