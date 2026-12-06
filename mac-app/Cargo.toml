@@ -26,6 +26,10 @@ tauri-plugin-autostart = "2"
 # 语音链路日志时间戳（shell-voice.log 与引擎日志同风格对表判案）
 chrono = "0.4"
 
+[dev-dependencies]
+# 会话循环单测在内存里建一条 WS（tokio::io::duplex）
+tokio = { version = "1", features = ["io-util"] }
+
 # 平台专属依赖收口（Windows 构建不编译任何 CoreAudio/AEC C++）：
 # - macos：原生语音全家（sys-voice/cpal/hound/webrtc-audio-processing）+
 #   libc（信号/进程组/dup2 探活）

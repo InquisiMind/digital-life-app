@@ -2,13 +2,17 @@
 // 事件桥：转写/回复/明细 → webview（tauri emit "v-ev"）；状态 → "v-st"。
 // I/O 全部原生：无 getUserMedia、无 HTTPS 依赖（M1 全本地：ws://127.0.0.1，无访问码）。
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 /// 引擎端口（与壳 spawn 引擎同一个 env，保持一致）
 fn api_port() -> u16 {
@@ -55,12 +59,30 @@ static SILENT_PERSIST: AtomicBool = AtomicBool::new(false);
 /// 只认 TEXT JSON 里的 {"type":"stop"}；Binary 一律喂 ASR（2026-11-04 实证修复）
 #[derive(Debug)]
 pub enum OutMsg {
-    Pcm(Vec<u8>),
+    /// 麦克风帧。at = 采集线程交出这一帧的时刻（量上行滞留用，见 UPLINK_LAG_MAX_MS）
+    Pcm { bytes: Vec<u8>, at: std::time::Instant },
+    /// 用户停：会话的最后一条上行，发出后会话循环即收场
     Stop,
     /// 其他 TEXT JSON 控制帧（playback_stopped_at 等；引擎按 type 分支扩展）
     Json(String),
 }
+
+impl OutMsg {
+    pub fn pcm(bytes: Vec<u8>) -> OutMsg {
+        OutMsg::Pcm { bytes, at: std::time::Instant::now() }
+    }
+}
 pub static WS_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OutMsg>>> = Mutex::new(None);
+
+/// 上行滞留标尺（2026-12-06「播报时转写不出/打断不灵敏」主因定谳：麦克风帧在壳的
+/// 发送队列里攒约 1 秒才发出去）。一帧麦克风音频从采集线程入队到会话循环发出的
+/// 滞留时长，只留窗口内最大值：会话循环写（取大），采集线程每 5s 读走清零并入
+/// 统计行。健康值是个位数毫秒；上了百毫秒 = 上行又被什么拖住了。
+static UPLINK_LAG_MAX_MS: AtomicU64 = AtomicU64::new(0);
+
+fn note_uplink_lag(lag: Duration) {
+    UPLINK_LAG_MAX_MS.fetch_max(lag.as_millis() as u64, Ordering::Relaxed);
+}
 
 // ── 音频设备亲和（2026-12-02 zhp 蓝牙抢占问题）──
 // 现象：耳机连 Mac 后，下一次语音会话的常驻采集流绑上耳机麦 → 蓝牙进
@@ -736,10 +758,11 @@ fn aec_capture_thread(
             let f = |v: &Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into());
             let fu = |v: &Option<u32>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
             log_voice(&format!(
-                "aec capture 5s: fed={cap_fed} erle={} erl={} delay_ms={}",
+                "aec capture 5s: fed={cap_fed} erle={} erl={} delay_ms={} uplink_lag_max_ms={}",
                 f(&stats.echo_return_loss_enhancement),
                 f(&stats.echo_return_loss),
                 fu(&stats.delay_ms),
+                UPLINK_LAG_MAX_MS.swap(0, Ordering::Relaxed),
             ));
             cap_fed = 0;
             last_cap_stat = std::time::Instant::now();
@@ -753,7 +776,7 @@ fn aec_capture_thread(
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             let blen = bytes.len();
-            if tx.send(OutMsg::Pcm(bytes)).is_err() {
+            if tx.send(OutMsg::pcm(bytes)).is_err() {
                 return; // ws 关闭（与 VPIO 路径同口径）
             }
             MIC_SENT.fetch_add(blen, Ordering::Relaxed);
@@ -943,7 +966,7 @@ fn mic_thread_vpio(
                             bytes.extend_from_slice(&i.to_le_bytes());
                         }
                         let blen = bytes.len();
-                        if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                        if tx.send(OutMsg::pcm(bytes)).is_err() {
                             return;
                         }
                         MIC_SENT.fetch_add(blen, Ordering::Relaxed);
@@ -990,7 +1013,7 @@ fn mic_thread(tx: tokio::sync::mpsc::UnboundedSender<OutMsg>, app: AppHandle) {
                             bytes.extend_from_slice(&v.to_le_bytes());
                         }
                         MIC_SENT.fetch_add(bytes.len(), Ordering::Relaxed);
-                        if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                        if tx.send(OutMsg::pcm(bytes)).is_err() {
                             return;
                         }
                         count += 1;
@@ -1107,7 +1130,7 @@ fn mic_thread(tx: tokio::sync::mpsc::UnboundedSender<OutMsg>, app: AppHandle) {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
                 let blen = bytes.len();
-                if tx.send(OutMsg::Pcm(bytes)).is_err() {
+                if tx.send(OutMsg::pcm(bytes)).is_err() {
                     return;
                 }
                 MIC_SENT.fetch_add(blen, Ordering::Relaxed);
@@ -1136,6 +1159,111 @@ fn mic_thread(tx: tokio::sync::mpsc::UnboundedSender<OutMsg>, app: AppHandle) {
         }
         if !RUNNING.load(Ordering::SeqCst) {
             break;
+        }
+    }
+}
+
+// ──────────────────── 会话循环（传输无关，可单测）───────────────────
+
+/// 一条会话怎么收的场
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// 用户停：Stop 帧已发出
+    Stopped,
+    /// 引擎把连接关了
+    PeerClosed,
+    /// 读写出错；字符串 = 原因
+    Failed(String),
+    /// 被新连接接管
+    Evicted,
+}
+
+/// 下行一条处理完之后：接着收 / 本会话被接管
+#[derive(Debug, PartialEq, Eq)]
+enum Downflow {
+    Continue,
+    Evict,
+}
+
+/// 上行消息 → WS 帧。PCM 走 Binary，控制帧走 TEXT JSON——云端只在 TEXT 分支
+/// 认 {"type":"stop"}，Binary 一律喂 ASR。
+fn uplink_frame(item: OutMsg) -> Message {
+    match item {
+        OutMsg::Pcm { bytes, .. } => Message::Binary(bytes),
+        OutMsg::Stop => Message::Text(json!({"type": "stop"}).to_string()),
+        OutMsg::Json(s) => Message::Text(s),
+    }
+}
+
+/// 发一条上行；麦克风帧顺带报「在队列里滞留了多久」。Err = 连接已断（一句原因）。
+async fn send_uplink<S, D>(
+    ws: &mut WebSocketStream<S>,
+    item: OutMsg,
+    on_pcm_lag: &mut D,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: FnMut(Duration),
+{
+    if let OutMsg::Pcm { at, .. } = &item {
+        on_pcm_lag(at.elapsed());
+    }
+    ws.send(uplink_frame(item)).await.map_err(|e| format!("发送失败: {e}"))
+}
+
+/// 一条 ws 会话的双工循环：上行（麦克风帧、控制帧）和下行（引擎消息）谁先到
+/// 就先处理谁。
+///
+/// 为什么不是「冲一次上行 → 等一条下行」：那种写法里，上行只有下行来了消息或
+/// 读超时才有机会发。小满播报时下行安静，麦克风音频就一秒一批地攒着才到引擎
+/// ——云端 ASR 拿到的是一阵一阵的音频，插话的第一个字晚一两秒才出转写，打断
+/// 跟着迟（2026-12-06「播报时转写不出/打断不灵敏」主因）。语音对话里麦克风
+/// 帧到了就该立刻出去，不等任何东西。
+///
+/// 不拆成读/写两半：futures 的 split 背后是一把 BiLock——读侧等数据时握着锁，
+/// 写侧进不去，上行被饿到 1 帧/秒、stop 排在几百帧 PCM 后出不去（2026-11-04
+/// 实证）。单任务在同一把 socket 上 select，没有锁。
+///
+/// 收场只有四种：Stop 发出（用户停；Stop 是会话的最后一条上行，其后入队的
+/// 麦克风帧不再发）、引擎关连接、读写出错、被接管。
+async fn session_loop<S, F, Fut, D>(
+    ws: &mut WebSocketStream<S>,
+    uplink: &mut tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
+    mut on_downlink: F,
+    mut on_pcm_lag: D,
+) -> SessionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(Message) -> Fut,
+    Fut: std::future::Future<Output = Downflow>,
+    D: FnMut(Duration),
+{
+    loop {
+        tokio::select! {
+            item = uplink.recv() => {
+                let item = match item {
+                    Some(item) => item,
+                    None => return SessionEnd::Failed("上行通道关闭（采集端全退）".into()),
+                };
+                let stop = matches!(item, OutMsg::Stop);
+                if let Err(reason) = send_uplink(ws, item, &mut on_pcm_lag).await {
+                    return SessionEnd::Failed(reason);
+                }
+                if stop {
+                    return SessionEnd::Stopped;
+                }
+            }
+            down = ws.next() => match down {
+                // 对端的 Close 帧由循环自己收（连接到此为止），不交给下行处理
+                Some(Ok(Message::Close(_))) => return SessionEnd::PeerClosed,
+                Some(Ok(msg)) => {
+                    if let Downflow::Evict = on_downlink(msg).await {
+                        return SessionEnd::Evicted;
+                    }
+                }
+                Some(Err(e)) => return SessionEnd::Failed(format!("读写失败: {e}")),
+                None => return SessionEnd::PeerClosed,
+            },
         }
     }
 }
@@ -1272,153 +1400,152 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
 
     // 下行 TTS → 原生扬声器：player 线程已由 start_session 全局起一次，
     // 此处直接用传入的 ptx（重连不重建 cpal stream）
-    // 单任务双工循环：先冲上行队列（try_recv 不等待），再读一条下行（≤1s 超时）。
-    // （旧实现 ws.split() 是 futures BiLock：读侧 park 等数据时握着锁，写侧每个
-    //  超时窗口只能挤进 ~1 帧——静音场景上行被饿到 1 帧/s，stop 指令排在数百帧
-    //  PCM 后根本出不去（2026-11-04 cycle 实证：云端 17s 后才靠 heartbeat 判死）。
-    //  单任务顺序用 socket 后上行即时冲刷，stop TEXT 下一拍必达。）
-    use futures_util::{SinkExt, StreamExt};
-    let mut evicted = false;
     // 段标签队列（2026-11-09 打断位置回传）：tts_segment JSON（seq+text）先
     // 行、audio Binary 后到（引擎同序发送），此处配对后随 Clip 进播放线程——
     // 打断时才知道"正在播的是哪一句"
     let seg_labels: std::sync::Arc<std::sync::Mutex<Vec<(i64, String)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    'session: loop {
-        // 1) 冲上行：把当前积压全部发出（Pcm→Binary；Stop→TEXT JSON——云端只在
-        //    TEXT 分支认 {"type":"stop"}。stop 入队后最多一个读超时周期内必达）
-        while let Ok(item) = trx.try_recv() {
-            let msg = match item {
-                OutMsg::Pcm(b) => tokio_tungstenite::tungstenite::Message::Binary(b),
-                OutMsg::Stop => tokio_tungstenite::tungstenite::Message::Text(
-                    json!({"type": "stop"}).to_string(),
-                ),
-                OutMsg::Json(s) => tokio_tungstenite::tungstenite::Message::Text(s),
-            };
-            if ws.send(msg).await.is_err() {
-                break 'session;
-            }
-        }
-        // 2) 停止判定（stop_session 置 RUNNING=false；stop JSON 已在上面冲出）
-        if !RUNNING.load(Ordering::SeqCst) {
-            break 'session;
-        }
-        // 3) 读一条下行（≤1s，超时即回 1) 冲上行）
-        match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
-            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
-                log_voice(&format!("recv audio {}B", b.len()));
-                let res = tokio::task::spawn_blocking(move || decode_wav(&b)).await;
-                match res {
-                    Ok(Ok(mut clip)) => {
-                        // 配对队头段标签（tts_segment JSON 先行到达；保序已由
-                        // 引擎发送端 outbox 保证，FIFO 配对无错位）
-                        let label = seg_labels.lock().unwrap().pop();
-                        if let Some((seq, text)) = label {
-                            clip.seq = seq;
-                            clip.text = text;
-                        }
-                        let _ = ptx.send(clip);
-                    }
-                    Ok(Err(e)) => eprintln!("decode: {e}"),
-                    Err(_) => {}
-                }
-            }
-            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                    let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    // 文案兜底 message（2026-11-08：服务端错误文案在 message 字段，
-                    // 此前只读 text 被丢成空串——页面永远只显示“出错了”，错误不可见）
-                    let text = v.get("text").and_then(|x| x.as_str())
-                        .or_else(|| v.get("message").and_then(|x| x.as_str()))
-                        .unwrap_or("").to_string();
-                    let short: String = text.chars().take(30).collect();
-                    log_voice(&format!("recv {ty}: {short}"));
-                    match ty.as_str() {
-                        // hello=服务端会话就绪的唯一信号：此刻才让页面进 running 态
-                        // （_pendingSilent 等后续 HTTP 才能命中已建会话）
-                        "hello" => { emit_ev(&app, "hello", ""); emit_st(&app, "聆听中", true); }
-                        "partial" => emit_ev(&app, "partial", &text),
-                        "sentence" => emit_ev(&app, "sentence", &text),
-                        // 007 切片A：整包转发（补 ts）——事件可携带 format/
-                        // attachments（小满附件在活窗直出的载体）。旧引擎无
-                        // 这些键，页面按缺省处理；emit_ev 只组 {type,text,ts}
-                        // 会把新字段丢掉，故走 emit_raw。
-                        "agent_reply" => {
-                            let mut v = v;
-                            if v.get("ts").is_none() {
-                                if let Some(obj) = v.as_object_mut() {
-                                    obj.insert("ts".to_string(), serde_json::json!(now_ts()));
-                                }
+    let on_downlink = |msg| {
+        // 三个引用各自拷一份进 async 块（返回的 future 不借用闭包本身）
+        let (app, seg_labels, ptx) = (&app, &seg_labels, &ptx);
+        async move {
+            match msg {
+                Message::Binary(b) => {
+                    log_voice(&format!("recv audio {}B", b.len()));
+                    // 解码留在收包顺序里（每段 1~3ms）。播放线程靠「进播放队列的
+                    // 顺序 = 到达顺序」区分被打断的段：挪成异步，被掐的段会排到
+                    // 打断之后才进队、照播出来。
+                    let res = tokio::task::spawn_blocking(move || decode_wav(&b)).await;
+                    match res {
+                        Ok(Ok(mut clip)) => {
+                            // 配对队头段标签（tts_segment JSON 先行到达；保序已由
+                            // 引擎发送端 outbox 保证，FIFO 配对无错位）
+                            let label = seg_labels.lock().unwrap().pop();
+                            if let Some((seq, text)) = label {
+                                clip.seq = seq;
+                                clip.text = text;
                             }
-                            emit_raw(&app, v);
+                            let _ = ptx.send(clip);
                         }
-                        "tts_segment" => {
-                            // 段标签入队（与后续 audio Binary 配对；打断位置
-                            // 回传材料）。seq 缺省 -1=无号段不参与位置回传
-                            let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-                            seg_labels.lock().unwrap().push((seq, text.clone()));
-                            emit_ev(&app, "tts_segment", &text);
-                        }
-                        "barge_in" => { play_interrupt(); emit_ev(&app, "barge_in", ""); }
-                        "stop_tts" => play_interrupt(),   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
-                        "evicted" => {   // 会话被新连接接管（2026-11-07 互踢事故）：发事件给页面（收手+提示）并立即断开，不再占槽
-                            emit_ev(&app, "evicted", &text);
-                            evicted = true;
-                            break 'session;
-                        }
-                        "error" => emit_ev(&app, "error", &text),
-                        // 静默态入档（2026-11-11 zhp「重启之后保持之前的状态」）：
-                        // 下行刷新原子标志，断线重连时 URL 带 mode 还原；照常
-                        // 转发页面（麦克风月亮/静默聆听 chip 靠它）
-                        "silent_enter" => {
-                            SILENT_ON.store(true, Ordering::SeqCst);
-                            SILENT_PERSIST.store(
-                                v.get("persist").and_then(|x| x.as_bool()).unwrap_or(false),
-                                Ordering::SeqCst,
-                            );
-                            emit_raw(&app, v);
-                        }
-                        "silent_exit" => {
-                            SILENT_ON.store(false, Ordering::SeqCst);
-                            SILENT_PERSIST.store(false, Ordering::SeqCst);
-                            emit_raw(&app, v);
-                        }
-                        _ => emit_raw(&app, v),
+                        Ok(Err(e)) => eprintln!("decode: {e}"),
+                        Err(_) => {}
                     }
-                    if ty == "tts_segment" || ty == "agent_reply" {
-                        emit_st(&app, "小满说话中 · 随时打断", true);
+                    Downflow::Continue
+                }
+                Message::Text(txt) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        // 文案兜底 message（2026-11-08：服务端错误文案在 message 字段，
+                        // 此前只读 text 被丢成空串——页面永远只显示“出错了”，错误不可见）
+                        let text = v.get("text").and_then(|x| x.as_str())
+                            .or_else(|| v.get("message").and_then(|x| x.as_str()))
+                            .unwrap_or("").to_string();
+                        let short: String = text.chars().take(30).collect();
+                        log_voice(&format!("recv {ty}: {short}"));
+                        match ty.as_str() {
+                            // hello=服务端会话就绪的唯一信号：此刻才让页面进 running 态
+                            // （_pendingSilent 等后续 HTTP 才能命中已建会话）
+                            "hello" => { emit_ev(app, "hello", ""); emit_st(app, "聆听中", true); }
+                            "partial" => emit_ev(app, "partial", &text),
+                            "sentence" => emit_ev(app, "sentence", &text),
+                            // 007 切片A：整包转发（补 ts）——事件可携带 format/
+                            // attachments（小满附件在活窗直出的载体）。旧引擎无
+                            // 这些键，页面按缺省处理；emit_ev 只组 {type,text,ts}
+                            // 会把新字段丢掉，故走 emit_raw。
+                            "agent_reply" => {
+                                let mut v = v;
+                                if v.get("ts").is_none() {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        obj.insert("ts".to_string(), serde_json::json!(now_ts()));
+                                    }
+                                }
+                                emit_raw(app, v);
+                            }
+                            "tts_segment" => {
+                                // 段标签入队（与后续 audio Binary 配对；打断位置
+                                // 回传材料）。seq 缺省 -1=无号段不参与位置回传
+                                let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                                seg_labels.lock().unwrap().push((seq, text.clone()));
+                                emit_ev(app, "tts_segment", &text);
+                            }
+                            "barge_in" => { play_interrupt(); emit_ev(app, "barge_in", ""); }
+                            "stop_tts" => play_interrupt(),   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
+                            "evicted" => {   // 会话被新连接接管（2026-11-07 互踢事故）：发事件给页面（收手+提示）并立即断开，不再占槽
+                                emit_ev(app, "evicted", &text);
+                                return Downflow::Evict;
+                            }
+                            "error" => emit_ev(app, "error", &text),
+                            // 静默态入档（2026-11-11 zhp「重启之后保持之前的状态」）：
+                            // 下行刷新原子标志，断线重连时 URL 带 mode 还原；照常
+                            // 转发页面（麦克风月亮/静默聆听 chip 靠它）
+                            "silent_enter" => {
+                                SILENT_ON.store(true, Ordering::SeqCst);
+                                SILENT_PERSIST.store(
+                                    v.get("persist").and_then(|x| x.as_bool()).unwrap_or(false),
+                                    Ordering::SeqCst,
+                                );
+                                emit_raw(app, v);
+                            }
+                            "silent_exit" => {
+                                SILENT_ON.store(false, Ordering::SeqCst);
+                                SILENT_PERSIST.store(false, Ordering::SeqCst);
+                                emit_raw(app, v);
+                            }
+                            _ => emit_raw(app, v),
+                        }
+                        if ty == "tts_segment" || ty == "agent_reply" {
+                            emit_st(app, "小满说话中 · 随时打断", true);
+                        }
                     }
+                    Downflow::Continue
                 }
+                _ => Downflow::Continue,
             }
-            Ok(Some(Ok(_))) => {}
-            Ok(Some(Err(e))) => {
-                log_voice(&format!("ws 断开（可重连）: {e}"));
-                if RUNNING.load(Ordering::SeqCst) {
-                    emit_ev(&app, "error", &format!("连接断开：{e}"));
-                }
-                break 'session;
-            }
-            Ok(None) => {
-                log_voice("ws 对端关闭（可重连）");
-                break 'session;
-            }
-            Err(_) => {}
         }
-    }
+    };
+    // 上行与下行谁先到先处理谁（session_loop）；用户停 = Stop 发出即收场
+    let end = if RUNNING.load(Ordering::SeqCst) {
+        session_loop(&mut ws, &mut trx, on_downlink, note_uplink_lag).await
+    } else {
+        // 停止落在「连上 → 登记通道」之间（那一刻 Stop 没处投递）：队列里只有
+        // 麦克风帧，冲完即收场
+        while let Ok(item) = trx.try_recv() {
+            if send_uplink(&mut ws, item, &mut |_| {}).await.is_err() {
+                break;
+            }
+        }
+        SessionEnd::Stopped
+    };
     // 真正发 WS Close 帧（旧实现 abort 直接丢 socket，裸 FIN 无 Close：服务端
     // aiohttp heartbeat=25 要等 ~25-37s 才判死；Close 帧让它立即走 finally 收会话）
-    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+    let _ = ws.send(Message::Close(None)).await;
     eprintln!("{} [cycle] ws closed instance={instance}", tmark());
-    if evicted {
-        // 互踢：置停 + 明确不重连（外层见 RUNNING=false 收摊）
-        RUNNING.store(false, Ordering::SeqCst);
-        log_voice("evicted：不重连");
-        emit_ev(&app, "stopped", "");
-        emit_st(&app, "未连接", false);
-        return false;
+    match end {
+        SessionEnd::Evicted => {
+            // 互踢：置停 + 明确不重连（外层见 RUNNING=false 收摊）
+            RUNNING.store(false, Ordering::SeqCst);
+            log_voice("evicted：不重连");
+            emit_ev(&app, "stopped", "");
+            emit_st(&app, "未连接", false);
+            false
+        }
+        SessionEnd::Stopped => {
+            log_voice("user stop：Stop 已发出，会话收场");
+            true
+        }
+        SessionEnd::PeerClosed => {
+            log_voice("ws 对端关闭（可重连）");
+            true
+        }
+        // 普通断开：不置 RUNNING（自动重连交外层循环；用户停已由 stop_session 置）
+        SessionEnd::Failed(reason) => {
+            log_voice(&format!("ws 断开（可重连）: {reason}"));
+            if RUNNING.load(Ordering::SeqCst) {
+                emit_ev(&app, "error", &format!("连接断开：{reason}"));
+            }
+            true
+        }
     }
-    // 普通断开：不置 RUNNING（自动重连交外层循环；用户停已由 stop_session 置）
-    return true;
 }
 
 // ────────────────────────── 单元测试 ───────────────────────────
@@ -1615,5 +1742,300 @@ mod echo_regression_tests {
         println!("拓扑测试：6s dropped={dropped} 队列余={qlen}（dropped≈0=render 活；>10 万=死）");
         assert!(dropped < 5000,
             "render 线程在运行时拓扑中死亡：6s 丢弃 {dropped} 样本（队列顶满后疯涨）");
+    }
+}
+
+#[cfg(test)]
+mod session_loop_tests {
+    //! 会话循环的行为锁（2026-12-06 上行攒批定谳）。内存里建一条真 WS——
+    //! tokio::io::duplex 一端当壳、一端当引擎——不碰全局、不碰音频设备。
+    use super::*;
+    use tokio::io::duplex;
+
+    /// 下行安静时，上行从入队到引擎端读到的时限。旧循环（读下行带 1s 超时）
+    /// 稳定超过 1s；这里卡在它的一半。
+    const PROMPT: Duration = Duration::from_millis(500);
+    /// 防挂死：循环没收场时的兜底等待
+    const HANG: Duration = Duration::from_secs(10);
+
+    type Ws = WebSocketStream<tokio::io::DuplexStream>;
+    type Ledger<T> = Arc<Mutex<Vec<T>>>;
+
+    async fn paired(buf: usize) -> (Ws, Ws) {
+        let (shell_io, engine_io) = duplex(buf);
+        let (shell, engine) = tokio::join!(
+            tokio_tungstenite::client_async("ws://127.0.0.1/internal/voice/ws", shell_io),
+            tokio_tungstenite::accept_async(engine_io),
+        );
+        (shell.expect("壳端握手").0, engine.expect("引擎端握手"))
+    }
+
+    /// 起一条会话循环。下行只记账（text:<原文> / bin:<字节数>），文本带 evicted
+    /// 报接管；麦克风帧的滞留另记一本。跑完把壳端连接交还调用方做收尾。
+    fn spawn_loop(
+        shell: Ws,
+        uplink: tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
+        seen: Ledger<String>,
+        lags: Ledger<Duration>,
+    ) -> tokio::task::JoinHandle<(SessionEnd, Ws)> {
+        tokio::spawn(async move {
+            let mut shell = shell;
+            let mut uplink = uplink;
+            let end = session_loop(
+                &mut shell,
+                &mut uplink,
+                |msg| {
+                    let seen = seen.clone();
+                    async move {
+                        match &msg {
+                            Message::Text(t) => {
+                                seen.lock().unwrap().push(format!("text:{t}"));
+                                if t.contains("evicted") { Downflow::Evict } else { Downflow::Continue }
+                            }
+                            Message::Binary(b) => {
+                                seen.lock().unwrap().push(format!("bin:{}", b.len()));
+                                Downflow::Continue
+                            }
+                            other => {
+                                seen.lock().unwrap().push(format!("{other:?}"));
+                                Downflow::Continue
+                            }
+                        }
+                    }
+                },
+                |lag| lags.lock().unwrap().push(lag),
+            )
+            .await;
+            (end, shell)
+        })
+    }
+
+    async fn wait_for<T>(mut pred: impl FnMut() -> Option<T>) -> T {
+        loop {
+            if let Some(v) = pred() {
+                return v;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// 等循环跑到稳态（停在「等下一件事」上）：引擎发一条下行探针，处理方记到账
+    /// 才算。不然入队的上行可能正好撞上循环头一次冲刷，量的不是稳态。
+    async fn settle(engine: &mut Ws, seen: &Ledger<String>) {
+        engine.send(Message::Text("ready?".into())).await.expect("引擎端发探针");
+        tokio::time::timeout(HANG, wait_for(|| {
+            seen.lock().unwrap().iter().any(|m| m == "text:ready?").then_some(())
+        }))
+        .await
+        .expect("循环没起来（探针下行没人处理）");
+    }
+
+    /// 引擎端逐条读到 Close 为止
+    async fn read_until_close(engine: &mut Ws) -> Vec<Message> {
+        let mut got = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(HANG, engine.next())
+                .await.expect("引擎端等不到后续帧").expect("连接在").expect("读成功");
+            let closing = matches!(msg, Message::Close(_));
+            got.push(msg);
+            if closing {
+                return got;
+            }
+        }
+    }
+
+    /// 核心行为：下行安静（小满播报中、没人说话……引擎不发东西）时上行照样立刻
+    /// 出去。旧循环在这一步要等满 1s 读超时——麦克风音频因此一秒一批。
+    #[tokio::test]
+    async fn uplink_goes_out_while_downlink_is_quiet() {
+        let (shell, mut engine) = paired(1 << 16).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let seen: Ledger<String> = Arc::default();
+        let lags: Ledger<Duration> = Arc::default();
+        let looper = spawn_loop(shell, uplink, seen.clone(), lags);
+        settle(&mut engine, &seen).await;
+
+        let t0 = std::time::Instant::now();
+        tx.send(OutMsg::pcm(vec![1, 2, 3, 4])).expect("上行通道在");
+        let got = tokio::time::timeout(HANG, engine.next())
+            .await.expect("上行没发出去").expect("连接在").expect("读成功");
+        let waited = t0.elapsed();
+        assert_eq!(got, Message::Binary(vec![1, 2, 3, 4]));
+        assert!(waited < PROMPT, "麦克风帧在壳里滞留了 {waited:?}：下行安静不该拖住上行");
+
+        // 控制帧走同一条队：播放起止 / 打断位置上报也是到了就发
+        tx.send(OutMsg::Json(r#"{"type":"tts_playback","state":"end"}"#.into()))
+            .expect("上行通道在");
+        let got = tokio::time::timeout(PROMPT, engine.next())
+            .await.expect("控制帧没立刻发出").expect("连接在").expect("读成功");
+        assert_eq!(got, Message::Text(r#"{"type":"tts_playback","state":"end"}"#.into()));
+
+        // 收场：引擎关连接
+        engine.send(Message::Close(None)).await.expect("引擎发 Close");
+        let (end, _) = tokio::time::timeout(HANG, looper)
+            .await.expect("引擎关闭没让循环收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::PeerClosed);
+    }
+
+    /// 用户停：Stop 是最后一条上行——排它前面的照发、排它后面的不再发，发出即收场。
+    #[tokio::test]
+    async fn stop_is_the_last_frame_and_ends_the_session() {
+        let (shell, mut engine) = paired(1 << 16).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen, lags);
+        tx.send(OutMsg::pcm(vec![9; 1280])).expect("上行通道在");
+        tx.send(OutMsg::Json(r#"{"type":"playback_stopped_at","seq":5}"#.into()))
+            .expect("上行通道在");
+        tx.send(OutMsg::Stop).expect("上行通道在");
+        tx.send(OutMsg::pcm(vec![7; 1280])).expect("上行通道在");
+        let (end, mut shell) = tokio::time::timeout(HANG, looper)
+            .await.expect("Stop 没让循环收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::Stopped);
+        // 调用方接着关连接（run_session 的收尾）。引擎端此前的三条按序到达，
+        // Close 紧随其后——排在 Stop 之后的那帧没来
+        shell.send(Message::Close(None)).await.expect("壳端发 Close");
+        assert_eq!(read_until_close(&mut engine).await, vec![
+            Message::Binary(vec![9; 1280]),
+            Message::Text(r#"{"type":"playback_stopped_at","seq":5}"#.into()),
+            Message::Text(r#"{"type":"stop"}"#.into()),
+            Message::Close(None),
+        ]);
+    }
+
+    /// 下行按到达顺序交给处理方；收到「被接管」当场收场，其后的下行不再处理。
+    #[tokio::test]
+    async fn downlink_reaches_the_handler_in_order_and_evict_ends_the_session() {
+        let (shell, mut engine) = paired(1 << 16).await;
+        let (_tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen.clone(), lags);
+        for msg in [
+            Message::Text(r#"{"type":"tts_segment","seq":1}"#.into()),
+            Message::Binary(vec![0; 3]),
+            Message::Text(r#"{"type":"partial","text":"你好"}"#.into()),
+            Message::Text(r#"{"type":"evicted"}"#.into()),
+            Message::Text(r#"{"type":"partial","text":"接管之后"}"#.into()),
+        ] {
+            // 最后一条可能在壳端收场之后才发出去，发不出去不算错
+            let _ = engine.send(msg).await;
+        }
+        let (end, mut shell) = tokio::time::timeout(HANG, looper)
+            .await.expect("接管没让循环收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::Evicted);
+        assert_eq!(*seen.lock().unwrap(), vec![
+            r#"text:{"type":"tts_segment","seq":1}"#,
+            "bin:3",
+            r#"text:{"type":"partial","text":"你好"}"#,
+            r#"text:{"type":"evicted"}"#,
+        ]);
+        shell.send(Message::Close(None)).await.expect("壳端发 Close");
+    }
+
+    /// 引擎没了（没发 Close 就断）：算出错，调用方据此重连、报错。
+    #[tokio::test]
+    async fn broken_transport_ends_as_failed() {
+        let (shell, engine) = paired(1 << 16).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen, lags);
+        tx.send(OutMsg::pcm(vec![5; 1280])).expect("上行通道在");
+        drop(engine);
+        let (end, _) = tokio::time::timeout(HANG, looper)
+            .await.expect("断线没让循环收场").expect("循环任务不崩");
+        match end {
+            SessionEnd::Failed(reason) => assert!(!reason.is_empty()),
+            other => panic!("断线应算 Failed，实际 {other:?}"),
+        }
+    }
+
+    /// 上行再没有生产者（采集端全退）也是收场，不是干等。
+    #[tokio::test]
+    async fn closed_uplink_ends_the_session() {
+        let (shell, _engine) = paired(1 << 16).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen, lags);
+        drop(tx);
+        let (end, _) = tokio::time::timeout(HANG, looper)
+            .await.expect("上行关闭没让循环收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::Failed("上行通道关闭（采集端全退）".into()));
+    }
+
+    /// 麦克风帧报「入队到发出」的滞留时长；控制帧不报。
+    #[tokio::test]
+    async fn pcm_lag_is_reported_per_mic_frame() {
+        let (shell, _engine) = paired(1 << 16).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen, lags.clone());
+        let queued_long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(150))
+            .expect("往回推 150ms");
+        tx.send(OutMsg::Pcm { bytes: vec![0; 4], at: queued_long_ago }).expect("上行通道在");
+        tx.send(OutMsg::Json("{\"type\":\"x\"}".into())).expect("上行通道在");
+        tx.send(OutMsg::Stop).expect("上行通道在");
+        let (end, _) = tokio::time::timeout(HANG, looper)
+            .await.expect("Stop 没让循环收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::Stopped);
+        let lags = lags.lock().unwrap().clone();
+        assert_eq!(lags.len(), 1, "只有麦克风帧报滞留：{lags:?}");
+        assert!(lags[0] >= Duration::from_millis(150), "滞留量少了：{}", lags[0].as_millis());
+    }
+
+    /// 双工互不阻塞：缓冲故意开小（= 引擎读得慢、壳也读得慢，两个方向都会写满），
+    /// 上行和下行仍都走得通，各自保序。
+    #[tokio::test]
+    async fn both_directions_progress_under_backpressure() {
+        const N: usize = 300;
+        let (shell, engine) = paired(4096).await;
+        let (tx, uplink) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        let (seen, lags): (Ledger<String>, Ledger<Duration>) = (Arc::default(), Arc::default());
+        let looper = spawn_loop(shell, uplink, seen.clone(), lags.clone());
+        // 引擎端：一边灌下行 N 条，一边收上行 N 条，收齐了才关连接。
+        //（这一端是测试自己的泵，拆成读/写两个任务；被测的壳端不拆）
+        let (engine_tx, mut engine_rx) = engine.split();
+        let all_up = Arc::new(tokio::sync::Notify::new());
+        let all_up_reader = all_up.clone();
+        let reader = tokio::spawn(async move {
+            let mut up = Vec::new();
+            while up.len() < N {
+                match engine_rx.next().await {
+                    Some(Ok(Message::Binary(b))) => up.push(b),
+                    other => panic!("引擎端收到意料之外的上行: {other:?}"),
+                }
+            }
+            all_up_reader.notify_one();
+            up
+        });
+        let writer = tokio::spawn(async move {
+            let mut engine_tx = engine_tx;
+            for _ in 0..N {
+                engine_tx.send(Message::Binary(vec![0; 1024])).await.expect("引擎端写失败");
+            }
+            all_up.notified().await;
+            engine_tx.send(Message::Close(None)).await.expect("引擎端发 Close");
+        });
+        // 上行：N 帧麦克风（帧头带序号，引擎端校验保序）
+        let mut sent_up = Vec::new();
+        for i in 0..N {
+            let mut b = (i as u32).to_le_bytes().to_vec();
+            b.resize(1280, 0);
+            sent_up.push(b.clone());
+            tx.send(OutMsg::Pcm { bytes: b, at: std::time::Instant::now() })
+                .expect("上行通道在");
+        }
+        let (end, _) = tokio::time::timeout(HANG, looper)
+            .await.expect("背压下循环没收场").expect("循环任务不崩");
+        assert_eq!(end, SessionEnd::PeerClosed);
+        let up = tokio::time::timeout(HANG, reader)
+            .await.expect("引擎端没收齐上行").expect("引擎读任务不崩");
+        tokio::time::timeout(HANG, writer).await.expect("引擎写任务没收场").expect("引擎写任务不崩");
+        assert_eq!(up, sent_up, "上行应按序到达且一帧不少");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), N, "下行应一条不少");
+        assert!(seen.iter().all(|m| m == "bin:1024"), "下行应全到处理方: {}…", seen[0]);
+        let lags = lags.lock().unwrap().clone();
+        assert_eq!(lags.len(), N, "每帧麦克风各报一次滞留");
     }
 }
