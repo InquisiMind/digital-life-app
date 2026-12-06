@@ -468,6 +468,157 @@ def test_floor_after_last_segment_agent_lets_go_of_the_floor(cfg, stops):
     assert s._core.holder is Holder.NOBODY
 
 
+# ── floor：「模型开口」退静默的口径 ─────────────────────────────────────────
+# 小满起播 → 静默中即回对话态（zhp 2026-11-11）。发言权模型接管后，「开口」
+# 有了精确定义：小满这一下**新拿到**发言权。
+
+
+def test_floor_own_reply_tail_keeps_model_set_silence(cfg, stops):
+    """模型回复中途调了静默工具 → 同一条回复后面的段照播，但不顶出静默
+    （2026-12-07 01:08 实证：进静默 3 秒后，下一句「你去看视频吧。」起播
+    即退——此前每次起播都算「模型开口」）。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    _agent_speaking(s)                                   # 第一段在播：发言权在小满
+    assert s.push_tts_audio(b"w", "你去看视频吧。", 1) is True   # 尾巴已进待播队列
+    s.enter_silent_period(minutes=0, reason="模型设置")   # 模型中途调了静默工具
+    s.note_browser_playback(False)                       # 第一段播完（还有待播：不换人）
+    assert s._core.holder is Holder.AGENT
+    s.note_browser_playback(True)                        # 尾巴起播：发言权本来就在小满手里
+    assert s._in_silent() is True
+    assert not [m for m in pushed if m.get("type") == "silent_exit"]
+    s.note_browser_playback(False)                       # 整条回复播完：静默照旧
+    assert s._core.holder is Holder.NOBODY
+    assert s._in_silent() is True
+    stops.assert_not_called()
+
+
+def test_floor_new_reply_while_silent_exits_silence(cfg, stops):
+    """静默时小满没在说话 → 新的一轮开口 = 退静默（trigger=模型开口）。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="模型设置")
+    assert s.push_tts_audio(b"w", "提醒你一下", 0) is True
+    s.note_browser_playback(True)
+    assert s._in_silent() is False
+    exits = [m for m in pushed if m.get("type") == "silent_exit"]
+    assert [m["trigger"] for m in exits] == ["模型开口"]
+    stops.assert_not_called()
+
+
+def test_floor_reply_after_barge_in_exits_silence(cfg, stops):
+    """小满被对方打断后重新开口 = 新拿到发言权（对方 → 小满）= 退静默。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    _agent_speaking(s)
+    s._on_partial("我想问一下")                  # 对方拿到发言权：小满被打断
+    assert s._core.holder is Holder.OTHER
+    s.enter_silent_period(minutes=0, reason="模型设置")
+    assert s.push_tts_audio(b"w", "你是想问", 0) is True
+    s._core_event("other_done")                  # 对方这句话提交：发言权归还
+    s.note_browser_playback(True)
+    assert s._in_silent() is False
+    assert [m["trigger"] for m in pushed if m.get("type") == "silent_exit"] == ["模型开口"]
+
+
+def test_floor_blocked_start_is_not_agent_voice(cfg, stops):
+    """起播被挡（发言权在对方）= 小满没出声：不算开口，静默不动。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    s.push_tts_audio(b"w", "回复段", 0)
+    s.enter_silent_period(minutes=0, reason="模型设置")
+    s._on_partial("我想问一下")                  # 对方拿着发言权
+    s.note_browser_playback(True)               # 小满起播即被挡
+    stops.assert_called_once_with(instance_id=IID)
+    assert s._core.holder is Holder.OTHER
+    assert s._in_silent() is True
+    assert not [m for m in pushed if m.get("type") == "silent_exit"]
+
+
+def test_floor_persist_silence_survives_new_reply(cfg, stops):
+    """值守（persist）：小满开口也不退——应完继续值守是值守的定义。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="值守", persist=True)
+    assert s.push_tts_audio(b"w", "提醒你一下", 0) is True
+    s.note_browser_playback(True)
+    s.note_browser_playback(False)
+    assert s._in_silent() is True
+    assert not [m for m in pushed if m.get("type") == "silent_exit"]
+
+
+def test_floor_shell_report_of_own_tail_keeps_model_set_silence(cfg, stops, tmp_path, monkeypatch):
+    """走真实 WS 路由端到端复现 2026-12-07 01:08 的事故路径：壳上报的
+    「起播」经路由进会话——模型回复中途调了静默工具，随后尾巴起播，
+    静默不动。（事故不在会话方法里，在路由多调的那一下：会话级测试
+    测不到，必须从路由进。）"""
+    import asyncio
+
+    import aiohttp
+    from aiohttp import web
+
+    from application.api import voice_ws_routes
+    import infrastructure.perception.web_voice as wv
+
+    class _Hub:
+        """路由只认这三样：会话、起会话、收会话（收场不真停，断言在其后）。"""
+
+        def __init__(self, session: WebVoiceSession) -> None:
+            self._session = session
+
+        def start_session(self, *args: object, **kwargs: object) -> tuple[bool, str, int]:
+            return True, "", 42
+
+        def stop_session(self, token: int) -> dict:
+            return {}
+
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    monkeypatch.setattr(wv, "get_web_voice_hub", lambda: _Hub(s))
+    monkeypatch.setattr(voice_ws_routes, "_voice_channel_for", lambda iid, customer: "")
+    monkeypatch.setattr(vo, "_tts_marker_path_for", lambda iid: tmp_path / f"tts_active_{iid}")
+
+    async def _until(cond) -> None:
+        for _ in range(500):                    # 等路由把这条上报处理完
+            if cond():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("路由没在 5 秒内处理壳的上报")
+
+    async def _client(port: int) -> None:
+        url = f"http://127.0.0.1:{port}/internal/voice/ws?instance={IID}"
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(url) as ws:
+                assert '"hello"' in (await ws.receive()).data
+                assert s.push_tts_audio(b"w", TTS_TEXT, 0) is True
+                await ws.send_json({"type": "tts_playback", "state": "start"})    # 第一段起播
+                await _until(lambda: s._core.holder is Holder.AGENT)
+                assert s.push_tts_audio(b"w", "你去看视频吧。", 1) is True         # 尾巴进待播队列
+                s.enter_silent_period(minutes=0, reason="模型设置")               # 模型中途调静默工具
+                await ws.send_json({"type": "tts_playback", "state": "end"})
+                await _until(lambda: s._core.facts.playing is False)
+                await ws.send_json({"type": "tts_playback", "state": "start"})    # 尾巴起播
+                await _until(lambda: s._core.facts.playing is True)
+                await ws.send_json({"type": "stop"})
+        assert s._in_silent() is True
+        assert not [m for m in pushed if m.get("type") == "silent_exit"]
+        stops.assert_not_called()
+
+    async def _run() -> None:
+        app = web.Application()
+        app.router.add_get("/internal/voice/ws", voice_ws_routes._handle_voice_ws)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            await _client(runner.addresses[0][1])
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
 # ── 播放侧设置不影响判定 ───────────────────────────────────────────────────
 
 

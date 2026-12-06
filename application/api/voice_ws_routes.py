@@ -268,14 +268,6 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
                     started = bool(control.get("state") == "start")
                     if session is not None:
                         session.note_browser_playback(started)
-                        # 模型开口（真出声）→ 自动切对话模式（zhp 2026-11-11
-                        # "从他TTS播放开始，进入对话模式"）：静默/自动静默中
-                        # 播放开始即退，不必等人先开口。值守（persist）例外
-                        # 在方法内守卫（应完继续值守是 persist 的定义）。
-                        try:
-                            session.note_agent_voice_started()
-                        except Exception:
-                            logger.debug("note_agent_voice_started failed", exc_info=True)
                     # 壳播放起止 → TTS 标记精确生命周期（2026-11-11 根修配套）：
                     # is_tts_active 从「合成入队+30s 过期」升级为「真播出/真播
                     # 完」——打断/回声判定窗口拿真值（note_web_playback 此前是

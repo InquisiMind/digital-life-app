@@ -2521,6 +2521,12 @@ class WebVoiceSession:
             note_web_playback(self.instance_id, started)
         except Exception:
             logger.debug("note_browser_playback failed", exc_info=True)
+        # 放最后、单独隔离：退静默是附带的策略，它出错不能影响上面的播放记账
+        if started:
+            try:
+                self._agent_voice_began(_r)
+            except Exception:
+                logger.debug("_agent_voice_began failed", exc_info=True)
 
     def note_turn_anchor(self, key: str) -> None:
         """链路计时通用锚点（voice_output 的 speak/synth 经 hub 打进来）。
@@ -3292,7 +3298,7 @@ class WebVoiceSession:
         # 静默期本人开口不退静默（2026-11-12 zhp 澄清：从未设计过「本人开口
         # 转对话」——此前注释属错误归属，分支已拔除）：静默期收集不分人，
         # 随下次唤醒词命中汇总带出。退出触发全集=①唤醒词命中（上方汇总投
-        # 递）②模型开口（TTS 播放，note_agent_voice_started）③人类手动切换。
+        # 递）②模型开口（TTS 起播，_agent_voice_began）③人类手动切换。
         self._push_draft_state()
 
     def begin_enrollment(
@@ -3786,19 +3792,27 @@ class WebVoiceSession:
         self._push({"type": "silent_exit", "trigger": trigger})
         logger.info("web-voice silent period end: %s", trigger or "by tool")
 
-    def note_agent_voice_started(self) -> None:
-        """模型 TTS 真出声（客户端上报 playback start）→ 自动切对话模式。
+    def _agent_voice_began(self, playback: voice_core.PlayResult | None) -> None:
+        """小满起播（壳上报）→ 静默/自动静默中即切回对话态。
 
         zhp 2026-11-11：模型开口说话，对方大概率马上接话（回复或喊停），
-        都得在对话模式才接得住——播放开始即退静默，不必等人先开口。
-        end_silent_period 幂等（非静默无害）。值守（persist）不退——
-        值守定义即"应完继续值守"（2026-11-05 zhp），模型说完回值守
-        等下一次唤醒词；如需值守同判，删掉 _silent_persist 守卫即可。
-        对自动静默锚的影响：_last_dialogue_voice_at 刷新为开口时刻，
-        长队列的播放尾段由 _last_agent_spoke_at（未来播完点）兜住，
+        都得在对话模式才接得住——不必等人先开口。
+        值守（persist）不退——值守定义即"应完继续值守"（2026-11-05 zhp），
+        模型说完回值守等下一次唤醒词；如需值守同判，删掉 _silent_persist
+        守卫即可。对自动静默锚的影响：_last_dialogue_voice_at 刷新为开口
+        时刻，长队列的播放尾段由 _last_agent_spoke_at（未来播完点）兜住，
         不会播着播着中途入静默。
+
+        「开口」= 这一下小满**新拿到**发言权。同一条发言里后面的段接着播
+        ——发言权本来就在小满手里——不算：模型在回复中途调了静默工具，
+        不能被自己这条回复的尾巴顶出静默（2026-12-07 01:08 实证：进静默
+        3 秒后，下一句「你去看视频吧。」起播即退）。发言权模型没在接管
+        （legacy / 核心出错）时无从判断，每次起播都算开口。
         """
         if not self._in_silent() or self._silent_persist:
+            return
+        if self.floor_active and not (playback is not None and playback.handover is not None
+                                      and playback.handover.changed):
             return
         self.end_silent_period(trigger="模型开口")
         self._last_dialogue_voice_at = time.time()

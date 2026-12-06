@@ -148,6 +148,46 @@ def test_customer_handshake_skips_channel_resolution(fake_hub, monkeypatch):
     asyncio.run(_run_scenario(hub, client))
 
 
+def test_playback_reports_reach_the_session_through_one_entry(fake_hub, tmp_path, monkeypatch):
+    """壳上报播放起止 → 路由只转给会话的 note_browser_playback，自己不判
+    「模型开口」（2026-12-07 收敛：此前路由在每次起播/播完时另调
+    note_agent_voice_started——静默期间，小满自己回复的尾巴起播即被顶出
+    静默；口径归会话，见 test_voice_gates_adapter）。"""
+    from infrastructure.perception import voice_output as vo
+
+    monkeypatch.setattr(vo, "_tts_marker_path_for", lambda iid: tmp_path / f"tts_active_{iid}")
+
+    class _Session:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def set_binary_push(self, push: Callable[[bytes], None]) -> None:
+            self.calls.append(("set_binary_push",))
+
+        def note_browser_playback(self, started: bool) -> None:
+            self.calls.append(("playback", started))
+
+    hub = fake_hub
+    session = _Session()
+    hub._session = session
+
+    async def client(port: int) -> None:
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(
+                f"http://127.0.0.1:{port}/internal/voice/ws?instance=iiiiiiii"
+            ) as ws:
+                hello = await ws.receive()
+                assert hello.type == aiohttp.WSMsgType.TEXT and '"hello"' in hello.data
+                await ws.send_json({"type": "tts_playback", "state": "start"})
+                await ws.send_json({"type": "tts_playback", "state": "end"})
+                await ws.send_json({"type": "stop"})
+        await _wait_stopped(hub)
+        assert session.calls == [
+            ("set_binary_push",), ("playback", True), ("playback", False)]
+
+    asyncio.run(_run_scenario(hub, client))
+
+
 def test_log_dropped_push_swallows():
     """推送异常回收器：失败 future 不外抛（Task exception 噪音根治）。"""
 
