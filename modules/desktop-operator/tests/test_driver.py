@@ -162,7 +162,7 @@ def test_when_return_does_not_send_the_state_is_failed_and_our_text_is_cleared(t
     result = driver.send_text(FTS, "发不出去")
     assert result.state == "failed" and "没有清空" in result.reason and result.steps[-1] == "verify"
     assert world.input == "" and [k for k, _ in world.keys if k == "return"] == ["return", "return"]
-    assert world.keys[1][1] == ("cmd",)
+    assert [mods for key, mods in world.keys if key == "return"] == [(), ("cmd",)]  # 第二下是 ⌘+return
     assert send_log._log.read()[0]["state"] == "failed"
 
 

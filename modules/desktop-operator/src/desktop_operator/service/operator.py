@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from desktop_operator import __version__, appops
+from desktop_operator import __version__, appops, system_audio
 from desktop_operator.apps.wechat.driver import SENT, UNKNOWN, WeChatDriver
 from desktop_operator.config import Config
 from desktop_operator.errors import NotAllowed, OperatorError
@@ -62,7 +62,8 @@ ACTIVE_AFTER_EVENTS_S = 120.0
 MAINTENANCE_S = 2.0
 """后台维护多久看一眼：我们切过去的会话到时间了没有、监控是不是被引擎拒收了。"""
 WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "release", "allow", "disallow"})
-UNLOCKED = frozenset({"events", "monitor_on", "monitor_off"})
+UNLOCKED = frozenset({"events", "monitor_on", "monitor_off", "system_volume"})
+"""不碰微信的操作不用占微信的锁（监听不会因此停摆）。"""
 """这几个不走大锁：events 长等，监控开关要停线程，都不能被一次正在进行的发送堵住。"""
 STANDBY_NOTE = "待命：不盯微信消息，只应付认读和操作。要监听：deskop monitor on，或者在引擎的模块中心打开开关。"
 
@@ -107,6 +108,8 @@ TOOLS: dict[str, Tool] = {
     "app_press_menu": Tool("按一个应用菜单栏里的一项（在后台按，不抢前台）。按菜单项等于执行那条命令，名单外的要人放行。",
                            {"app": "应用名、路径或 bundle id", "menu": "菜单名", "item": "菜单项的名字", "confirm": "只有人带它才有用"},
                            side_effect=True),
+    "system_volume": Tool("系统音量：读当前值、调大调小、静音。不经过任何应用，和急停无关。",
+                          {"action": "get / up / down / set / mute / unmute", "level": "action=set 时要设的 0-100"}),
     "ping": Tool("服务在不在。", {}),
     "monitor_on": Tool("（只有人）开始监控：盯事件名单里的会话，来了消息就推给引擎。不带 token 时向引擎登记换取。",
                        {"url": "引擎地址", "token": "令牌；省略就向引擎换", "origin": "这一路监控是谁开的（内部用）"}, human_only=True),
@@ -402,6 +405,24 @@ class Operator:
         if confirm or self.app_policy.decide(identities, menu=menu) == ALLOW:
             return
         self.app_policy.check(identities, menu=menu, action=action)
+
+    def system_volume(self, *, action: str = "get", level: int | None = None, caller: str = AGENT) -> dict[str, Any]:
+        """系统音量。机器层面的动静，不是哪个应用的动作：急停不停它，名单也管不着它。"""
+        if action == "get":
+            return system_audio.read()
+        if action == "up":
+            return system_audio.adjust(system_audio.STEP)
+        if action == "down":
+            return system_audio.adjust(-system_audio.STEP)
+        if action == "set":
+            if level is None:
+                raise OperatorError("action=set 要带 level（0 到 100）", code="bad_params")
+            return system_audio.set_volume(int(level))
+        if action == "mute":
+            return system_audio.set_muted(True)
+        if action == "unmute":
+            return system_audio.set_muted(False)
+        raise OperatorError(f"不认识的 action：{action}", code="bad_params")
 
     # ---- 内部 --------------------------------------------------------------------------------
 

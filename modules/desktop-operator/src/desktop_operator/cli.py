@@ -139,6 +139,25 @@ def cmd_apps(args, channel) -> dict:
                          "quit": "app_quit", "press-menu": "app_press_menu"}[name], params, caller=args.caller)
 
 
+def cmd_volume(args, channel) -> dict:
+    action = args.volume_command or "get"
+    params: dict[str, Any] = {"action": action}
+    if action == "set":
+        if args.level is None:
+            print("用法：deskop volume set <0-100>", file=sys.stderr)
+            raise SystemExit(EXIT_UNAVAILABLE)
+        params["level"] = args.level
+    return channel.call("system_volume", params, caller=args.caller)
+
+
+def _volume(r: dict) -> str:
+    result = r.get("result") or {}
+    if "volume" not in result:
+        return json.dumps(r, ensure_ascii=False)
+    state = "静音" if result.get("muted") else "出声"
+    return f"音量 {result['volume']}/100，{state}。"
+
+
 def cmd_tools(args, channel) -> dict:
     return {"ok": True, "result": {"tools": {name: {"description": tool.description, "params": tool.params, "human_only": tool.human_only}
                                              for name, tool in TOOLS.items()}}}
@@ -354,6 +373,8 @@ def render(command: str, args, r: dict) -> str:
         return _monitor(args.monitor_command, r)
     if command == "apps":
         return _apps(args.apps_command, r)
+    if command == "volume":
+        return _volume(r)
     if command == "tools":
         return "\n".join(f"{name:<18} {tool['description']}" for name, tool in r["tools"].items())
     if command == "release":
@@ -570,6 +591,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("menu")
     p.add_argument("item")
     p.add_argument("--yes", action="store_true", help="名单外的应用，这一次我点头")
+
+    volume = sub.add_parser("volume", help="系统音量：读、调大调小、静音（不经过任何应用）")
+    volume.set_defaults(func=cmd_volume, volume_command=None)
+    volume_inner = volume.add_subparsers(dest="volume_command")
+    volume_inner.add_parser("up", help="调大一格")
+    volume_inner.add_parser("down", help="调小一格")
+    volume_inner.add_parser("mute", help="静音")
+    volume_inner.add_parser("unmute", help="取消静音")
+    p = volume_inner.add_parser("set", help="设到某一格")
+    p.add_argument("level", type=int, help="0 到 100")
 
     sub.add_parser("serve", help="在前台当常驻服务（一般用 start）").set_defaults(func=None)
     p = sub.add_parser("start", help="把常驻服务拉到后台")

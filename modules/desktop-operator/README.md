@@ -17,7 +17,7 @@ digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操
                  │   ├ apps/wechat/driver.py  打开会话、发、读、恢复           │
                  │   ├ events/  入站事件：监听、落盘、推给引擎（gateway、pusher）  │
                  │   └ appops.py  任意应用：体检、菜单、启动、退出、按菜单       │
-   MCP ─────────▶│  service/mcp_server.py  给宿主看的 11 个工具               │
+   MCP ─────────▶│  service/mcp_server.py  给宿主看的 12 个工具               │
    （智能体）      │  service/ipc.py  本地套接字，一问一答                      │
                  └────────────────────────┬─────────────────────────────────┘
                                           │ 只读感知（无障碍树；截图经截图助手）
@@ -68,7 +68,7 @@ digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操
 
 **当 digital-life 的模块**（推荐）：模块中心 → 事件与模块 → 添加模块 → 从目录安装 → 选 `desktop-operator` → 看清授权项 → 确认。或者命令行 `digital-life module install modules/desktop-operator`。装完之后：
 
-- MCP 服务 `deskop` 写进了引擎配置，11 个工具以 `mcp_deskop_` 开头注册进工具面，默认全部可见（见下面"给智能体的那一面"）。
+- MCP 服务 `deskop` 写进了引擎配置，12 个工具以 `mcp_deskop_` 开头注册进工具面，默认全部可见（见下面"给智能体的那一面"）。
 - 操作手册 `skills/mac_desktop_operator/` 进了技能查找链。实例要用，在它的 `app.yaml` 的 `skills:` 里写上 `mac_desktop_operator`。
 - 事件类型 `deskop.wechat_message` 并进了注册表。哪些实例被它叫醒，看各实例的事件订阅。
 - 开关默认是开的：引擎启动时（或者当时引擎在跑的话立刻）把它拉起来。
@@ -120,7 +120,7 @@ deskop tools / config show|init|path
 
 ## 给智能体的那一面
 
-装进引擎后智能体看到 11 个工具：
+装进引擎后智能体看到 12 个工具：
 
 | 工具 | 做什么 |
 |---|---|
@@ -132,8 +132,10 @@ deskop tools / config show|init|path
 | `mcp_deskop_wechat_release` | 切回用户原来开着的会话 |
 | `mcp_deskop_app_fingerprint` / `_menus` | 一个应用好不好操作、有哪些菜单项（只读） |
 | `mcp_deskop_app_launch` / `_quit` / `_press_menu` | 启动、退出、按菜单项（名单外的要人放行） |
+| `mcp_deskop_system_volume` | 系统音量：读、调大调小、静音。不经过任何应用，放音乐觉得吵就用它 |
+| `mcp_deskop_system_volume` | 系统音量：读、调大调小、静音。不经过任何应用，放音乐觉得吵就用它 |
 
-**11 个工具默认全部可见，不设开门工具。** 试过工具组的做法（`open_via: wechat_status`，平时只露一个，调通才放出其余）：2026-12-04 在壳上实测，智能体只能按名字点查工具，门后的 `app_*` 它根本不知道存在，让它看网易云音乐就去走命令行了。十来个工具的说明占不了多少上下文，可见比省要紧。真嫌多，在各实例的工具面上按需收。
+**12 个工具默认全部可见，不设开门工具。** 试过工具组的做法（`open_via: wechat_status`，平时只露一个，调通才放出其余）：2026-12-04 在壳上实测，智能体只能按名字点查工具，门后的 `app_*` 它根本不知道存在，让它看网易云音乐就去走命令行了。十来个工具的说明占不了多少上下文，可见比省要紧。真嫌多，在各实例的工具面上按需收。
 
 放行、急停、开关监控这些只有人能做的操作**没有**做成 MCP 工具：智能体那一侧根本没有这个口子。
 
@@ -201,7 +203,7 @@ deskop tools / config show|init|path
 
 | 待办 | 说明 | 状态 |
 |---|---|---|
-| 系统音量 | 调大/调小/静音。走 CoreAudio，不经任何应用 | 未做，下一个做（小，不碰界面） |
+| 系统音量 | 调大/调小/静音。不经任何应用 | ✅ 已做（`system_volume`，走 osascript 的音量设置，单测 + 真机读/调验过） |
 | 启动 / 退出应用 | `app_launch` / `app_quit` | 已有 |
 | 菜单操作 | `app_menus` / `app_press_menu` | 已有（按菜单项没真机按过） |
 | 界面内的点按/打字 | 只对"放行的应用、它自己的窗口内"开，位置由无障碍树/OCR 给，不做全局按坐标点 | 不急；等有应用真需要再设计 |

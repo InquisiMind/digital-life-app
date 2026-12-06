@@ -403,6 +403,38 @@ def test_apps_outside_the_list_need_a_person(tmp_path, monkeypatch) -> None:
     assert operator.dispatch("disallow_app", {"app": "Music"}, caller=HUMAN)["result"] == {"app": "Music", "granted": False}
 
 
+def test_system_volume_dispatches_and_stays_out_of_the_emergency_stop(tmp_path, monkeypatch) -> None:
+    """音量是机器层面的动静：不占微信的锁，急停也不停它。"""
+    from desktop_operator.service import operator as operator_module
+
+    seen: list[tuple[str, int | None]] = []
+    fake = {"volume": 40}
+
+    def fake_adjust(delta: int) -> dict:
+        seen.append(("adjust", delta))
+        fake["volume"] = max(0, min(100, fake["volume"] + delta))
+        return {"volume": fake["volume"], "muted": False}
+
+    monkeypatch.setattr(operator_module.system_audio, "read", lambda: {"volume": fake["volume"], "muted": False})
+    monkeypatch.setattr(operator_module.system_audio, "adjust", fake_adjust)
+    monkeypatch.setattr(operator_module.system_audio, "set_volume", lambda level: {"volume": level, "muted": False})
+    monkeypatch.setattr(operator_module.system_audio, "set_muted", lambda muted: {"volume": 40, "muted": muted})
+    operator, _, _, _ = make(tmp_path)
+    assert operator.dispatch("system_volume", {"action": "get"}, caller=AGENT)["result"]["volume"] == 40
+    assert operator.dispatch("system_volume", {"action": "up"}, caller=AGENT)["result"]["volume"] == 40 + operator_module.system_audio.STEP
+    assert operator.dispatch("system_volume", {"action": "down"}, caller=AGENT)["result"]["volume"] == 40  # 加了再减，回到 40
+    assert seen == [("adjust", operator_module.system_audio.STEP), ("adjust", -operator_module.system_audio.STEP)]
+    assert operator.dispatch("system_volume", {"action": "set", "level": 12}, caller=AGENT)["result"]["volume"] == 12
+    assert operator.dispatch("system_volume", {"action": "mute"}, caller=AGENT)["result"]["muted"] is True
+    bad = operator.dispatch("system_volume", {"action": "set"}, caller=AGENT)
+    assert code(bad) == "bad_params"
+    bad = operator.dispatch("system_volume", {"action": "loud"}, caller=AGENT)
+    assert code(bad) == "bad_params"
+    # 急停开着时照样可用（side_effect=False，分发不查急停）
+    operator.dispatch("stop", {"reason": "演练"}, caller=HUMAN)
+    assert operator.dispatch("system_volume", {"action": "up"}, caller=AGENT)["ok"] is True
+
+
 def test_menu_items_can_be_opened_up_in_the_config(tmp_path, monkeypatch) -> None:
     FakeApps(monkeypatch)
     operator, _, _, _ = make(tmp_path, apps_policy=AppsPolicy(allowlist=("com.apple.Music",), menu=True))

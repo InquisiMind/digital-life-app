@@ -99,4 +99,12 @@ def register(mcp, remote: Remote) -> None:
         按菜单项等于执行那条命令，所以默认一律要人来：配置里 apps.menu 为真后名单里的应用才可以。"""
         return remote.call("app_press_menu", {"app": app, "menu": menu, "item": item})
 
+    @mcp.tool()
+    def system_volume(
+        action: Annotated[str, Field(description="get 读当前 / up 调大 / down 调小 / set 设到某一格 / mute 静音 / unmute 取消静音")] = "get",
+        level: Annotated[int | None, Field(description="action=set 时要设的值，0 到 100")] = None,
+    ) -> dict[str, Any]:
+        """系统音量，不经过任何应用：放音乐、看视频觉得吵或听不见，就用它。回 result 里有 volume（0-100）和 muted。"""
+        return remote.call("system_volume", {"action": action, "level": level})
+
 

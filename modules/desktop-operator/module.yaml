@@ -1,7 +1,7 @@
 # deskop 模块声明——引擎「从目录安装」读的就是这一个文件。
 # 字段含义见 docs/operations/modules/module-integration-guide.md（模块接入指南）。
 name: deskop
-version: 0.2.0
+version: 0.3.0
 author: zhp
 description: Mac 电脑操作：操作这台 Mac 上的微信和别的应用（看会话、读消息、发文字、启动和退出应用、按菜单项）；带发送名单、配额、急停。装了它，微信事件名单里的会话来消息时能叫醒实例。
 runtime:
