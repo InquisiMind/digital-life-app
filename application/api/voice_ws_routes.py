@@ -71,6 +71,19 @@ def _default_web_voice_instance() -> str:
         return ""
 
 
+def _voice_channel_for(instance_id: str, customer: str) -> str:
+    """这次语音挂到哪个通道（2026-12-06 语音栈重构 B2：应用层解析后传给会话）。
+
+    客户会话自带通道（会话按 customer=<cid> 挂到 customer:{cid}），这里返回
+    空串、不解析；其余由实例的通道绑定决定。会话（基础设施层）不自己解析。
+    """
+    if customer:
+        return ""
+    from domain.lifecycle.conversation_log import resolve_bound_voice_channel
+
+    return resolve_bound_voice_channel(instance_id)
+
+
 async def _handle_voice_page(_: web.Request) -> web.Response:
     # 网页语音控制台已下线（2026-11-04 zhp：浏览器第二客户端会抢 Mac 端语音
     # 会话——"不应该存在网页控制台，彻底杜绝掉"）。410 明确迁移信号；
@@ -218,9 +231,14 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
     # 该客户的既有窗口通道（customer:{cid}），声纹/注意力门强制关。
     _customer = (request.query.get("customer") or "").strip()
     _customer_name = (request.query.get("name") or "").strip()[:40]
-    ok, message, token = await asyncio.to_thread(
-        hub.start_session, instance_id, _push, _silent_intent, _customer,
-        _customer_name)
+
+    def _start() -> tuple[bool, str, int]:
+        # 线程体：解析通道 → 起会话（解析可能读盘，留在工作线程里做）
+        channel = _voice_channel_for(instance_id, _customer)
+        return hub.start_session(instance_id, _push, _silent_intent, _customer,
+                                 _customer_name, channel=channel)
+
+    ok, message, token = await asyncio.to_thread(_start)
     if not ok:
         await ws.send_json({"type": "error", "message": message})
         await ws.close()
@@ -313,9 +331,8 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
 
 async def _handle_voice_settings(request: web.Request) -> web.Response:
     """GET/POST /internal/voice/settings —— 前端实时配置（音色/灵敏度/倾听模式/提示词）。"""
-    from infrastructure.perception.web_voice import (
-        DEFAULT_SETTINGS, TTS_RATE_CANDIDATES, TTS_VOICE_CANDIDATES, get_web_voice_hub,
-    )
+    from infrastructure.perception.voice import settings as voice_settings
+    from infrastructure.perception.web_voice import get_web_voice_hub
 
     hub = get_web_voice_hub()
     if request.method == "GET":
@@ -332,8 +349,8 @@ async def _handle_voice_settings(request: web.Request) -> web.Response:
             instances = []
         return web.json_response({
             "settings": dict(hub.settings),
-            "voices": TTS_VOICE_CANDIDATES,
-            "rates": TTS_RATE_CANDIDATES,
+            "voices": voice_settings.TTS_VOICE_CANDIDATES,
+            "rates": voice_settings.TTS_RATE_CANDIDATES,
             "sensitivities": [
                 {"value": "low", "label": "低（办公吵/少误触发）"},
                 {"value": "mid", "label": "中（默认）"},

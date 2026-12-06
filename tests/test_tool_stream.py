@@ -586,9 +586,9 @@ def test_settings_apply_and_persist(tmp_path, monkeypatch):
     # 内存不保留覆盖值（测试进程无实例上下文 → 落盘失败回退后仍清空）。
     assert hub.settings["tts_voice"] == ""
     # low 档参数（2026-10-30 hold_s 全线加长，断言改为引用预设表防再过时）
-    from infrastructure.perception.web_voice import SENSITIVITY_PRESETS
-    assert hub.sens()["min_chars"] == SENSITIVITY_PRESETS["low"]["min_chars"]
-    assert hub.sens()["hold_s"] == SENSITIVITY_PRESETS["low"]["hold_s"]
+    from infrastructure.perception.voice import settings as voice_settings
+    assert hub.sens()["min_chars"] == voice_settings.SENSITIVITY_PRESETS["low"]["min_chars"]
+    assert hub.sens()["hold_s"] == voice_settings.SENSITIVITY_PRESETS["low"]["hold_s"]
     saved = _yaml.safe_load((tmp_path / "voice_sense.yaml").read_text())
     assert saved["web_voice"]["tts_voice"] == ""  # 单一真源：voice_sense 不存音色
 
@@ -600,7 +600,7 @@ def test_settings_apply_and_persist(tmp_path, monkeypatch):
         sess = WebVoiceSession("iid-x", config=c, push_client=lambda m: None)
     hub._session = sess   # 挂到 hub 上，apply_settings 才会实时下发
     hub.apply_settings({"barge_sensitivity": "high", "ambient": False})
-    assert sess.sentence_hold_s == SENSITIVITY_PRESETS["high"]["hold_s"] and sess.ambient is False
+    assert sess.sentence_hold_s == voice_settings.SENSITIVITY_PRESETS["high"]["hold_s"] and sess.ambient is False
 
 
 def test_mode_note_override_used_in_emit():
@@ -686,6 +686,7 @@ def test_pcm_ring_slice():
     c = PerceptionConfig()
     with patch.object(WebVoiceSession, "start", return_value=True):
         sess = WebVoiceSession("iid-x", config=c, push_client=lambda m: None)
+    from infrastructure.perception.voice import settings as voice_settings
     # 锚连接零点（2026-11-14 零点锚改制：bg/ed 对账连接起点非采集起点；
     # 哨兵 conn=新连接首批重锚——裸会话 _stream=None 撞初值 None 锚不上）
     sess._note_stream_zero(sess._pcm_dropped + len(sess._pcm_ring), conn=object())
@@ -698,6 +699,6 @@ def test_pcm_ring_slice():
     assert sess._slice_sentence_pcm(4000, 6000) is None  # 超出环缓
     assert sess._slice_sentence_pcm(0, 300) is None       # 太短 <0.5s
     # 环滑窗（喂满超 120s → 早期数据被淘汰）
-    big = b"\x00" * (sess._PCM_RING_MAX + 16000 * 2 * 10)
+    big = b"\x00" * (voice_settings.PCM_RING_MAX + 16000 * 2 * 10)
     sess.feed_pcm(big)
     assert sess._slice_sentence_pcm(1000, 3000) is None   # 早期已淘汰

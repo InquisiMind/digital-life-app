@@ -58,8 +58,8 @@ def test_cluster_off_means_no_label():
     s._vp_cluster = False
     assert s._vp_tmp_assign(_vec(1.0)) == "未知·甲"       # 方法本身可用…
     # 开关关 → 调用方传 ""（UNKNOWN 分支行为由开关短路，此处锁默认值）
-    from infrastructure.perception.web_voice import DEFAULT_SETTINGS
-    assert DEFAULT_SETTINGS["vp_cluster"] is False
+    from infrastructure.perception.voice import settings as voice_settings
+    assert voice_settings.DEFAULT_SETTINGS["vp_cluster"] is False
 
 
 # ── 标注归属语义 ──

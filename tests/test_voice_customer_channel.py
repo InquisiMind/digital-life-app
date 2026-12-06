@@ -4,7 +4,7 @@
   · 握手 customer=<cid> → 语音挂到客户既有窗口通道 customer:{cid}
     （不带 _voice 后缀——客户页轮询只读这个窗口，语音/文字同窗合流）
   · 客户匿名会话声纹门/注意力门强制关（无注册流程，开着只会误吞句）
-  · 缺省（壳实例）通道解析不受影响
+  · 通道由调用方传入（路由层解析）；客户会话自带通道不解析
   · 服务订阅闸恒含 perception_signal（客户语音唤醒服务 worker 的载体）
   · 服务嘴 customer 出站走 voice_output.speak 语音并行
 """
@@ -53,16 +53,33 @@ def test_customer_session_binds_customer_window(cfg):
     assert s._vp_force_off is True, "匿名客户会话声纹门强制关"
 
 
-def test_default_session_channel_unchanged(cfg, monkeypatch):
-    """不带 customer= 的握手（壳/控制台）走既有通道解析，行为不变。"""
-    monkeypatch.setattr(
-        web_voice_mod, "resolve_bound_voice_channel",
-        lambda iid: f"customer:{iid}_voice")
+def test_session_takes_channel_from_caller(cfg):
+    """不带 customer= 的握手（壳/控制台）：通道由调用方解析后传入——会话不自己
+    解析（基础设施层不依赖 domain），传什么挂什么；不传=没有挂载通道。"""
     pushed: list[dict] = []
-    s = _make(cfg, pushed)
+    s = _make(cfg, pushed, channel="customer:svc-demo_voice")
     assert s.channel_id == "customer:svc-demo_voice"
     assert s.customer_id == ""
     assert s._vp_force_off is False, "壳实例声纹门照常（不受客户分支影响）"
+    assert _make(cfg, []).channel_id == ""
+    # 客户会话自带通道，调用方传的通道不生效
+    assert _make(cfg, [], customer="c1", channel="customer:other").channel_id == "customer:c1"
+
+
+def test_voice_channel_resolved_by_route_layer(monkeypatch):
+    """「这次语音挂到哪个通道」由路由层（应用层）解析后传给会话：客户会话自带
+    通道、不解析；其余走实例的通道绑定。"""
+    from application.api import voice_ws_routes as routes
+    from domain.lifecycle import conversation_log
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        conversation_log, "resolve_bound_voice_channel",
+        lambda iid: calls.append(iid) or f"customer:{iid}_voice")
+    assert routes._voice_channel_for("iid-shell", "") == "customer:iid-shell_voice"
+    assert calls == ["iid-shell"]
+    assert routes._voice_channel_for("svc-demo", "c1") == "", "客户会话不解析"
+    assert calls == ["iid-shell"], "客户会话不得触达通道解析"
 
 
 # ── 门禁源码锁（防回归：门条件若漏 _vp_force_off，匿名客户被静默吞句） ──

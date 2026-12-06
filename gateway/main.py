@@ -150,6 +150,24 @@ def _check_pid_alive(pid_file: Path) -> bool:
     return False
 
 
+def _bind_playback_port() -> None:
+    """把会话侧接到发声线的播放端口（语音栈重构 B2，2026-12-06）。
+
+    发声线（voice_output）不 import 会话模块，只经 voice/ports 找端口。会话
+    模块（web_voice）导入时自绑一次；这里再显式绑一次（幂等）——会承载会话
+    或会发声的进程（master、实例 worker）不靠"恰好第一次导入"完成接线。
+    加载失败只影响语音（发声线按"本进程无会话"工作），不拖垮引擎其余部分。
+    """
+    try:
+        from infrastructure.perception import web_voice
+        from infrastructure.perception.voice.ports import bind_playback_port
+
+        bind_playback_port(web_voice.playback_provider)
+    except Exception:
+        logging.getLogger("gateway").exception(
+            "voice session module failed to import — 发声线按「本进程无会话」工作")
+
+
 def run_master() -> None:
     """master 进程：HTTP server + InstanceSupervisor。"""
     import asyncio
@@ -166,6 +184,7 @@ def run_master() -> None:
 
     logger = logging.getLogger("gateway.master")
     logger.info("Master gateway starting...")
+    _bind_playback_port()
     try:
         asyncio.run(run_master_gateway())
     finally:
@@ -195,6 +214,7 @@ def run_instance(instance_id: str) -> None:
 
     logger = logging.getLogger(f"gateway.instance.{instance_id[:8]}")
     logger.info("Instance gateway starting...")
+    _bind_playback_port()
     try:
         asyncio.run(run_instance_gateway(instance_id))
     finally:

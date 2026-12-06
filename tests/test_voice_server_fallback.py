@@ -178,16 +178,15 @@ def test_synth_one_has_no_direct_say_terminal():
 # ── 音色候选表平台过滤 ───────────────────────────────────────────────
 
 def test_voice_candidates_platform_filter():
-    from infrastructure.perception.web_voice import (
-        TTS_VOICE_CANDIDATES,
-        _voice_candidates_for,
-    )
+    from infrastructure.perception.voice import settings as voice_settings
 
-    linux = _voice_candidates_for("linux")
+    voice_candidates_for = voice_settings.voice_candidates_for
+
+    linux = voice_candidates_for("linux")
     assert all(v["value"] not in ("Reed", "Tingting") for v in linux), "Linux 不露 say 声"
-    mac = _voice_candidates_for("darwin")
+    mac = voice_candidates_for("darwin")
     assert {"Reed", "Tingting"} <= {v["value"] for v in mac}, "darwin 保留 say 声"
     # 常量=当前平台过滤结果（本机 darwin 下含 say）
     import sys
 
-    assert TTS_VOICE_CANDIDATES == _voice_candidates_for(sys.platform)
+    assert voice_settings.TTS_VOICE_CANDIDATES == voice_candidates_for(sys.platform)

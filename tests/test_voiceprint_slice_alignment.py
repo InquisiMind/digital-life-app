@@ -11,6 +11,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from infrastructure.perception.config import PerceptionConfig
+from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.web_voice import WebVoiceSession
 
 
@@ -113,7 +114,7 @@ def test_reopen_replay_anchors_connection_zero():
     sess._preroll = bytearray()
     sess._reopen_stream()
     assert fake.started and sess._stream is fake
-    start_b = 108000 - sess._REPLAY_MARGIN_B   # 108000-38400=69600
+    start_b = 108000 - voice_settings.REPLAY_MARGIN_B   # 108000-38400=69600
     assert fake.fed and fake.fed[0] == bytes(sess._pcm_ring[start_b:])
     assert sess._stream_zero_ring_byte == start_b
     # 此连接的 definite 按锚切片
@@ -133,7 +134,7 @@ def test_reopen_prefeed_clears_stale_preroll():
     sess._reopen_stream()
     assert sess._preroll == bytearray()          # 已清空
     assert len(fake.fed) == 1                    # 只有回放一批，旧 preroll 未喂
-    start_b = 108000 - sess._REPLAY_MARGIN_B
+    start_b = 108000 - voice_settings.REPLAY_MARGIN_B
     assert fake.fed[0] == bytes(sess._pcm_ring[start_b:])
 
 

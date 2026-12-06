@@ -31,12 +31,14 @@ class _FakeHub:
         self.start_delay = start_delay
         self.started: list[str] = []
         self.stopped_tokens: list[int] = []
+        self.channels: list[str] = []      # 路由层解析后传入的通道（B2）
         self._session = None  # 路由做 `hub._session and ...`，None=跳过 set_binary_push
 
-    def start_session(self, instance_id: str, push: Any, silent_intent: str | None = None, customer: str = "", customer_name: str = "") -> tuple[bool, str, int]:
+    def start_session(self, instance_id: str, push: Any, silent_intent: str | None = None, customer: str = "", customer_name: str = "", channel: str = "") -> tuple[bool, str, int]:
         if self.start_delay:
             time.sleep(self.start_delay)
         self.started.append(instance_id)
+        self.channels.append(channel)
         return True, "", 42
 
     def stop_session(self, token: int) -> dict[str, Any]:
@@ -113,6 +115,35 @@ def test_normal_flow_hello_then_stop(fake_hub):
         await _wait_stopped(hub)
         assert hub.started == ["iiiiiiii"]
         assert hub.stopped_tokens == [42]
+        # 通道由路由层解析后传给会话（2026-12-06 语音栈重构 B2）：会话拿到的
+        # 就是路由对同一实例的解析结果，且是个字符串
+        assert hub.channels == [voice_ws_routes._voice_channel_for("iiiiiiii", "")]
+        assert isinstance(hub.channels[0], str)
+
+    asyncio.run(_run_scenario(hub, client))
+
+
+def test_customer_handshake_skips_channel_resolution(fake_hub, monkeypatch):
+    """客户会话自带通道（customer:<cid>）：路由不解析，传给会话的是空串。"""
+    from domain.lifecycle import conversation_log
+
+    def _must_not_resolve(iid: str) -> str:
+        raise AssertionError("客户会话不应触达通道解析")
+
+    monkeypatch.setattr(conversation_log, "resolve_bound_voice_channel", _must_not_resolve)
+    hub = fake_hub
+
+    async def client(port: int) -> None:
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(
+                f"http://127.0.0.1:{port}/internal/voice/ws?instance=svc-demo&customer=c1"
+            ) as ws:
+                hello = await ws.receive()
+                assert hello.type == aiohttp.WSMsgType.TEXT and '"hello"' in hello.data
+                await ws.close()
+        await _wait_stopped(hub)
+        assert hub.started == ["svc-demo"]
+        assert hub.channels == [""], "客户会话的通道由会话按 customer 自己拼，路由不解析"
 
     asyncio.run(_run_scenario(hub, client))
 

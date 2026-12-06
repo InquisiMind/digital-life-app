@@ -173,9 +173,9 @@ def _session():
 
 def test_dialog_warm_window_is_eight_seconds():
     """余温窗=8s（2026-12-03 zhp：「30秒太多了，感觉就是8秒吧」）。"""
-    from infrastructure.perception.web_voice import WebVoiceSession
+    from infrastructure.perception.voice import settings as voice_settings
 
-    assert WebVoiceSession._DIALOG_WARM_S == 8.0
+    assert voice_settings.DIALOG_WARM_S == 8.0
 
 
 def test_dialog_warm_false_when_never_active():

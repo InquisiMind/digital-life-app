@@ -3,7 +3,7 @@
 不变量：
   1. 会话打开≠流打开——云端流首个人声命中才 start（静音零连接零计费）
   2. VAD 命中 → 重开流 + preroll 先补喂（句头不丢），且喂序=preroll→实时帧
-  3. 静默超 STREAM_IDLE_CLOSE_S → 主动 finish（不是饿死等 45000081）
+  3. 静默超 settings.STREAM_IDLE_CLOSE_S → 主动 finish（不是饿死等 45000081）
   4. stop() 与在飞重开竞态安全：流不泄漏、无 None 崩溃
 本地 ASR 档（sensevoice）不参与此生命周期（零计费，保持常开旧语义）。
 """
@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 
 import infrastructure.perception.web_voice as web_voice
+from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.config import PerceptionConfig
 from infrastructure.perception.web_voice import WebVoiceSession
 
@@ -155,8 +156,8 @@ def test_silence_closes_stream_after_threshold(cfg):
         assert session._stream is not None
         # 静默超阈值（锚点拨回 11s 前）→ 下一关门帧触发断流
         fake_vad.speech = False
-        session._last_gate_open_at = time.time() - (session.STREAM_IDLE_CLOSE_S + 1)
-        session._last_asr_activity_at = time.time() - (session.STREAM_IDLE_CLOSE_S + 1)
+        session._last_gate_open_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 1)
+        session._last_asr_activity_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 1)
         session.feed_pcm(b"\x00" * 1280)
         assert _wait_idle(session)
     assert ("finish",) in log

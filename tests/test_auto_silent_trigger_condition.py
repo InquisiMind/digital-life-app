@@ -1,7 +1,7 @@
 """自动静默触发条件单测（2026-11-14 zhp 澄清语义 + 模块化纠偏锁定）。
 
 触发条件=「当前这轮对话里，模型超阈值未出声」（基准=模型开口锚+零活动纪元
-+本轮对话起点，三方 max；阈值=WebVoiceSession._SILENT_AUTO_S，2026-11-29
++本轮对话起点，三方 max；阈值=voice_settings.SILENT_AUTO_S，2026-11-29
 zhp 拍板 60s→180s）。用例里的时长一律相对阈值写，不写死秒数。
 
 解耦语义（zhp 纠偏）：_dialogue_entered_at（本轮对话起点）是**状态机字段**，
@@ -20,6 +20,7 @@ import time
 from unittest.mock import patch
 
 from infrastructure.perception.config import PerceptionConfig
+from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.web_voice import WebVoiceSession
 
 
@@ -35,14 +36,14 @@ def _session():
 
 def test_auto_silent_threshold_is_three_minutes():
     """阈值是产品决定：模型 180s 没出声才自动进静默（2026-11-29 zhp，60s→180s）。"""
-    assert WebVoiceSession._SILENT_AUTO_S == 180.0
+    assert voice_settings.SILENT_AUTO_S == 180.0
 
 
 def test_dialogue_voice_no_longer_extends_window():
     """本人刚说过话、但模型已超阈值未开口 → 照样进静默（对话锚退役）。"""
     sess = _session()
     now = time.time()
-    over = sess._SILENT_AUTO_S + 60.0           # 超出阈值的时长
+    over = voice_settings.SILENT_AUTO_S + 60.0           # 超出阈值的时长
     sess._last_dialogue_voice_at = now - 1.0     # 本人 1s 前刚"说话"
     sess._last_agent_spoke_at = now - over       # 模型超阈值没开口
     sess._voice_epoch_at = now - 300.0 - over
@@ -66,7 +67,7 @@ def test_below_threshold_does_not_enter_silent():
     """窗口确实是 180s：模型 150s 没开口（旧阈值下早该静默）→ 还不静默。"""
     sess = _session()
     now = time.time()
-    ago = sess._SILENT_AUTO_S - 30.0
+    ago = voice_settings.SILENT_AUTO_S - 30.0
     assert ago > 60.0, "阈值变了请同步本用例的语义说明"
     sess._last_agent_spoke_at = now - ago
     sess._voice_epoch_at = now - ago
@@ -97,7 +98,7 @@ def test_never_spoke_epoch_fallback():
     sess = _session()
     now = time.time()
     sess._last_agent_spoke_at = 0.0
-    sess._voice_epoch_at = now - sess._SILENT_AUTO_S - 60.0
-    sess._dialogue_entered_at = now - sess._SILENT_AUTO_S - 60.0
+    sess._voice_epoch_at = now - voice_settings.SILENT_AUTO_S - 60.0
+    sess._dialogue_entered_at = now - voice_settings.SILENT_AUTO_S - 60.0
     sess._maybe_auto_silent()
     assert sess._in_silent() is True

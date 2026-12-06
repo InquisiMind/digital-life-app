@@ -16,6 +16,10 @@ import pytest
 
 from infrastructure.perception import web_voice
 from infrastructure.perception.config import PerceptionConfig
+from infrastructure.perception.voice import silent, transcript
+from infrastructure.perception.voice import settings as voice_settings
+from infrastructure.perception.voice.gates import deliver
+from infrastructure.perception.voice.ns import DenoiseGate
 from infrastructure.perception.web_voice import (
     WebVoiceHub,
     WebVoiceSession,
@@ -74,7 +78,7 @@ def test_tts_marker_absent(marker):
 
 def test_tts_marker_stale_treated_inactive(marker):
     """worker 崩溃没清标记 → mtime 超窗视为不活跃（句子放行）。"""
-    marker(age_s=web_voice.TTS_MARKER_MAX_AGE_S + 5)
+    marker(age_s=voice_settings.TTS_MARKER_MAX_AGE_S + 5)
     assert is_tts_active("iid-x") is False
 
 
@@ -164,7 +168,7 @@ def test_hub_new_connection_evicts_old(cfg):
 
     class FakeSession:
         token_seq = 0
-        def __init__(self, instance_id, config=None, push_client=None, barge_in_enabled=True, ambient=False, customer="", channel_id=None):
+        def __init__(self, instance_id, config=None, push_client=None, barge_in_enabled=True, ambient=False, customer="", channel=""):
             FakeSession.token_seq += 1
             self.token = FakeSession.token_seq
             self.instance_id = instance_id
@@ -1242,7 +1246,7 @@ def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog):
     session._flush_tick()
     assert not session._in_silent()
     # 时钟推进过阈值（回拨基准 = fake 时钟推进）→ 单个节拍即自动进入
-    session._last_agent_spoke_at -= session._SILENT_AUTO_S + 1.0
+    session._last_agent_spoke_at -= voice_settings.SILENT_AUTO_S + 1.0
     session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元,本轮对话起点)）
     session._dialogue_entered_at = session._last_agent_spoke_at  # 本轮对话起点一并回拨（2026-11-14 基准第三项；对话活动锚已退役）
     with caplog.at_level(logging.INFO):
@@ -1265,7 +1269,7 @@ def test_auto_silent_no_reentry_while_silent(cfg, marker):
     """静默中 → 不重复进入（进入会清收集缓冲，重复进入会吞掉已收集内容）。"""
     session = _make_session(cfg, [])
     session.note_agent_reply("回复。")
-    session._last_agent_spoke_at -= session._SILENT_AUTO_S + 1.0
+    session._last_agent_spoke_at -= voice_settings.SILENT_AUTO_S + 1.0
     session._voice_epoch_at = session._last_agent_spoke_at   # 纪元一并回拨（基准=max(落账,纪元,本轮对话起点)）
     session._dialogue_entered_at = session._last_agent_spoke_at  # 本轮对话起点一并回拨（2026-11-14 基准第三项；对话活动锚已退役）
     session._flush_tick()
@@ -1280,7 +1284,6 @@ def test_auto_silent_no_reentry_while_silent(cfg, marker):
 def test_silent_split_recent_vs_background(cfg, marker):
     """四分规格（2026-11-07 zhp）：间隔 ≤3s 连着触发句的归「当前情况」
     （进唤醒气泡），其余归「背景」（引用块）；提示语不再指导"开口时交代"。"""
-    from infrastructure.perception.web_voice import split_silent_entries
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     with patch(
@@ -1314,9 +1317,9 @@ def test_silent_split_recent_vs_background(cfg, marker):
         assert "不必逐条复述" not in summary
         assert "静默期返回" in summary and "当前情况" in summary
         # 纯函数边界：全远=全背景；全近=全当前
-        bg, rc = split_silent_entries([(now - 60, "a"), (now - 30, "b")], now)
+        bg, rc = silent.split_entries([(now - 60, "a"), (now - 30, "b")], now)
         assert len(bg) == 2 and rc == []
-        bg, rc = split_silent_entries([(now - 2, "a"), (now - 1, "b")], now)
+        bg, rc = silent.split_entries([(now - 2, "a"), (now - 1, "b")], now)
         assert bg == [] and len(rc) == 2
 
 
@@ -1446,9 +1449,7 @@ def test_short_noise_partial_not_rescued(cfg, marker):
 def test_late_confirmed_sentence_dedup(cfg, marker):
     """队列语义（2026-11-01 zhp"推送过就绝对不推送"）：活动句被分段消费后，
     迟到的确认句 = 同句定稿——只有比已消费快照长的尾差才入队，绝不重推。"""
-    from infrastructure.perception.web_voice import _UtteranceBuffer
-
-    buf = _UtteranceBuffer()
+    buf = transcript.UtteranceBuffer()
     # 用户说话：partial 递增 → 停顿分段消费 → 迟到确认句（终版全量）
     buf.feed_partial("你回的太慢了。")
     assert buf.consume(with_unconfirmed=True) == "你回的太慢了。"  # 未确认兜底路径
@@ -1471,10 +1472,8 @@ def test_cross_sentence_revision_no_reenqueue(cfg, marker):
     修正合并版整段重发（泊查→博查 / 加"记得" / 并句）——旧逻辑走
     enqueue 全量重入队 = 同一句话两次进对话、TA 答两遍；修复后用已投递
     尾迹模糊对齐，纯修订丢弃、真实增量只补尾巴。"""
-    from infrastructure.perception.web_voice import _UtteranceBuffer
-
     _strip = lambda s: "".join(c for c in s if c not in "，。？！!?；、：: ")
-    buf = _UtteranceBuffer()
+    buf = transcript.UtteranceBuffer()
     s1 = "我给你有配了，那个就是 MCP，洞察的 MCP 可以去搜，你这边没有吗"
     s2 = "？啊？不是洞察，应该是泊查的那个 Webs search"
     s3 = "应该是这个，你，你没有这个工具吗"
@@ -2085,10 +2084,10 @@ def test_ledger_retranscribe_window_bans_fallback_in_enforce(cfg, monkeypatch):
     assert session._buf.pending_content()
     _stall_only_hits(session)
     session._retranscribe_until = time.time() + 10
-    ok, reason = session._delivery_decision(force=False)
+    ok, reason = deliver.decide(session, force=False)
     assert ok is False
     session._retranscribe_until = 0.0
-    ok, reason = session._delivery_decision(force=False)
+    ok, reason = deliver.decide(session, force=False)
     assert ok is True and "ASR停吐" in reason
 
 
@@ -2099,7 +2098,7 @@ def test_ledger_retranscribe_window_shadow_keeps_fallback(cfg, monkeypatch):
     session._buf.feed_partial("你好，今天天气真不错呀", key="conn1")
     _stall_only_hits(session)
     session._retranscribe_until = time.time() + 10
-    ok, reason = session._delivery_decision(force=False)
+    ok, reason = deliver.decide(session, force=False)
     assert ok is True and "ASR停吐" in reason
 
 
@@ -2111,7 +2110,7 @@ def test_ledger_confirmed_content_not_banned_by_window(cfg, monkeypatch):
     assert session._buf.is_fully_confirmed()
     _stall_only_hits(session)
     session._retranscribe_until = time.time() + 10
-    ok, reason = session._delivery_decision(force=False)
+    ok, reason = deliver.decide(session, force=False)
     assert ok is True
 
 
@@ -2278,8 +2277,7 @@ def test_ns_enforce_suppresses_ghost_frames(cfg, monkeypatch):
     """enforce：原始 VAD 说有人声、剥离为空 → 压制（不刷新话音计时）。"""
     monkeypatch.setenv("NS_GATE_MODE", "enforce")
     session = _make_session(cfg, [])
-    session._ns = _FakeDen(strip=True)
-    session._vad_ns = _FakeVadNs(False)
+    session._ns_gate = DenoiseGate(_FakeDen(strip=True), _FakeVadNs(False))
     session._stream = None
 
     class _RawVadAlways:
@@ -2296,8 +2294,7 @@ def test_ns_shadow_keeps_vad_bookkeeping(cfg, monkeypatch):
     """shadow：只记分歧，原始 VAD 的话音计时照常刷新（行为零变化）。"""
     monkeypatch.setenv("NS_GATE_MODE", "shadow")
     session = _make_session(cfg, [])
-    session._ns = _FakeDen(strip=True)
-    session._vad_ns = _FakeVadNs(False)
+    session._ns_gate = DenoiseGate(_FakeDen(strip=True), _FakeVadNs(False))
     session._stream = None
 
     class _RawVadAlways:
@@ -2316,8 +2313,7 @@ def test_ns_gate_exempt_during_playback(cfg, monkeypatch):
     38 连压制、真话没进 ASR）。"""
     monkeypatch.setenv("NS_GATE_MODE", "enforce")
     session = _make_session(cfg, [])
-    session._ns = _FakeDen(strip=True)
-    session._vad_ns = _FakeVadNs(False)
+    session._ns_gate = DenoiseGate(_FakeDen(strip=True), _FakeVadNs(False))
     session._stream = None
 
     class _RawVadAlways:

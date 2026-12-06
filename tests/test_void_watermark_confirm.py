@@ -18,6 +18,7 @@ import pytest
 
 from infrastructure.perception import voice_output as vo
 from infrastructure.perception import web_voice as wv
+from infrastructure.perception.voice import silent
 from infrastructure.perception.web_voice import WebVoiceHub, WebVoiceSession
 
 # 与 20:54 实况同构的回声比对窗（含「地点」二字）
@@ -287,7 +288,7 @@ def test_flush_skips_when_silent_wake_already_delivered(monkeypatch):
     """本句刚被静默唤醒汇总投递过 → 常规 flush 跳过（页面上不再冒双气泡）。"""
     s = _session("OK，贝塔，我想测试一下整体的打断")
     s._last_silent_trigger = (
-        wv._silent_norm("未知说话人：OK，贝塔，我想测试一下整体的打断"), time.time(),
+        silent.norm_text("未知说话人：OK，贝塔，我想测试一下整体的打断"), time.time(),
     )
     emitted: list = []
     s._emit_to_instance = lambda *a, **kw: emitted.append(kw)
@@ -313,7 +314,7 @@ def test_silent_flush_skips_when_trigger_already_flushed():
     ended: list = []
     s.end_silent_period = lambda trigger="": ended.append(trigger)
     s._last_flush_emit_norm = (
-        wv._silent_norm("未知说话人：OK，贝塔，我想测试一下整体的打断"), time.time(),
+        silent.norm_text("未知说话人：OK，贝塔，我想测试一下整体的打断"), time.time(),
     )
     emitted: list = []
     s._emit_to_instance = lambda *a, **kw: emitted.append(kw)

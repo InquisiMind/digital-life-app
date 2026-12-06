@@ -25,6 +25,8 @@ import threading
 import time
 from pathlib import Path
 
+from infrastructure.perception.voice.ports import playback_port
+
 # edge-tts 二进制解析：PATH 优先，绝对路径兜底（agent 子进程 PATH 常是极简版，
 # 找不到 edge-tts 会 FileNotFoundError 降级 say —— 9/16 云熙切换踩坑）。
 # 兜底清单四形态：开发 venv（unix/Windows 布局）+ 打包 deps --target（bin/Scripts）。
@@ -197,9 +199,7 @@ def _notify_turn_anchor(iid: str, key: str) -> None:
     if not iid:
         return
     try:
-        from infrastructure.perception.web_voice import get_web_voice_hub
-
-        get_web_voice_hub().note_tts_timing(iid, key)
+        playback_port().note_tts_timing(iid, key)
     except Exception:
         pass
 
@@ -211,9 +211,7 @@ def _notify_engine_fallback(iid: str, from_engine: str) -> None:
     if not iid:
         return
     try:
-        from infrastructure.perception.web_voice import get_web_voice_hub
-
-        get_web_voice_hub().push_json_event(iid, {"type": "tts_fallback", "engine": from_engine})
+        playback_port().push_json_event(iid, {"type": "tts_fallback", "engine": from_engine})
     except Exception:
         pass
 
@@ -1521,10 +1519,7 @@ def _send_web_tts(audio_bytes: bytes, text: str, iid: str = "", seq: int = -1,
     if not iid:
         return False
     try:
-        from infrastructure.perception.web_voice import get_web_voice_hub
-
-        hub = get_web_voice_hub()
-        ok = hub.push_tts_audio(iid, audio_bytes, text, seq, t0, reply_ts)
+        ok = playback_port().push_tts_audio(iid, audio_bytes, text, seq, t0, reply_ts)
         if ok:  # True：判定通过且已推页面
             if seq >= 0:
                 seg_log = _web_segment_log.setdefault(iid, [])
@@ -1602,9 +1597,7 @@ def stop_playback(grace_seconds: float = 2.0, instance_id: str = "") -> bool:
     #    收货点丢弃。worker 无需实时知晓——判定单点在收货，观察迟到无害。
     _wm = 0.0
     try:
-        from infrastructure.perception.web_voice import get_web_voice_hub
-
-        _wm = get_web_voice_hub().drop_tts_from(iid, time.time())
+        _wm = playback_port().drop_tts_from(iid, time.time())
         if not isinstance(_wm, (int, float)):   # 测试替身/兼容壳层返回非数值时按无水位
             _wm = 0.0
     except Exception:
@@ -1640,9 +1633,7 @@ def stop_playback(grace_seconds: float = 2.0, instance_id: str = "") -> bool:
     #    打断失灵主因：挂在本地判定分支里 → 浏览器永远收不到停播指令）。
     web_stopped = False
     try:
-        from infrastructure.perception.web_voice import get_web_voice_hub
-
-        web_stopped = get_web_voice_hub().stop_web_tts(iid)
+        web_stopped = playback_port().stop_web_tts(iid)
     except Exception:
         pass
 
