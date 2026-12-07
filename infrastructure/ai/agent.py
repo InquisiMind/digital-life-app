@@ -49,6 +49,18 @@ _PASSIVE_TOP_N = 6                # 单次注入条数上限(原 10)
 _RECALL_COOLDOWN_MSGS = 2         # 距上次注入至少间隔的消息条数
 _RECALL_ESCALATE_RATIO = 1.5      # 冷却期内仅当最高分 ≥ 阈值×此倍数才放行(升级注入)
 
+# 逐句提交（B5b，2026-12-07）：语音回复的 send_message text 边生成边按句
+# 提交合成（经 master 合成路，豆包流式逐句点亮）。_EARLY_SPEAK_CHAR_CAP
+# 与 _send_voice_local 尾部长文守卫的 800 字同源——这里封的是「已提交」
+# 累计，长文守卫封的是「剩余尾巴」，两层各守一段，规则不搬家。
+_EARLY_SPEAK_CHAR_CAP = 800
+
+
+def _early_speak_enabled() -> bool:
+    """逐句提交开关：缺省开（B5a 已真机验过合成路），DL_TTS_EARLY_SPEAK=0
+    回退到「dispatch 时整段发声」的 11-10 收口行为（开关带退役线，soak 后删）。"""
+    return os.getenv("DL_TTS_EARLY_SPEAK", "1") != "0"
+
 
 def _passive_recall_allowed(text: str, entities: list[str]) -> bool:
     """被动联想的放行判定：已知实体命中，或本地词法有证据，才值得花一次向量往返。
@@ -335,6 +347,12 @@ class AIAgent:
             完成手头工作就 rest。
         """
         session_id = self.session_id or task_id or "adhoc"
+        # 逐句提交的回复域账本（B5b）：每个 wake 清一次——同回复内跨 _chat
+        # 调用/失败重试存活（dedup 靠它），回复边界清零防连续两条回复开头
+        # 同句被误去重。打断抢占重拼在 run_conversation 循环内 continue，
+        # 不清账（重试流重发同前缀 → dedup 跳过 → 只念新尾巴）。
+        self._voice_spoken_text = ""
+        self._voice_msg_spoke_any = False
         # 每个 wake 推进一次段号。设计语义：segment_index = wake 序号，单调递增。
         # 同一 wake 内的所有消息（system/user/assistant/tool/sys_tool 注入）共享同一段号。
         # 这是新段启始的唯一入口；append_message 自身不自增。
@@ -804,10 +822,25 @@ class AIAgent:
                             ensure_ascii=False,
                         )
                 else:
-                    # 语音提前播报对账：流式阶段已按句 TTS 的前缀长度交给
-                    # _send_voice_local（只播剩余尾巴；日志/会话记录仍全文）
+                    # 语音逐句提交对账（B5b）：流式阶段已按句提交合成的消息，
+                    # dispatch 只补播剩余尾巴（日志/会话记录仍全文）
                     _prespeak = getattr(self, "_voice_prespeak_chars", 0)
+                    _stream = getattr(self, "_voice_sentence_stream", None)
                     if _prespeak > 0 and name == "send_message":
+                        if _stream is not None:
+                            # 收账闭口：最后一句的未成句尾巴此刻 args 已完整，
+                            # 并入 emitted；若账本（含上一次 dispatch 回写的
+                            # 全文）已覆盖到尾，偏移推到全文边界——重试场景
+                            # dispatch 不再重复念尾巴。
+                            try:
+                                _tail, _tend = _stream.flush_tail()
+                                if _tail:
+                                    self._voice_emitted_text = (getattr(self, "_voice_emitted_text", "") or "") + _tail
+                                    if (getattr(self, "_voice_spoken_text", "") or "").startswith(self._voice_emitted_text):
+                                        _prespeak = _tend
+                                        self._voice_prespeak_chars = _tend
+                            except Exception:
+                                pass
                         try:
                             from domain.lifecycle.runtime_context import (
                                 reset_voice_prespeak_offset, set_voice_prespeak_offset,
@@ -820,6 +853,21 @@ class AIAgent:
                                 reset_voice_prespeak_offset()
                         except Exception:
                             result = registry.dispatch(name, arguments, session_id=session_id)
+                        # dispatch 已发声的回写（11-10 双重播报第二半的根修）：
+                        # sent=true=TTS 路确认把 text[prespeak:] 念了出去 →
+                        # 账本推进到完整 emitted。此后模型失败重试重发同文，
+                        # 前缀 dedup 全跳过——重试只补投递不再出声。sent=false
+                        # 时账本停在逐句提交处，重试接着念未念的尾巴。
+                        try:
+                            _rj = json.loads(result) if isinstance(result, str) else result
+                            if isinstance(_rj, dict) and _rj.get("sent"):
+                                self._voice_spoken_text = (getattr(self, "_voice_emitted_text", "") or "")
+                                self._voice_msg_spoke_any = True
+                        except Exception:
+                            pass
+                        # 偏移只服务本条消息的 dispatch，用完即清（防同 _chat
+                        # 内第二个 send_message 复用旧偏移切错新文本）
+                        self._voice_prespeak_chars = 0
                     else:
                         result = registry.dispatch(name, arguments, session_id=session_id)
                 # V6 通用条件暴露 → 引擎本轮通行证: dispatch 后检测 preview=True
@@ -1186,13 +1234,14 @@ class AIAgent:
             pass
 
     def _maybe_voice_early_speak(self, tool_index: int, name: str, args_fragment: str) -> None:
-        """语音唤醒时，send_message 的 text 参数按句提前推显示。
+        """语音唤醒时，send_message 的 text 参数按句提前提交合成（B5b）。
 
         只处理第一个工具调用（语音回复场景它就是 express）；句子边界由
-        TextFieldSentenceStream 判定。2026-11-10 zhp 拍板"发送成功才播放"
-        后本函数不再 TTS（播报统一收口到 express 执行成功后的 speak()），
-        只保留 reply_delta 显示流与回复起点标记（打断纪元基线）。
-        """
+        TextFieldSentenceStream 判定。历史：2026-11-10 拍板"发送成功才播放"
+        收口（当时双重播报靠收口止血、根因未除）；B5a 真机验过 master 合成
+        路后，B5b 重开逐句发声，双重播报改为失败重试对账根治（dedup 账本
+        跨 _chat 调用存活 + dispatch sent 回写，见 run_conversation 与工具
+        分派处的注释）。reply_delta 显示流与回复起点标记照旧。"""
         if tool_index != 0 or name != "send_message":
             return
         try:
@@ -1222,6 +1271,12 @@ class AIAgent:
             if self._voice_sentence_stream is None:
                 self._voice_sentence_stream = TextFieldSentenceStream()
                 self._voice_reply_fmt = ""   # 007 US1/T022：format 嗅探定格（找到即不再变）
+                # 本条消息的逐句提交账（随流重建而清零；跨调用存活的已念前缀
+                # 在 _voice_spoken_text——失败重试的去重靠它，见 _early_speak_*）
+                self._voice_emitted_text = ""
+                self._voice_msg_spoke_any = False
+                self._voice_prespeak_chars = 0
+                self._voice_early_dead = False   # 提交失败置位：本条消息余下交给 dispatch 补播
                 # 回复起点标记（2026-11-09 zhp 需求2）：此后所有段携带此刻=
                 # 同一回复归属——用户提交后 armed 的新回复放行，提交前的旧
                 # 回复尾巴作废（收货点裁决）。
@@ -1259,19 +1314,69 @@ class AIAgent:
                                 m.group(1)[:24], stream.emitted_chars)
                 self._voice_sentence_stream = None
                 return
-            # 预播只走显示，不再发声（2026-11-10 zhp 拍板"发送成功的时候才
-            # 播放"）：流式预播是乐观播报——发送失败时声音已出且不可撤，模型
-            # 重试成功后同一段话又全量播一遍（22:23 比亚迪实证：seq=4/5 失败路
-            # 预播 + seq=6/7 重试全量 = 播两次）；给群里派活（app:group 纯文本
-            # 通道）也因参数 text 先于 channel 流出被误念。播报统一收口到
-            # express 执行成功后的 speak()，首帧延时换正确性。
+            # 逐句提交（B5b，2026-12-07）：句子完整即提交合成（经 master 合
+            # 成路），首句出声时刻≈模型写完首句而不是整响应结束。11-10「发
+            # 送成功才播放」的收口在此重开——当时靠收口止血的双重播报改由
+            # 失败重试对账根治（dedup 账本 + dispatch sent 回写）。乐观播报
+            # 语义=发送失败时已念内容不撤（已批）。判定门零改动：每句走同一
+            # 发声出口过同一套门（is_tts_enabled/音色），起播判定仍在 master
+            # 收货门里。
             # markdown 增量保留空白（T021：剥了空行/缩进，表格与代码块就碎）；
             # 纯文本分支逐行不变（strip=True 旧行为）
-            for sentence in stream.pop_sentences(strip=(_fmt != "markdown")):
+            for sentence, raw_end in stream.pop_sentence_units(strip=(_fmt != "markdown")):
                 self._notify_voice_reply_delta(sentence, _fmt)
+                self._voice_emitted_text = (getattr(self, "_voice_emitted_text", "") or "") + sentence
+                # 失败重试去重（11-10 比亚迪双重播报第一半的根修）：重试的
+                # LLM 流会重发同一段 text——与本回复已念前缀对得上的句子直接
+                # 跳过，只有真正的新内容才出声。已出声不撤（语音形态固有）。
+                if (getattr(self, "_voice_spoken_text", "") or "").startswith(self._voice_emitted_text):
+                    self._voice_msg_spoke_any = True
+                    self._voice_prespeak_chars = raw_end   # raw 句界，与 text[offset:] 严格对齐
+                    continue
+                if getattr(self, "_voice_early_dead", False) or not _early_speak_enabled() \
+                        or _fmt == "markdown" or len(self._voice_emitted_text) > _EARLY_SPEAK_CHAR_CAP:
+                    continue
+                if self._early_speak_submit(sentence):
+                    self._voice_msg_spoke_any = True
+                    self._voice_prespeak_chars = raw_end
+                else:
+                    # 提交失败：偏移停在最后一句已念句界（继续推进会把没念
+                    # 的内容切进已念前缀）；后续句子不再逐句提交，整段留给
+                    # dispatch 补播（express 路：尾巴或长文守卫接手）。
+                    self._voice_early_dead = True
         except Exception:
             logger.debug("voice early-speak skipped", exc_info=True)
 
+    def _early_speak_submit(self, sentence: str) -> bool:
+        """逐句提交合成（B5b；B5a 后=经 master 合成路，豆包流式逐句点亮）。
+
+        与 express 全量路同一套参数解析（voice/rate/iid）与同一发声出口——
+        起播判定仍在 master 收货门里，本函数只是把「何时提交」从工具执行
+        时刻提前到句子生成完成时刻。返回是否提交成功：失败不重试，账本不
+        推进（该句留给 dispatch 补播），调用方置 _voice_early_dead 停手。"""
+        try:
+            from infrastructure.config import get_app_instance_id as _gai
+            from infrastructure.perception.voice_output import (
+                get_tts_voice as _gtv,
+                is_tts_enabled as _ite,
+                speak as _speak,
+            )
+            from infrastructure.perception.web_voice import web_tts_rate, web_tts_voice
+
+            iid = _gai() or ""
+            if not _ite(iid):
+                return False
+            voice = web_tts_voice(iid) or _gtv(iid)
+            if not voice:
+                return False
+            if not _speak(sentence, voice=voice, rate=web_tts_rate()):
+                logger.info("early-speak submit rejected (seq gate), falls to dispatch: %s", sentence[:24])
+                return False
+            self._voice_spoken_text = (getattr(self, "_voice_spoken_text", "") or "") + sentence
+            return True
+        except Exception:
+            logger.debug("early speak submit failed", exc_info=True)
+            return False
 
     def _chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         consumed_normal = self._inject_signalled_events(messages)

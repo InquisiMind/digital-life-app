@@ -101,6 +101,16 @@ class TextFieldSentenceStream:
         依赖空行/缩进（表格、代码块、段落边界），剥了排版就碎；emitted_chars
         记账不受影响（按原始前缀长度推进，与 prespeak 切片严格对齐）。
         """
+        return [s for s, _ in self.pop_sentence_units(strip)]
+
+    def pop_sentence_units(self, strip: bool = True) -> list[tuple[str, int]]:
+        """逐句吐 (句子, 该句吐出时的原始前缀累计长度)。
+
+        与 pop_sentences 同一套切句与 strip 语义，只是每句多带一个 raw
+        边界（emitted_chars 推进后的值，含被 strip 掉的空白）——逐句提交
+        （B5b）做失败重试对账时，按句记账偏移必须落在句界上，批次粒度的
+        emitted_chars 末值切不到中间句。pop_sentences 是本方法的薄包装。
+        """
         prefix = safe_text_prefix(self._args)
         if prefix is None:
             return []
@@ -110,7 +120,7 @@ class TextFieldSentenceStream:
             return []
         self._pending += prefix[seen:]
 
-        sentences: list[str] = []
+        units: list[tuple[str, int]] = []
         while self._pending:
             cut = -1
             for idx, ch in enumerate(self._pending):
@@ -128,5 +138,21 @@ class TextFieldSentenceStream:
             # 与 _send_voice_local 的 text[offset:] 切片严格对齐
             self._emitted_chars += cut
             if sentence:
-                sentences.append(sentence)
-        return sentences
+                units.append((sentence, self._emitted_chars))
+        return units
+
+    def flush_tail(self) -> tuple[str, int]:
+        """把待成句缓冲整段当一个尾单元吐出（B5b 逐句提交收账用）。
+
+        工具执行（dispatch）时 args 已完整，缓冲里是最后一句的剩余部分——
+        它没有句末标点所以 pop 永远不出，但不吐它账就闭不了口：收账方
+        （dispatch 对账回写）需要「已出声内容 = 完整消息文本」的闭环。
+        返回 (尾句（strip 后，空则空串）, 吐出后的原始前缀累计长度)。
+        """
+        buf = self._pending
+        self._pending = ""
+        if not buf:
+            return "", self._emitted_chars
+        self._emitted_chars += len(buf)
+        sentence = buf.strip()
+        return (sentence, self._emitted_chars) if sentence else ("", self._emitted_chars)
