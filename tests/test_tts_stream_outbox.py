@@ -64,14 +64,14 @@ def _bind(port):
     vo_ports.bind_playback_port(lambda: port)
 
 
-_ORIG_PROVIDER = vo_ports._provider   # 会话侧真实绑定；测完还原，别污染同场测试
-
-
 @pytest.fixture(autouse=True)
 def _restore_port_binding():
-    """替身端口用完还原原绑定（此前留 _FakePort 在位，全量跑污染三个后跑文件）。"""
+    """替身端口用完还原原绑定。快照在每条测试开始时现取——若在模块导入时刻取，
+    会把「比我后导入的测试模块自绑的真端口」当成该还原的旧值清掉（污染实测：
+    全量跑 test_stop_playback KeyError）。"""
+    orig = vo_ports._provider
     yield
-    vo_ports.bind_playback_port(_ORIG_PROVIDER) if _ORIG_PROVIDER else None
+    vo_ports.bind_playback_port(orig)
 
 
 def _pcm(tag: bytes, samples: int = 16) -> bytes:
@@ -164,4 +164,33 @@ def test_fail_marker_after_partial_chunks():
     assert ("data", 4, _pcm(b"c")) in port.calls
     assert ("end", 4, False) in port.calls      # 失败标记下行，壳的半截槽位能收尾
     assert 4 not in vo._send_inflight
+    _bind(_FakePort())
+
+
+def test_no_session_falls_back_to_whole_cross_process(monkeypatch):
+    """None=本进程无会话（worker 合成拓扑）→ 攒整段走 _send_web_tts 跨进程兜底。
+
+    实锤（2026-12-07 13:3x）：worker 绑的是无会话 hub，首片判定拿 None，旧实现
+    把 None 落进 blocked=整段丢弃=B4 上线后 worker 合成的语音全哑。正解=None
+    与 B4 前整段路同语义：攒满整段交 _send_web_tts（内部 HTTP push→master 全量
+    裁决），分片一个不过闸；记账归 _send_web_tts，END 不双写。
+    """
+    port = _FakePort(verdicts={6: None})        # 首片判定返回 None
+    _bind(port)
+    _reset()
+    wholes: list[tuple] = []
+    monkeypatch.setattr(vo, "_send_web_tts",
+                        lambda audio, text, iid="", seq=-1, t0=0.0, reply_ts=0.0:
+                        wholes.append((seq, audio)) or True)
+    vo._outbox_assign([6])
+    vo._outbox_put_chunk(6, _pcm(b"p", 700), first=True, text="s6", iid="i", t0=1.0, reply_ts=2.0)
+    vo._outbox_put_chunk(6, _pcm(b"q", 700), first=False, text="s6", iid="i", t0=1.0, reply_ts=2.0)
+    vo._outbox_put_end(6, True, text="s6", iid="i", t0=1.0, reply_ts=2.0)
+    vo._drain_outbox()
+    assert port.calls == [("start", 6)]         # 只问了判定；分片零泄漏
+    assert len(wholes) == 1 and wholes[0][0] == 6
+    with wave.open(io.BytesIO(wholes[0][1])) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 24000)
+        assert w.readframes(w.getnframes()) == _pcm(b"p", 700) + _pcm(b"q", 700)
+    assert 6 not in vo._send_inflight
     _bind(_FakePort())

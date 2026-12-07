@@ -762,6 +762,14 @@ def _send_one_item(seq: int, item) -> None:
             _send_stream_state[seq] = "held"
             _send_held_pcm[seq] = [pcm]
             logger.info("TTS stream seq=%d held（闸判扣住，攒整段）", seq)
+        elif verdict is None:
+            # 本进程无该实例会话（worker 合成拓扑，ws 会话在 master）：攒整段走
+            # 旧跨进程兜底——_send_web_tts 内置 HTTP push→master 全量裁决，与
+            # B4 前整段路逐字节同语义。流式收益只在「合成进程=会话进程」成立
+            # （B5 合成归 master 后此处自动点亮流式，无需再改）。
+            _send_stream_state[seq] = "nosession"
+            _send_held_pcm[seq] = [pcm]
+            logger.info("TTS stream seq=%d no-session（worker 拓扑）→攒整段跨进程", seq)
         else:
             _send_stream_state[seq] = "blocked"
             logger.info("TTS stream seq=%d blocked（判定拒绝，剩余分片丢弃）", seq)
@@ -773,7 +781,7 @@ def _send_one_item(seq: int, item) -> None:
                 playback_port().push_tts_stream_data(item[3], seq, item[1])
             except Exception:
                 logger.exception("tts stream data failed seq=%d", seq)
-        elif state == "held":
+        elif state in ("held", "nosession"):
             _send_held_pcm.setdefault(seq, []).append(item[1])
         elif state != "blocked":
             # 没有首片就来了分片=不该发生的状态错位：留痕丢弃
@@ -791,6 +799,14 @@ def _send_one_item(seq: int, item) -> None:
                 # 扣住段收尾：攒成整段 WAV 走旧扣住路（整段进 hold 队，停嘴补播）
                 sent_ok = bool(playback_port().hold_tts_stream(
                     iid, _pcm24_to_wav(b"".join(held or [])), text, seq, t0, reply_ts))
+            elif state == "nosession":
+                # worker 拓扑收尾：攒成的整段 WAV 走 _send_web_tts（跨进程投递，
+                # master 侧全量裁决；合成中断=无音频，与旧整段失败占位同语义）
+                if ok:
+                    sent_ok = bool(_send_web_tts(
+                        _pcm24_to_wav(b"".join(held or [])), text, iid, seq, t0, reply_ts))
+                else:
+                    logger.info("TTS stream seq=%d nosession 合成中断：无音频占位越过", seq)
             elif state is None:
                 logger.info("TTS stream seq=%d skip（未发出任何分片即失败，占位越过）", seq)
             # blocked：判定拒绝，收尾即收，无副作用
@@ -799,7 +815,7 @@ def _send_one_item(seq: int, item) -> None:
         finally:
             with _send_outbox_lock:
                 _send_inflight.discard(seq)   # 结束片=本段在飞完成，下一段才可发
-        if sent_ok:
+        if sent_ok and state != "nosession":   # nosession 的记账在 _send_web_tts 内已做，勿双写
             if seq >= 0:
                 seg_log = _web_segment_log.setdefault(iid, [])
                 seg_log.append((seq, text))
