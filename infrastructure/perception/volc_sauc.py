@@ -37,6 +37,8 @@ from typing import Any, Callable
 
 import websocket
 
+from infrastructure.perception import asr_tap
+
 logger = logging.getLogger(__name__)
 
 ENDPOINT = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
@@ -48,10 +50,12 @@ KEEPALIVE_INTERVAL = 4.0
 
 # ── 节拍闸（2026-12-04 夜间烧钱根修）────────────────────────────────────
 # 计费=火山收到的音频秒数；本发送循环原为无节拍透传。12-04 凌晨实锤：
-# 壳 AEC3 发散泵速 579KB/s = 9× 实时（正常 192KB/3s），墙钟 3.2h 被
-# 计成十几小时。本闸把队列消费钉死在 1× 实时（令牌桶，3s 突发额度抗
-# 抖动）：超速帧只会来自壳侧泵异常（AEC3 发散的重复/陈旧垃圾帧），
-# 正常实时进料物理上不可能超速，丢弃无损。
+# 壳一次往上行灌了多路麦克风音频（泵速 579KB/s = 9× 实时，正常 192KB/3s），
+# 墙钟 3.2h 被计成十几小时。真机制 12-07 查实=每条 ws 连接各建一套采集
+# 链、旧的停不掉，多路叠音（当时记成「AEC3 发散」；壳 3597b3b 已根修）。
+# 本闸把队列消费钉死在 1× 实时（令牌桶，3s 突发额度抗抖动）：超速帧只会
+# 来自壳侧泵异常（多路采集链叠加出的重复/陈旧音频），正常实时进料物理上
+# 不可能超速，丢弃无损。壳修好之后它是防复发的保险，不是日常在丢东西。
 # 档位：voice_sense.yaml perception.stream.pace_mode（显式配置）> env
 # ASR_PACE_MODE > 缺省 enforce。off=逃生舱（回退纯透传）；shadow（计数+
 # 日志仍放行）；enforce（真丢）。缺省 enforce 的理由：正常实时进料物理上
@@ -235,6 +239,8 @@ class VolcSaucStream:
         self._sent_sentences: set[str] = set()  # 定稿句内容去重（每帧重复携带）
         self._last_end_ms = 0
         self._last_partial = ""
+        # 上行留底（排障用）：开关文件在才开，一条云端流一份；见 asr_tap 模块头
+        self._tap: asr_tap.AsrTap | None = None
 
     @property
     def ok(self) -> bool:
@@ -307,6 +313,9 @@ class VolcSaucStream:
             self._fire_error(err)
             self._close_ws()
             return False
+        # 云端时间轴从这条连接起算——留底也在这里换新的一份，两边对齐
+        self._release_tap()
+        self._tap = asr_tap.start()
         self._recv_thread = threading.Thread(
             target=self._recv_loop, args=(ws,), name="sauc-recv", daemon=True
         )
@@ -330,6 +339,7 @@ class VolcSaucStream:
         return self._started.wait(timeout=10)
 
     def _close_ws(self) -> None:
+        self._release_tap()
         with self._ws_lock:
             ws, self._ws = self._ws, None
         if ws is not None:
@@ -338,6 +348,22 @@ class VolcSaucStream:
             except Exception:
                 pass
         self._closed.set()
+
+    def _release_tap(self) -> None:
+        tap, self._tap = self._tap, None
+        if tap is not None:
+            tap.close()
+
+    def _note_sent(self, pcm: bytes) -> None:
+        """真正发上网络的音频顺手留底。开关关着=空操作；留底出错=关掉留底，
+        上行照常——它是旁观者。"""
+        if self._tap is None or not pcm:
+            return
+        try:
+            self._tap.write(pcm)
+        except Exception:
+            logger.warning("sauc tap write failed → tap off for this stream", exc_info=True)
+            self._release_tap()
 
     def _fire_error(self, msg: str) -> None:
         if self._on_error:
@@ -414,9 +440,10 @@ class VolcSaucStream:
 
     def _send_audio(self, frame: bytes, *, last: bool) -> bool:
         data = make_frame(_HDR_AUDIO_LAST if last else _HDR_AUDIO, frame)
-        return self._send_raw(data)
+        return self._send_raw(data, pcm=frame)
 
-    def _send_raw(self, data: bytes) -> bool:
+    def _send_raw(self, data: bytes, *, pcm: bytes = b"") -> bool:
+        """发一帧。pcm = 这一帧里真正发上去的音频（留给留底用）。"""
         with self._ws_lock:
             ws = self._ws
         if ws is None or not self._started.is_set():
@@ -424,6 +451,7 @@ class VolcSaucStream:
         try:
             ws.send_binary(data)
             self._last_sent_at = time.time()
+            self._note_sent(pcm)
             return True
         except Exception as exc:
             logger.warning("sauc send failed: %s → reconnect", exc)
@@ -431,6 +459,7 @@ class VolcSaucStream:
             if not self._reconnect():
                 self._error = f"send: {exc}"
                 self._fire_error(self._error)
+                self._release_tap()
                 self._closed.set()
                 return False
             try:
@@ -438,10 +467,12 @@ class VolcSaucStream:
                 if ws2 is not None:
                     ws2.send_binary(data)
                     self._last_sent_at = time.time()
+                    self._note_sent(pcm)
                 return True
             except Exception as exc2:
                 self._error = f"send-after-reconnect: {exc2}"
                 self._fire_error(self._error)
+                self._release_tap()
                 self._closed.set()
                 return False
 
