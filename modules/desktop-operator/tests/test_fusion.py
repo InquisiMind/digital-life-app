@@ -146,7 +146,7 @@ def test_read_chat_gets_sides_from_pixels_and_text_from_the_tree() -> None:
     ]
     assert data.last_role == RIGHT  # 最后一条是媒体消息：没有文字，但按露出来的头像和绿气泡判在我方
     assert [m.text for m in data.messages if m.text] == ["被标题栏挡了一半", "12:30", "在吗", "好的", "你已添加了张三，现在可以开始聊天了"]
-    assert result.detail == {"messages": 5, "role_unknown": 1}
+    assert result.detail == {"messages": 5, "role_unknown": 1, "source": "ax"}
     assert result.confidence == pytest.approx(0.85)
     assert data.fingerprint
 
@@ -174,7 +174,7 @@ def test_read_chat_without_pixels_never_captures_and_leaves_sides_unknown() -> N
     assert result.ok and perceiver.frames.captures == 0 and result.fallbacks == [] and result.frame_id == ""
     assert [m.role for m in result.data.messages if not m.is_time_marker] == [None] * 5
     assert [m.text for m in result.data.messages if m.text and not m.is_time_marker] == ["被标题栏挡了一半", "在吗", "好的", "你已添加了张三，现在可以开始聊天了"]
-    assert result.data.fingerprint and result.detail == {"messages": 5, "role_unknown": 5}
+    assert result.data.fingerprint and result.detail == {"messages": 5, "role_unknown": 5, "source": "ax"}
     assert perceiver.read_chat().data.last_role == RIGHT and perceiver.frames.captures == 1  # 默认还是截图判左右
 
 

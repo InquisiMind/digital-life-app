@@ -44,6 +44,10 @@ class Clicker:
         self._post(point)
         return True, ""
 
+    def post(self, point: Point) -> None:
+        """不带守卫的投递。给 CV 档用：界面树关着时命中测试做不了，守卫由调用方换成前台+窗口范围检查。"""
+        self._post(point)
+
 
 def hit_test(point: Point) -> tuple[int | None, str, str]:
     """系统级的命中测试：这个屏幕点上是什么。返回 (进程 pid, 角色, 标识)。"""

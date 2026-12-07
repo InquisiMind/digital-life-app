@@ -1,0 +1,199 @@
+"""CV 兜底读层：合成一帧 2 倍屏截图加假识别，把会话行、气泡、输入状态和元素表各走一遍。
+
+不碰 macOS 框架。几何按通用层的窗口比例档换算（窗口 1000×825 点，2 倍屏）。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from perception_helpers import (
+    COLORS,
+    FakeAX,
+    FakeElement,
+    FakeFrameSource,
+    canvas,
+    disc,
+    make_frame,
+    make_target,
+    rect,
+)
+from wechat_perception import fusion
+from wechat_perception.cv_provider import CVScreen
+from wechat_perception.apps.wechat import cv_snapshot
+from wechat_perception.ocr_provider import OcrLine
+from wechat_perception.trace import MemoryTrace
+
+W, H = 1000.0, 825.0
+
+GREEN = (149, 236, 105)
+WHITE = (255, 255, 255)
+CHAT_BG = (240, 240, 242)
+LIST_BG = (238, 238, 240)
+SEL = (225, 227, 230)
+PITCH = 60.0
+Y0 = 90.0
+
+
+class WorldOCR:
+    """假识别：从预放的 (文字, 中心) 表里挑中心落在查询框里的行。位置按中心给，框高 16 点。"""
+
+    def __init__(self, world: list[tuple[str, float, float]]) -> None:
+        self.world = world
+
+    def recognize(self, frame, box) -> list[OcrLine]:
+        left, top, right, bottom = box
+        hits = [OcrLine(text, 1.0, (cx - 40, cy - 8, cx + 40, cy + 8))
+                for text, cx, cy in self.world
+                if left <= cx <= right and top <= cy <= bottom]
+        return sorted(hits, key=lambda line: (line.box[1], line.box[0]))
+
+
+def list_scene(*, rows: int = 10, selected: int = 5, unread: int = 3, missing_time: int = 4):
+    """画一张会话列表：selected 行选中（整行更暗），unread 行有红点，missing_time 行的时间不识别（测补插）。"""
+    img = canvas(W, H, LIST_BG)
+    world: list[tuple[str, float, float]] = []
+    for i in range(rows):
+        cy = Y0 + i * PITCH
+        rect(img, (110.0, cy - PITCH / 2 + 2, W, cy + PITCH / 2 - 2), SEL if i == selected else LIST_BG)
+        if i == unread:
+            disc(img, 200.0, cy - 10.0, 5.0, COLORS["badge"])
+        world.append((f"联系人{i}", 160.0, cy - 10.0))
+        world.append((f"预览{i}", 210.0, cy + 12.0))
+        if i != missing_time:
+            world.append(("14:03", 430.0, cy))
+    return img, world
+
+
+def chat_scene():
+    """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。"""
+    img = canvas(W, H, CHAT_BG)
+    rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)
+    rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)
+    rect(img, (700.0, 600.0, 940.0, 660.0), GREEN)
+    rect(img, (930.0, 735.0, 980.0, 795.0), (52, 199, 89))
+    world = [
+        ("甲乙对话", 700.0, 45.0),
+        ("我说的", 820.0, 240.0),
+        ("你说的", 640.0, 360.0),
+        ("12:30", 740.0, 560.0),
+        ("再一条", 820.0, 630.0),
+        ("草稿一句", 700.0, 750.0),
+    ]
+    return img, world
+
+
+def make_screen(img, world):
+    target = make_target(W, H, origin=(0.0, 0.0))
+    frame = make_frame(img, target)
+    return cv_snapshot.open_screen(frame, WorldOCR(world))
+
+
+# ---- 通用原语 -----------------------------------------------------------------------
+
+def test_fill_gaps_interpolates_missing_rows() -> None:
+    filled = CVScreen.fill_gaps([10.0, 70.0, 190.0], min_gap=20.0, max_gap=150.0, expected=60.0)
+    assert filled == [10.0, 70.0, 130.0, 190.0]
+
+
+def test_color_components_finds_bubbles_in_order() -> None:
+    img, world = chat_scene()
+    screen = make_screen(img, world)
+    bubbles = screen.profile.box("bubbles", screen.win)
+    boxes = screen.color_components(bubbles, cv_snapshot.is_green)
+    assert len(boxes) == 2
+    assert boxes[0][1] < boxes[1][1]  # 从上到下
+
+
+def test_color_components_drops_chrome_that_hugs_two_edges() -> None:
+    """贴住搜索框两条边的白块是界面镶边（实测：聊天区白边框把真气泡连成一大块），丢弃。"""
+    img, world = chat_scene()
+    screen = make_screen(img, world)
+    bubbles = screen.profile.box("bubbles", screen.win)
+    bx0, by0, bx1, by1 = bubbles
+    rect(img, (bx0, by0 + 4, bx1, by0 + 20), WHITE)   # 横贯搜索框顶部的白带
+    rect(img, (bx1 - 30, by0, bx1, by1), WHITE)       # 贴右缘整高的白边
+    boxes = screen.color_components(bubbles, cv_snapshot.is_green)
+    white_boxes = screen.color_components(bubbles, cv_snapshot.is_white)
+    assert len(boxes) == 2          # 真气泡不受影响
+    assert len(white_boxes) == 1 and abs(white_boxes[0][0] - 520.0) < 4  # 只剩那条真白气泡，镶边整块不要
+
+
+# ---- 微信适配器 -----------------------------------------------------------------------
+
+def test_session_rows_names_dot_and_filled_anchor() -> None:
+    img, world = list_scene()
+    rows = cv_snapshot.session_rows(make_screen(img, world))
+    assert [row.name for row in rows] == [f"联系人{i}" for i in range(10)]
+    assert rows[3].flags == ("unread-dot",)
+    assert all("unread-dot" not in row.flags for i, row in enumerate(rows) if i != 3)
+    assert rows[4].time_text == ""  # 时间没识别出来，行还在
+    assert all(row.time_text == "14:03" for i, row in enumerate(rows) if i != 4)
+    assert rows[0].preview == "预览0"
+
+
+def test_selected_row_is_the_darker_one() -> None:
+    img, world = list_scene()
+    screen = make_screen(img, world)
+    assert cv_snapshot.selected_row(screen, cv_snapshot.session_rows(screen)) == "联系人5"
+
+
+def test_input_state_reads_title_draft_and_send() -> None:
+    img, world = chat_scene()
+    state = cv_snapshot.input_state(make_screen(img, world))
+    assert state.chat_name == "甲乙对话"
+    assert state.value == "草稿一句"
+    assert state.send_enabled is True
+
+
+def test_messages_split_by_bubble_color_and_carry_time() -> None:
+    img, world = chat_scene()
+    messages = cv_snapshot.messages(make_screen(img, world))
+    assert [(m.role, m.text) for m in messages] == [
+        ("right", "我说的"), ("left", "你说的"), (None, "12:30"), ("right", "再一条"),
+    ]
+    assert messages[0].is_time_marker is False and messages[2].is_time_marker is True
+    assert messages[0].role_source == "pixel" and messages[0].role_confidence == pytest.approx(0.95)
+    assert messages[0].time_text is None and messages[3].time_text == "12:30"
+
+
+def test_element_table_and_html_view_agree() -> None:
+    img, world = chat_scene()
+    screen = make_screen(img, world)
+    elements = cv_snapshot.element_table(screen)
+    ids = [element.id for element in elements]
+    assert "title" in ids and "input" in ids and "send" in ids
+    assert ids[0] == "title"  # 没画会话行，标题在最前（自上而下：行、标题、消息、输入、发送）
+    html = cv_snapshot.html_view(screen)
+    assert '<msg id="m1" side="right">' in html
+    assert '<input id="input">' in html and "<send-button" in html
+
+
+# ---- 融合层的兜底 -------------------------------------------------------------------
+
+def test_sessions_falls_back_to_cv_when_the_tree_is_closed() -> None:
+    img, world = list_scene()
+    target = make_target(W, H, origin=(0.0, 0.0))
+    root = FakeElement()  # 界面树关着：什么都读不到
+    perceiver = fusion.Perceiver(
+        target=target, frames=FakeFrameSource(make_frame(img, target)), ax=FakeAX(root),
+        ocr=WorldOCR(world), trace=MemoryTrace(), refresher=lambda t: t,
+        screen_locked=lambda: False,
+    )
+    result = perceiver.sessions()
+    assert result.ok and result.source == "cv" and "cv:fallback" in result.fallbacks
+    assert [row.name for row in result.data] == [f"联系人{i}" for i in range(10)]
+
+
+def test_sessions_without_a_frame_stays_honest() -> None:
+    from wechat_perception.errors import FrameError
+
+    root = FakeElement()
+    target = make_target(W, H, origin=(0.0, 0.0))
+    perceiver = fusion.Perceiver(
+        target=target, frames=FakeFrameSource(raise_with=FrameError("没有录屏权限")), ax=FakeAX(root),
+        ocr=WorldOCR([]), trace=MemoryTrace(), refresher=lambda t: t,
+        screen_locked=lambda: False,
+    )
+    result = perceiver.sessions()
+    assert not result.ok and result.source == "ax" and result.data == []

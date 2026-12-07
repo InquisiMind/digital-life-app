@@ -15,6 +15,7 @@ from typing import Callable, TypeVar
 
 from wechat_perception import pixels, target as target_module, validate
 from wechat_perception.apps.wechat import snapshot
+from wechat_perception.apps.wechat.cv_snapshot import WechatCvBackend
 from wechat_perception.apps.wechat.snapshot import InputState, SessionRow
 from wechat_perception.ax_provider import AXProvider
 from wechat_perception.errors import FrameError, PerceptionError
@@ -132,6 +133,36 @@ class Perceiver:
     def _vlm_unavailable(self) -> str:
         return "没有配置视觉模型（环境变量 WX_PERCEPTION_VISION_BASE_URL / _API_KEY / _MODEL）"
 
+    # ---- CV 档（界面树被微信收起来时的后路，2026-12-07 起） -------------------------------
+
+    def cv_backend(self) -> WechatCvBackend | None:
+        """截一帧交给 CV 后端（微信适配器包着通用元素化）。截不了图时返回 None。"""
+        try:
+            frame = self.frame()
+        except FrameError:
+            return None
+        return WechatCvBackend(frame, self.ocr_engine)
+
+    def snapshot_input_any(self) -> tuple[InputState, str]:
+        """当前输入状态，树读得出用树，读不出掉 CV。来源一并返回（"ax"/"cv"）。"""
+        idx = self.ax.index()
+        state = snapshot.read_input_state(self.ax, idx)
+        if state.chat_name is not None or state.value is not None:
+            return state, "ax"
+        cv = self.cv_backend()
+        if cv is None:
+            return state, "ax"
+        return cv.input_state(), "cv"
+
+    def snapshot_rows_any(self) -> list[SessionRow]:
+        """会话行，树读得出用树，读不出掉 CV。"""
+        idx = self.ax.index()
+        rows = snapshot.read_session_rows(self.ax, idx)
+        if rows:
+            return rows
+        cv = self.cv_backend()
+        return cv.session_rows() if cv is not None else []
+
     # ---- 五个接口 -----------------------------------------------------------------------
 
     def layout(self) -> Result[Layout]:
@@ -141,9 +172,17 @@ class Perceiver:
             self.refresh_target()
             idx = self.ax.index()
             layout = snapshot.read_layout(self.ax, idx)
-            problems = validate.layout_problems(layout, self.target.bounds)
+            source = "ax"
             fallbacks: list[str] = []
             frame: Frame | None = None
+            if layout.chat_main is None and layout.input_area is None and not layout.session_rows:
+                # 树塌了：CV 档按固定比例重建布局
+                cv = self.cv_backend()
+                if cv is not None:
+                    layout = cv.layout()
+                    source = "cv"
+                    fallbacks.append("cv:fallback")
+            problems = validate.layout_problems(layout, self.target.bounds)
             if layout.chat_entrance is None and self.vlm is not None:
                 frame = self.frame()
                 window = self.target.bounds
@@ -168,7 +207,7 @@ class Perceiver:
             return Result(
                 ok=True,
                 data=layout,
-                source="ax",
+                source=source,
                 confidence=confidence,
                 fallbacks=fallbacks,
                 frame_id=frame.frame_id if frame is not None else "",
@@ -271,6 +310,14 @@ class Perceiver:
                 frame = None
                 frame_error = str(exc)
             messages = snapshot.read_messages(self.ax, idx, frame, chat_name=state.chat_name)
+            source = "ax"
+            if not messages:
+                # 树塌了：CV 档从截图重建消息（左右来自气泡颜色，不再依赖 pixel 规则二次判定）
+                cv = self.cv_backend()
+                if cv is not None:
+                    cv_state = cv.input_state()
+                    messages = cv.messages(chat_name=cv_state.chat_name or state.chat_name)
+                    source = "cv"
             if limit is not None and limit >= 0:
                 messages = _tail(messages, limit)
             real = [m for m in messages if not m.is_time_marker]
@@ -282,17 +329,17 @@ class Perceiver:
                 messages=messages,
                 last_role=last.role if last is not None else None,
                 fingerprint=message_fingerprint(messages, (frame.width, frame.height) if frame is not None else None),
-                chat_name=state.chat_name,
+                chat_name=state.chat_name or getattr(messages[0], "chat", None) if messages else state.chat_name,
             )
             return Result(
                 ok=bool(real),
                 data=data,
-                source="ax",
+                source=source,
                 confidence=confidence,
                 fallbacks=["pixel:bubble_side"] if frame is not None else [],
                 frame_id=frame.frame_id if frame is not None else "",
                 error=frame_error or ("" if real else "当前没有可见的消息"),
-                detail={"messages": len(real), "role_unknown": unknown},
+                detail={"messages": len(real), "role_unknown": unknown, "source": source},
             )
 
         return self._measure("read_chat", body)
@@ -380,14 +427,22 @@ class Perceiver:
             except FrameError:
                 frame = None
             rows = snapshot.read_session_rows(self.ax, idx, frame)
+            source = "ax"
+            fallbacks = ["pixel:red_badge"] if frame is not None else []
+            if not rows:
+                cv = self.cv_backend()
+                if cv is not None:
+                    rows = cv.session_rows()
+                    source = "cv"
+                    fallbacks.append("cv:fallback")
             return Result(
                 ok=bool(rows),
                 data=rows,
-                source="ax",
+                source=source,
                 confidence=1.0 if rows else 0.0,
-                fallbacks=["pixel:red_badge"] if frame is not None else [],
+                fallbacks=fallbacks,
                 frame_id=frame.frame_id if frame is not None else "",
-                error="" if rows else "没有读到会话列表",
+                error="" if rows else "没有读到会话列表（树和 CV 档都没读到）",
             )
 
         return self._measure("sessions", body)
@@ -401,13 +456,24 @@ class Perceiver:
             state = snapshot.read_input_state(self.ax, idx)
             rows = snapshot.read_session_rows(self.ax, idx, None)
             messages = snapshot.read_messages(self.ax, idx, None, chat_name=state.chat_name)
+            source = "ax"
             ok = bool(rows) or state.chat_name is not None
+            if not ok:
+                # 树被微信收起来了：掉 CV 档，从同一帧截图重建
+                cv = self.cv_backend()
+                if cv is not None:
+                    state = cv.input_state()
+                    rows = cv.session_rows()
+                    messages = cv.messages(chat_name=state.chat_name)
+                    ok = bool(rows) or state.chat_name is not None
+                    source = "cv"
             return Result(
                 ok=ok,
                 data=Peek(rows=rows, state=state, messages=messages),
-                source="ax",
+                source=source,
                 confidence=1.0 if ok else 0.0,
-                error="" if ok else "没有读到会话列表，也没有打开的会话",
+                fallbacks=["cv:fallback"] if source == "cv" else [],
+                error="" if ok else "没有读到会话列表，也没有打开的会话（树和 CV 档都没读到）",
                 detail={"rows": len(rows), "messages": len(messages)},
             )
 
@@ -420,13 +486,21 @@ class Perceiver:
             self.refresh_target()
             idx = self.ax.index()
             state = snapshot.read_input_state(self.ax, idx)
-            ok = state.send_enabled is not None or state.value is not None
+            source = "ax"
+            ok = state.send_enabled is not None or state.value is not None or state.chat_name is not None
+            if not ok:
+                cv = self.cv_backend()
+                if cv is not None:
+                    state = cv.input_state()
+                    source = "cv"
+                    ok = state.chat_name is not None or state.value is not None
             return Result(
                 ok=ok,
                 data=state,
-                source="ax",
+                source=source,
                 confidence=1.0 if ok else 0.0,
-                error="" if ok else "没有读到输入区",
+                fallbacks=["cv:fallback"] if source == "cv" else [],
+                error="" if ok else "没有读到输入区（树和 CV 档都没读到）",
             )
 
         return self._measure("input_state", body)
@@ -438,14 +512,21 @@ class Perceiver:
             self.refresh_target()
             idx = self.ax.index()
             state = snapshot.read_input_state(self.ax, idx)
+            source = "ax"
             if state.chat_name is None:
-                return Result.failure("当前没有打开的会话", source="ax")
+                cv = self.cv_backend()
+                if cv is not None:
+                    state = cv.input_state()
+                    source = "cv"
+            if state.chat_name is None:
+                return Result.failure("当前没有打开的会话（树和 CV 档都没读到标题）", source=source)
             matched = snapshot.chat_name_matches(state.chat_name, name)
             return Result(
                 ok=True,
                 data=Ask(value=matched, raw="1" if matched else "0"),
-                source="ax",
-                confidence=0.98,
+                source=source,
+                confidence=0.98 if source == "ax" else 0.85,
+                fallbacks=["cv:fallback"] if source == "cv" else [],
             )
 
         return self._measure("verify_chat", body)

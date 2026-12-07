@@ -252,6 +252,20 @@ class FakeBackend:
             self.world.search = ""
         return True, ""
 
+    def post_click(self, point: tuple[float, float]) -> None:
+        """无守卫投递：CV 档用。效果同 click，只是没有 AX 命中检查。"""
+        self.world.clicks.append((point[0], point[1], None))
+        el = self.world.element_at(point)
+        if el is None:
+            return
+        if (el.identifier or "").startswith("session_item_"):
+            self.world.current = el.identifier[len("session_item_"):]
+        elif el.title == "搜索":
+            self.world.focused = "search"
+        elif el.frame and el.frame[1] == 235.0:
+            self.world.current = el.title or ""
+            self.world.search = ""
+
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None:
         self.world.keys.append((key, tuple(mods)))
         if key == "return" and self.world.focused == "input" and self.world.input and self.world.return_sends:

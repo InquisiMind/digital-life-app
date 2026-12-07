@@ -20,7 +20,9 @@ from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
 from wechat_perception.apps.wechat.snapshot import InputState
 from wechat_perception.ax_provider import AXIndex
+from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend
 from wechat_perception.fusion import Perceiver
+from wechat_perception.geometry import box_center
 from wechat_perception.types import Box, Point
 
 from desktop_operator.click import INPUT_ROLES, centre
@@ -48,6 +50,7 @@ class Backend(Protocol):
     def give_back(self, pid: int) -> bool: ...
     def wait_idle(self, *, timeout_s: float) -> float | None: ...
     def click(self, point: Point, *, expect_pid: int, expect_roles: tuple[str, ...] | None = None) -> tuple[bool, str]: ...
+    def post_click(self, point: Point) -> None: ...
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None: ...
     def post_text(self, pid: int, text: str) -> None: ...
 
@@ -96,6 +99,9 @@ class MacBackend:
 
     def click(self, point: Point, *, expect_pid: int, expect_roles: tuple[str, ...] | None = None) -> tuple[bool, str]:
         return self._clicker.click(point, expect_pid=expect_pid, expect_roles=expect_roles)
+
+    def post_click(self, point: Point) -> None:
+        self._clicker.post(point)
 
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None:
         self._keys.post(pid, key, mods)
@@ -161,6 +167,8 @@ class WeChatDriver:
         self._sleep = sleep
         self._clock = clock
         self._rng_factory = rng_factory or random.Random
+        self._cv_mode = False
+        """这一轮观测是否处于 CV 档（微信把界面树收起来了，靠截图重建）。"""
         self._prev_chat: str | None = None
         self._prev_front: int | None = None
         self._pinned: str | None = None
@@ -184,9 +192,73 @@ class WeChatDriver:
     # ---- 读 ----------------------------------------------------------------------------
 
     def _observe(self) -> tuple[AXIndex, InputState]:
+        """读一次当前状态。树暴露时用树；树被微信收起来时掉 CV 档（截图+本机识别重建）。
+
+        CV 档一次要截图加识别（约 0.3~0.8 秒），树好着的时候不会走到。
+        """
         self.perceiver.refresh_target()
         idx = self.perceiver.ax.index()
-        return idx, snapshot.read_input_state(self.perceiver.ax, idx)
+        state = snapshot.read_input_state(self.perceiver.ax, idx)
+        if state.chat_name is not None:
+            self._cv_mode = False
+            return idx, state
+        rows = snapshot.read_session_rows(self.perceiver.ax, idx)
+        if rows:
+            self._cv_mode = False
+            return idx, state
+        cv = self._cv()
+        self._cv_mode = cv is not None
+        if cv is not None:
+            return idx, cv.input_state()
+        return idx, state
+
+    def _cv(self) -> WechatCvBackend | None:
+        try:
+            frame = self.perceiver.frame()
+        except Exception:  # noqa: BLE001 - 截不了图（锁屏、窗口没了）按没有 CV 档处理
+            return None
+        return WechatCvBackend(frame, self.perceiver.ocr_engine)
+
+    def _cv_row(self, name: str) -> Box | None:
+        """CV 档下名字对得上的可见会话行（全局框）。"""
+        cv = self._cv()
+        if cv is None:
+            return None
+        for row in cv.session_rows():
+            if same_chat(row.name, name):
+                return row.frame
+        return None
+
+    def _cv_input_point(self) -> Point:
+        """CV 档下输入框的中心：点它一下放焦点，等于人点输入框。"""
+        return box_center(DEFAULT_PROFILE.box("input", self.perceiver.target.bounds))
+
+    def _cv_click(self, point: Point) -> tuple[bool, str]:
+        """CV 档的点击守卫：界面树关着时 AX 命中测试必然落空，改查前台和窗口范围。
+
+        "别家的窗口盖在上面"这层由两件事兜着：前台必须已经是微信；而且守卫前刚截的
+        帧就是这个窗口的像素——盖住的区域会先混进截图，感知那一步就已经不对了。
+        """
+        if self.backend.front_pid() != self.pid:
+            return False, "目标应用不在前台"
+        left, top, right, bottom = self.perceiver.target.bounds
+        if not (left <= point[0] <= right and top <= point[1] <= bottom):
+            return False, "这个点不在微信窗口里"
+        self.backend.post_click(point)
+        return True, ""
+
+    def _ensure_front(self) -> None:
+        """CV 档要真点击、真键盘，微信必须在前台。不在就按前台政策等空档、提前台。"""
+        if self.backend.front_pid() == self.pid:
+            return
+        if not self.foreground.allowed:
+            raise OperatorError("需要微信到前台，而配置里不允许抢前台（foreground.allowed）", code="foreground_denied")
+        waited = self.backend.wait_idle(timeout_s=self.foreground.idle_wait_timeout_s)
+        if waited is None:
+            raise Busy("你正在用电脑，没等到不碰键盘鼠标的空档")
+        if self.backend.activate(self.pid) is None:
+            raise OperatorError("没能把微信提到前台", code="activate_failed")
+        self._sleep(0.25)
 
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
         """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。"""
@@ -195,25 +267,27 @@ class WeChatDriver:
         return len(snapshot.read_session_rows(self.perceiver.ax, idx)) > 0
 
     def _ensure_ax_tree(self, idx: AXIndex, state: InputState) -> tuple[AXIndex, InputState]:
-        """塌树自诊断：微信窗口开着但界面树没暴露时，先按标准约定唤醒一次；救不活就报明确错误。
+        """塌树自诊断：先按标准约定唤醒一次；救不活就转 CV 档（截图重建），CV 也不行才报错。
 
         2026-12-07 真实事故：微信窗口只剩窗框按钮和菜单栏，会话列表、输入框都读不到——读起来像
         "没有这个控件"（no_frame），sessions 静默返回 0 行。排查到底：权限在、系统无障碍正常（别的应用
         的树读得到）、和请求者身份无关；微信重启、退出重登、重启电脑都恢复不了，原因在微信那一侧。
-        这里能给 agent 的是一个如实的结论，不是一个假装管用的办法。
+        当天起模块加了 CV 档：树塌了也能靠截图+本机识别读和发，只是搜索定位等树上的动作不可用。
         """
         if self._tree_is_exposed(idx, state):
+            self._cv_mode = False
             return idx, state
         self.perceiver.ax.wake()
         self._sleep(0.5)
         idx, state = self._observe()
         if self._tree_is_exposed(idx, state):
             return idx, state
+        if self._cv_mode:
+            # 树救不活，但 CV 档读到了内容：照常干活，能力降级（没有搜索定位、没有未读条数）
+            return idx, state
         raise OperatorError(
-            "微信窗口开着，但它的界面树没暴露出来（只剩窗口按钮和菜单栏，会话列表和输入框都读不到）。"
-            "已按标准约定唤醒过一次，无效。这是微信这一侧的问题，不是模块、权限或系统的问题"
-            "（同一台机器上 Chrome、飞书的界面树都读得到）；2026-12-07 实测：重启微信、退出重登、重启电脑都恢复不了。"
-            "请把情况告诉人，不要反复重试，也不要改用别的工具去点。",
+            "微信窗口开着，但它的界面树没暴露出来（只剩窗口按钮和菜单栏），CV 档也没有读到内容——"
+            "可能窗口被完全遮挡、屏幕锁定或微信没有登录。请把情况告诉人，不要反复重试。",
             code="ax_unavailable",
         )
 
@@ -221,9 +295,12 @@ class WeChatDriver:
         return self._observe()[1].chat_name
 
     def sessions(self, *, limit: int | None = None) -> SessionSnapshot:
-        """可见的会话行。只读无障碍树，不截图。树塌了会先尝试唤醒，救不活报 ax_unavailable。"""
+        """可见的会话行。树好着时只读树不截图；树塌了掉 CV 档（截图重建，慢一些）。"""
         idx, state = self._ensure_ax_tree(*self._observe())
         rows = snapshot.read_session_rows(self.perceiver.ax, idx)
+        if not rows and self._cv_mode:
+            cv = self._cv()
+            rows = cv.session_rows() if cv is not None else []
         shown = rows if limit is None else rows[:limit]
         return SessionSnapshot(
             rows=[
@@ -277,14 +354,23 @@ class WeChatDriver:
         start = self._clock()
         try:
             self._sleep(0.25)
-            idx, _ = self._observe()
-            row = self._row(idx, name)
-            if row is not None:
-                ok, why = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
-                how = "row"
+            if self._cv_mode:
+                row_box = self._cv_row(name)
+                if row_box is not None:
+                    ok, why = self._cv_click(centre(row_box))
+                    how = "cv-row"
+                else:
+                    ok, why = self._open_by_search_cv(name)
+                    how = "cv-search"
             else:
-                ok, why = self._open_by_search(idx, name)
-                how = "search"
+                idx, _ = self._observe()
+                row = self._row(idx, name)
+                if row is not None:
+                    ok, why = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+                    how = "row"
+                else:
+                    ok, why = self._open_by_search(idx, name)
+                    how = "search"
             if not ok:
                 raise SwitchFailed(f"没有点成：{why}")
             if not self._wait_chat(name, timeout_s=1.5):
@@ -300,6 +386,8 @@ class WeChatDriver:
 
     def _open_by_search(self, idx: AXIndex, name: str) -> tuple[bool, str]:
         """行不可见时走搜索：点搜索框、写名字、点标题精确等于名字的那条结果。"""
+        if self._cv_mode:
+            return self._open_by_search_cv(name)
         search = idx.get(SELECTORS["search_field"])
         box = self.perceiver.ax.frame(search)
         ok, why = self.backend.click(centre(box), expect_pid=self.pid, expect_roles=INPUT_ROLES)
@@ -331,6 +419,32 @@ class WeChatDriver:
         search = self._observe()[0].get(SELECTORS["search_field"])
         if search is not None and (self.perceiver.ax.value(search) or ""):
             self.writes.set_value(search, "")
+
+    def _open_by_search_cv(self, name: str) -> tuple[bool, str]:
+        """CV 档的搜索定位：点搜索框（布局档里的比例位置）、真键入名字，
+        会话列表区域变成搜索结果，用同一套行解析找名字对上的行点进去，再按 Esc 收起搜索层。"""
+        self._ensure_front()
+        box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
+        ok, why = self._cv_click(box_center(box))
+        if not ok:
+            return False, f"搜索框没点成：{why}"
+        self._sleep(0.4)
+        self.backend.post_text(self.pid, name)
+        self._sleep(0.8)
+        cv = self._cv()
+        if cv is None:
+            return False, "截图拿不到，搜索结果读不了"
+        hit = next((row for row in cv.session_rows() if same_chat(row.name, name)), None)
+        if hit is None:
+            self.backend.post_key(self.pid, "escape")
+            return False, "搜索结果里没有名字对上的行"
+        ok, why = self._cv_click(centre(hit.frame))
+        if not ok:
+            self.backend.post_key(self.pid, "escape")
+            return False, f"结果行没点成：{why}"
+        self._sleep(0.3)
+        self.backend.post_key(self.pid, "escape")
+        return True, "cv-search"
 
     def _wait_chat(self, name: str, *, timeout_s: float) -> bool:
         start = self._clock()
@@ -367,12 +481,18 @@ class WeChatDriver:
             return {"restored": False, "reason": "没能把微信提到前台"}
         try:
             self._sleep(0.25)
-            idx, _ = self._observe()
-            row = self._row(idx, self._prev_chat)
-            if row is not None:
-                ok, _ = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+            if self._cv_mode:
+                row_box = self._cv_row(self._prev_chat)
+                ok = False
+                if row_box is not None:
+                    ok, _ = self._cv_click(centre(row_box))
             else:
-                ok, _ = self._open_by_search(idx, self._prev_chat)
+                idx, _ = self._observe()
+                row = self._row(idx, self._prev_chat)
+                if row is not None:
+                    ok, _ = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+                else:
+                    ok, _ = self._open_by_search(idx, self._prev_chat)
             restored = ok and self._wait_chat(self._prev_chat, timeout_s=1.5)
         finally:
             self._give_back()
@@ -416,7 +536,14 @@ class WeChatDriver:
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
             element = idx.get(SELECTORS["input"])
-            if not state.input_focused:
+            if self._cv_mode:
+                # CV 档：没有树上的输入框元素，点一下输入框放焦点（等于人点输入框）
+                self._ensure_front()
+                ok, why = self._cv_click(self._cv_input_point())
+                if not ok:
+                    raise OperatorError(f"点输入框没点成：{why}", code="input_click_failed")
+                self._sleep(0.2)
+            elif not state.input_focused:
                 self.writes.set_focused(element)
                 self._sleep(0.15)
             self.quota.acquire(name)
@@ -424,7 +551,8 @@ class WeChatDriver:
             steps.append("write")
             self._sleep(0.2)
             state = self._observe()[1]
-            if (state.value or "") != text or not same_chat(state.chat_name, name):
+            value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
+            if not value_ok or not same_chat(state.chat_name, name):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
@@ -447,7 +575,10 @@ class WeChatDriver:
                     state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
                 else:
                     seen = self._last_message()
-                    if seen is None or seen[0] != text:
+                    # CV 档读列表也走识别，允许字符级噪声（_value_matches）；树档精确相等
+                    text_seen = seen is not None and (
+                        self._value_matches(text, seen[0]) if self._cv_mode else seen[0] == text)
+                    if not text_seen:
                         state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
                     elif seen[1] not in (None, "right"):
                         state, reason = UNKNOWN, "新气泡不在右侧"
@@ -471,6 +602,21 @@ class WeChatDriver:
             self.release()
         return result
 
+    def _value_matches(self, expected: str, actual: str) -> bool:
+        """CV 档的读回比对：本机识别对整段文字可能有字符级噪声，按序列相似度判等。
+
+        长框会自动折行，折行符先去掉；长度门按长度缩放（长句容许掉一两个字）。
+        树档永远用精确相等，不走这里。
+        """
+        import difflib
+
+        actual = (actual or "").replace("\n", "")
+        if not actual:
+            return False
+        if abs(len(actual) - len(expected)) > max(2, len(expected) // 10):
+            return False
+        return difflib.SequenceMatcher(None, expected, actual).ratio() >= 0.88
+
     def _wait_input_empty(self, *, timeout_s: float) -> bool:
         start = self._clock()
         while True:
@@ -493,7 +639,16 @@ class WeChatDriver:
         idx, state = self._observe()
         value = state.value or ""
         if value == expected or (value and expected.startswith(value)):
-            self.writes.set_value(idx.get(SELECTORS["input"]), "")
+            if self._cv_mode:
+                # CV 档没有可写的输入框元素：点进输入框，全选、删除
+                self._ensure_front()
+                self._cv_click(self._cv_input_point())
+                self._sleep(0.15)
+                self.backend.post_key(self.pid, "a", ("cmd",))
+                self._sleep(0.1)
+                self.backend.post_key(self.pid, "delete")
+            else:
+                self.writes.set_value(idx.get(SELECTORS["input"]), "")
 
     def _type_like_human(self, element: Any, text: str, chat: str) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
@@ -503,7 +658,19 @@ class WeChatDriver:
         每段之间还盯着当前会话：用户中途切走就立刻停手（ChatChanged），
         落进别人输入框的字只清能整段对上的，混了别人草稿的一律不碰。
         """
-        from desktop_operator.human_typing import Typist
+        from desktop_operator.human_typing import Typist, plan
+
+        if self._cv_mode:
+            # CV 档盲打：没有可写的输入框元素，set_value 自愈不可用；逐段读回靠本机
+            # 识别，噪声会误触自愈。这里分段真按键 + 段间守门（急停、切会话都拦得住），
+            # 整段核验交给 send 里最后那次读回比对。
+            for kind, payload in plan(text, rng=self._rng_factory()):
+                self._typing_guard(chat, text)()
+                if kind == "type":
+                    self.backend.post_text(self.pid, str(payload))
+                else:
+                    self._post_delete_keys(int(payload))
+            return
 
         typist = Typist(
             set_field=lambda value: self.writes.set_value(element, value),
