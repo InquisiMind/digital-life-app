@@ -57,7 +57,6 @@ from infrastructure.perception.voice.gates import echo
 from infrastructure.perception.voice.gates import speak as speak_gate
 from infrastructure.perception.voice.gates import stream as stream_gate
 from infrastructure.perception.voice.ports import bind_playback_port
-from infrastructure.perception.voice.shadow import FactsShadow
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +117,6 @@ class WebVoiceSession:
     _core_broken = False
     _gates = "legacy"        # web_voice.gates：legacy / shadow / floor（apply_settings 下发）
     # 影子对账（B1 播放对账 + B3 判定门分歧账；临时，B6 随旧核心删除）
-    _shadow: FactsShadow | None = None
-    _shadow_broken = False
 
     # 语音模式文案（payload.notes 的 mode 段→提示层，2026-10-29 挂机收音）
     MODE_NOTE_DIALOG = (
@@ -591,20 +588,6 @@ class WebVoiceSession:
         """注入二进制下行通道（routes 层提供，音频走 WS binary 帧）。"""
         self._push_binary = fn
 
-    def _facts_hook(self, method: str, *args: Any, **kwargs: Any) -> None:
-        """调影子的一次对账（B1 播放对账 / B3 判定门分歧账）：只记录、不参与判定。
-
-        仅 shadow 模式且影子未出错时才有事发生。影子自身出错只停影子
-        （置 _shadow_broken），语音主链不受影响。
-        """
-        if self._gates != "shadow" or self._shadow is None or self._shadow_broken:
-            return
-        try:
-            getattr(self._shadow, method)(*args, **kwargs)
-        except Exception:
-            self._shadow_broken = True
-            logger.warning("voice facts shadow disabled after error", exc_info=True)
-
     def _core_event(self, method: str, *args: Any, **kwargs: Any) -> Any:
         """把发生的事喂给判定门核心，返回它的判决（shadow / floor 才有核心在跑）。
 
@@ -623,7 +606,6 @@ class WebVoiceSession:
             logger.warning("voice core disabled after error (falling back to legacy gates)",
                            exc_info=True)
             return None
-        self._facts_hook("observe", method, result, **kwargs)
         # 发言权交接留痕（floor 模式）：谁→谁、由哪件事触发。判「她这时候为什么
         # 不说话 / 为什么被打断」时，这是时间线上唯一的依据——此前只有打断和
         # 让位两种结果有日志，交接本身没有（2026-12-06 日志清点）。
@@ -748,16 +730,6 @@ class WebVoiceSession:
         self.note_interrupted_tts(text)
         logger.info("web tts yield (%s) seq=%s: %r", why, seq, text[:24])
         self.debug_log("tts_yield", why=why, text=text[:30])
-
-    def shadow_compare_play(self, played: bool, seq: int, text: str) -> None:
-        """shadow：插话失败门对账——旧门这一刻播了 / 扣住了，新门怎么说。
-        非 shadow 模式是空操作。"""
-        if (self._gates != "shadow" or self._core is None or self._core_broken
-                or self._shadow is None or self._shadow_broken):
-            return
-        decision = self._core_event("speak_decision")
-        if decision is not None:
-            self._facts_hook("compare_play", played, decision, seq=seq, text=text[:24])
 
     def user_speaking_window(self) -> bool:
         """抢话窗口：VAD 门开+声纹非明确旁人（本人/判不了都算）+本轮未提交。
@@ -1371,12 +1343,6 @@ class WebVoiceSession:
         # 杂音都进不了 ASR；人声后 settings.SPEAK_HOLD_S 内全量放行（含句尾静音，
         # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
         vad_speech = self._vad.feed(pcm)
-        if self._shadow is not None and not self._shadow_broken:
-            # 影子对账（B1 临时钩子）："在播"近似对账，只记录不判定
-            self._facts_hook(
-                "frame", len(pcm), vad_speech,
-                self._tts_echo_suspect(), is_tts_active(self.instance_id),
-            )
         # ── 降噪剥离判据（zhp 规则：剥离为空不投递）──────────────────
         # 只在睡着期（流缺位）裁决开流；对话中零干预。shadow 只记分歧
         # （原始 VAD 说有人声、剥离后没有=幽灵）；enforce 剥离空不开流。
@@ -1567,7 +1533,6 @@ class WebVoiceSession:
             idle_anchor = max(self._last_gate_open_at, self._last_asr_activity_at)
             if time.time() - idle_anchor <= voice_settings.STREAM_IDLE_CLOSE_S:
                 return
-            self._facts_hook("compare_stream_close")   # shadow：旧规则关流这一刻新规则同不同意
         # 关流留痕：开流有 reopened 一行，关流此前只在 debug——「什么时候、按哪套
         # 规则关的」在正式日志里查不到（2026-12-06 日志清点）
         logger.info("voice-asr stream closing (idle, %s)",
@@ -1922,7 +1887,6 @@ class WebVoiceSession:
         if stream is not None:
             stream.finish()
         self._flush_pending(force=True)
-        self._facts_hook("report", "stop")   # 事实层影子（B1 临时钩子）：会话对账总账
         summary = {
             "instance_id": self.instance_id,
             "seconds": round(time.time() - self.started_at, 1),
@@ -1959,10 +1923,7 @@ class WebVoiceSession:
             other_allowed=self._other_allowed() if _want_floor else self._speaker_allowed_cached(),
         )
         _floor = _want_floor and _v is not None   # 核心刚出错（_v=None）= 这一条退回旧门
-        self._facts_hook("partial", _t0, _t0_is_echo)   # 影子对账（B1 临时钩子）
         _legacy_drop = bool(_t0) and self._tts_echo_suspect() and _t0_is_echo
-        if _v is not None:
-            self._facts_hook("compare_echo", "partial", _legacy_drop, _v.echo, text=_t0)
         if _floor and _v is not None:
             _drop = _v.echo          # 回声：不算发言权、不交付、不显字幕
         else:
@@ -2232,7 +2193,6 @@ class WebVoiceSession:
                 pass
             logger.info("web-voice STOP-COMMAND: %r → immediate stop", clean[:20])
             self._push({"type": "barge_in", "partial": clean, "stop_command": True})
-            self._facts_hook("note_legacy_stop", "partial")   # shadow：旧门停播记账
             return
         if not self.barge_in_enabled or self._user_interrupted:
             return
@@ -2335,7 +2295,6 @@ class WebVoiceSession:
             coverage, clean[:30], interrupted_something,
         )
         self._push({"type": "barge_in", "partial": clean})
-        self._facts_hook("note_legacy_stop", "partial")   # shadow：旧门停播记账
 
     # ── 假打断恢复（2026-10-30，LiveKit false_interruption 的文本层版本）──
 
@@ -2587,8 +2546,6 @@ class WebVoiceSession:
             return
         self._core.configure(keywords=self._floor_keywords(),
                              barge_in=bool(self.barge_in_enabled))
-        if mode == "shadow" and self._shadow is None:
-            self._shadow = FactsShadow(self._core)
 
     # ── 调试事件日志（前端"评估中断是否正常"的判定依据）──
 
@@ -2612,7 +2569,6 @@ class WebVoiceSession:
             # 起播那一刻发言权在对方（插话失败门的最后一道）：这一段刚出声，
             # 立即停——旧门的扣住只管"下发时"，从不看这一刻
             _other_text = self._core.floor.current_text if self._core is not None else ""
-            self._facts_hook("note_play_start_blocked", -1, _other_text)
             if self.floor_active:
                 self._floor_interrupt(_other_text, reason="start-blocked")
         # ── 链路计时锚点⑦：实际起播（浏览器从静到播的跳变）→ 即刻收表出分解 ──
@@ -3106,8 +3062,6 @@ class WebVoiceSession:
         if not (_floor and _v is not None):
             # 旧回声闸（floor 模式不跑：回声已在入口按播放区间判过）
             _blocked = self._echo_gate_blocks(text)
-            if _v is not None:
-                self._facts_hook("compare_echo", "sentence", _blocked, _v.echo, text=text)
             if _blocked:
                 return
         # 过闸确认句=真人话实锤：此刻才抬作废水位（2026-11-11 根修，见
@@ -3149,7 +3103,6 @@ class WebVoiceSession:
                     logger.info("web-voice sentence-stop user (stopped=%s): %s",
                                 stopped, text[:40])
                     self.debug_log("interrupt", stopped=stopped, text=text[:30])
-                    self._facts_hook("note_legacy_stop", "sentence")   # shadow：旧门停播记账
                 else:
                     logger.info("web-voice sentence pass-through (non-user speaker): %s",
                                 text[:40])
@@ -4632,7 +4585,6 @@ class WebVoiceHub:
             # 押有段=出口冻结，后到段一律排队尾（队头阻塞=正确的保序形态），
             # 换气残烟不再构成插队通道；停嘴 2s 释放按扣住顺序补播。
             logger.info("web tts hold (ordering freeze) seq=%s: %r", seq, text[:24])
-            session.shadow_compare_play(False, seq, text)   # shadow：插话失败门对账
             return "hold", session
         if session.user_speaking_window():
             # 迟放好过吞（2026-11-10 zhp B 修）：真在说话（近 1.5s 有人声）才
@@ -4640,10 +4592,8 @@ class WebVoiceHub:
             # 永久吞且无释放机制——11:23:59 一条误报扣死整条回复（seq=1/2/3）。
             if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
                 logger.info("web tts hold (user speaking) seq=%s: %r", seq, text[:24])
-                session.shadow_compare_play(False, seq, text)   # shadow：插话失败门对账
                 return "hold", session   # 扣住待放（2s 无真声由 feed_pcm 补播）
             logger.info("web tts 放行（窗口残烟已散）seq=%s: %r", seq, text[:24])
-        session.shadow_compare_play(True, seq, text)   # shadow：插话失败门对账
         return "ok", session
 
     def push_tts_stream_start(self, instance_id: str, seq: int, text: str,

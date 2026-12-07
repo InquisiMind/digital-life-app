@@ -876,13 +876,6 @@ async def run_master_gateway() -> None:
     except Exception as exc:
         logger.warning("Perception routes failed (non-fatal): %s", exc)
 
-    # 语音感知控制 endpoint:实例 voice_focus 工具 / 外部按键 → 控制 AudioSenseService 状态
-    try:
-        from application.api.voice_sense_routes import add_voice_sense_routes
-        add_voice_sense_routes(app)
-    except Exception as exc:
-        logger.warning("Voice sense routes failed (non-fatal): %s", exc)
-
     # 网页语音会话（全双工对话控制台）：页面 + WS + settings/enroll/speakers API。
     # 2026-10-30 11:25 server.py 被外部操作覆盖成旧版时此注册块丢失（当日
     # 11:09 启动的 master 还带着它）——此处按原样恢复，只增不改。
@@ -1012,25 +1005,11 @@ async def run_master_gateway() -> None:
     except Exception as exc:
         logger.warning("Event GC daemon failed to start: %s", exc)
 
-    # 启动 AudioSenseService（持续语音感知，master 级，可选）
-    # 读 config/voice_sense.yaml，enabled=false 时跳过
-    voice_sense_svc = None
-    try:
-        from infrastructure.perception.audio_sense.service import (
-            AudioSenseService, load_voice_sense_config,
-        )
-        from application.api.voice_sense_routes import set_voice_sense_service
-        vs_cfg = load_voice_sense_config()
-        voice_sense_svc = AudioSenseService(vs_cfg)
-        voice_sense_svc.start()
-        set_voice_sense_service(voice_sense_svc)
-    except Exception as exc:
-        logger.warning("AudioSenseService failed to start (non-fatal): %s", exc)
-
     # 感知热键单守护已删（2026-11-10 zhp："不需要快捷键触发了"）：注册块、
     # config/perception.yaml 路由表、master→worker SIGUSR1 barge-in 全链
-    # 下线（见 run_instance_gateway 内 SIGUSR1 注释）。KWS 语音唤醒走上方
-    # AudioSenseService（独立开关，暂关）。
+    # 下线（见 run_instance_gateway 内 SIGUSR1 注释）。AudioSenseService 管线
+    # 已随 B6 终清删除（12-06 计划；DORMANT 且被常听静默层取代）；KWS 待机
+    # 唤醒另立项（audio_sense/kws.py 预留），不复活本管线。
 
     # restart 物理触发：POST /api/system/gateway/restart 写 var/run/.restart_requested，
     # 本 watcher 检测到后 spawn 一个独立的 `digital-life restart` 进程完成
@@ -1109,11 +1088,6 @@ async def run_master_gateway() -> None:
     await stop_event.wait()
     logger.info("Master shutting down...")
 
-    if voice_sense_svc:
-        try:
-            voice_sense_svc.stop()
-        except Exception:
-            pass
     if service_loop:
         try:
             service_loop.stop()

@@ -3,9 +3,9 @@
 voice/core 只出判决；这里钉的是会话适配器——把发生的事喂进去、按判决
 执行动作（停播 / 不播 / 记账 / 关流），以及三档开关各自的边界：
   floor   新门接管：旧门不再执行
-  shadow  旧门照常执行（行为与 legacy 逐格一致），新门同步算一遍记分歧账
   legacy  纯旧行为，新代码一行不跑
   核心出错 → 停用核心、退回旧门
+  （shadow 影子档已随 B6 终清退役：空配置缺省即 floor。）
 
 只走半公开入口（_on_partial / _on_sentence / note_browser_playback /
 hub.push_tts_audio）。声纹关闭（线上现状），动作出口换成记录器。
@@ -729,16 +729,12 @@ def test_hub_setting_change_switches_mode_on_the_live_session(cfg, monkeypatch):
     hub = WebVoiceHub()
     ok, _, token = hub.start_session(IID, lambda m: None)
     try:
-        assert hub._session.gates_mode == "shadow"          # 缺省：影子先行
-        hub.apply_settings({"gates": "floor"})
+        # B6 后缺省=floor（影子先行过渡已终，见 GATES_MODES）
         assert hub._session.gates_mode == "floor"
         hub.apply_settings({"gates": "legacy"})
         assert hub._session.gates_mode == "legacy"
-        # 影子还在（累计账不清零），但不再被喂
-        shadow, gates = hub._session._shadow, hub._session._shadow.gate_stats
-        hub._session.shadow_compare_play(True, 0, "段")
-        hub._session._facts_hook("compare_echo", "partial", False, False, text="x")
-        assert hub._session._shadow is shadow and hub._session._shadow.gate_stats == gates
+        hub.apply_settings({"gates": "floor"})
+        assert hub._session.gates_mode == "floor"
     finally:
         hub.stop_session(token)
 
@@ -751,7 +747,7 @@ def test_session_without_settings_is_pure_legacy(cfg, stops):
     pushed: list[dict] = []
     with patch.object(WebVoiceSession, "start", return_value=True):
         s = WebVoiceSession(IID, config=cfg, push_client=pushed.append)
-    assert s.gates_mode == "legacy" and s.floor_active is False and s._shadow is None
+    assert s.gates_mode == "legacy" and s.floor_active is False
     s._core_event("frame", 3200, True)
     assert s._core.facts.pos == 0                 # 核心没被喂
     web_voice.tts_marker_path(IID).unlink(missing_ok=True)
@@ -763,10 +759,11 @@ def test_session_without_settings_is_pure_legacy(cfg, stops):
     stops.assert_called_once_with(instance_id=IID)   # 旧门照常工作
 
 
-def test_unknown_mode_falls_back_to_shadow(cfg, caplog):
+def test_unknown_mode_falls_back_to_floor(cfg, caplog):
+    """B6 后影子档退役：非法值归 floor（调用方告警），不再有影子先行过渡。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed, gates="bogus")
-    assert s.gates_mode == "shadow" and s._shadow is not None
+    assert s.gates_mode == "floor"
     assert "unknown mode" in caplog.text
 
 
@@ -792,9 +789,9 @@ def test_floor_handovers_are_logged_with_their_trigger(cfg, no_emit, caplog):
 
 
 def test_floor_handovers_are_not_logged_outside_floor_mode(cfg, stops, caplog):
-    """shadow / legacy：核心只对账，不往日志里写交接。"""
+    """legacy：核心只对账，不往日志里写交接。"""
     pushed: list[dict] = []
-    s = _make(cfg, pushed, gates="shadow")
+    s = _make(cfg, pushed, gates="legacy")
     with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
         s._on_partial("我想问一下")
         s._core_event("other_done")
@@ -830,54 +827,19 @@ def test_idle_stream_close_is_logged_with_its_rule(cfg, monkeypatch, caplog):
     assert "voice-asr stream closing (idle, floor gate)" in caplog.text
 
 
-def test_shadow_mode_behaves_exactly_like_legacy(cfg, marker, stops):
-    """shadow：旧门照常执行——判定矩阵与 B0 锁底逐格一致。"""
-    for label, tts_text, partial, playing in _SCENARIOS:
-        web_voice.tts_marker_path(IID).unlink(missing_ok=True)
-        pushed: list[dict] = []
-        s = _make(cfg, pushed, gates="shadow")
-        if tts_text:
-            s.note_agent_reply(tts_text)
-        if playing:
-            marker()
-        stops.reset_mock()
-        s._on_partial(partial)
-        expected = 1 if label in ("stop_command", "non_echo") else 0
-        assert stops.call_count == expected, label
-        assert len(_barge_ins(pushed)) == expected, label
-        assert s._core_broken is False and s._shadow_broken is False, label
-
-
-def test_shadow_mode_records_the_gates_ledger(cfg, marker, stops, caplog):
-    """shadow：新门同步算一遍，分歧账有账可查。"""
-    pushed: list[dict] = []
-    s = _make(cfg, pushed, gates="shadow")
-    _agent_speaking(s)                           # 壳上报起播：新旧门看到同一份播放事实
-    s._on_partial("我想问一下")                  # 新旧都停：一致（谁先停不算分歧）
-    s._flush_pending(force=True)
-    ledger = s._shadow.gate_ledger()
-    assert ledger["interrupt"] == {"agree": 1, "differ": 0, "unresolved": 0,
-                                   "partial|partial": 1}
-    assert ledger["echo_partial"]["keep|keep"] == 1
-    # 报告把两本账都落日志
-    import logging
-
-    with caplog.at_level(logging.INFO, logger="infrastructure.perception.voice.shadow"):
-        s._shadow.report("stop")
-    assert "[voice-gates] ledger" in caplog.text
-    assert "[voice-facts] playback-vs-suspect" in caplog.text
-
-
-@pytest.mark.parametrize("gates", ["legacy", "shadow"])
-def test_shadow_adds_no_voiceprint_computation(cfg, gates):
-    """shadow 模式新门只读声纹缓存的现成结论：声纹计算次数与 legacy 相同
-    （声纹关闭时旧门自己只在 partial 的断句资格处算一次）。"""
+@pytest.mark.parametrize(
+    "gates, expected", [("legacy", 1), ("floor", 3)]
+)
+def test_gates_identity_queries_all_go_through_shared_entry(cfg, gates, expected):
+    """身份查询一律走 _speaker_is_user_now 单一入口（自带 0.6s 限频缓存，
+    多问不等于多算）：legacy 只在 partial 断句资格处问一次；floor 每道
+    判决都问，但都吃同一份限频缓存——真声纹计算仍是每 0.6s 至多一次。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed, gates=gates)
     with patch.object(s, "_speaker_is_user_now", MagicMock(return_value=None)) as live:
         s._on_partial("我想问一下")
         s._on_sentence("我想问一下。", 0, 900)
-    assert live.call_count == 1
+    assert live.call_count == expected
 
 
 def test_floor_submission_is_recorded_in_facts(cfg, stops, monkeypatch):

@@ -86,9 +86,9 @@ def test_auto_silent_anchor_survives_long_queue_tail(tmp_path, monkeypatch):
     assert sess._in_silent() is False  # 播完点在未来 → 不会即刻自动静默
 
 
-@pytest.mark.parametrize("gates", ["legacy", "shadow"])
+@pytest.mark.parametrize("gates", ["legacy"])
 def test_old_gates_every_start_counts_as_voice(tmp_path, monkeypatch, gates):
-    """发言权模型没接管（legacy / shadow）：无从判断是不是同一条发言，
+    """发言权模型没接管（legacy；shadow 已随 B6 退役）：无从判断是不是同一条发言，
     每次起播都算开口——与收敛前逐格一致。"""
     from infrastructure.perception.voice import settings as voice_settings
 

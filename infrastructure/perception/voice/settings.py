@@ -99,13 +99,15 @@ INTERRUPT_CUT_TTL_S = 30.0
 
 # 判定门模式：legacy=只用旧门（纯旧行为）；shadow=旧门照常执行、新门同步算
 # 一遍只记账；floor=发言权模型的门接管判定。
-GATES_MODES = ("legacy", "shadow", "floor")
+GATES_MODES = ("legacy", "floor")   # shadow（影子先行）随 B6 终清退役：账本 FactsShadow 已删
 
 
 def gates_mode(value: Any) -> str:
-    """判定门模式归一；缺省归 shadow（影子先行）。非法值也归 shadow，由调用方告警。"""
+    """判定门模式归一；缺省/非法归 floor（floor 已实证上机，影子过渡已终）。
+
+    由调用方对非法值告警。"""
     v = str(value or "").strip().lower()
-    return v if v in GATES_MODES else "shadow"
+    return v if v in GATES_MODES else "floor"
 
 # ── 缓冲容量（字节 / 条）───────────────────────────────────────────────────
 
@@ -209,7 +211,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 回声防线仍三道恒在：partial 入口残段闸（coverage≥0.5 丢）+资格闸回声
     # 窗口+白字即停的回声窗判定。双讲转写不受此闸影响（照常进对话）。
     "interrupt_playback_open": True,
-    # 判定门模式（2026-12-06 语音栈重构 B3）：legacy / shadow / floor，见
-    # GATES_MODES。旧门相关键（interrupt_mode 等）在 floor 模式下不再参与判定。
-    "gates": "shadow",
+    # 判定门模式（2026-12-06 语音栈重构 B3）：legacy / floor，见 GATES_MODES。
+    # shadow（影子先行）随 B6 终清退役。旧门相关键（interrupt_mode 等）在
+    # floor 模式下不再参与判定。
+    "gates": "floor",
 }

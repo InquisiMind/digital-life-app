@@ -176,8 +176,9 @@ def test_interrupt_decision_matrix_baseline(cfg, marker, stops):
     """现行判定矩阵逐格钉死（B3 改写时逐格对照）：(停播次数, barge_in 条数)。
 
     也防不变性测试空过——矩阵若因夹具问题全零，这里先红。
+    gates 显式给 legacy：B6 起空配置缺省已切 floor（发言权模型），B0 锁的是旧门矩阵。
     """
-    assert _interrupt_decisions(cfg, marker, stops, {}) == (
+    assert _interrupt_decisions(cfg, marker, stops, {"gates": "legacy"}) == (
         ("stop_command", 1, 1),
         ("non_echo", 1, 1),
         ("echo", 0, 0),
@@ -190,9 +191,12 @@ def test_interrupt_decision_matrix_baseline(cfg, marker, stops):
 def test_playback_settings_do_not_change_interrupt_decisions(
     cfg, marker, stops, name
 ):
-    """换语速/模式/音色键，打断判定逐场景一致——"改 A 坏 B"的回归锁。"""
-    variant = _interrupt_decisions(cfg, marker, stops, _PLAYBACK_SETTINGS[name])
-    baseline = _interrupt_decisions(cfg, marker, stops, {})
+    """换语速/模式/音色键，打断判定逐场景一致——"改 A 坏 B"的回归锁。
+    两侧都显式钉 legacy：锁的是播放键不干扰旧门判定（floor 判定门归 B3 行为锁）。"""
+    variant = _interrupt_decisions(
+        cfg, marker, stops, {"gates": "legacy", **_PLAYBACK_SETTINGS[name]}
+    )
+    baseline = _interrupt_decisions(cfg, marker, stops, {"gates": "legacy"})
     assert variant == baseline
 
 

@@ -4,7 +4,8 @@
 ① worker + 轻引擎（doubao/edge/kokoro/say/vox）→ 文本提交 /internal/voice/speak，
   本进程零合成（本进程零 put）、seq 计数器不动（分配权落 master 单源）；
 ② 重型引擎（vits:/qwen3:）worker 本地旧路不变（重构明文「重型不进 master」）；
-③ 开关 DL_TTS_IN_MASTER=0 → 全量回退今天行为（worker 本地合成）；
+③ 迁移开关 DL_TTS_IN_MASTER 已随 B6 终清删除：worker+轻引擎一律提交
+  master（开关环境变量即使残留也被无视）；
 ④ 提交失败 → 返回 False、不本地兜底（单一写者：同引擎两进程抢豆包 section
   服务端会话=音色抽卡复发）；
 ⑤ reply_ts 显式参数优先于 armed 全局（跨进程提交方带 worker armed 值过河）；
@@ -34,7 +35,6 @@ def _speak_env(monkeypatch):
     monkeypatch.setattr(vo, "_write_tts_marker", lambda: None)
     monkeypatch.delenv("L4_INSTANCE_ID", raising=False)
     monkeypatch.delenv("DIGITAL_LIFE_INSTANCE_ID", raising=False)
-    monkeypatch.delenv("DL_TTS_IN_MASTER", raising=False)
     _reset_state()
     monkeypatch.setattr(vo._tts_queue, "put", lambda item: _PUTS.append(item))
     yield
@@ -81,19 +81,19 @@ def test_worker_heavy_engine_stays_local(monkeypatch):
     assert _PUTS[0][6] == ""             # section 只归豆包，vits 无
 
 
-def test_switch_off_stays_local(monkeypatch):
-    """回退口径：DL_TTS_IN_MASTER=0 = B5 前行为（worker 本地合成一切引擎）。"""
+def test_retired_switch_is_ignored(monkeypatch):
+    """B6 终清：迁移开关已删——残留的 DL_TTS_IN_MASTER=0 不再回退本地合成。"""
     monkeypatch.setenv("L4_INSTANCE_ID", _IID)
     monkeypatch.setenv("DL_TTS_IN_MASTER", "0")
+    submitted: list = []
 
-    def _no_submit(*a, **k):
-        raise AssertionError("开关关=本地合成，不应提交 master")
+    def _fake_submit(text, voice, rate, iid):
+        submitted.append((text, voice, iid))
+        return True
 
-    monkeypatch.setattr(vo, "_speak_via_master", _no_submit)
-    assert vo.speak("旧路。", voice="doubao:x", instance_id=_IID) is True
-    assert len(_PUTS) == 1
-    assert _PUTS[0][2] == "doubao:x"
-    assert _PUTS[0][6]                   # section 照常解析（本地路语义不变）
+    monkeypatch.setattr(vo, "_speak_via_master", _fake_submit)
+    assert vo.speak("开关已退役。", voice="doubao:x", instance_id=_IID) is True
+    assert _PUTS == [] and len(submitted) == 1   # 零本地合成：全量提交 master
 
 
 def test_submit_failure_no_local_fallback(monkeypatch):

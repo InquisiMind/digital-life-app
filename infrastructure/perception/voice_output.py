@@ -223,14 +223,9 @@ def _notify_engine_fallback(iid: str, from_engine: str) -> None:
 # 的 outbox 首片判定拿到真会话，B4 流式自动点亮；音频不再经 HTTP 回环。
 # 重型进程内引擎（vits:/qwen3:，sherpa/mlx 依赖随 worker runtime）维持本地
 # 旧路，对齐重构计划明文「重型本地引擎保持独立进程，不进 master」。
-# 开关 DL_TTS_IN_MASTER（缺省开；"0"=worker 本地合成旧行为，回退用）。迁移
-# 开关带退役线：master 模式 soak 过后删 worker 合成旧路（归重构计划 B6 终清），
-# 不留永久影子。
+# 迁移开关 DL_TTS_IN_MASTER 已随 B6 终清删除（12-07 soak 过，zhp 批准）：
+# worker+轻引擎一律提交 master，不再有本地合成回退。
 _MASTER_SYNTH_HEAVY_PREFIXES = ("vits:", "qwen3:")
-
-
-def _master_synth_enabled() -> bool:
-    return os.getenv("DL_TTS_IN_MASTER", "1") != "0"
 
 
 def _running_as_worker() -> bool:
@@ -316,9 +311,9 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
         logger.info("TTS skipped (no voice configured), text-only: %s", clean[:30])
         return True
     # B5 合成归 master：worker + 轻引擎 → 文本提交 master 本地合成（见上方
-    # 批注）。重型引擎（vits/qwen3）与开关关闭时落下方本地路径原样不变；
-    # master 进程（resume/注册播报/跨进程端点自身）不进此分支。
-    if (_master_synth_enabled() and _running_as_worker()
+    # 批注）。重型引擎（vits/qwen3）落下方本地路径原样不变；master 进程
+    # （resume/注册播报/跨进程端点自身）不进此分支。
+    if (_running_as_worker()
             and not voice.startswith(_MASTER_SYNTH_HEAVY_PREFIXES)):
         if _speak_via_master(clean, voice, rate, iid):
             logger.info("speak → master submitted (B5): %d chars iid=%s voice=%s",

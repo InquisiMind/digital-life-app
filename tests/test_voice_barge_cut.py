@@ -82,9 +82,6 @@ def test_clear_watermark_gate_blocks_web_push(monkeypatch):
         _last_vad_speech_at = 0.0
         floor_active = False      # 判定门（2026-12-06 B3）：旧门裁决，不走插话失败门
 
-        def shadow_compare_play(self, played, seq, text):
-            pass                 # 非 shadow 模式：对账空操作
-
         def user_speaking_window(self):
             return False
 
