@@ -87,12 +87,16 @@ fn note_uplink_lag(lag: Duration) {
     UPLINK_LAG_MAX_MS.fetch_max(lag.as_millis() as u64, Ordering::Relaxed);
 }
 
-// ── 音频设备亲和（2026-12-02 zhp 蓝牙抢占问题）──
-// 现象：耳机连 Mac 后，下一次语音会话的常驻采集流绑上耳机麦 → 蓝牙进
-// HFP/SCO 通话链（耳机同时只维持一条活动链）→ iPhone 抢不回 A2DP 音乐，
-// 只有关蓝牙能解。
-// 根修：壳音频钉本机内置设备（Mac 自己的耳朵和嘴），蓝牙耳机留给人。
-// 优先级：环境变量显式指定 > 名字含内置特征 > 系统默认（兜底）。
+// ── 音频设备亲和 ──
+// 起因（2026-12-02 zhp 蓝牙抢占问题）：耳机连 Mac 后，下一次语音会话的
+// 常驻采集流绑上耳机麦 → 蓝牙进 HFP/SCO 通话链（耳机同时只维持一条活动链）
+// → iPhone 抢不回 A2DP 音乐，只有关蓝牙能解。
+// 规则（2026-12-07 定稿）：
+//   耳朵（采集）钉本机内置设备——不碰耳机麦，蓝牙就不进通话链，耳机留给人。
+//   嘴（播放）跟随系统选中的输出设备——人把声音路由到哪，小满就从哪出声
+//   （戴着耳机就从耳机听）。12-02 曾把嘴也钉在内置扬声器上，那是顺手带上
+//   的（根因链只关采集），副作用=戴着耳机听不到小满（2026-12-07 zhp）。
+// 优先级：环境变量显式指定 > 上述规则（内置 / 系统默认）。
 const AUDIO_BUILTIN_HINTS: [&str; 3] = ["Built-in", "内建", "MacBook"];
 
 fn builtin_device(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
@@ -127,9 +131,10 @@ fn pick_input(host: &cpal::Host) -> Option<cpal::Device> {
         .or_else(|| host.default_input_device())
 }
 
+/// 嘴：环境变量指定的设备 > 系统当前选中的输出设备。系统换了输出会跟着换，
+/// 见 follow_output（播放流常驻，设备在段与段之间换）。
 fn pick_output(host: &cpal::Host) -> Option<cpal::Device> {
     env_device(host, "DIGITAL_LIFE_AUDIO_OUTPUT", true)
-        .or_else(|| builtin_device(host, true))
         .or_else(|| host.default_output_device())
 }
 
@@ -259,10 +264,11 @@ fn decode_wav(data: &[u8]) -> Result<Clip, String> {
 
 // ────────────────────────── 原生扬声器播放线程 ───────────────────────────
 
-// 常驻单 stream 播放（2026-11-05 zhp "TTS 只播第一句"根治）：此前每段 clip
-// 重建 cpal stream——macOS CoreAudio 在旧 stream drop 后的短窗口内重建同设备
-// stream 偶发失败，失败被 eprintln 吞掉=该段静默跳过，体感"只播第一句"。
-// 现在 stream 只建一次，每段=换共享槽位里的待播数据+等消费完。
+// 常驻播放会话（2026-11-05 zhp "TTS 只播第一句"根治）：此前每段 clip 重建 cpal
+// stream——macOS CoreAudio 在旧 stream drop 后的短窗口内重建同设备 stream 偶发
+// 失败，失败被 eprintln 吞掉=该段静默跳过，体感"只播第一句"。现在每段=换共享
+// 槽位里的待播数据+等消费完。整路流只在两种情况重开：小满要说话（张嘴）与系统
+// 换了输出设备（跟 follow_output，只在段与段之间换）；说完闲 30s 闭嘴。
 struct SegSlot {
     data: Vec<f32>,
     pos: usize,
@@ -317,198 +323,302 @@ fn play_interrupt() {
     }
 }
 
+/// 说话期间多久看一次系统输出设备（变了就跟着换）；也是空闲维护的节拍。
+const OUTPUT_DEVICE_POLL: Duration = Duration::from_millis(1000);
+
+/// 一路在跑的播放流 = 小满此刻的「嘴」
+struct OutSink {
+    name: String,
+    /// 设备采样率与声道数：每段放槽前按它重采样、上混（见 to_device）
+    rate: u32,
+    ch: usize,
+    stream: cpal::Stream,
+}
+
+/// 单声道音频（src_rate）→ 设备格式（dst_rate、ch 声道交织）。线性插值重采样，
+/// 每个声道填同一个值。云端 TTS 是单声道：按设备立体声道直接消费会 2 样本/帧
+/// =2 倍速播放（2026-11-04 实锤）。
+fn to_device(samples: &[f32], src_rate: u32, dst_rate: u32, ch: usize) -> Vec<f32> {
+    let step = src_rate as f64 / dst_rate as f64;
+    let mut mono: Vec<f32> =
+        Vec::with_capacity((samples.len() as f64 / step) as usize + 8);
+    let mut pos = 0.0f64;
+    while pos < samples.len() as f64 {
+        let i0 = pos as usize;
+        let frac = pos - i0 as f64;
+        let v = if i0 + 1 < samples.len() {
+            samples[i0] * (1.0 - frac as f32) + samples[i0 + 1] * frac as f32
+        } else {
+            samples[i0]
+        };
+        mono.push(v);
+        pos += step;
+    }
+    let mut frames: Vec<f32> = Vec::with_capacity(mono.len() * ch);
+    for v in mono {
+        for _ in 0..ch {
+            frames.push(v);
+        }
+    }
+    frames
+}
+
+/// 在指定输出设备上建一路播放流并跑起来。建不成=什么都不留（调用方继续用旧嘴）。
+fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSink, String> {
+    let name = device.name().unwrap_or_default();
+    let cfg: cpal::StreamConfig = match device.default_output_config() {
+        Ok(c) => c.config(),
+        Err(e) => return Err(format!("{name}: 设备参数 {e}")),
+    };
+    let rate = cfg.sample_rate.0;
+    let ch = cfg.channels as usize;
+    let s_slot = &shared.slot;
+    let stream = device
+        .build_output_stream(
+            &cfg,
+            move |out: &mut [f32], _| {
+                let mut g = s_slot.lock().unwrap();
+                if let Some(seg) = g.as_mut() {
+                    for o in out.iter_mut() {
+                        if seg.pos < seg.data.len() {
+                            *o = seg.data[seg.pos];
+                            seg.pos += 1;
+                        } else {
+                            *o = 0.0;
+                        }
+                    }
+                    if seg.pos >= seg.data.len() {
+                        let SegSlot { done, .. } = g.take().unwrap();
+                        if let Some(tx) = done {
+                            let _ = tx.send(());
+                        }
+                    }
+                } else {
+                    for o in out.iter_mut() {
+                        *o = 0.0;
+                    }
+                }
+                // AEC3 render 参考（2026-11-10 立项）：壳自持播放流样本直喂 APM
+                // reverse——同一份数据既进扬声器又进 APM，完美对齐无需 loopback 采集
+                //（软件 AEC 通常最难啃的部分，本壳条件最好）。静音段照喂（render
+                // 线程见 AEC_RENDER_PENDING；reverse 流不可断是 WebRTC 惯例）。
+                if AEC_ON.load(Ordering::SeqCst) {
+                    AEC_RENDER_RATE.store(rate as usize, Ordering::Relaxed);
+                    let mono = downmix_interleaved(out, ch);
+                    // 实时回调铁律：try_lock 失败丢本包参考（消费侧 backlog 会补，
+                    // 参考丢 12ms 远好过阻塞实时线程，2026-12-04 泄漏定案）
+                    let Ok(mut pend) = AEC_RENDER_PENDING.try_lock() else {
+                        AEC_CB_DROP.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    pend.extend_from_slice(&mono);
+                    // 容量=1 秒的**设备率**样本（2026-11-10 研判实锤：AEC_RENDER_CAP=16000
+                    // 是按 16k 假设定的，队列存设备率样本=实际只有 333ms，启动毛刺即丢
+                    // 参考=延迟对齐断裂反复重新收敛）
+                    let cap = rate as usize;
+                    if pend.len() > cap {
+                        let drop = pend.len() - cap;
+                        pend.drain(..drop);
+                        AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
+                    }
+                }
+            },
+            |e| eprintln!("play err: {e}"),
+            None,
+        )
+        .map_err(|e| format!("{name}: 常驻 stream 建失败 {e}"))?;
+    stream.play().map_err(|e| format!("{name}: stream 启动 {e}"))?;
+    Ok(OutSink { name, rate, ch, stream })
+}
+
+/// 说话期间跟着系统的输出设备走：系统换了输出（戴上/摘下耳机、切到显示器音箱）
+/// 或设备参数变了，就换一路播放流。只在段与段之间调——那一刻槽位是空的，新旧
+/// 两路回调送进 AEC 参考的都是静音，重叠几十毫秒无害。先建新的、跑起来再停旧的：
+/// 任何时刻都有一路在跑（2026-11-05 的坑：停了旧流再建，短窗内重建偶发失败=
+/// 段静默跳过）。新的建不起来（设备刚拔、驱动没就绪）就继续用现在这路，下回再看。
+fn follow_output(host: &cpal::Host, cur: OutSink, shared: &'static PlayShared) -> OutSink {
+    let Some(want) = pick_output(host) else {
+        return cur;   // 系统一时给不出默认输出（设备正在切换）：先别动
+    };
+    let want_name = want.name().unwrap_or_default();
+    let cfg = want.default_output_config().map(|c| c.config());
+    // cpal 的 Device 没有相等比较（platform 层不带 PartialEq），按名字+参数认：
+    // 同名设备罕见；就算同名不同机，代价只是多换一次流，不出声
+    if want_name == cur.name
+        && matches!(&cfg, Ok(c) if c.sample_rate.0 == cur.rate && c.channels as usize == cur.ch)
+    {
+        return cur;
+    }
+    match open_sink(want, shared) {
+        Ok(next) => {
+            let _ = cur.stream.pause();
+            log_voice(&format!("播放设备切换 {} → {}", cur.name, next.name));
+            next
+        }
+        Err(e) => {
+            eprintln!("playback: 换到 {want_name} 失败（{e}），继续用 {}", cur.name);
+            cur
+        }
+    }
+}
+
+/// 放一段进当前嘴的槽位并等它消费完（或被打断）。返回时这段已经出过声/作废。
+fn play_clip(shared: &'static PlayShared, sink: &OutSink, clip: Clip, my_gen: &mut u64,
+             rx: &std::sync::mpsc::Receiver<Clip>, app: &AppHandle) {
+    // 从空闲醒来先消化陈年打断缺口（2026-11-09 19:31 判案）：阻塞开始时
+    // rx 必空，此刻取到的段与队列里排着的段均为打断后引擎推送的新段
+    // （旧回复尾巴已在 aborted/drop-stale 的清积压分支清净）——不追平会
+    // 把空闲期间的打断误算到新段头上：19:31:44.718 实锤，42.9 空闲中
+    // 打断 → 44.7 新回复第一句被 drop-stale 误丢=「从第二句开始播报」
+    let cur0 = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+    if cur0 != *my_gen {
+        log_voice(&format!("空闲期间打断消化 {}→{}", my_gen, cur0));
+        *my_gen = cur0;
+    }
+    log_voice(&format!("play take {} 样本 rate={}", clip.samples.len(), clip.rate));
+    let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": true}));
+    // 单声道 → 当前这台设备的格式（采样率、声道数）。设备换了，下一段按新设备的来
+    let frames = to_device(&clip.samples, clip.rate, sink.rate, sink.ch);
+    // 换槽位 + 等消费完。代际基线语义（2026-11-09 19:19 判案根治）：player 持有
+    // my_gen=自我最后一次确认的代际，放槽前锁内比"当前 abort != my_gen"——
+    // 旧实现 load 当前值再比当前值恒等恒过，打断落在"取段→读值"窗口内被吞
+    // （19:19:23.082 实锤：两次 interrupt 后照放槽续播）。放槽成功才把 my_gen
+    // 追平当前值（打断已消化，此后到货段放行）。
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let mut g = shared.slot.lock().unwrap();
+        let cur = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+        if cur != *my_gen {
+            // 取段→放槽窗口内发生过打断：本段丢弃+积压清空，基线追平
+            let mut dropped = 0;
+            while rx.try_recv().is_ok() { dropped += 1; }
+            log_voice(&format!("play drop-stale（取段后发生过打断 {}→{cur}）清积压 {dropped} 段", my_gen));
+            *my_gen = cur;
+            let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+            return;
+        }
+        *g = Some(SegSlot { data: frames, pos: 0, done: Some(done_tx),
+                            seq: clip.seq, text: clip.text.clone() });
+        *shared.last_seg.lock().unwrap() = (clip.seq, clip.text.clone());
+    }
+    log_voice(&format!("play start gen={} seq={} {}", my_gen, clip.seq,
+                       clip.text.chars().take(16).collect::<String>()));
+    send_playback_state(true);
+    let mut aborted = false;
+    let mut waited = 0;
+    loop {
+        if shared.abort.load(std::sync::atomic::Ordering::SeqCst) != *my_gen {
+            aborted = true;
+            break;
+        }
+        match done_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                waited += 100;
+                if waited > 120_000 {
+                    eprintln!("playback: 段播超时 120s，跳过");
+                    log_voice("play 超时 120s 强制跳过");
+                    *shared.slot.lock().unwrap() = None;
+                    break;
+                }
+            }
+            // 槽被 play_interrupt 清（SegSlot 连 done_tx 一起 drop）=被打断，
+            // 立即退出。旧实现误当"正常播完"（aborted=false 不清积压直接
+            // 续播下一段）——19:19:23.081 实锤：interrupt 同毫秒"play done"
+            // 假象+take 下一段续播=打断不生效主凶
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                aborted = true;
+                break;
+            }
+        }
+    }
+    if aborted {
+        let mut dropped = 0;
+        while rx.try_recv().is_ok() { dropped += 1; }   // 打断：清空积压旧段
+        log_voice(&format!("play aborted（播中被打断）清积压 {dropped} 段"));
+        *my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+        send_playback_state(false);
+        let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+    } else {
+        log_voice("play done（本段播完）");
+        send_playback_state(false);
+    }
+}
+
 fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
     let host = cpal::default_host();
-    let dev = match pick_output(&host) {
-        Some(d) => d,
-        None => {
-            eprintln!("playback: 无输出设备");
-            return;
-        }
-    };
-    eprintln!("[playback] 播放设备: {}", dev.name().unwrap_or_default());
-    let cfg: cpal::StreamConfig = match dev.default_output_config() {
-        Ok(c) => c.config(),
-        Err(e) => {
-            eprintln!("playback: 设备参数 {e}");
-            return;
-        }
-    };
-    let dev_rate = cfg.sample_rate.0;
-    let dev_ch = cfg.channels as usize;
     let shared = PLAY.get_or_init(|| PlayShared {
         slot: std::sync::Mutex::new(None),
         last_seg: std::sync::Mutex::new((-1, String::new())),
         abort: std::sync::atomic::AtomicU64::new(0),
     });
-    let s_slot = &shared.slot;
     // 代际基线：player 自我确认的"已消化打断数"。只在放槽成功/打断消化时
     // 追平当前值——判定语义=自我上次确认以来是否发生过打断（不是比当前值）
     let mut my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
-    let err_fn = |e| eprintln!("play err: {e}");
-    let stream = match dev.build_output_stream(
-        &cfg,
-        move |out: &mut [f32], _| {
-            let mut g = s_slot.lock().unwrap();
-            if let Some(seg) = g.as_mut() {
-                for o in out.iter_mut() {
-                    if seg.pos < seg.data.len() {
-                        *o = seg.data[seg.pos];
-                        seg.pos += 1;
-                    } else {
-                        *o = 0.0;
-                    }
+    // 嘴的生命周期（2026-12-07 zhp 定调）：**小满有话说才张嘴，说完闲一阵就闭上**
+    // ——平时不占任何输出设备，蓝牙耳机还给人的手机；张嘴那一刻按系统选中的
+    // 输出占用它（说的时候抢蓝牙是正常的），说完设备自动回给手机。耳朵不受影响
+    // （照旧钉内置麦，不占蓝牙通话链）。
+    // 11-05 的教训仍守：不按段重建流（旧流 drop 后短窗内同设备重建偶发失败=段
+    // 静默跳过）——一次回复从头到尾同一路；换设备只在段间；闭嘴只在空闲 30s 后。
+    const RELEASE_AFTER: Duration = Duration::from_secs(30);
+    let mut sink: Option<OutSink> = None;
+    let mut idle_since: Option<std::time::Instant> = None;   // 最近一段播完的时刻
+    let mut checked = std::time::Instant::now();             // 上次看系统输出设备
+    loop {
+        let clip = match rx.recv_timeout(OUTPUT_DEVICE_POLL) {
+            Ok(c) => Some(c),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if let Some(clip) = clip {
+            // 张嘴：没有在跑的播放流就按系统此刻选中的输出开一路；开失败丢这一段
+            // （语音日志留痕），下一段再试
+            if sink.is_none() {
+                match pick_output(&host) {
+                    Some(d) => match open_sink(d, shared) {
+                        Ok(s) => {
+                            // 「sink-open」是换装验活的标记（strings 找不到中文）
+                            log_voice(&format!("张嘴 sink-open：{}", s.name));
+                            sink = Some(s);
+                        }
+                        Err(e) => {
+                            eprintln!("playback: {e}");
+                            log_voice(&format!("张嘴失败：{e}"));
+                        }
+                    },
+                    None => eprintln!("playback: 无输出设备"),
                 }
-                if seg.pos >= seg.data.len() {
-                    let SegSlot { done, .. } = g.take().unwrap();
-                    if let Some(tx) = done {
-                        let _ = tx.send(());
-                    }
-                }
-            } else {
-                for o in out.iter_mut() {
-                    *o = 0.0;
-                }
+            } else if checked.elapsed() >= OUTPUT_DEVICE_POLL {
+                // 说话期间段间看一眼系统输出，变了就跟着换
+                checked = std::time::Instant::now();
+                sink = Some(follow_output(&host, sink.take().unwrap(), shared));
             }
-            // AEC3 render 参考（2026-11-10 立项）：壳自持播放流样本直喂 APM
-            // reverse——同一份数据既进扬声器又进 APM，完美对齐无需 loopback 采集
-            //（软件 AEC 通常最难啃的部分，本壳条件最好）。静音段照喂（render
-            // 线程见 AEC_RENDER_PENDING；reverse 流不可断是 WebRTC 惯例）。
-            if AEC_ON.load(Ordering::SeqCst) {
-                AEC_RENDER_RATE.store(dev_rate as usize, Ordering::Relaxed);
-                let mono = downmix_interleaved(out, dev_ch);
-                // 实时回调铁律：try_lock 失败丢本包参考（消费侧 backlog 会补，
-                // 参考丢 12ms 远好过阻塞实时线程，2026-12-04 泄漏定案）
-                let Ok(mut pend) = AEC_RENDER_PENDING.try_lock() else {
-                    AEC_CB_DROP.fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                pend.extend_from_slice(&mono);
-                // 容量=1 秒的**设备率**样本（2026-11-10 研判实锤：AEC_RENDER_CAP=16000
-                // 是按 16k 假设定的，队列存设备率样本=实际只有 333ms，启动毛刺即丢
-                // 参考=延迟对齐断裂反复重新收敛）
-                let cap = dev_rate as usize;
-                if pend.len() > cap {
-                    let drop = pend.len() - cap;
-                    pend.drain(..drop);
-                    AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
+            idle_since = None;
+            match &sink {
+                Some(s) => play_clip(shared, s, clip, &mut my_gen, &rx, &app),
+                None => {
+                    log_voice("play 丢段（张不起嘴：没有可用的输出设备）");
+                    send_playback_state(false);
                 }
             }
-        },
-        err_fn,
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("playback: 常驻 stream 建失败 {e}");
-            return;
-        }
-    };
-    if let Err(e) = stream.play() {
-        eprintln!("playback: stream 启动 {e}");
-        return;
-    }
-    for clip in &rx {
-        // 从空闲醒来先消化陈年打断缺口（2026-11-09 19:31 判案）：阻塞开始时
-        // rx 必空，此刻取到的段与队列里排着的段均为打断后引擎推送的新段
-        // （旧回复尾巴已在 aborted/drop-stale 的清积压分支清净）——不追平会
-        // 把空闲期间的打断误算到新段头上：19:31:44.718 实锤，42.9 空闲中
-        // 打断 → 44.7 新回复第一句被 drop-stale 误丢=「从第二句开始播报」
-        let cur0 = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
-        if cur0 != my_gen {
-            log_voice(&format!("空闲期间打断消化 {}→{}", my_gen, cur0));
-            my_gen = cur0;
-        }
-        log_voice(&format!("play take {} 样本 rate={}", clip.samples.len(), clip.rate));
-        let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": true}));
-        // 1) 单声道重采样到设备采样率 + 按设备声道数上混（云端 TTS 单声道，
-        //    按设备立体声道消费会 2 样本/帧=2 倍速播放，2026-11-04 实锤）
-        let step = clip.rate as f64 / dev_rate as f64;
-        let mut mono: Vec<f32> =
-            Vec::with_capacity((clip.samples.len() as f64 / step) as usize + 8);
-        let mut pos = 0.0f64;
-        while pos < clip.samples.len() as f64 {
-            let i0 = pos as usize;
-            let frac = pos - i0 as f64;
-            let v = if i0 + 1 < clip.samples.len() {
-                clip.samples[i0] * (1.0 - frac as f32) + clip.samples[i0 + 1] * frac as f32
-            } else {
-                clip.samples[i0]
-            };
-            mono.push(v);
-            pos += step;
-        }
-        let mut frames: Vec<f32> = Vec::with_capacity(mono.len() * dev_ch);
-        for v in mono {
-            for _ in 0..dev_ch {
-                frames.push(v);
+        } else if sink.is_some() {
+            // 空闲维护：跟设备 + 闲够了闭嘴（设备还给系统）。recv_timeout 超时
+            // 本身就证明队列空了，此刻起算空闲
+            if idle_since.is_none() {
+                idle_since = Some(std::time::Instant::now());
             }
-        }
-        // 2) 换槽位 + 等消费完（段间由 callback 填静音，设备不重建）。
-        //    代际基线语义（2026-11-09 19:19 判案根治）：player 持有 my_gen=
-        //    自我最后一次确认的代际，放槽前锁内比"当前 abort != my_gen"——
-        //    旧实现 load 当前值再比当前值恒等恒过，打断落在"取段→读值"
-        //    窗口内被吞（19:19:23.082 实锤：两次 interrupt 后照放槽续播）。
-        //    放槽成功才把 my_gen 追平当前值（打断已消化，此后到货段放行）。
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        {
-            let mut g = shared.slot.lock().unwrap();
-            let cur = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
-            if cur != my_gen {
-                // 取段→放槽窗口内发生过打断：本段丢弃+积压清空，基线追平
-                let mut dropped = 0;
-                while rx.try_recv().is_ok() { dropped += 1; }
-                log_voice(&format!("play drop-stale（取段后发生过打断 {my_gen}→{cur}）清积压 {dropped} 段"));
-                my_gen = cur;
-                drop(g);
-                let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
-                continue;
+            if checked.elapsed() >= OUTPUT_DEVICE_POLL {
+                checked = std::time::Instant::now();
+                sink = Some(follow_output(&host, sink.take().unwrap(), shared));
             }
-            *g = Some(SegSlot { data: frames, pos: 0, done: Some(done_tx),
-                                seq: clip.seq, text: clip.text.clone() });
-            *shared.last_seg.lock().unwrap() = (clip.seq, clip.text.clone());
-        }
-        log_voice(&format!("play start gen={} seq={} {}", my_gen, clip.seq,
-                           clip.text.chars().take(16).collect::<String>()));
-        send_playback_state(true);
-        let mut aborted = false;
-        let mut waited = 0;
-        loop {
-            if shared.abort.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                aborted = true;
-                break;
-            }
-            match done_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(()) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    waited += 100;
-                    if waited > 120_000 {
-                        eprintln!("playback: 段播超时 120s，跳过");
-                        log_voice("play 超时 120s 强制跳过");
-                        *shared.slot.lock().unwrap() = None;
-                        break;
-                    }
-                }
-                // 槽被 play_interrupt 清（SegSlot 连 done_tx 一起 drop）=被打断，
-                // 立即退出。旧实现误当"正常播完"（aborted=false 不清积压直接
-                // 续播下一段）——19:19:23.081 实锤：interrupt 同毫秒"play done"
-                // 假象+take 下一段续播=打断不生效主凶
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    aborted = true;
-                    break;
+            if let Some(t) = idle_since {
+                if t.elapsed() >= RELEASE_AFTER {
+                    let s = sink.take().unwrap();
+                    log_voice(&format!("闭嘴 sink-close：{} 闲了 {}s，设备还给系统",
+                                       s.name, RELEASE_AFTER.as_secs()));
                 }
             }
-        }
-        if aborted {
-            let mut dropped = 0;
-            while rx.try_recv().is_ok() { dropped += 1; }   // 打断：清空积压旧段
-            log_voice(&format!("play aborted（播中被打断）清积压 {dropped} 段"));
-            my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
-            send_playback_state(false);
-            let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
-        } else {
-            log_voice("play done（本段播完）");
-            send_playback_state(false);
         }
     }
 }
@@ -1631,6 +1741,34 @@ mod tests {
         let st = vec![0.2f32, -0.2, 0.4, 0.0];
         let mono = downmix_interleaved(&st, 2);
         assert_eq!(mono, vec![0.0, 0.2]);
+    }
+
+    /// 放槽前的格式转换（嘴跟随系统后，设备采样率/声道数逐段取当前设备的）：
+    /// 同采样率立体声=每个样本复制到两个声道，值不变
+    #[test]
+    fn to_device_same_rate_duplicates_each_sample_per_channel() {
+        let out = to_device(&[0.25f32, -0.5, 1.0], 48000, 48000, 2);
+        assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5, 1.0, 1.0]);
+        assert_eq!(to_device(&[], 48000, 48000, 2).len(), 0);
+    }
+
+    /// 升采样 24k→48k：整数位是原样本，中间位是相邻两样本的线性插值，
+    /// 末位沿用最后一个样本（不凭空多出静音）
+    #[test]
+    fn to_device_upsamples_by_linear_interpolation() {
+        let out = to_device(&[0.0f32, 1.0, 0.0, -1.0], 24000, 48000, 1);
+        assert_eq!(out, vec![0.0, 0.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.0]);
+    }
+
+    /// 非整数倍（44.1k→48k，蓝牙耳机常见）：时长不变——输出帧数≈输入样本数×采样率之比
+    #[test]
+    fn to_device_keeps_duration_across_rates_and_channels() {
+        let n = 44100usize;   // 1 秒
+        let src = vec![0.1f32; n];
+        let out = to_device(&src, 44100, 48000, 2);
+        let frames = out.len() / 2;
+        assert!(frames as i64 - 48000 <= 1 && 48000 - frames as i64 <= 1, "frames={frames}");
+        assert!(out.iter().all(|v| (v - 0.1).abs() < 1e-6));
     }
 }
 
