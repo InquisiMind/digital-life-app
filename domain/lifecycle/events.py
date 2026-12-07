@@ -601,6 +601,19 @@ def _wake_or_inject(triggering_event_id: int) -> None:
             "knocked=%s — wake owned by instance process",
             instance_id, triggering_event_id, knocked,
         )
+        # 抢占跨进程半边（2026-12-07）：执行权在实例进程，进程内注册表不可见
+        # ——kind 在清单内也要落跨进程标记，实例进程的 _preempt_watch 0.2s
+        # 轮询拾取即断流重拼。此前此分支提前 return，标记永不落（14:06 实证
+        # 人叫在例行 wake 里排队等满在飞调用+标准档思考的根因）。
+        try:
+            _ev = _peek_single_event(triggering_event_id)
+            if _ev:
+                _preempt_fire_if_listed(
+                    instance_id, str(_ev.get("kind") or ""),
+                    int(_ev.get("event_id") or triggering_event_id),
+                )
+        except Exception:
+            logger.debug("knock-branch preempt fire failed", exc_info=True)
         return
 
     try:
@@ -814,6 +827,43 @@ def _defer_storm_event(event: Dict, instance_id: str, life_aid: str) -> None:
     timer.start()
 
 
+def _preempt_fire_if_listed(instance_id: str, kind: str, eid: int) -> None:
+    """kind 在抢占清单内 → fire 取消事件（LLM 节点抢占，zhp 2026-11-16 定模型）。
+
+    两处调用、单一来源（2026-12-07 抽公共）：①执行权进程的 RUNNING 注入路
+    （进程内注册表收得到就 fire_cancel）；②master 的 knock-only 路（注册表
+    不可见 → 落跨进程标记文件，执行进程的 _preempt_watch 0.2s 轮询拾取断
+    流）。此前 fire 只活在①——master knock 分支提前 return，标记永不落，
+    14:06 实证人叫在例行 wake 里等满在飞调用+标准档思考。清单空（缺省）→
+    fire 无注册者，纯软注入行为不变。
+    """
+    try:
+        from domain.lifecycle.scheduler import _load_preempt_kinds
+        from domain.lifecycle.session_events import (
+            fire_cancel,
+            fire_cancel_cross_process,
+        )
+
+        if kind in _load_preempt_kinds(instance_id):
+            if fire_cancel(instance_id):
+                logger.info(
+                    "PREEMPT_FIRED kind=%s event=%d instance=%s",
+                    kind, eid, instance_id,
+                )
+            else:
+                # 本进程无注册者=执行权在实例进程（004 执行权闸）：注册表
+                # 跨进程不可见，fire 在 master 永远 False（PREEMPT_FIRED
+                # 全历史 0 次的断点）——落标记文件，执行进程的
+                # _preempt_watch 0.2s 轮询顺带拾取。
+                if fire_cancel_cross_process(instance_id):
+                    logger.info(
+                        "PREEMPT_MARKED kind=%s event=%d instance=%s — 跨进程标记已落",
+                        kind, eid, instance_id,
+                    )
+    except Exception:
+        logger.debug("preempt fire failed", exc_info=True)
+
+
 def _inject_to_running_session(event_id: int, instance_id: str) -> None:
     """RUNNING 中 emit 新事件 → mid-session 通知运行中的会话。
 
@@ -875,31 +925,7 @@ def _inject_to_running_session(event_id: int, instance_id: str) -> None:
         # 注入是单事件 peek（天然单事件链路）；kind 在该 agent 配置清单内 →
         # fire 取消事件，在飞 LLM 调用被抛弃、下一轮 _chat 软注入拾取本事件
         # 重拼重请求。清单空（缺省）→ fire 无注册者，纯软注入行为不变。
-        try:
-            from domain.lifecycle.scheduler import _load_preempt_kinds
-            from domain.lifecycle.session_events import (
-                fire_cancel,
-                fire_cancel_cross_process,
-            )
-
-            if kind in _load_preempt_kinds(instance_id):
-                if fire_cancel(instance_id):
-                    logger.info(
-                        "PREEMPT_FIRED kind=%s event=%d instance=%s",
-                        kind, eid, instance_id,
-                    )
-                else:
-                    # 本进程无注册者=执行权在实例进程（004 执行权闸）：注册表
-                    # 跨进程不可见，fire 在 master 永远 False（PREEMPT_FIRED
-                    # 全历史 0 次的断点）——落标记文件，执行进程的
-                    # _preempt_watch 0.2s 轮询顺带拾取。
-                    if fire_cancel_cross_process(instance_id):
-                        logger.info(
-                            "PREEMPT_MARKED kind=%s event=%d instance=%s — 跨进程标记已落",
-                            kind, eid, instance_id,
-                        )
-        except Exception:
-            logger.debug("preempt fire failed", exc_info=True)
+        _preempt_fire_if_listed(instance_id, kind, eid)
 
         # 语音呼唤注入 RUNNING session 时，也要把 event_platform 切到 voice，
         # 否则 send_message 默认走飞书（用户的语音会被飞书文字回复）。

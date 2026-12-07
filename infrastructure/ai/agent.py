@@ -3039,6 +3039,14 @@ class AIAgent:
         self._injected_signal_event_ids.update(
             s.get("event_id") for s in summaries if s not in failed_delivery
         )
+        # 人叫速答档（2026-12-07）：mid-session 拾取带 perception_signal（人叫
+        # 语音快道）且投递成功 → 下一通调用回 quick。例行 wake 深处拾到的人叫
+        # 不该按标准档 high effort 思考（14:06 实证 9.3s 生成的主成分）——与
+        # 11-29「事件首轮不思考」同一意图：人叫的答复就是新一轮的第一轮。
+        _delivered = [s for s in summaries if s not in failed_delivery]
+        if any(str(s.get("kind")) == "perception_signal" for s in _delivered):
+            self._first_call_depth_pending = "quick"
+            logger.info("voice pickup arms quick depth for next call")
         # 与 _inject_signalled_events 一致：登记 viewed，避免回复被关卡二拦一轮
         for ev in summaries:
             if ev in failed_delivery:
