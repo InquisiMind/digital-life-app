@@ -251,11 +251,52 @@ enum StreamItem {
     End(bool),
 }
 
-/// 在播流式段的分片通道。装上（tts_stream_start）=下行二进制按裸 PCM 分片路由；
-/// 拆掉（tts_stream_end / 断线清理）=恢复整段 WAV 解码。接收端由 play_stream
-/// 取走，此后迟到的分片 send 失败即弃——打断后零残留出声，不需要逐片判代际。
+/// 在播流式段的分片通道发送端。装上（tts_stream_start）=下行二进制按裸 PCM
+/// 分片路由；拆掉（tts_stream_end / 断线清理）=恢复整段 WAV 解码。同一时刻
+/// 至多一个 open 段（引擎逐段串行下发），打断后迟到的分片 send 失败即弃。
 static STREAM_TX: Mutex<Option<std::sync::mpsc::Sender<StreamItem>>> = Mutex::new(None);
-static STREAM_RX: Mutex<Option<std::sync::mpsc::Receiver<StreamItem>>> = Mutex::new(None);
+/// 已开场未开播段的分片接收端队列 (seq, rx)：start 到达即入队，播放线程起播
+/// 时按段号取自己那份。B4 竞态根修（2026-12-07 21:22 实锤：合成 1s/段、播放
+/// 3~5s/段，下一段的 start 赶在上一段开播前到达时，旧全局单通道被顶掉——
+/// 上一段音频孤儿化、播放线程的上一段槽位反而取到顶上来的下一段通道，
+/// ①→③出声、②整句无声）。通道跟段配对后，start 何时到都偷不走已装通道。
+static STREAM_PENDING: Mutex<std::collections::VecDeque<(i64, std::sync::mpsc::Receiver<StreamItem>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// 按段号取本段的分片接收端。先剪掉 seq 更小的陈年残留（打断/丢段时随主
+/// 队列一起被弃的段，其通道会滞留在这里），再严格配对：队首段号不符（>
+/// 目标=本段通道已不在）→ 原样放回并按无通道处理。
+fn take_stream_channel(seq: i64) -> Option<std::sync::mpsc::Receiver<StreamItem>> {
+    let mut q = STREAM_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some((s, _)) = q.front() {
+        if *s < seq {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+    match q.pop_front() {
+        Some((s, rx)) if s == seq => Some(rx),
+        Some((s, rx)) => {
+            log_voice(&format!("stream 通道错位 seq={s}!={seq}：本段无通道"));
+            q.push_front((s, rx));
+            None
+        }
+        None => None,
+    }
+}
+
+/// 按段号摘除本段通道（段被丢弃/张不起嘴时调用）：顺手剪掉更小的陈年残留。
+fn drop_stream_channel(seq: i64) {
+    let _ = take_stream_channel(seq);
+}
+
+fn clear_stream_channels() {
+    STREAM_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 fn decode_wav(data: &[u8]) -> Result<Clip, String> {
     let cur = std::io::Cursor::new(data.to_vec());
@@ -662,12 +703,13 @@ const STREAM_STALL_MS: u64 = 30_000;
 const STREAM_DONE_WAIT_MS: u64 = 120_000;
 
 /// B4 流式段播放：预缓冲起播 → 分片边到边补槽 → END 收口。返回时本段已
-/// 播完/被打断/半截收尾。分片从 STREAM_RX 侧通道取（主队列保持整段单位）。
+/// 播完/被打断/半截收尾。分片从本段配对的侧通道取（STREAM_PENDING 按 seq
+/// 取走；主队列保持整段单位）。
 /// 收货裁决引擎侧在首片已做过（判定一次裁定整段），壳侧逐片直进槽位。
 fn play_stream(shared: &'static PlayShared, sink: &OutSink, seg_rate: u32, seg_seq: i64,
                seg_text: &str, my_gen: &mut u64, rx: &std::sync::mpsc::Receiver<Clip>,
                app: &AppHandle) {
-    let Some(item_rx) = STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some(item_rx) = take_stream_channel(seg_seq) else {
         log_voice("stream 无分片通道（异常）：段丢弃");
         return;
     };
@@ -801,7 +843,10 @@ fn play_stream(shared: &'static PlayShared, sink: &OutSink, seg_rate: u32, seg_s
     }
     if aborted {
         // 打断：主队列积压照旧清（本回复后续段的 StreamStart 一并丢弃）；
-        // 分片接收端随本函数返回丢弃，此后迟到的分片在下行侧 send 失败即弃
+        // 分片接收端随本函数返回丢弃，此后迟到的分片在下行侧 send 失败即弃。
+        // 待播通道队列一并清空：被弃段的通道不再滞留（不然引擎重启后段号
+        // 归零，陈年高段号会在队首毒化配对，后面每段都「通道错位」被丢）
+        clear_stream_channels();
         let mut dropped = 0;
         while rx.try_recv().is_ok() { dropped += 1; }
         log_voice(&format!("stream aborted（播中被打断）清积压 {dropped} 段"));
@@ -877,8 +922,8 @@ fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
                     Some(s) => play_stream(shared, s, rate, seq, &text, &mut my_gen, &rx, &app),
                     None => {
                         log_voice("stream 丢段（张不起嘴：没有可用的输出设备）");
-                        // 分片通道一并拆：迟到的分片在下行侧 send 失败即弃
-                        *STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        // 分片通道一并拆：本段的按 seq 摘除，迟到的分片在下行侧 send 失败即弃
+                        drop_stream_channel(seq);
                         send_playback_state(false);
                     }
                 },
@@ -1919,7 +1964,12 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
                                     .unwrap_or((seq, text.clone()));
                                 let (tx, rx) = std::sync::mpsc::channel::<StreamItem>();
                                 *STREAM_TX.lock().unwrap() = Some(tx);
-                                *STREAM_RX.lock().unwrap() = Some(rx);
+                                // 接收端入待播队列跟段配对（不再挂全局单槽——
+                                // 下一段 start 顶不掉还没开播的上一段的通道）
+                                STREAM_PENDING
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back((label_seq, rx));
                                 let rate = v.get("rate").and_then(|x| x.as_u64()).unwrap_or(24000) as u32;
                                 let _ = ptx.send(Clip::StreamStart {
                                     rate,
@@ -1995,7 +2045,7 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
     // B4：流式分片通道随连接拆——断线半截段此后迟到的分片 send 失败即弃，
     // 不会串到下一条连接被误当成新回复的整段 WAV
     *STREAM_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_stream_channels();
     match end {
         SessionEnd::Evicted => {
             // 互踢：置停 + 明确不重连（外层见 RUNNING=false 收摊）
@@ -2819,5 +2869,45 @@ mod session_control_tests {
             assert_eq!(mode_param(silent, persist), Some(mode), "{mode} 重连时原样带回");
         }
         assert_eq!(mode_param(false, false), None, "对话不带 mode");
+    }
+}
+
+mod stream_channel_tests {
+    //! 流通道跟段配对（2026-12-07 B4 竞态根修判案锁）：
+    //! 21:22 实锤——合成 1s/段、播放 3~5s/段，下一段的 tts_stream_start 赶在
+    //! 上一段开播前到达时，旧全局单通道被顶掉：上一段音频孤儿化（②整句无声）、
+    //! 播放线程的上一段槽位反而取到顶上来的下一段通道（①→③出声）。
+    use super::*;
+
+    fn push(seq: i64) {
+        let (_tx, rx) = std::sync::mpsc::channel::<StreamItem>();
+        STREAM_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((seq, rx));
+    }
+
+    #[test]
+    fn channels_pair_by_seq_and_never_steal() {
+        clear_stream_channels();
+        push(21);
+        push(22);
+        push(23);
+        // 下一通道已装上（22/23 在队），21 照样取到自己的那份——顶不掉
+        assert!(take_stream_channel(21).is_some());
+        assert!(take_stream_channel(22).is_some());
+        assert!(take_stream_channel(23).is_some());
+        assert!(take_stream_channel(24).is_none());   // 无通道=丢弃路径
+    }
+
+    #[test]
+    fn stale_low_seq_pruned_and_future_seq_preserved() {
+        clear_stream_channels();
+        push(21);   // 打断残留的陈旧低段号
+        push(25);   // 未来段的通道
+        // 取 22：21 被剪，25≠22 → 本段无通道（25 必须原样留队）
+        assert!(take_stream_channel(22).is_none());
+        assert!(take_stream_channel(25).is_some());
+        clear_stream_channels();
     }
 }
