@@ -25,7 +25,7 @@ from wechat_perception.types import Box, Point
 
 from desktop_operator.click import INPUT_ROLES, centre
 from desktop_operator.config import ForegroundPolicy, SendPolicy
-from desktop_operator.errors import Busy, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
+from desktop_operator.errors import Busy, ChatChanged, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
 from desktop_operator.safety.policy import ChatPolicy, Quota, mask, same_chat
 from desktop_operator.safety.state import SendLog, StopToken, Tracer
 from desktop_operator.types import SendResult, SessionSnapshot
@@ -390,13 +390,14 @@ class WeChatDriver:
                 self.writes.set_focused(element)
                 self._sleep(0.15)
             self.quota.acquire(name)
-            self._type_like_human(element, text)
+            self._type_like_human(element, text, name)
             steps.append("write")
             self._sleep(0.2)
             state = self._observe()[1]
             if (state.value or "") != text or not same_chat(state.chat_name, name):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
+            self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
             self.backend.post_key(self.pid, "return")
             cleared = self._wait_input_empty(timeout_s=2.5)
             if not cleared and self.send_policy.fallback_command_return:
@@ -412,11 +413,14 @@ class WeChatDriver:
                 state, reason = FAILED, "按了发送键，输入框没有清空"
             else:
                 self._sleep(0.4)
-                seen = self._last_message()
-                if seen is None or seen[0] != text:
-                    state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
-                elif seen[1] not in (None, "right"):
-                    state, reason = UNKNOWN, "新气泡不在右侧"
+                if not same_chat(self._observe()[1].chat_name, name):
+                    state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
+                else:
+                    seen = self._last_message()
+                    if seen is None or seen[0] != text:
+                        state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
+                    elif seen[1] not in (None, "right"):
+                        state, reason = UNKNOWN, "新气泡不在右侧"
             steps.append("verify")
             result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
                                 seconds=self._clock() - start, reason=reason, steps=steps)
@@ -461,11 +465,13 @@ class WeChatDriver:
         if value == expected or (value and expected.startswith(value)):
             self.writes.set_value(idx.get(SELECTORS["input"]), "")
 
-    def _type_like_human(self, element: Any, text: str) -> None:
+    def _type_like_human(self, element: Any, text: str, chat: str) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
 
         首选真按键（定向投给微信进程）；读回对不上就改成分段写值，一次发送里自愈。
         急停在段与段之间生效：喊停时框里留下的是已打的前缀，由 send 的异常路径清掉。
+        每段之间还盯着当前会话：用户中途切走就立刻停手（ChatChanged），
+        落进别人输入框的字只清能整段对上的，混了别人草稿的一律不碰。
         """
         from desktop_operator.human_typing import Typist
 
@@ -474,9 +480,30 @@ class WeChatDriver:
             read_value=lambda: self.writes.read_value(element),
             type_chunk=lambda chunk: self.backend.post_text(self.pid, chunk),
             delete_chars=lambda n: self._post_delete_keys(n),
-            sleep=self._sleep, check=self.stop.check, rng=self._rng_factory(),
+            sleep=self._sleep, check=self._typing_guard(chat, text), rng=self._rng_factory(),
         )
         typist.type_text(text)
+
+    def _typing_guard(self, chat: str, text: str):
+        """打字每段之间守门：先看急停，再看当前会话还是不是目标。
+
+        被切走时按发送键是绝对禁止的——键盘投给进程，落到哪全看当时焦点。
+        清理也只清自己：框里是全文或全文的前缀才清，混着别人草稿的原样保留。
+        """
+
+        def guard() -> None:
+            self.stop.check()
+            current = self._observe()[1].chat_name
+            if same_chat(current, chat):
+                return
+            self._clear_input(expected=text)
+            raise ChatChanged(
+                "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字且能整段对上，已顺手清掉；"
+                "混着别人草稿的不敢动。目标会话里可能留下已打的前缀草稿，请人工看一眼。",
+                detail={"chat": mask(chat), "seen": mask(current) if current else None},
+            )
+
+        return guard
 
     def _post_delete_keys(self, n: int) -> None:
         for _ in range(n):

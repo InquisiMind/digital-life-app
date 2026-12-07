@@ -66,6 +66,12 @@ class DraftConflict(OperatorError):
     code = "draft_conflict"
 
 
+class ChatChanged(OperatorError):
+    """发送途中当前会话被切走。立刻停手不按发送键；落进别人输入框的字，能对上的清掉，混了别人草稿的不动。"""
+
+    code = "chat_changed"
+
+
 class VerificationFailed(OperatorError):
     """动作做了，但没观察到预期的结果。state 为 unknown 时不要盲目重试。"""
 

@@ -10,7 +10,8 @@ from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBacken
 from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
 from desktop_operator.errors import (
-    Busy, DraftConflict, NeedsConfirmation, NotAllowed, QuotaExceeded, Stopped, SwitchFailed, VerificationFailed,
+    Busy, ChatChanged, DraftConflict, NeedsConfirmation, NotAllowed, QuotaExceeded, Stopped, SwitchFailed,
+    VerificationFailed,
 )
 from desktop_operator.safety.policy import ChatPolicy, Quota
 from desktop_operator.safety.state import SendLog, StopToken
@@ -177,7 +178,7 @@ def test_a_cleared_input_without_the_new_bubble_is_unknown(tmp_path) -> None:
 
 
 def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
-    """写入和读回之间用户切了会话：读回对不上，不按键，也不动别人会话里的输入框。"""
+    """打字途中用户切了会话：守门在段与段之间拦下，不按键，落进别人输入框的字清掉。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
     backend = driver.backend
@@ -187,9 +188,36 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
         world.input = ""
 
     backend.post_text = switch_after_typing  # type: ignore[method-assign]
-    with pytest.raises(VerificationFailed):
+    with pytest.raises(ChatChanged):
         driver.send_text(FTS, "你好")
     assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
+
+
+def test_a_foreign_draft_in_the_switched_to_chat_is_not_touched(tmp_path) -> None:
+    """守门发现会话被切走时，框里不是我们打的字就不清——那是别人的草稿。"""
+    world = World(current=OTHER_CHAT)
+    world.input = "别人正在打的草稿"
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(ChatChanged):
+        driver._typing_guard(FTS, "你好")()
+    assert world.input == "别人正在打的草稿"
+
+
+def test_chat_switched_around_the_return_reports_unknown(tmp_path) -> None:
+    """按发送键前后会话被切走：输入框清了也不冒充 sent，报 unknown 让人核对。"""
+    world = World(current=FTS)
+    driver, _, send_log, _ = build(world, tmp_path)
+    real_post_key = driver.backend.post_key
+
+    def post_key(pid: int, key: str, mods: tuple[str, ...] = ()) -> None:
+        real_post_key(pid, key, mods)
+        if key == "return":
+            world.current = OTHER_CHAT
+
+    driver.backend.post_key = post_key  # type: ignore[method-assign]
+    result = driver.send_text(FTS, "发完被切走的一条")
+    assert result.state == "unknown" and "切走" in result.reason
+    assert send_log._log.read()[0]["state"] == "unknown"
 
 
 def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
