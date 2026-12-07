@@ -230,13 +230,14 @@ def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
 
 
 def test_a_collapsed_wechat_tree_is_woken_once_then_reported(tmp_path) -> None:
-    """窗口在但界面树没暴露：先按标准约定唤醒一次；救不活报 ax_unavailable，明说重启微信。"""
+    """窗口在但界面树没暴露：先按标准约定唤醒一次；救不活报 ax_unavailable，如实说问题在微信那侧、重启没用。"""
     world = World(current=FTS)
     world.collapsed = True
     driver, _, _, _ = build(world, tmp_path)
     with pytest.raises(OperatorError) as exc:
         driver.sessions()
-    assert exc.value.code == "ax_unavailable" and "重启微信" in str(exc.value)
+    assert exc.value.code == "ax_unavailable" and "界面树没暴露" in str(exc.value) and "告诉人" in str(exc.value)
+    assert "重启微信（" not in str(exc.value)  # 实测重启、重登、重启电脑都恢复不了，不再给这个建议
     assert driver.perceiver.ax.wakes == 1
     assert not any(key == "return" for key, _ in world.keys)  # 一路上没碰过任何键
 

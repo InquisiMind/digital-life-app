@@ -108,7 +108,8 @@ class AXProvider:
         """告诉应用「有辅助客户端在场」，请它把无障碍树建起来（AXEnhancedUserInterface）。
 
         这是 assistive 客户端的标准约定。有些应用（自绘界面的微信是典型）只有在这个标志
-        打开时才构建界面树；树塌了先设一次它，救不活就是应用自己的无障碍服务卡死了。
+        打开时才构建界面树；树塌了先设一次它（对 Chromium/Electron 系有效，可能有几秒延迟）。
+        微信 4.2.0 不认这个标志：救不活就是它那一侧的问题，2026-12-07 实测重启、重登、重启电脑都无效。
         """
         import ApplicationServices as AS
         import CoreFoundation as CF
