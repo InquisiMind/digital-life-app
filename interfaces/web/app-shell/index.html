@@ -958,6 +958,8 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 .tsteps span{display:inline-flex;align-items:center;gap:4px;min-width:0}
 .tsteps span svg{width:12px;height:12px;flex:none;stroke:var(--muted)}
 .tsteps.tout{color:var(--acc)}
+.think{margin:2px 0;font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none;opacity:.9}
+.think.open{white-space:pre-wrap;user-select:text;max-height:220px;overflow:auto;line-height:1.55;cursor:zoom-out}
 .wt-mid{background:color-mix(in srgb,var(--acc2) 10%,var(--bg));color:color-mix(in srgb,var(--acc2) 65%,var(--text))}   /* 注入=唤醒同族弱一档（zhp：两者理论是一个），硬编码浅紫是深色白块炸弹 */
 .trc-h .hp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;font-size:10.5px;color:var(--muted)}
 /* 展开正文：无灰底（浅色下灰底闷，zhp 2026-11-06），留 hairline 分隔即可 */
@@ -3698,19 +3700,29 @@ function turnOut(text){   // 连续"输出 →"行：新输出替换上一条，
   o.innerHTML=`<span style="color:var(--acc)">输出 → ${esc(t.slice(0,60))}${t.length>60?"…":""}</span>`;
 }
 function turnThinking(text){   // thinking 默认折叠一行「💭 思考…」，点开看全文（复用 .think 样式）
-  if(!curTurn){const ts=msgsEl.querySelectorAll(".turn");curTurn=ts[ts.length-1]||null;}
-  if(!curTurn)return;   // 仍无轮块：HUD 已承载思考流（悬浮主战场），此处仅历史折叠视图
+  if(!curTurn){const ts=$("turns").querySelectorAll(".turn");curTurn=ts[ts.length-1]||null;}
+  // 兜底查询在抽屉轮块容器（此前查 msgsEl 聊天流，.turn 只存在于抽屉=永不命中）
+  if(!curTurn)curTurn=drawerAdd(`<div class="tt">${hhmmssms()} · 执行过程</div><div class="tsteps"></div>`);
   let th=curTurn.querySelector(".think");
   if(!th){
     th=document.createElement("div");th.className="think";th.title="点开/收起思考全文";
     th.textContent="💭 思考…";th.dataset.full="";
     th.addEventListener("click",()=>{
       const open=th.classList.toggle("open");
-      th.textContent=open?(th.dataset.full||"💭 思考…"):"💭 思考…";
+      th.textContent=open?(th.dataset.full||"💭 思考…"):(th.dataset.done||"💭 思考…");
     });
     curTurn.appendChild(th);
   }
   th.dataset.full+=(text||"");   // 流式累积进 dataset，折叠态只显示一行占位
+}
+function turnThinkingEnd(text){   // 思考收尾：折叠行落字数（增量可能漏收，引擎随 end 补 ≤4000 字全文）
+  const ts=$("turns").querySelectorAll(".turn .think");
+  const th=ts[ts.length-1]||null;
+  if(!th)return;
+  if(text&&!th.dataset.full)th.dataset.full=text;
+  const n=(th.dataset.full||"").length;
+  th.dataset.done=n?`💭 思考完 · ${n} 字`:"💭 思考完";
+  th.textContent=th.dataset.done;
 }
 
 /* 前端异常上报（2026-11-05 抽屉双开排查）：壳 webview TAURI 分支的 JS 异常
@@ -4333,13 +4345,15 @@ switch(m.type){
     turnOut(m.text);setActLine("说话中 · 随时打断",false);break;}
   case "agent_step":{const tn=m.tool||m.name||m.step||"工具";
     const running=(m.phase==="start")||m.status==="running";   // 引擎发 phase=start/end；m.status 从不存在（旧读法让每步都被判"完成"）
-    turnStep(null,tn,m.args_summary||m.summary||"",!running);
+    // detail 键名对齐引擎实发（web_voice._step_event_payload：args/result brief）——
+    // 此前读 args_summary/summary（引擎从不发）=步骤明细恒空
+    turnStep(null,tn,m.args_summary||m.args||m.result||m.summary||"",!running);
     if(running)setActLine(tn==="__thinking__"?"思考中":(tn==="send_message"?"正在输入…":("调用 "+tn+"…")),true);
     else if(tn==="rest"){_restSeen=true;setBusyAnim(false);setActLine("休息了",false);}   // 判断结束进休息：常驻可见+律动落回柔和底（zhp：让人知道他行动完、在休息不输出）
     else setActLine(null,false);break;}
   case "thinking_delta":_restSeen=false;turnThinking(m.text);
     setActLine("思考中"+(m.text?(" · "+m.text.replace(/\s+/g," ").trim().slice(-26)):"…"),true);break;   // 微信逻辑：头部临时行带思考尾
-  case "thinking_end":break;
+  case "thinking_end":turnThinkingEnd(m.text);setActLine(null,false);break;
   case "enroll_progress":{   // 声纹注册进度 → 设置 iframe（面板在 settings.html）
     const fr=document.getElementById("sysFrame");
     if(fr&&fr.contentWindow)try{fr.contentWindow.postMessage({type:"dl-vp-progress",data:m},"*");}catch(_){}
