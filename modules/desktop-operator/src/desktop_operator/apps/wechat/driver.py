@@ -188,12 +188,37 @@ class WeChatDriver:
         idx = self.perceiver.ax.index()
         return idx, snapshot.read_input_state(self.perceiver.ax, idx)
 
+    def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
+        """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。"""
+        if state.chat_name is not None:
+            return True
+        return len(snapshot.read_session_rows(self.perceiver.ax, idx)) > 0
+
+    def _ensure_ax_tree(self, idx: AXIndex, state: InputState) -> tuple[AXIndex, InputState]:
+        """塌树自诊断：微信窗口开着但界面树没暴露时，先按标准约定唤醒一次；救不活就报明确错误。
+
+        2026-12-07 真实事故：同一个微信进程跑了十几天后无障碍服务卡死，窗口只剩三个外壳按钮，
+        会话列表、输入框全读不到——读起来像"没有这个控件"（no_frame），其实是应用病了。
+        """
+        if self._tree_is_exposed(idx, state):
+            return idx, state
+        self.perceiver.ax.wake()
+        self._sleep(0.5)
+        idx, state = self._observe()
+        if self._tree_is_exposed(idx, state):
+            return idx, state
+        raise OperatorError(
+            "微信窗口开着，但它的界面树没暴露出来（只剩窗口外壳按钮，会话列表和输入框都读不到）。"
+            "标准的辅助客户端唤醒已经试过无效，这是微信自己的无障碍服务卡死了：请重启微信（⌘Q 退出再打开，登录会保持）再试。",
+            code="ax_unavailable",
+        )
+
     def current_chat(self) -> str | None:
         return self._observe()[1].chat_name
 
     def sessions(self, *, limit: int | None = None) -> SessionSnapshot:
-        """可见的会话行。只读无障碍树，不截图。"""
-        idx, state = self._observe()
+        """可见的会话行。只读无障碍树，不截图。树塌了会先尝试唤醒，救不活报 ax_unavailable。"""
+        idx, state = self._ensure_ax_tree(*self._observe())
         rows = snapshot.read_session_rows(self.perceiver.ax, idx)
         shown = rows if limit is None else rows[:limit]
         return SessionSnapshot(
@@ -375,6 +400,7 @@ class WeChatDriver:
                                   replayed=True, reason="这个 client_msg_id 之前已经发出过，不重复发",
                                   steps=["replayed"], detail={"chars": len(text), "first_seconds": earlier.get("seconds")})
         self.quota.check(name)
+        idx, state = self._ensure_ax_tree(*self._observe())  # 先确认界面树活着，别在塌掉的树上找控件
         self.open_chat(name)
         steps.append("open")
         try:

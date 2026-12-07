@@ -10,8 +10,8 @@ from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBacken
 from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
 from desktop_operator.errors import (
-    Busy, ChatChanged, DraftConflict, NeedsConfirmation, NotAllowed, QuotaExceeded, Stopped, SwitchFailed,
-    VerificationFailed,
+    Busy, ChatChanged, DraftConflict, NeedsConfirmation, NotAllowed, OperatorError, QuotaExceeded, Stopped,
+    SwitchFailed, VerificationFailed,
 )
 from desktop_operator.safety.policy import ChatPolicy, Quota
 from desktop_operator.safety.state import SendLog, StopToken
@@ -188,8 +188,9 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
         world.input = ""
 
     backend.post_text = switch_after_typing  # type: ignore[method-assign]
+    driver._rng_factory = lambda: random.Random(2)  # 播种：保证多块，守门必然在段间触发
     with pytest.raises(ChatChanged):
-        driver.send_text(FTS, "你好")
+        driver.send_text(FTS, "你好，这是一条测试消息")
     assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
 
 
@@ -226,6 +227,29 @@ def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
 
     with pytest.raises(OperatorError):
         driver.send_text(FTS, "   ")
+
+
+def test_a_collapsed_wechat_tree_is_woken_once_then_reported(tmp_path) -> None:
+    """窗口在但界面树没暴露：先按标准约定唤醒一次；救不活报 ax_unavailable，明说重启微信。"""
+    world = World(current=FTS)
+    world.collapsed = True
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(OperatorError) as exc:
+        driver.sessions()
+    assert exc.value.code == "ax_unavailable" and "重启微信" in str(exc.value)
+    assert driver.perceiver.ax.wakes == 1
+    assert not any(key == "return" for key, _ in world.keys)  # 一路上没碰过任何键
+
+
+def test_wake_that_revives_the_tree_lets_the_send_proceed(tmp_path) -> None:
+    """唤醒有效：设完辅助客户端标志树回来了，发送照常走完。"""
+    world = World(current=FTS)
+    world.collapsed = True
+    world.wake_fixes = True
+    driver, _, _, _ = build(world, tmp_path)
+    driver._rng_factory = lambda: random.Random(7)
+    result = driver.send_text(FTS, "唤醒之后照常发")
+    assert result.state == "sent" and driver.perceiver.ax.wakes == 1
 
 
 def test_when_keystrokes_do_not_land_it_still_sends_by_setting_the_value(tmp_path) -> None:

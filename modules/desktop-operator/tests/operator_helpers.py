@@ -49,7 +49,8 @@ class World:
     def __init__(self, *, current: str = OTHER_CHAT, front: int = OTHER_PID, visible: list[str] | None = None,
                  chats: dict[str, list[tuple[str, str]]] | None = None, input_value: str = "", search_results: bool = True,
                  keystrokes_work: bool = True,
-                 user_busy: bool = False, return_sends: bool = True) -> None:
+                 user_busy: bool = False, return_sends: bool = True, collapsed: bool = False,
+                 wake_fixes: bool = False) -> None:
         self.current = current
         self.front = front
         self.input = input_value
@@ -57,6 +58,8 @@ class World:
         self.search = ""
         self.focused: str | None = "input"
         self.visible = visible if visible is not None else [FTS, OTHER_CHAT]
+        self.collapsed = collapsed   # True = 界面树没暴露，窗口只剩外壳按钮（2026-12-07 真实事故的样子）
+        self.wake_fixes = wake_fixes  # True = 辅助客户端唤醒有效，设完标志树就回来了
         self.chats = chats if chats is not None else {FTS: [("right", "早"), ("left", "晚")], OTHER_CHAT: [("left", "在吗")]}
         self.search_results = search_results
         self.user_busy = user_busy
@@ -75,6 +78,11 @@ class World:
     # ---- 界面 ----------------------------------------------------------------------------
 
     def tree(self) -> FakeElement:
+        if self.collapsed:  # 只剩窗口外壳和三个标题栏按钮，内容子树整个没有
+            return FakeElement(
+                role="AXWindow", title="微信",
+                children=[FakeElement(role="AXButton"), FakeElement(role="AXButton"), FakeElement(role="AXButton")],
+            )
         rows = [
             FakeElement(identifier=f"session_item_{name}", title=_row_title(self, name), role="AXStaticText", frame=_row_frame(i))
             for i, name in enumerate(self.visible)
@@ -145,6 +153,12 @@ class FakeAX(AXProvider):
         self.world = world
         self.root: FakeElement | None = None
         self.reads = 0
+        self.wakes = 0
+
+    def wake(self) -> None:
+        self.wakes += 1
+        if self.world.wake_fixes:
+            self.world.collapsed = False
 
     def index(self, root: Any = None) -> AXIndex:
         self.root = self.world.tree()

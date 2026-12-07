@@ -104,6 +104,17 @@ class AXProvider:
         self._app = AS.AXUIElementCreateApplication(pid)
         self.reads = 0
 
+    def wake(self) -> None:
+        """告诉应用「有辅助客户端在场」，请它把无障碍树建起来（AXEnhancedUserInterface）。
+
+        这是 assistive 客户端的标准约定。有些应用（自绘界面的微信是典型）只有在这个标志
+        打开时才构建界面树；树塌了先设一次它，救不活就是应用自己的无障碍服务卡死了。
+        """
+        import ApplicationServices as AS
+        import CoreFoundation as CF
+
+        AS.AXUIElementSetAttributeValue(self._app, "AXEnhancedUserInterface", CF.kCFBooleanTrue)
+
     # ---- 单个元素 -----------------------------------------------------------------------
 
     def attribute(self, element: Any, name: str) -> Any:
