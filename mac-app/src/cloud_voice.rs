@@ -99,6 +99,54 @@ fn note_uplink_lag(lag: Duration) {
 // 优先级：环境变量显式指定 > 上述规则（内置 / 系统默认）。
 const AUDIO_BUILTIN_HINTS: [&str; 3] = ["Built-in", "内建", "MacBook"];
 
+// D2 设备形态判据（2026-12-07 zhp 拍板「蓝牙也分耳机还是音箱」）：喇叭会不会
+// 把声音漏进麦克风。耳机形态（戴耳朵上）不外漏 → AEC 参考喂零近端直通；
+// 扬声器形态外漏 → 照旧消回声。判据优先级：同名输入设备在（HFP 双向=耳麦）
+// > 耳机名 > 扬声器名 > 内置 > 判不出保守按外漏。
+const AUDIO_HEADPHONE_HINTS: [&str; 7] =
+    ["airpods", "airpod", "headphone", "headset", "earbuds", "耳机", "耳麦"];
+const AUDIO_SPEAKER_HINTS: [&str; 8] = [
+    "扬声器", "speaker", "音箱", "homepod", "display", "显示器", "hdmi", "airplay",
+];
+
+/// 纯名称判据（供测试）：Some(false)=耳机形态不外漏，Some(true)=扬声器形态外漏，
+/// None=名称判不出（交给 input 作用域/保守缺省）。
+fn leak_name_hint(name_lower: &str) -> Option<bool> {
+    if AUDIO_HEADPHONE_HINTS.iter().any(|h| name_lower.contains(h)) {
+        return Some(false);
+    }
+    if AUDIO_SPEAKER_HINTS.iter().any(|h| name_lower.contains(h)) {
+        return Some(true);
+    }
+    None
+}
+
+/// 这台输出设备播声音会不会漏进麦克风（决定 AEC 直通还是照旧）。
+fn leaks_to_mic(host: &cpal::Host, name: &str) -> bool {
+    // ① 同名输入设备存在 = 双向设备（HFP 耳机/USB 耳麦有麦形态）→ 戴着不外漏。
+    //    （cpal Device 无 PartialEq，按名字对表；蓝牙耳机 A2DP 纯输出态输入
+    //    端点会缺席，落不到这条，由②兜）
+    if let Ok(hit) = host
+        .input_devices()
+        .map(|mut it| it.any(|d| d.name().map(|n| n == name).unwrap_or(false)))
+    {
+        if hit {
+            return false;
+        }
+    }
+    // ②③ 名称判据；④ 内置扬声器必外漏；⑤ 判不出保守按外漏（AEC 照旧，宁多消
+    // 不可漏——回声漏进上行是事故，耳机多消一次只是白费）
+    leak_name_hint(&name.to_lowercase())
+        .or_else(|| {
+            if AUDIO_BUILTIN_HINTS.iter().any(|h| name.contains(h)) {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(true)
+}
+
 fn builtin_device(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
     let hit = |d: &cpal::Device| {
         AUDIO_BUILTIN_HINTS
@@ -513,7 +561,8 @@ impl StreamResampler {
 }
 
 /// 在指定输出设备上建一路播放流并跑起来。建不成=什么都不留（调用方继续用旧嘴）。
-fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSink, String> {
+/// `host` 供 D2 设备形态判据（同名输入设备对表）。
+fn open_sink(device: cpal::Device, shared: &'static PlayShared, host: &cpal::Host) -> Result<OutSink, String> {
     let name = device.name().unwrap_or_default();
     let cfg: cpal::StreamConfig = match device.default_output_config() {
         Ok(c) => c.config(),
@@ -521,6 +570,15 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSin
     };
     let rate = cfg.sample_rate.0;
     let ch = cfg.channels as usize;
+    // D2（2026-12-07 zhp「都可以做」）：耳机形态不外漏 → AEC 参考喂零近端直通
+    // （免双讲期残差抑制的音质代价）；扬声器/判不出 → 照旧消回声。反向流照喂
+    // 保持 APM 时钟连续（WebRTC 惯例），只是喂的是零。
+    let aec_bypass = !leaks_to_mic(host, &name);
+    log_voice(&format!(
+        "播放设备 {} AEC={}（D2 形态判据）",
+        name,
+        if aec_bypass { "直通" } else { "消回声" }
+    ));
     let s_slot = &shared.slot;
     let stream = device
         .build_output_stream(
@@ -547,7 +605,14 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSin
                 // 线程见 AEC_RENDER_PENDING；reverse 流不可断是 WebRTC 惯例）。
                 if AEC_ON.load(Ordering::SeqCst) {
                     AEC_RENDER_RATE.store(rate as usize, Ordering::Relaxed);
-                    let mono = downmix_interleaved(out, ch);
+                    // D2 直通（耳机形态）：参考喂零——reverse 流保持活（APM 时钟
+                    // 连续），AEC3 见零远端=近端原样通过，双讲期不再被残差抑制
+                    // 拉低音质；扬声器形态走下方原路消回声
+                    let mono: Vec<f32> = if aec_bypass {
+                        vec![0.0f32; out.len() / ch.max(1)]
+                    } else {
+                        downmix_interleaved(out, ch)
+                    };
                     // 实时回调铁律：try_lock 失败丢本包参考（消费侧 backlog 会补，
                     // 参考丢 12ms 远好过阻塞实时线程，2026-12-04 泄漏定案）
                     let Ok(mut pend) = AEC_RENDER_PENDING.try_lock() else {
@@ -592,7 +657,7 @@ fn follow_output(host: &cpal::Host, cur: OutSink, shared: &'static PlayShared) -
     {
         return cur;
     }
-    match open_sink(want, shared) {
+    match open_sink(want, shared, host) {
         Ok(next) => {
             let _ = cur.stream.pause();
             log_voice(&format!("播放设备切换 {} → {}", cur.name, next.name));
@@ -890,7 +955,7 @@ fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
             // （语音日志留痕），下一段再试
             if sink.is_none() {
                 match pick_output(&host) {
-                    Some(d) => match open_sink(d, shared) {
+                    Some(d) => match open_sink(d, shared, &host) {
                         Ok(s) => {
                             // 「sink-open」是换装验活的标记（strings 找不到中文）
                             log_voice(&format!("张嘴 sink-open：{}", s.name));
@@ -2909,5 +2974,36 @@ mod stream_channel_tests {
         assert!(take_stream_channel(22).is_none());
         assert!(take_stream_channel(25).is_some());
         clear_stream_channels();
+    }
+}
+
+#[cfg(test)]
+mod device_leak_tests {
+    //! D2 设备形态判据锁（2026-12-07 zhp「蓝牙也分耳机还是音箱」）：
+    //! 耳机形态（AirPods/有线耳机/USB 耳麦）不外漏=AEC 直通；扬声器形态
+    //! （内置/蓝牙音箱/HDMI）外漏=AEC 照旧；判不出保守按外漏。
+    use super::leak_name_hint;
+
+    #[test]
+    fn headphone_names_do_not_leak() {
+        assert_eq!(leak_name_hint("zhanghaopu的airpods pro"), Some(false));
+        assert_eq!(leak_name_hint("耳机"), Some(false));
+        assert_eq!(leak_name_hint("usb headset"), Some(false));
+        assert_eq!(leak_name_hint("蓝牙耳麦"), Some(false));
+    }
+
+    #[test]
+    fn speaker_names_leak() {
+        assert_eq!(leak_name_hint("内置扬声器"), Some(true));
+        assert_eq!(leak_name_hint("macbook pro speakers"), Some(true));
+        assert_eq!(leak_name_hint("小米音箱"), Some(true));
+        assert_eq!(leak_name_hint("dell u2723qe display"), Some(true));
+        assert_eq!(leak_name_hint("living room homepod"), Some(true));
+    }
+
+    #[test]
+    fn unknown_names_stay_unclassified_conservative_default_leaks() {
+        assert_eq!(leak_name_hint("USB PnP Audio Device"), None);
+        assert_eq!(leak_name_hint("竟未知设备"), None);
     }
 }
