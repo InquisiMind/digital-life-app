@@ -217,7 +217,53 @@ def _notify_engine_fallback(iid: str, from_engine: str) -> None:
         pass
 
 
-def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "") -> bool:
+# ── B5 合成归 master（2026-12-07，语音栈重构计划 B5 批）─────────────────────
+# worker 只交「要说的话」文本：轻/云引擎（doubao/edge/kokoro/say/vox，全是
+# 子进程或纯网络）的合成挪进 master——ws 会话就在 master 进程，本地 speak
+# 的 outbox 首片判定拿到真会话，B4 流式自动点亮；音频不再经 HTTP 回环。
+# 重型进程内引擎（vits:/qwen3:，sherpa/mlx 依赖随 worker runtime）维持本地
+# 旧路，对齐重构计划明文「重型本地引擎保持独立进程，不进 master」。
+# 开关 DL_TTS_IN_MASTER（缺省开；"0"=worker 本地合成旧行为，回退用）。迁移
+# 开关带退役线：master 模式 soak 过后删 worker 合成旧路（归重构计划 B6 终清），
+# 不留永久影子。
+_MASTER_SYNTH_HEAVY_PREFIXES = ("vits:", "qwen3:")
+
+
+def _master_synth_enabled() -> bool:
+    return os.getenv("DL_TTS_IN_MASTER", "1") != "0"
+
+
+def _running_as_worker() -> bool:
+    """本进程是否实例 worker（与 _send_web_tts 跨进程判定同一口径）。"""
+    return bool(os.getenv("L4_INSTANCE_ID") or os.getenv("DIGITAL_LIFE_INSTANCE_ID"))
+
+
+def _speak_via_master(text: str, voice: str, rate: str, iid: str) -> bool:
+    """worker → master 提交一段待说文本。返回 master 是否受理（已入队合成）。
+
+    reply_ts 带 worker 侧 armed 值过河：agent 在 worker 进程里
+    mark_agent_reply_start，回复归属锚不能换进程重取。提交失败不本地兜底
+    （单一写者：同引擎两进程同时合成会互抢豆包 section 服务端会话=音色抽卡
+    复发）——本轮按未受理处理，调用方按 sent:false 语义自行决定重试。
+    """
+    try:
+        import httpx as _httpx
+
+        port = os.getenv("API_SERVER_PORT") or "8642"
+        r = _httpx.post(
+            f"http://127.0.0.1:{port}/internal/voice/speak",
+            json={"instance": iid, "text": text, "voice": voice, "rate": rate,
+                  "reply_ts": _cur_reply_ts},
+            timeout=8.0,
+        )
+        return bool(r.status_code == 200 and r.json().get("ok"))
+    except Exception:
+        logger.debug("speak submit to master failed", exc_info=True)
+        return False
+
+
+def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "",
+          reply_ts: float = 0.0) -> bool:
     """语音播报一段文本（排队，异步）。返回是否成功入队。
 
     多次调用自动排队串行播放（zero 可以分多次表达，不会叠音）；
@@ -233,6 +279,9 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
         rate: 语速调整（"+0%" 正常 / "+60%" 快60%；edge 和 Kokoro 引擎均生效）
         instance_id: 显式指定实例（master 侧无 ContextVar 的调用方用；省略时
             从调用线程 ContextVar 解析）。决定 web sink 推送目标与豆包凭据来源。
+        reply_ts: 回复起点锚（2026-12-07 B5：跨进程提交方带 worker 侧 armed 值；
+            缺省 0 = 用本进程 mark_agent_reply_start 的 armed 值，未 armed = 0
+            = 独立段，不吃作废水位）。
     """
     clean = _clean_text_for_tts(text)
     if not clean:
@@ -266,6 +315,17 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
         # 拍板「音色配置为空不能发」）：不引擎兜底默认声，按只发文字处理。
         logger.info("TTS skipped (no voice configured), text-only: %s", clean[:30])
         return True
+    # B5 合成归 master：worker + 轻引擎 → 文本提交 master 本地合成（见上方
+    # 批注）。重型引擎（vits/qwen3）与开关关闭时落下方本地路径原样不变；
+    # master 进程（resume/注册播报/跨进程端点自身）不进此分支。
+    if (_master_synth_enabled() and _running_as_worker()
+            and not voice.startswith(_MASTER_SYNTH_HEAVY_PREFIXES)):
+        if _speak_via_master(clean, voice, rate, iid):
+            logger.info("speak → master submitted (B5): %d chars iid=%s voice=%s",
+                        len(clean), iid[:8], voice[:24])
+            return True
+        logger.warning("speak submit to master failed, text-only: %s", clean[:30])
+        return False
     # 云端合成：入队时按句切块（2026-10-30 首段延迟实测根因——整句一次合成
     # RTF≈0.2，8s 长句要合成 2s，"文字到了声音姗姗来迟"的大头）。句级块独立
     # seq，3 个合成线程并行出声：首句 ~0.3-0.8s 即起播，浏览器队列无缝续播。
@@ -281,7 +341,7 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     global _next_seq
     base = _next_seq
     _next_seq += len(parts)
-    reply_ts = _cur_reply_ts   # 段归属的回复起点（抢话抑制/旧尾巴作废的裁决材料）
+    reply_ts = reply_ts or _cur_reply_ts   # 段归属的回复起点（抢话抑制/旧尾巴作废的裁决材料）
     # 豆包 TTS2.0 section_id：同一通会话共用一个 ID——服务端跨请求保存对话
     # 历史，续合成带上下文，抑制独立生成的韵律/情感"抽卡"漂移（官方建议
     # 同一会话一个 UUID）。11-11 版按 speak() 调用生成，粒度选小了：语音

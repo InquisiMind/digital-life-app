@@ -571,6 +571,39 @@ async def _handle_voice_push_event(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "reason": str(exc)}, status=500)
 
 
+async def _handle_voice_speak(request: web.Request) -> web.Response:
+    """worker 进程跨进程提交待说文本（B5 合成归 master）→ master 本地合成。
+
+    worker 只交「要说的话」（语音栈重构计划 B5 批原文）；音频不再经 HTTP
+    回环——master 的合成线程在会话所在进程，outbox 首片判定拿到真会话，
+    B4 流式自动点亮。reply_ts 由 worker 带过来（agent 在 worker 里
+    mark_agent_reply_start，回复归属锚不能换进程重取）。判定门零改动：
+    出声判定仍在 master 会话收货点。重型引擎（vits/qwen3）不经此端点——
+    worker 本地旧路（「重型不进 master」）。
+    """
+    try:
+        data = await request.json()
+        iid = str(data.get("instance") or "")
+        text = str(data.get("text") or "")
+        voice = str(data.get("voice") or "")
+        rate = str(data.get("rate") or "+0%")
+        _rts = data.get("reply_ts")
+        reply_ts = float(_rts) if _rts is not None else 0.0
+        if not iid or not text:
+            return web.json_response({"ok": False, "reason": "instance/text required"}, status=400)
+        from infrastructure.perception import voice_output as _vo
+        ok = await asyncio.to_thread(
+            _vo.speak, text, voice=voice, rate=rate,
+            instance_id=iid, reply_ts=reply_ts,
+        )
+        return web.json_response({"ok": bool(ok)})
+    except Exception as exc:
+        import logging as _log
+
+        _log.getLogger(__name__).warning("voice speak submit failed: %s", exc)
+        return web.json_response({"ok": False, "reason": str(exc)}, status=500)
+
+
 async def _handle_voice_message(request: web.Request) -> web.Response:
     """POST /internal/voice/message —— 语音控制台的文字输入（2026-11-01 zhp）。
 
@@ -1251,6 +1284,7 @@ def add_voice_ws_routes(app: web.Application) -> None:
     app.router.add_get("/internal/voice/uploads", _handle_voice_upload_read)
     app.router.add_post("/internal/voice/attachment_open", _handle_voice_attachment_open)
     app.router.add_post("/internal/voice/push_tts", _handle_voice_push_tts)
+    app.router.add_post("/internal/voice/speak", _handle_voice_speak)
     app.router.add_post("/internal/voice/push_event", _handle_voice_push_event)
     app.router.add_post("/internal/voice/session_control", _handle_voice_session_control)
     app.router.add_delete("/internal/voice/enroll", _handle_voice_enroll_status)
