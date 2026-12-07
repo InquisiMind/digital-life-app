@@ -1323,6 +1323,43 @@ def test_silent_split_recent_vs_background(cfg, marker):
         assert bg == [] and len(rc) == 2
 
 
+def test_silent_flush_drops_entries_older_than_ttl(cfg, marker):
+    """时效闸（2026-12-07 zhp）：超 SILENT_ENTRY_TTL_S 的收集在 flush 入口
+    丢弃——Mac 睡眠很久后唤醒，睡前旧账不以「背景」身份进场。投递水位按
+    过滤前整批登记，被丢的行归本 flush 独占、不回 chat_stream 流水。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=83,
+    ) as mock_emit, patch(
+        "domain.lifecycle.conversation_log.mark_stream_delivered"
+    ) as mock_mark:
+        session._silent_keywords = ["小满"]
+        session.enter_silent_period(minutes=0, reason="测试")
+        now = time.time()
+        ttl = voice_settings.SILENT_ENTRY_TTL_S
+        stale_ts = now - ttl - 600
+        session._silent_buf = [
+            (stale_ts, "李明：睡前的旧账"),
+            (now - 30, "李明：刚发生的事"),
+        ]
+        session._silent_flush("李明：小满？")
+        summary = mock_emit.call_args.args[1]
+        assert "睡前的旧账" not in summary           # 过期行不进汇总
+        assert "刚发生的事" in summary               # 新鲜行照常
+        # 水位=过滤前整批最早行（被丢的行也归本 flush 独占）
+        before_ts = mock_mark.call_args.args[1]
+        assert abs(before_ts - stale_ts) < 1.0
+        # 全过期：汇总只剩触发句，无背景段，不炸
+        session.enter_silent_period(minutes=0, reason="测试")
+        session._silent_buf = [(now - ttl - 60, "李明：更早的旧账")]
+        session._silent_flush("李明：小满，还在吗")
+        summary2 = mock_emit.call_args.args[1]
+        assert "更早的旧账" not in summary2
+        assert "[背景]" not in summary2
+
+
 def test_silent_summary_truncation(cfg, marker):
     """汇总 >1000 字省略前序（尾部保留+查看工具提示）。"""
     pushed: list[dict] = []

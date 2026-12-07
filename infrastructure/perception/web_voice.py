@@ -3911,18 +3911,31 @@ class WebVoiceSession:
         """
         entries = list(self._silent_buf)
         self._silent_buf = []
-        # 触发句自身剔重（2026-11-07 zhp 真机：它先随 in_progress 进了收集
-        # 队列（说话人=未知），flush 又以识别后前缀单独成行→"最后两条一样"）
-        while entries and silent.is_trigger_dup(entries[-1][1], trigger_sentence):
-            entries.pop()
         # 投递水位登记（2026-12-03 zhp：流水不含当前——本批收集随事件整块
-        # 送达，chat_stream 不再重复携带同批行）
+        # 送达，chat_stream 不再重复携带同批行）。按过滤前整批的最早行登记：
+        # 下面时效闸丢弃的过期行同样归本 flush 独占，不再回流水。
         if entries:
             try:
                 from domain.lifecycle.conversation_log import mark_stream_delivered
                 mark_stream_delivered(self.channel_id, min(ts for ts, _ in entries))
             except Exception:
                 logger.debug("mark_stream_delivered failed", exc_info=True)
+        # 时效闸（2026-12-07 zhp）：超 SILENT_ENTRY_TTL_S 的收集入口丢弃——
+        # Mac 睡眠很久后唤醒，睡前的收集不该以「背景」身份进场（模型会把
+        # 旧账当刚发生的事接话）。过滤在剔重之前：剔重/汇总吃同一份视图。
+        if entries:
+            _stale_cut = time.time() - voice_settings.SILENT_ENTRY_TTL_S
+            _fresh = [e for e in entries if e[0] >= _stale_cut]
+            if len(_fresh) != len(entries):
+                logger.info(
+                    "web-voice silent flush dropped %d expired entries (>%ds old)",
+                    len(entries) - len(_fresh), int(voice_settings.SILENT_ENTRY_TTL_S),
+                )
+            entries = _fresh
+        # 触发句自身剔重（2026-11-07 zhp 真机：它先随 in_progress 进了收集
+        # 队列（说话人=未知），flush 又以识别后前缀单独成行→"最后两条一样"）
+        while entries and silent.is_trigger_dup(entries[-1][1], trigger_sentence):
+            entries.pop()
         if not self._silent_persist:
             self.end_silent_period(trigger=trigger_label)
         else:
