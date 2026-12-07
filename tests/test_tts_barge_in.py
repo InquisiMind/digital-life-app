@@ -117,7 +117,7 @@ def test_synth_delivers_with_t0(monkeypatch):
     """
     delivered: list[tuple] = []
     monkeypatch.setattr(vo, "is_tts_enabled", lambda iid=None: True)
-    monkeypatch.setattr(vo, "_synth_one", lambda text, voice, rate, iid="", section_id="": (b"wav", "wav"))
+    monkeypatch.setattr(vo, "_synth_one", lambda text, voice, rate, iid="", section_id="", on_chunk=None: (b"wav", "wav"))
 
     def _fake_send(audio, text, iid="", seq=-1, t0=0.0, reply_ts=0.0):  # 与生产定义逐位一致
         delivered.append((text, seq, t0))

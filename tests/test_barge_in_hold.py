@@ -174,7 +174,8 @@ def test_send_outbox_preserves_order(monkeypatch):
 
     18:47 实证：短句先合成完先到，master 锚定即播、真第一句晚到被当
     重复静默丢弃（seq=0/1 无日志凭空消失）——发出去的收不回，顺序必须
-    在发送端保证：只发"没有更小 seq 在飞"的最小段。
+    在发送端保证：只发"没有更小 seq 在飞"的最小段。B4 起 outbox 是
+    per-seq 分片队列（首片带元数据），整段模式=队列里只有一个整段项。
     """
     sent: list[int] = []
     monkeypatch.setattr(vo, "_send_web_tts",
@@ -188,7 +189,7 @@ def test_send_outbox_preserves_order(monkeypatch):
     vo._outbox_put(2, b"w", "第三句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == []            # 有更小 seq 在飞：等它（不乱序抢播）
-    assert vo._send_outbox and 2 in vo._send_outbox
+    assert 2 in vo._send_outbox and vo._send_outbox[2]
     # seq=0 完成：此刻 0 是顺序上的下一段 → 0 先发，1 未完成仍等
     vo._outbox_put(0, b"w", "第一句", "iid", 0.0, 0.0)
     vo._drain_outbox()
@@ -197,7 +198,7 @@ def test_send_outbox_preserves_order(monkeypatch):
     vo._outbox_put(1, b"w", "第二句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == [0, 1, 2]
-    assert vo._send_outbox == {} and vo._send_inflight == set()
+    assert all(not d for d in vo._send_outbox.values()) and vo._send_inflight == set()
 
 
 def test_send_outbox_failure_skip_and_next_round(monkeypatch):
@@ -216,7 +217,7 @@ def test_send_outbox_failure_skip_and_next_round(monkeypatch):
     vo._outbox_put(7, b"w", "第七句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == [7]           # 5/6 以 skip 越过，7 正常交付
-    assert vo._send_outbox == {} and vo._send_inflight == set()
+    assert all(not d for d in vo._send_outbox.values()) and vo._send_inflight == set()
 
 
 def test_master_session_push_is_passthrough(monkeypatch):

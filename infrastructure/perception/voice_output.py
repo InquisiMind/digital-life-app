@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from infrastructure.perception.voice.ports import playback_port
@@ -585,13 +586,34 @@ def _synth_worker_loop() -> None:
             # （seq=5/6 同秒推完=并行同打）。per-section 锁：同一段声音的段
             # 严格顺序合成，不同 section（别的回复/实例）照旧并行不误伤。
             _sec_lock = _section_synth_lock(section)
+            streamed = {"any": False}   # 是否已有分片流出（失败时决定 END vs skip）
+
+            def _on_chunk(pcm: bytes, _seq=seq, _text=text, _iid=iid,
+                          _t0=t0, _rt=reply_ts, _st=streamed) -> None:
+                first = not _st["any"]
+                _st["any"] = True
+                _outbox_put_chunk(_seq, pcm, first=first, text=_text,
+                                  iid=_iid, t0=_t0, reply_ts=_rt)
+
             with _sec_lock:
-                data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
+                if _tts_stream_enabled() and (voice or "").startswith("doubao:"):
+                    # B4 流式下发：云端首帧 ~0.4s 即入发送队列，攒整段的 1~3s 拆掉
+                    data, _ext = _synth_one(text, voice, rate, iid, section_id=section,
+                                            on_chunk=_on_chunk)
+                else:
+                    data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
         except Exception as exc:
             logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
-            _outbox_skip(seq)   # 该段不存在也要占位推进发送序，勿让发送线程死等
+            if streamed["any"]:
+                # 已经流出分片：补失败结束片，让壳把半截段收尾（槽位不悬挂）
+                _outbox_put_end(seq, False, text, iid, t0, reply_ts)
+            else:
+                _outbox_skip(seq)   # 该段不存在也要占位推进发送序，勿让发送线程死等
             continue
-        _outbox_put(seq, data, text, iid, t0, reply_ts)
+        if streamed["any"]:
+            _outbox_put_end(seq, True, text, iid, t0, reply_ts)
+        else:
+            _outbox_put(seq, data, text, iid, t0, reply_ts)
 
 
 # ── 发送端串行化 outbox（2026-11-09 乱序/吞段根治）───────────────────────────
@@ -603,11 +625,58 @@ def _synth_worker_loop() -> None:
 # "取段→登记"竞态窗口）；合成完成/失败进 outbox 并摘除在飞；唯一发送线程
 # 只发"没有更小 seq 在飞"的最小段——严格保序、零固定等待（首段未完成时
 # 后续段等待=播放器本来就该空窗等首段，不是额外延迟）。
-_send_outbox: dict[int, tuple] = {}   # seq → (data,text,iid,t0,reply_ts) 或 _SEND_SKIP
-_SEND_SKIP = object()                  # 合成失败占位：发送线程见之即越过（该段不存在）
-_send_inflight: set[int] = set()       # 已分配未完成的 seq（完成/失败摘除）
+# B4 流式下发：同一段的分片排进本 seq 的 FIFO（首片携带段元数据，过收货
+# 裁决一次裁定整段；结束片=宣告本段在飞完成）。裁决三种走向：通过=逐片
+# 直发（云端首帧 ~0.4s 即到，攒整段的 1~3s 是自己攒出来的）；扣住=攒满
+# 整段按旧扣住路走（扣住语义不变：整段进 hold 队、停嘴 2s 补播）；拒绝=
+# 剩余分片丢弃。线上同一时刻只有最小 seq 在发，分片永不跨段交错。
+_send_outbox: "dict[int, deque]" = {}          # seq → 分片 FIFO（见上方模型注释）
+_SEND_SKIP = object()                  # 合成失败占位：发送线程见之即越过（该段不存在）——整段模式专用
+_SEND_FIRST = "first"                  # 流式首片：携带段元数据，发送线程据此过收货裁决（判定一次裁定整段）
+_SEND_CHUNK = "chunk"                  # 流式后续片
+_SEND_END = "end"                      # 流式结束片：宣告本段分片终结（在飞摘除点）
+_send_inflight: set[int] = set()       # 已分配未完成的 seq（结束片/失败占位摘除）
 _send_outbox_lock = threading.Lock()
 _send_outbox_ready = threading.Event()
+_send_stream_state: "dict[int, str]" = {}   # seq → streaming/held/blocked（仅发送线程读写）
+_send_held_pcm: "dict[int, list]" = {}     # seq → 扣住段的 PCM 分片缓存（结束片时攒成整段走旧扣住路）
+
+def _tts_stream_enabled() -> bool:
+    """B4 流式下发开关（env ``DL_TTS_STREAM``，缺省开）：首片过闸后逐片直发，
+    云端首帧 ~0.4s 即起播，与句长无关；关=整段攒完一次下发（旧行为，回退用）。"""
+    return os.getenv("DL_TTS_STREAM", "1") != "0"
+
+
+def _outbox_put_chunk(seq: int, pcm: bytes, *, first: bool,
+                      text: str, iid: str, t0: float, reply_ts: float) -> None:
+    """流式分片入队：first=True 的那片携带段元数据（发送线程据此过收货裁决）。"""
+    with _send_outbox_lock:
+        _send_outbox.setdefault(seq, deque()).append(
+            (_SEND_FIRST if first else _SEND_CHUNK, pcm, text, iid, t0, reply_ts))
+    _send_outbox_ready.set()
+
+
+def _outbox_put_end(seq: int, ok: bool, text: str, iid: str,
+                    t0: float, reply_ts: float) -> None:
+    """流式段尾片：宣告本段分片终结（发送线程据此收尾并摘除在飞）。"""
+    with _send_outbox_lock:
+        _send_outbox.setdefault(seq, deque()).append(
+            (_SEND_END, ok, text, iid, t0, reply_ts))
+    _send_outbox_ready.set()
+
+
+def _pcm24_to_wav(pcm: bytes) -> bytes:
+    """裸 PCM（24k/16bit/mono）→ WAV 字节（扣住攒整段/跨进程兜底用）。"""
+    import io as _io
+    import wave as _wave
+
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 def _outbox_assign(seqs: list[int]) -> None:
@@ -618,16 +687,16 @@ def _outbox_assign(seqs: list[int]) -> None:
 
 
 def _outbox_put(seq: int, data, text: str, iid: str, t0: float, reply_ts: float) -> None:
+    """整段模式（B4 开关关/本地引擎）：合成完成整段入队。"""
     with _send_outbox_lock:
-        _send_outbox[seq] = (data, text, iid, t0, reply_ts)
-        _send_inflight.discard(seq)
+        _send_outbox.setdefault(seq, deque()).append((data, text, iid, t0, reply_ts))
     _send_outbox_ready.set()
 
 
 def _outbox_skip(seq: int) -> None:
-    """合成失败段占位：该 seq 永不会有音频，发送线程见之即越过。"""
+    """合成失败段占位（整段模式）：该 seq 永不会有音频，发送线程见之即越过。"""
     with _send_outbox_lock:
-        _send_outbox[seq] = _SEND_SKIP
+        _send_outbox[seq] = deque([_SEND_SKIP])
         _send_inflight.discard(seq)
     _send_outbox_ready.set()
 
@@ -635,9 +704,10 @@ def _outbox_skip(seq: int) -> None:
 def _drain_outbox() -> None:
     """单轮冲发送缓冲：只发"没有更小 seq 在飞"的最小段（严格保序）。
 
-    cand > 在飞最小 → 有更早的段还在合成，等它（回 wait）；cand ≤ 在飞最小
-    （在飞的都比它大）或在飞空 → 该段就是顺序上的下一段，发。
-    所有跳过路径留日志（zhp：丢弃无日志=断案无门）。
+    cand > 在飞最小 → 有更早的段还没收完（整段未合成完 / 流式未到结束片），
+    等它（回 wait）；cand ≤ 在飞最小（在飞的都比它大）或在飞空 → 该段就是
+    顺序上的下一段，发。同一 seq 的分片 FIFO 一次冲完才轮到下一段——线上
+    分片永不跨段交错。所有跳过路径留日志（zhp：丢弃无日志=断案无门）。
     """
     while True:
         with _send_outbox_lock:
@@ -646,16 +716,99 @@ def _drain_outbox() -> None:
             cand = min(_send_outbox)
             infl_min = min(_send_inflight) if _send_inflight else None
             if infl_min is not None and cand > infl_min:
-                return   # 有更小 seq 还在合成中：等它
-            item = _send_outbox.pop(cand)
-        if item is _SEND_SKIP:
-            logger.info("TTS send skip: seq=%d（合成失败占位越过）", cand)
-        else:
-            data, text, iid, t0, reply_ts = item
+                return   # 有更小 seq 还在合成/收片中：等它
+            q = _send_outbox[cand]
+            item = q.popleft()
+            if not q:
+                _send_outbox.pop(cand, None)
+        _send_one_item(cand, item)
+
+
+def _send_one_item(seq: int, item) -> None:
+    """发送一项：整段（旧元组）直发；分片按段状态机走（见 outbox 模型注释）。"""
+    global _push_activity
+    if item is _SEND_SKIP:
+        logger.info("TTS send skip: seq=%d（合成失败占位越过）", seq)
+        return
+    if not (isinstance(item, tuple) and isinstance(item[0], str)):
+        # 整段模式：合成完的一次性 WAV（整段项=该 seq 的终结项，发完即摘在飞；
+        # 旧版在 _outbox_put 时摘，B4 入队/发送分离后归位到发送完成处）
+        data, text, iid, t0, reply_ts = item
+        try:
+            _send_web_tts(data, text, iid, seq, t0, reply_ts)
+        except Exception:
+            logger.exception("TTS send failed seq=%d (loop continues)", seq)
+        finally:
+            with _send_outbox_lock:
+                _send_inflight.discard(seq)
+        return
+
+    kind = item[0]
+    if kind == _SEND_FIRST:
+        _, pcm, text, iid, t0, reply_ts = item
+        try:
+            verdict = playback_port().push_tts_stream_start(iid, seq, text, t0, reply_ts)
+        except Exception:
+            logger.exception("tts stream start failed seq=%d（按拒绝处理）", seq)
+            verdict = "drop"
+        if verdict == "ok":
+            _send_stream_state[seq] = "streaming"
             try:
-                _send_web_tts(data, text, iid, cand, t0, reply_ts)
+                playback_port().push_tts_stream_data(iid, seq, pcm)
             except Exception:
-                logger.exception("TTS send failed seq=%d (loop continues)", cand)
+                logger.exception("tts stream data failed seq=%d", seq)
+        elif verdict == "hold":
+            # 扣住（用户在说话/出口冻结）：攒满整段按旧扣住路走，语义不变
+            _send_stream_state[seq] = "held"
+            _send_held_pcm[seq] = [pcm]
+            logger.info("TTS stream seq=%d held（闸判扣住，攒整段）", seq)
+        else:
+            _send_stream_state[seq] = "blocked"
+            logger.info("TTS stream seq=%d blocked（判定拒绝，剩余分片丢弃）", seq)
+        return
+    if kind == _SEND_CHUNK:
+        state = _send_stream_state.get(seq)
+        if state == "streaming":
+            try:
+                playback_port().push_tts_stream_data(item[3], seq, item[1])
+            except Exception:
+                logger.exception("tts stream data failed seq=%d", seq)
+        elif state == "held":
+            _send_held_pcm.setdefault(seq, []).append(item[1])
+        elif state != "blocked":
+            # 没有首片就来了分片=不该发生的状态错位：留痕丢弃
+            logger.warning("TTS stream seq=%d chunk without start（丢弃）", seq)
+        return
+    if kind == _SEND_END:
+        _, ok, text, iid, t0, reply_ts = item
+        state = _send_stream_state.pop(seq, None)
+        held = _send_held_pcm.pop(seq, None)
+        sent_ok = False
+        try:
+            if state == "streaming":
+                sent_ok = bool(playback_port().push_tts_stream_end(iid, seq, ok))
+            elif state == "held":
+                # 扣住段收尾：攒成整段 WAV 走旧扣住路（整段进 hold 队，停嘴补播）
+                sent_ok = bool(playback_port().hold_tts_stream(
+                    iid, _pcm24_to_wav(b"".join(held or [])), text, seq, t0, reply_ts))
+            elif state is None:
+                logger.info("TTS stream seq=%d skip（未发出任何分片即失败，占位越过）", seq)
+            # blocked：判定拒绝，收尾即收，无副作用
+        except Exception:
+            logger.exception("tts stream end failed seq=%d", seq)
+        finally:
+            with _send_outbox_lock:
+                _send_inflight.discard(seq)   # 结束片=本段在飞完成，下一段才可发
+        if sent_ok:
+            if seq >= 0:
+                seg_log = _web_segment_log.setdefault(iid, [])
+                seg_log.append((seq, text))
+                _web_last_push_at[iid] = time.time()
+                del seg_log[:-40]  # 有界：只留最近的（恢复窗口只看最近一轮）
+            _push_activity += 1
+            logger.info("voice → web browser (stream): %d chars", len(text))
+        return
+    logger.warning("TTS send unknown item seq=%d kind=%r（丢弃）", seq, kind)
 
 
 def _send_worker_loop() -> None:
@@ -1107,17 +1260,30 @@ def _doubao_ws_store(key: str, ws) -> None:
 
 def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
                   instance_id: str = "", section_id: str = "",
-                  _retry: bool = True) -> bytes:
+                  on_chunk=None, _retry: bool = True) -> bytes:
     """豆包单向流式合成 → WAV 字节（24k/16bit/mono）。凭据见 _doubao_creds。
 
     ``section_id``（TTS2.0）：跨请求会话 ID，同一轮回复全段共用；并配合
-    连接复用（上方缓存注释）——服务端会话连续性锚在连接生命周期，一段
-    一连接会退化成 N 个独立小会话（韵律逐请求抽卡=跨句音色漂移）。"""
+    连接复用（上方缓存注释）——服务端一段一连接会退化成 N 个独立小会话
+    （韵律逐请求抽卡=跨句音色漂移）。
+
+    ``on_chunk``：流式出口（B4 流式下发）。给了就**每收一帧音频原样回调**
+    （24k/16bit/mono 裸 PCM，未去首尾静音），调用方边收边往下发；返回值仍
+    是完整 WAV（段尾时长/回声基准用）。云端首帧 ~0.4s 就到，攒整段的那
+    1~3s 是我们攒出来的——回调把它拆掉。注意：已经回调过的流不再走「复用
+    连接坏了→重连重试」——重试会从头再发一遍=前段音频重复播。"""
     import io as _io
     import json as _json
     import uuid as _uuid
     import wave as _wave
     from websocket import create_connection as _cw
+
+    emitted = False
+
+    def _emit(d: bytes) -> None:
+        nonlocal emitted
+        emitted = True
+        on_chunk(d)
 
     app_id, access_token = _doubao_creds(instance_id)
     if not (app_id and access_token):
@@ -1183,6 +1349,8 @@ def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
             data = bytes(res[pos:pos + payload_len])
             if msg_type == 0b1011:  # 音频帧
                 pcm += data
+                if on_chunk is not None and data:
+                    _emit(data)
             elif event == 152:  # SessionFinished
                 break
             elif event == 153:  # SessionFailed
@@ -1202,12 +1370,13 @@ def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
             with _doubao_ws_cache_guard:
                 _doubao_ws_cache.pop(key, None)
             _doubao_ws_drop(entry)
-        if reused and _retry:
-            # 复用连接已坏（服务端提前关/协议失步）：回退一次性连接重试一次
+        if reused and _retry and not emitted:
+            # 复用连接已坏（服务端提前关/协议失步）：回退一次性连接重试一次。
+            # 已经流出去帧的流不重试——重试=从头再发=前段重复播（B4 流式口径）
             logger.warning("doubao TTS reused conn failed → fresh retry: %r", text[:20])
             return _doubao_synth(text, speaker, rate, timeout=timeout,
                                  instance_id=instance_id, section_id=section_id,
-                                 _retry=False)
+                                 on_chunk=on_chunk, _retry=False)
         raise
     finally:
         if _sec_lk is not None:
@@ -1357,17 +1526,18 @@ def _voxcpm_synth(text: str, voice: str) -> bytes:
 
 
 def _synth_one(text: str, voice: str, rate: str, iid: str = "",
-               section_id: str = "") -> tuple[bytes, str]:
+               section_id: str = "", on_chunk=None) -> tuple[bytes, str]:
     """合成一段文本为音频字节 ``(data, ext)``。引擎按 voice 名分流，失败自动降级 say。
 
     （2026-11-09 收口：gen 位退役——段合法性裁决在 master 收货点，合成层无状态。）
     ``section_id``：豆包 TTS2.0 跨段会话 ID（同一轮回复共用，音色/韵律续合成）。
+    ``on_chunk``：流式出口（仅豆包支持，B4）——见 _doubao_synth。
     """
     if (voice or "").startswith("doubao:"):
         # 豆包（火山）2.0（2026-11-01 接入）：doubao:<speaker_id>。失败降级本地链
         try:
             return _doubao_synth(text, voice[7:], rate, instance_id=iid,
-                                 section_id=section_id), "wav"
+                                 section_id=section_id, on_chunk=on_chunk), "wav"
         except Exception as exc:
             logger.warning("doubao synth failed: %s (%s) — fallback local", str(exc)[:120], text[:30])
             _notify_engine_fallback(iid, "doubao")

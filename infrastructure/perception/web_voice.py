@@ -698,6 +698,21 @@ class WebVoiceSession:
 
         返回 None = 核心出错，调用方落回旧门的收货裁决。
         """
+        verdict = self.speak_floor_verdict(text, seq, reply_ts)
+        if verdict is None:
+            return None
+        if not verdict:
+            return False
+        return self.push_tts_audio(wav_bytes, text, seq)
+
+    def speak_floor_verdict(self, text: str, seq: int,
+                            reply_ts: float) -> bool | None:
+        """插话失败门的纯判定（B4 流式：首片裁决不带音频，整段口共用同一份）。
+
+        返回 True=可播；False=让位/作废（让位记账、作废水位、切断信号等
+        副作用在判定点发生，与 push_tts_under_floor 逐字一致）；
+        None=核心出错，调用方落回旧门。
+        """
         if self._core is None:
             return None
         if reply_ts and reply_ts < self._void_reply_ts:
@@ -726,7 +741,7 @@ class WebVoiceSession:
             except Exception:
                 logger.debug("yield cut signal failed", exc_info=True)
             return False
-        return self.push_tts_audio(wav_bytes, text, seq)
+        return True
 
     def _yield_tts(self, text: str, why: str, seq: int) -> None:
         """一段语音没播出去：文本记账（随对方下一句话提交带出），不丢内容。"""
@@ -949,24 +964,8 @@ class WebVoiceSession:
             # "播出中"，让已有覆盖率门在壳模式复活。
             self._last_tts_sent_at = time.time()
             self._core_event("segment_sent", seq, text)   # 判定门核心（B3）：段进待播队列
-            # ── 自动静默基准=「他说完了」锚（2026-11-11 zhp：以 TTS 播完/
-            # 打断为时机，非模型吐字时刻）──每段下发时把锚刷到「现在+本段
-            # 时长+1s 壳缓冲余量」。合成发送与播放大体同速（outbox 串行、
-            # 壳缓冲仅数段），末段的估计≈真播完；守卫 `now-锚<阈值` 对未来
-            # 值天然成立，无需定时器。打断/真人开口以真时刻覆盖（锚只前进）。
-            try:
-                import io as _io
-                import wave as _wp
-
-                with _wp.open(_io.BytesIO(wav_bytes)) as _w:
-                    _dur = _w.getnframes() / float(_w.getframerate() or 1)
-                # 壳串播队列累计（2026-11-11「打断不生效」根修）：段是排队
-                # 串播的，播完点=上段播完点+本段时长，不是本段发送时刻——
-                # 发送 4s 播 65s 的长回复，尾段几十秒内判定层必须仍认为
-                # "在播"（见 _shell_queue_end_at 注释）
-                self._note_shell_queue_segment(_dur)
-            except Exception:
-                logger.debug("voice-play-end estimate failed", exc_info=True)
+            # ── 自动静默基准 / 回声比对基准 → _note_audio_played（流式口共用）
+            self._note_audio_played(wav_bytes)
             # ── 回声比对窗单源化（2026-11-05 zhp 实测回声依旧穿透）──
             # 此前窗口只靠 note_agent_reply（express 全文）/ prespeak 登记——
             # 发送链任何一环漏调（实测 23:10 轮 express 未登记）→ 窗口空 →
@@ -980,49 +979,6 @@ class WebVoiceSession:
                     )
             except Exception:
                 logger.debug("echo window note on push failed", exc_info=True)
-            # ── TTS 回声基准（2026-11-01 zhp"回声问题非常大"根治）──
-            # 扬声器模式下 mic 会收回小满自己的声音，转写回来后文本覆盖率
-            # 闸门拦不住意译碎片（实测 0.36-0.50 漏网触发"白字即停"，它一直
-            # 在打断它自己；声纹门禁对未注册声音也放行）。声纹是比文本硬
-            # 得多的判据：这里顺手留一段刚播音频的嵌入，_on_sentence 先和
-            # 它比——同一把声音 = 回声，直接丢。
-            # ⚠ 采样率坑（实测）：TTS WAV 有 16k(v2)/24k(超拟人·say) 两种，
-            # embed 固定按 16k 喂——24k 当 16k 喂会把基频扭曲成内容噪声
-            # （同声音 cos 掉到 0.1x），必须先线性重采样。
-            try:
-                import io as _io
-                import wave as _wave
-
-                import numpy as _np
-
-                with _wave.open(_io.BytesIO(wav_bytes)) as w:
-                    rate = w.getframerate()
-                    pcm = w.readframes(w.getnframes())
-                x = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32)
-                if x.size >= rate:  # ≥1s 才值得提
-                    if rate != 16000:
-                        n = int(len(x) * 16000 / rate)
-                        x = _np.interp(
-                            _np.linspace(0, len(x) - 1, n), _np.arange(len(x)), x
-                        )
-                    from infrastructure.perception.voiceprint import embed as _embed
-
-                    emb = _embed(x.astype(_np.int16).tobytes())
-                    if emb is not None:
-                        self._tts_echo_embed = emb
-                        self._tts_echo_at = time.time()
-                        # ── agent 回声档（2026-11-01 12:31 zhp"你的声音一定要
-                        #    被拦截"）：播报即喂声纹库，回声与真人走同一条
-                        #    identify 链路，命中 background 档自动拦。──
-                        try:
-                            from infrastructure.perception.speaker_registry import (
-                                get_speaker_registry as _gsr,
-                            )
-                            _gsr(self.instance_id).enroll_agent(_np.asarray(emb, dtype=_np.float32))
-                        except Exception:
-                            logger.debug("agent enroll failed", exc_info=True)
-            except Exception:
-                logger.debug("tts echo embed failed", exc_info=True)
             # ── 链路计时锚点⑥：首块音频推达浏览器。不立即收表——留 1.5s 等
             # "实际起播"回报（锚点⑦），等不到再出（播放回报丢失的兜底）。
             t = self._turn_timing
@@ -1035,6 +991,155 @@ class WebVoiceSession:
         except Exception:
             logger.debug("push_tts_audio failed (client gone?)", exc_info=True)
             return False
+
+    def _note_audio_played(self, wav_bytes: bytes) -> None:
+        """段级「声音真实下发」副作用：自动静默锚 + 回声比对基准 + agent 档。
+
+        整段口（_push_tts_send）与流式口（tts_stream_end）共用——单一归属，
+        两口的效果必须一致（回声窗少一边=回声拦截半套，12-05 的教训）。"""
+        # ── 自动静默基准=「他说完了」锚（2026-11-11 zhp：以 TTS 播完/
+        # 打断为时机，非模型吐字时刻）──每段下发时把锚刷到「现在+本段
+        # 时长+1s 壳缓冲余量」。合成发送与播放大体同速（outbox 串行、
+        # 壳缓冲仅数段），末段的估计≈真播完；守卫 `now-锚<阈值` 对未来
+        # 值天然成立，无需定时器。打断/真人开口以真时刻覆盖（锚只前进）。
+        wav = wav_bytes
+        try:
+            import io as _io
+            import wave as _wp
+
+            with _wp.open(_io.BytesIO(wav_bytes)) as _w:
+                _dur = _w.getnframes() / float(_w.getframerate() or 1)
+            # 壳串播队列累计（2026-11-11「打断不生效」根修）：段是排队
+            # 串播的，播完点=上段播完点+本段时长，不是本段发送时刻——
+            # 发送 4s 播 65s 的长回复，尾段几十秒内判定层必须仍认为
+            # "在播"（见 _shell_queue_end_at 注释）
+            self._note_shell_queue_segment(_dur)
+        except Exception:
+            logger.debug("voice-play-end estimate failed", exc_info=True)
+        # ── TTS 回声基准（2026-11-01 zhp"回声问题非常大"根治）──
+        # 扬声器模式下 mic 会收回小满自己的声音，转写回来后文本覆盖率
+        # 闸门拦不住意译碎片（实测 0.36-0.50 漏网触发"白字即停"，它一直
+        # 在打断它自己；声纹门禁对未注册声音也放行）。声纹是比文本硬
+        # 得多的判据：这里顺手留一段刚播音频的嵌入，_on_sentence 先和
+        # 它比——同一把声音 = 回声，直接丢。
+        # ⚠ 采样率坑（实测）：TTS WAV 有 16k(v2)/24k(超拟人·say) 两种，
+        # embed 固定按 16k 喂——24k 当 16k 喂会把基频扭曲成内容噪声
+        # （同声音 cos 掉到 0.1x），必须先线性重采样。
+        try:
+            import io as _io
+            import wave as _wave
+
+            import numpy as _np
+
+            with _wave.open(_io.BytesIO(wav)) as w:
+                rate = w.getframerate()
+                pcm = w.readframes(w.getnframes())
+            x = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32)
+            if x.size >= rate:  # ≥1s 才值得提
+                if rate != 16000:
+                    n = int(len(x) * 16000 / rate)
+                    x = _np.interp(
+                        _np.linspace(0, len(x) - 1, n), _np.arange(len(x)), x
+                    )
+                from infrastructure.perception.voiceprint import embed as _embed
+
+                emb = _embed(x.astype(_np.int16).tobytes())
+                if emb is not None:
+                    self._tts_echo_embed = emb
+                    self._tts_echo_at = time.time()
+                    # ── agent 回声档（2026-11-01 12:31 zhp"你的声音一定要
+                    #    被拦截"）：播报即喂声纹库，回声与真人走同一条
+                    #    identify 链路，命中 background 档自动拦。──
+                    try:
+                        from infrastructure.perception.speaker_registry import (
+                            get_speaker_registry as _gsr,
+                        )
+                        _gsr(self.instance_id).enroll_agent(_np.asarray(emb, dtype=_np.float32))
+                    except Exception:
+                        logger.debug("agent enroll failed", exc_info=True)
+        except Exception:
+            logger.debug("tts echo embed failed", exc_info=True)
+
+    # ── 流式下发段（B4）：一段的分片按序直推；结束标记=本段播完的唯一判据 ──
+
+    def tts_stream_start(self, seq: int, text: str) -> bool:
+        """流式段开槽：文字标签 + 流开始标记。段级「下发时」副作用（历史/待播
+        队列/回声文本窗/计时锚）照旧在段粒度，与整段口逐项一致。"""
+        push_json = self._push_client
+        fn = getattr(self, "_push_binary", None)
+        if fn is None or push_json is None:
+            logger.info("TTS stream skip seq=%d（无下行通道）: %r", seq, text[:20])
+            return False
+        try:
+            logger.info("TTS web push seq=%d (stream start): %r", seq, text[:20])
+            if seq is not None and seq >= 0:
+                self._record_history("agent_seg", text, seq=seq)
+            push_json({"type": "tts_segment", "text": text, "seq": seq})
+            push_json({"type": "tts_stream_start", "seq": seq, "rate": 24000})
+            self._last_tts_sent_at = time.time()
+            self._core_event("segment_sent", seq, text)   # 判定门核心（B3）：段进待播队列
+            try:
+                if (text or "").strip():
+                    self._agent_recent_text = (
+                        (self._agent_recent_text + "\n" + text)[-2400:]
+                    )
+            except Exception:
+                logger.debug("echo window note on push failed", exc_info=True)
+            self._stream_seq = seq
+            self._stream_buf = bytearray()
+            # 链路计时锚点⑥（流式=首片到达，比整段口更接近真相）
+            t = self._turn_timing
+            if t is not None and "push" not in t:
+                if t.get("wake") is None:
+                    t["wake"] = t.get("flush", t.get("asr"))
+                t["push"] = time.time()
+                self._timing_emit_at = time.time() + 1.5
+            return True
+        except Exception:
+            logger.debug("tts_stream_start failed (client gone?)", exc_info=True)
+            return False
+
+    def tts_stream_data(self, seq: int, pcm: bytes) -> bool:
+        """流式段一片裸 PCM（24k/16bit/mono）直推页面。"""
+        fn = getattr(self, "_push_binary", None)
+        if fn is None or getattr(self, "_stream_seq", -1) != seq:
+            return False
+        try:
+            fn(bytes(pcm))
+            self._stream_buf.extend(pcm)
+            return True
+        except Exception:
+            logger.debug("tts_stream_data failed (client gone?)", exc_info=True)
+            return False
+
+    def tts_stream_end(self, seq: int, ok: bool) -> bool:
+        """流式段收尾：结束标记下行（壳据此判本段播完），段尾副作用（时长锚/
+        回声基准）在此结算——与整段口同一个 _note_audio_played。"""
+        push_json = self._push_client
+        if push_json is None or getattr(self, "_stream_seq", -1) != seq:
+            return False
+        try:
+            push_json({"type": "tts_stream_end", "seq": seq, "ok": bool(ok)})
+        except Exception:
+            logger.debug("tts_stream_end failed (client gone?)", exc_info=True)
+            return False
+        pcm = bytes(self._stream_buf)
+        self._stream_seq = -1
+        self._stream_buf = bytearray()
+        try:
+            import io as _io
+            import wave as _wp
+
+            buf = _io.BytesIO()
+            with _wp.open(buf, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(24000)
+                w.writeframes(pcm)
+            self._note_audio_played(buf.getvalue())
+        except Exception:
+            logger.debug("stream end side effects failed", exc_info=True)
+        return True
 
     def _push_turn_timing(self) -> None:
         """链路七段分解下发（一轮一次，收表即清）。
@@ -4472,6 +4577,28 @@ class WebVoiceHub:
         不排队、不补播，这条回复其余段作废）；shadow 模式旧门照常执行，
         新门的结论同步算一遍记进分歧账。
         """
+        verdict, session = self._tts_admit(instance_id, text, seq, t0, reply_ts)
+        if verdict == "ok":
+            return bool(session.push_tts_audio(wav_bytes, text, seq))
+        if verdict == "hold":
+            # 判定为扣住：整段就地入 hold 队（打断记账随判定走，这里补记账）
+            if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
+                session.note_interrupted_tts(text)
+            session.hold_tts_audio(wav_bytes, text, seq, reply_ts)
+            return False
+        return False if verdict == "drop" else None
+
+    def _tts_admit(self, instance_id: str, text: str, seq: int,
+                   t0: float, reply_ts: float) -> "tuple[str, Any]":
+        """收货裁决（判定一次裁定一段；整段口与 B4 流式首片共用同一判定序）。
+
+        返回 (verdict, session)：verdict ∈ "ok"/"hold"/"drop"/None。
+        None=本进程无该实例会话（调用方走跨进程兜底）；"hold"=应扣住
+        （出口冻结/用户在说话）——调用方负责入队（整段就地入队；流式攒满
+        经 hold_tts_stream 入队）。副作用（floor 让位记账/shadow 对账）与
+        旧收货点逐字一致；打断记账（note_interrupted_tts）归调用方，
+        避免流式口判定+收尾各记一遍。
+        """
         session = self._session
         has_session = session is not None and session.instance_id == instance_id
         try:
@@ -4479,18 +4606,18 @@ class WebVoiceHub:
 
             if not is_tts_enabled(instance_id):
                 logger.info("web tts drop (speaker off) seq=%s: %r", seq, text[:24])
-                return False
+                return "drop", session
         except Exception:
             logger.debug("push speaker gate check failed", exc_info=True)
         if t0 and t0 < self._drop_until.get(instance_id, 0.0):
             logger.info("web tts drop (superseded by clear) seq=%s: %r", seq, text[:24])
-            return False
+            return "drop", session
         if not has_session:
-            return None
+            return None, session
         if session.floor_active:
-            ok = session.push_tts_under_floor(wav_bytes, text, seq, reply_ts)
+            ok = session.speak_floor_verdict(text, seq, reply_ts)
             if ok is not None:
-                return ok
+                return ("ok" if ok else "drop"), session
             # None = 核心出错：落回下面的旧门裁决
         # 旧回复尾巴判前置（2026-11-10 B 修配套）：扣住释放走 session 直推，
         # 不再过本点——作废段必须在扣住前拦掉，否则释放时会漏网播出。
@@ -4499,30 +4626,59 @@ class WebVoiceHub:
                 "web tts drop (stale reply tail) seq=%s reply_ts=%.2f < void=%.2f: %r",
                 seq, reply_ts, getattr(session, "_void_reply_ts", 0.0), text[:24],
             )
-            return False
+            return "drop", session
         if session._held_tts:
             # 保序铁律（22:49:44 实锤 seq=6 插队已押的 3/4/5 → 先播后说的）：
             # 押有段=出口冻结，后到段一律排队尾（队头阻塞=正确的保序形态），
             # 换气残烟不再构成插队通道；停嘴 2s 释放按扣住顺序补播。
-            if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
-                session.note_interrupted_tts(text)
-            session.hold_tts_audio(wav_bytes, text, seq, reply_ts)
             logger.info("web tts hold (ordering freeze) seq=%s: %r", seq, text[:24])
             session.shadow_compare_play(False, seq, text)   # shadow：插话失败门对账
-            return False
+            return "hold", session
         if session.user_speaking_window():
             # 迟放好过吞（2026-11-10 zhp B 修）：真在说话（近 1.5s 有人声）才
             # 扣住待放；窗口残烟（单帧误报后无真声）直接放行。旧逻辑扣住即
             # 永久吞且无释放机制——11:23:59 一条误报扣死整条回复（seq=1/2/3）。
             if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
-                session.note_interrupted_tts(text)
-                session.hold_tts_audio(wav_bytes, text, seq, reply_ts)
                 logger.info("web tts hold (user speaking) seq=%s: %r", seq, text[:24])
                 session.shadow_compare_play(False, seq, text)   # shadow：插话失败门对账
-                return False   # 扣住待放（2s 无真声由 feed_pcm 补播）；文本已记账
+                return "hold", session   # 扣住待放（2s 无真声由 feed_pcm 补播）
             logger.info("web tts 放行（窗口残烟已散）seq=%s: %r", seq, text[:24])
         session.shadow_compare_play(True, seq, text)   # shadow：插话失败门对账
-        return bool(session.push_tts_audio(wav_bytes, text, seq))
+        return "ok", session
+
+    def push_tts_stream_start(self, instance_id: str, seq: int, text: str,
+                              t0: float = 0.0, reply_ts: float = 0.0) -> "str | None":
+        """流式段首片裁决（B4）：判定一次裁定整段（见 ports.PlaybackPort）。"""
+        verdict, session = self._tts_admit(instance_id, text, seq, t0, reply_ts)
+        if verdict == "ok":
+            return "ok" if session.tts_stream_start(seq, text) else "drop"
+        return verdict   # "hold"（攒整段，收尾走 hold_tts_stream）/"drop"/None
+
+    def push_tts_stream_data(self, instance_id: str, seq: int, pcm: bytes) -> bool:
+        """已过裁决的流式段：一片裸 PCM 直推页面。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return False
+        return session.tts_stream_data(seq, pcm)
+
+    def push_tts_stream_end(self, instance_id: str, seq: int, ok: bool) -> bool:
+        """流式段收尾：结束标记下行 + 段尾副作用结算。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return False
+        return session.tts_stream_end(seq, ok)
+
+    def hold_tts_stream(self, instance_id: str, wav_bytes: bytes, text: str,
+                        seq: int = -1, t0: float = 0.0, reply_ts: float = 0.0) -> bool:
+        """扣住的流式段收尾：攒成的整段 WAV 按旧扣住路入 hold 队（语义不变）。
+        打断记账与旧口同款：判定时不记、入队时记一次（近 1.5s 有真声才记）。"""
+        session = self._session
+        if session is None or session.instance_id != instance_id:
+            return False
+        if time.time() - getattr(session, "_last_vad_speech_at", 0.0) < 1.5:
+            session.note_interrupted_tts(text)
+        session.hold_tts_audio(wav_bytes, text, seq, reply_ts)
+        return True
 
     def drop_tts_from(self, instance_id: str, ts: float) -> float:
         """设清空水位（统一清空动作 stop_playback 的裁决材料写入点）。

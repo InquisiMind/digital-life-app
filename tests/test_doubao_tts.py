@@ -325,7 +325,7 @@ def test_rate_to_doubao_speech_rate():
 def test_synth_one_doubao_routes(monkeypatch):
     captured: dict = {}
 
-    def fake_synth(text, speaker, rate, instance_id="", section_id=""):
+    def fake_synth(text, speaker, rate, instance_id="", section_id="", on_chunk=None):
         captured.update(text=text, speaker=speaker, instance_id=instance_id,
                         section_id=section_id)
         return b"DOUBAOWAV"

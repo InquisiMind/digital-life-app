@@ -221,14 +221,41 @@ fn emit_st(app: &AppHandle, text: &str, liv: bool) {
 
 // ────────────────────────── WAV 解码（hound，开源）──────────────────────────
 
-struct Clip {
-    samples: Vec<f32>,
-    rate: u32,
-    /// 段号与文本标签（配对自先行到达的 tts_segment JSON；-1=未配对）。
-    /// 打断位置回传的材料（2026-11-09 zhp"打断位置事件注入"）。
-    seq: i64,
-    text: String,
+/// 播放线程的输入项（主队列 rx）。主队列保持「一个 Clip=一个完整可播单位」：
+/// Whole=旧协议整段（本地引擎、流式开关关：完整 WAV 一次到）；
+/// StreamStart=B4 流式段开场（分片不进主队列，走 STREAM_* 侧通道——流式段播着
+/// 的时候下一段的 StreamStart 可能已在主队列排着，分片混进去会错序）。
+enum Clip {
+    Whole {
+        samples: Vec<f32>,
+        rate: u32,
+        /// 段号与文本标签（配对自先行到达的 tts_segment JSON；-1=未配对）。
+        /// 打断位置回传的材料（2026-11-09 zhp"打断位置事件注入"）。
+        seq: i64,
+        text: String,
+    },
+    StreamStart {
+        /// 云端合成采样率（24000）
+        rate: u32,
+        seq: i64,
+        text: String,
+    },
 }
+
+/// B4 流式段的分片与收尾标记（STREAM_* 侧通道）。
+enum StreamItem {
+    /// 裸 PCM：16bit LE / 单声道 / 云端采样率
+    Data(Vec<u8>),
+    /// 段收尾（引擎 END 标记；false=合成中断，播到已到的半截为止）。
+    /// 这是本段完成的唯一信号——槽位 open 翻 false 后，播到槽底才算完。
+    End(bool),
+}
+
+/// 在播流式段的分片通道。装上（tts_stream_start）=下行二进制按裸 PCM 分片路由；
+/// 拆掉（tts_stream_end / 断线清理）=恢复整段 WAV 解码。接收端由 play_stream
+/// 取走，此后迟到的分片 send 失败即弃——打断后零残留出声，不需要逐片判代际。
+static STREAM_TX: Mutex<Option<std::sync::mpsc::Sender<StreamItem>>> = Mutex::new(None);
+static STREAM_RX: Mutex<Option<std::sync::mpsc::Receiver<StreamItem>>> = Mutex::new(None);
 
 fn decode_wav(data: &[u8]) -> Result<Clip, String> {
     let cur = std::io::Cursor::new(data.to_vec());
@@ -259,7 +286,7 @@ fn decode_wav(data: &[u8]) -> Result<Clip, String> {
     if ch > 1 && !mono.is_empty() {
         mono = mono.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
     }
-    Ok(Clip { samples: mono, rate, seq: -1, text: String::new() })
+    Ok(Clip::Whole { samples: mono, rate, seq: -1, text: String::new() })
 }
 
 // ────────────────────────── 原生扬声器播放线程 ───────────────────────────
@@ -275,6 +302,25 @@ struct SegSlot {
     done: Option<std::sync::mpsc::Sender<()>>,
     seq: i64,
     text: String,
+    /// B4 流式段=未收尾（true）：播到槽底只是「等下一片」（回调填静音），
+    /// 不是播完。结束标记把它翻 false，播到槽底才算完——瞬时空槽绝不误判
+    /// 成段尾（整段模式恒 false，行为与旧版逐字节一致）。
+    open: bool,
+}
+
+/// 播放回调的槽位推进（提出为纯函数供单测）：填输出、推进游标，返回
+/// 「本回调后槽位是否该收（取走+发 done）」。B4 语义：open=true 的流式槽
+/// 播到槽底只是等下一片（填静音），不算完；收尾（open=false）播到槽底=完。
+fn slot_advance(seg: &mut SegSlot, out: &mut [f32]) -> bool {
+    for o in out.iter_mut() {
+        if seg.pos < seg.data.len() {
+            *o = seg.data[seg.pos];
+            seg.pos += 1;
+        } else {
+            *o = 0.0;
+        }
+    }
+    seg.pos >= seg.data.len() && !seg.open
 }
 // 播放打断（2026-11-05 zhp "重叠/重播旧句/播前一句"根治）：引擎打断（用户
 // 开口→stop_playback）会下发 stop_tts/barge_in，壳此前不处理→排队的旧段照
@@ -363,6 +409,68 @@ fn to_device(samples: &[f32], src_rate: u32, dst_rate: u32, ch: usize) -> Vec<f3
     frames
 }
 
+/// 跨分片连续的线性插值重采样器（B4 流式段）：分片边界保留「游标+尾巴」，
+/// 下一片接上继续插——分片喂入与一次性喂入逐样本一致（测试锁定）。
+/// 吃裸 PCM（16bit LE 单声道，云端采样率），吐设备格式交织帧。
+struct StreamResampler {
+    /// 源率单声道样本；已消费头部在每次 take 后丢弃（游标归位重算）
+    carry: Vec<f32>,
+    /// 相对 carry 头部的插值游标（分数）
+    pos: f64,
+    src_rate: u32,
+}
+
+impl StreamResampler {
+    fn new(src_rate: u32) -> Self {
+        Self { carry: Vec::new(), pos: 0.0, src_rate }
+    }
+
+    fn push_pcm(&mut self, pcm: &[u8]) {
+        self.carry.reserve(pcm.len() / 2 + 8);
+        for c in pcm.chunks_exact(2) {
+            self.carry.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+        }
+    }
+
+    /// 已缓冲的源样本数（预缓冲判据）
+    fn buffered(&self) -> usize {
+        self.carry.len()
+    }
+
+    /// 吐出当前能插出的所有设备格式帧。flush=true 时把最后悬着的样本直出
+    ///（恰好一枚，段尾精确收口，与 to_device 的尾样本语义一致）。
+    fn take_frames(&mut self, dst_rate: u32, ch: usize, flush: bool) -> Vec<f32> {
+        let step = self.src_rate as f64 / dst_rate as f64;
+        let mut frames = Vec::new();
+        loop {
+            let i0 = self.pos as usize;
+            if i0 + 1 < self.carry.len() {
+                let frac = (self.pos - i0 as f64) as f32;
+                let v = self.carry[i0] * (1.0 - frac) + self.carry[i0 + 1] * frac;
+                for _ in 0..ch {
+                    frames.push(v);
+                }
+                self.pos += step;
+            } else if flush && i0 < self.carry.len() {
+                let v = self.carry[i0];
+                for _ in 0..ch {
+                    frames.push(v);
+                }
+                break;   // flush 只补最后悬着的一枚
+            } else {
+                break;
+            }
+        }
+        // 扔掉已消费头部：游标减去整段偏移，carry 紧凑化
+        let keep_from = self.pos as usize;
+        if keep_from > 0 {
+            self.carry.drain(..keep_from);
+            self.pos -= keep_from as f64;
+        }
+        frames
+    }
+}
+
 /// 在指定输出设备上建一路播放流并跑起来。建不成=什么都不留（调用方继续用旧嘴）。
 fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSink, String> {
     let name = device.name().unwrap_or_default();
@@ -379,15 +487,9 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared) -> Result<OutSin
             move |out: &mut [f32], _| {
                 let mut g = s_slot.lock().unwrap();
                 if let Some(seg) = g.as_mut() {
-                    for o in out.iter_mut() {
-                        if seg.pos < seg.data.len() {
-                            *o = seg.data[seg.pos];
-                            seg.pos += 1;
-                        } else {
-                            *o = 0.0;
-                        }
-                    }
-                    if seg.pos >= seg.data.len() {
+                    // B4：流式槽（open=true）播到槽底=填静音等下一片，不收；
+                    // 收尾（open=false）播到槽底才取槽+发 done
+                    if slot_advance(seg, out) {
                         let SegSlot { done, .. } = g.take().unwrap();
                         if let Some(tx) = done {
                             let _ = tx.send(());
@@ -462,8 +564,10 @@ fn follow_output(host: &cpal::Host, cur: OutSink, shared: &'static PlayShared) -
     }
 }
 
-/// 放一段进当前嘴的槽位并等它消费完（或被打断）。返回时这段已经出过声/作废。
-fn play_clip(shared: &'static PlayShared, sink: &OutSink, clip: Clip, my_gen: &mut u64,
+/// 放一段（整段模式）进当前嘴的槽位并等它消费完（或被打断）。
+/// 返回时这段已经出过声/作废。
+fn play_clip(shared: &'static PlayShared, sink: &OutSink, samples: Vec<f32>, rate: u32,
+             seq: i64, text: &str, my_gen: &mut u64,
              rx: &std::sync::mpsc::Receiver<Clip>, app: &AppHandle) {
     // 从空闲醒来先消化陈年打断缺口（2026-11-09 19:31 判案）：阻塞开始时
     // rx 必空，此刻取到的段与队列里排着的段均为打断后引擎推送的新段
@@ -475,10 +579,10 @@ fn play_clip(shared: &'static PlayShared, sink: &OutSink, clip: Clip, my_gen: &m
         log_voice(&format!("空闲期间打断消化 {}→{}", my_gen, cur0));
         *my_gen = cur0;
     }
-    log_voice(&format!("play take {} 样本 rate={}", clip.samples.len(), clip.rate));
+    log_voice(&format!("play take {} 样本 rate={}", samples.len(), rate));
     let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": true}));
     // 单声道 → 当前这台设备的格式（采样率、声道数）。设备换了，下一段按新设备的来
-    let frames = to_device(&clip.samples, clip.rate, sink.rate, sink.ch);
+    let frames = to_device(&samples, rate, sink.rate, sink.ch);
     // 换槽位 + 等消费完。代际基线语义（2026-11-09 19:19 判案根治）：player 持有
     // my_gen=自我最后一次确认的代际，放槽前锁内比"当前 abort != my_gen"——
     // 旧实现 load 当前值再比当前值恒等恒过，打断落在"取段→读值"窗口内被吞
@@ -498,11 +602,11 @@ fn play_clip(shared: &'static PlayShared, sink: &OutSink, clip: Clip, my_gen: &m
             return;
         }
         *g = Some(SegSlot { data: frames, pos: 0, done: Some(done_tx),
-                            seq: clip.seq, text: clip.text.clone() });
-        *shared.last_seg.lock().unwrap() = (clip.seq, clip.text.clone());
+                            seq, text: text.to_string(), open: false });
+        *shared.last_seg.lock().unwrap() = (seq, text.to_string());
     }
-    log_voice(&format!("play start gen={} seq={} {}", my_gen, clip.seq,
-                       clip.text.chars().take(16).collect::<String>()));
+    log_voice(&format!("play start gen={} seq={} {}", my_gen, seq,
+                       text.chars().take(16).collect::<String>()));
     send_playback_state(true);
     let mut aborted = false;
     let mut waited = 0;
@@ -541,6 +645,171 @@ fn play_clip(shared: &'static PlayShared, sink: &OutSink, clip: Clip, my_gen: &m
         let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
     } else {
         log_voice("play done（本段播完）");
+        send_playback_state(false);
+    }
+}
+
+// ── B4 流式段播放参数 ──
+/// 预缓冲：攒够这么多毫秒的源样本再开槽起播，盖住分片间网络抖动。云端首帧
+/// ~0.4s 就到、逐帧渐进（实测 33 帧/2.4s 音频），120ms≈首片+半片——起播仍比
+/// 「整段攒完」快一个量级，且槽内总有存货（回调填静音的概率趋近零）。
+const STREAM_PREBUF_MS: u64 = 120;
+/// 首片迟迟不到的兜底（云断流/极短段已尽）：超时按已有内容开槽
+const STREAM_FIRST_WAIT_MS: u64 = 800;
+/// 流式中途断供兜底：这么久一片没到，按收尾处理（END 可能已丢，别让槽位挂死）
+const STREAM_STALL_MS: u64 = 30_000;
+/// 收尾后的播完等待上限（与 play_clip 同款）
+const STREAM_DONE_WAIT_MS: u64 = 120_000;
+
+/// B4 流式段播放：预缓冲起播 → 分片边到边补槽 → END 收口。返回时本段已
+/// 播完/被打断/半截收尾。分片从 STREAM_RX 侧通道取（主队列保持整段单位）。
+/// 收货裁决引擎侧在首片已做过（判定一次裁定整段），壳侧逐片直进槽位。
+fn play_stream(shared: &'static PlayShared, sink: &OutSink, seg_rate: u32, seg_seq: i64,
+               seg_text: &str, my_gen: &mut u64, rx: &std::sync::mpsc::Receiver<Clip>,
+               app: &AppHandle) {
+    let Some(item_rx) = STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        log_voice("stream 无分片通道（异常）：段丢弃");
+        return;
+    };
+    // 空闲醒来先消化陈年打断缺口（同 play_clip，2026-11-09 判案）
+    let cur0 = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+    if cur0 != *my_gen {
+        *my_gen = cur0;
+    }
+    let mut rs = StreamResampler::new(seg_rate);
+    let target = (seg_rate as usize * STREAM_PREBUF_MS as usize / 1000).max(1);
+    let mut ended = false;
+    let mut n_chunks = 0usize;
+    let first_wait = std::time::Instant::now();
+    let mut last_data = std::time::Instant::now();
+    // 预缓冲：攒够再开槽（小段/断流超时就按已有内容走）
+    while rs.buffered() < target && !ended {
+        if shared.abort.load(std::sync::atomic::Ordering::SeqCst) != *my_gen {
+            return;   // 打断落在预缓冲期：接收端随返回丢弃，迟到分片即弃
+        }
+        match item_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(StreamItem::Data(pcm)) => {
+                rs.push_pcm(&pcm);
+                n_chunks += 1;
+                last_data = std::time::Instant::now();
+            }
+            Ok(StreamItem::End(_)) => { ended = true; }   // 预缓冲期就收尾=极短段，直接进槽等播完
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if first_wait.elapsed() >= Duration::from_millis(STREAM_FIRST_WAIT_MS) {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,   // 通道被拆（断线清理）
+        }
+    }
+    if rs.buffered() == 0 {
+        log_voice(&format!("stream 空段 seq={seg_seq}（零分片）跳过"));
+        return;
+    }
+    let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": true}));
+    // 换槽位 + 等收口后消费完。代际基线语义与 play_clip 同款（放槽前锁内比对）
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let mut g = shared.slot.lock().unwrap();
+        let cur = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+        if cur != *my_gen {
+            let mut dropped = 0;
+            while rx.try_recv().is_ok() { dropped += 1; }
+            log_voice(&format!("stream drop-stale（取段后发生过打断）清积压 {dropped} 段"));
+            *my_gen = cur;
+            let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+            return;
+        }
+        *g = Some(SegSlot { data: rs.take_frames(sink.rate, sink.ch, false), pos: 0,
+                            done: Some(done_tx), seq: seg_seq, text: seg_text.to_string(),
+                            open: !ended });
+        *shared.last_seg.lock().unwrap() = (seg_seq, seg_text.to_string());
+    }
+    log_voice(&format!("play stream start gen={} seq={} {}", my_gen, seg_seq,
+                       seg_text.chars().take(16).collect::<String>()));
+    send_playback_state(true);
+    let mut aborted = false;
+    let mut waited = 0u64;
+    loop {
+        if shared.abort.load(std::sync::atomic::Ordering::SeqCst) != *my_gen {
+            aborted = true;
+            break;
+        }
+        if !ended {
+            // 收片期：分片边到边补槽；END 翻 open（此后播到槽底=本段完）
+            match item_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(StreamItem::Data(pcm)) => {
+                    rs.push_pcm(&pcm);
+                    n_chunks += 1;
+                    last_data = std::time::Instant::now();
+                    let frames = rs.take_frames(sink.rate, sink.ch, false);
+                    if let Ok(mut g) = shared.slot.lock() {
+                        if let Some(seg) = g.as_mut() {
+                            seg.data.extend_from_slice(&frames);
+                        }
+                    }
+                }
+                Ok(StreamItem::End(e)) => {
+                    ended = true;
+                    if let Ok(mut g) = shared.slot.lock() {
+                        if let Some(seg) = g.as_mut() {
+                            seg.open = false;
+                        }
+                    }
+                    if !e {
+                        log_voice(&format!("stream 合成中断半截 seq={seg_seq}：播到已到内容为止"));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_data.elapsed() >= Duration::from_millis(STREAM_STALL_MS) {
+                        log_voice(&format!("stream 断供 {}s：按收尾处理", STREAM_STALL_MS / 1000));
+                        ended = true;
+                        if let Ok(mut g) = shared.slot.lock() {
+                            if let Some(seg) = g.as_mut() {
+                                seg.open = false;
+                            }
+                        }
+                    }
+                }
+                // 分片通道被拆（断线清理）：按半截收尾
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    ended = true;
+                    if let Ok(mut g) = shared.slot.lock() {
+                        if let Some(seg) = g.as_mut() {
+                            seg.open = false;
+                        }
+                    }
+                }
+            }
+            continue;   // 未收尾前不看 done（open 槽不会发 done）
+        }
+        // 收尾期：等播到槽底（槽位完整消费，与 play_clip 同款等待）
+        match done_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                waited += 100;
+                if waited > STREAM_DONE_WAIT_MS {
+                    eprintln!("playback: 流式段收尾超时，跳过");
+                    log_voice("stream 超时强制收口");
+                    *shared.slot.lock().unwrap() = None;
+                    break;
+                }
+            }
+            // 槽被 play_interrupt 清（done_tx 随 SegSlot drop）=被打断
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { aborted = true; break; }
+        }
+    }
+    if aborted {
+        // 打断：主队列积压照旧清（本回复后续段的 StreamStart 一并丢弃）；
+        // 分片接收端随本函数返回丢弃，此后迟到的分片在下行侧 send 失败即弃
+        let mut dropped = 0;
+        while rx.try_recv().is_ok() { dropped += 1; }
+        log_voice(&format!("stream aborted（播中被打断）清积压 {dropped} 段"));
+        *my_gen = shared.abort.load(std::sync::atomic::Ordering::SeqCst);
+        send_playback_state(false);
+        let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
+    } else {
+        log_voice(&format!("stream done（流式段播完）chunks={n_chunks}"));
         send_playback_state(false);
     }
 }
@@ -595,12 +864,24 @@ fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
                 sink = Some(follow_output(&host, sink.take().unwrap(), shared));
             }
             idle_since = None;
-            match &sink {
-                Some(s) => play_clip(shared, s, clip, &mut my_gen, &rx, &app),
-                None => {
-                    log_voice("play 丢段（张不起嘴：没有可用的输出设备）");
-                    send_playback_state(false);
-                }
+            match clip {
+                Clip::Whole { samples, rate, seq, text } => match &sink {
+                    Some(s) => play_clip(shared, s, samples, rate, seq, &text,
+                                         &mut my_gen, &rx, &app),
+                    None => {
+                        log_voice("play 丢段（张不起嘴：没有可用的输出设备）");
+                        send_playback_state(false);
+                    }
+                },
+                Clip::StreamStart { rate, seq, text } => match &sink {
+                    Some(s) => play_stream(shared, s, rate, seq, &text, &mut my_gen, &rx, &app),
+                    None => {
+                        log_voice("stream 丢段（张不起嘴：没有可用的输出设备）");
+                        // 分片通道一并拆：迟到的分片在下行侧 send 失败即弃
+                        *STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        send_playback_state(false);
+                    }
+                },
             }
         } else if sink.is_some() {
             // 空闲维护：跟设备 + 闲够了闭嘴（设备还给系统）。recv_timeout 超时
@@ -1102,18 +1383,18 @@ fn mic_thread(app: AppHandle) {
         if !path.is_empty() {
             eprintln!("[mic] WAV 注入模式: {path}");
             match decode_wav(&std::fs::read(&path).unwrap_or_default()) {
-                Ok(clip) => {
+                Ok(Clip::Whole { samples, rate, .. }) => {
                     // 重采样到 16k mono → i16 → 1280B/40ms 帧
-                    let step = clip.rate as f64 / 16000.0;
-                    let mut out16: Vec<i16> = Vec::with_capacity(clip.samples.len() + 16);
+                    let step = rate as f64 / 16000.0;
+                    let mut out16: Vec<i16> = Vec::with_capacity(samples.len() + 16);
                     let mut pos = 0.0f64;
-                    while pos < clip.samples.len() as f64 {
+                    while pos < samples.len() as f64 {
                         let i0 = pos as usize;
                         let frac = pos - i0 as f64;
-                        let v = if i0 + 1 < clip.samples.len() {
-                            clip.samples[i0] * (1.0 - frac as f32) + clip.samples[i0 + 1] * frac as f32
+                        let v = if i0 + 1 < samples.len() {
+                            samples[i0] * (1.0 - frac as f32) + samples[i0 + 1] * frac as f32
                         } else {
-                            clip.samples[i0]
+                            samples[i0]
                         };
                         out16.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
                         pos += step;
@@ -1142,6 +1423,7 @@ fn mic_thread(app: AppHandle) {
                     eprintln!("[mic] WAV 注入完成（{} 帧）", count);
                     return;
                 }
+                Ok(Clip::StreamStart { .. }) => unreachable!("decode_wav 只产整段"),
                 Err(e) => {
                     emit_ev(&app, "error", &format!("WAV 注入失败：{e}"));
                     return;
@@ -1554,24 +1836,37 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
         async move {
             match msg {
                 Message::Binary(b) => {
-                    log_voice(&format!("recv audio {}B", b.len()));
-                    // 解码留在收包顺序里（每段 1~3ms）。播放线程靠「进播放队列的
-                    // 顺序 = 到达顺序」区分被打断的段：挪成异步，被掐的段会排到
-                    // 打断之后才进队、照播出来。
-                    let res = tokio::task::spawn_blocking(move || decode_wav(&b)).await;
-                    match res {
-                        Ok(Ok(mut clip)) => {
-                            // 配对队头段标签（tts_segment JSON 先行到达；保序已由
-                            // 引擎发送端 outbox 保证，FIFO 配对无错位）
-                            let label = seg_labels.lock().unwrap().pop();
-                            if let Some((seq, text)) = label {
-                                clip.seq = seq;
-                                clip.text = text;
+                    // B4 流式路由：在播流式段（分片通道已装）=裸 PCM 分片走侧通道
+                    // 直进播放；否则=旧协议整段 WAV。整段解码留在收包顺序里（每段
+                    // 1~3ms）。播放线程靠「进播放队列的顺序 = 到达顺序」区分被打断
+                    // 的段：挪成异步，被掐的段会排到打断之后才进队、照播出来。
+                    let stream_tx = STREAM_TX
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .cloned();
+                    if let Some(tx) = stream_tx {
+                        // 接收端已被 play_stream 取走/打断丢弃=send 失败即弃
+                        //（迟到分片零残留，也绝不落进下面的 WAV 解码路径）
+                        let _ = tx.send(StreamItem::Data(b.to_vec()));
+                    } else {
+                        let res = tokio::task::spawn_blocking(move || decode_wav(&b)).await;
+                        match res {
+                            Ok(Ok(mut clip)) => {
+                                // 配对队头段标签（tts_segment JSON 先行到达；保序已由
+                                // 引擎发送端 outbox 保证，FIFO 配对无错位）
+                                let label = seg_labels.lock().unwrap().pop();
+                                if let Clip::Whole { seq, text, .. } = &mut clip {
+                                    if let Some((s, t)) = label {
+                                        *seq = s;
+                                        *text = t;
+                                    }
+                                }
+                                let _ = ptx.send(clip);
                             }
-                            let _ = ptx.send(clip);
+                            Ok(Err(e)) => eprintln!("decode: {e}"),
+                            Err(_) => {}
                         }
-                        Ok(Err(e)) => eprintln!("decode: {e}"),
-                        Err(_) => {}
                     }
                     Downflow::Continue
                 }
@@ -1606,10 +1901,41 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
                             }
                             "tts_segment" => {
                                 // 段标签入队（与后续 audio Binary 配对；打断位置
-                                // 回传材料）。seq 缺省 -1=无号段不参与位置回传
+                                // 回传材料）。seq 缺省 -1=无号段不参与位置回传。
+                                // B4 流式段同样先到这里，标签由 tts_stream_start 出队
                                 let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(-1);
                                 seg_labels.lock().unwrap().push((seq, text.clone()));
                                 emit_ev(app, "tts_segment", &text);
+                            }
+                            // B4 流式段开场：段标签出队 → 装分片通道 → StreamStart 进
+                            // 主播放队列（播放线程据此起 play_stream）。通道装上后，
+                            // 下行二进制改按裸 PCM 分片路由，不再走 WAV 解码。
+                            "tts_stream_start" => {
+                                let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                                let (label_seq, label_text) = seg_labels
+                                    .lock()
+                                    .unwrap()
+                                    .pop()
+                                    .unwrap_or((seq, text.clone()));
+                                let (tx, rx) = std::sync::mpsc::channel::<StreamItem>();
+                                *STREAM_TX.lock().unwrap() = Some(tx);
+                                *STREAM_RX.lock().unwrap() = Some(rx);
+                                let rate = v.get("rate").and_then(|x| x.as_u64()).unwrap_or(24000) as u32;
+                                let _ = ptx.send(Clip::StreamStart {
+                                    rate,
+                                    seq: label_seq,
+                                    text: label_text,
+                                });
+                            }
+                            // B4 流式段收尾：拆分片通道（此后迟到的分片 send 失败即弃），
+                            // 失败/正常标记随 End 进侧通道；播放线程把 open 翻 false，
+                            // 播到槽底才算完——END 是本段完成的唯一信号。
+                            "tts_stream_end" => {
+                                let ok_end = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                                let tx = STREAM_TX.lock().unwrap().take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(StreamItem::End(ok_end));
+                                }
                             }
                             "barge_in" => { play_interrupt(); emit_ev(app, "barge_in", ""); }
                             "stop_tts" => play_interrupt(),   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
@@ -1666,6 +1992,10 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
     // 撤下这条连接的上行出口：此后麦克风帧找不到出口即丢，不会排进一条已经死了
     // 的队列，也不会被下一条连接当成新音频收到
     *WS_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // B4：流式分片通道随连接拆——断线半截段此后迟到的分片 send 失败即弃，
+    // 不会串到下一条连接被误当成新回复的整段 WAV
+    *STREAM_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *STREAM_RX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     match end {
         SessionEnd::Evicted => {
             // 互踢：置停 + 明确不重连（外层见 RUNNING=false 收摊）
@@ -1769,6 +2099,84 @@ mod tests {
         let frames = out.len() / 2;
         assert!(frames as i64 - 48000 <= 1 && 48000 - frames as i64 <= 1, "frames={frames}");
         assert!(out.iter().all(|v| (v - 0.1).abs() < 1e-6));
+    }
+
+    // ── B4 流式下发：壳侧行为锁 ──
+
+    fn pcm_i16_bytes(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    /// 分片边界连续：分片喂入与一次性喂入逐样本一致（24k→48k 立体声，
+    /// 分片大小故意取非整步长——插值游标带分数跨片，最易错位）。
+    /// 与 play_clip 的整段 to_device 同为线性插值，整段模式下两者等价。
+    #[test]
+    fn stream_resampler_chunked_matches_one_shot() {
+        // 伪随机源（LCG，测试自足不引依赖）
+        let mut st = 12345u64;
+        let src_i16: Vec<i16> = (0..1000)
+            .map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) as i64 - (1i64 << 31)) as i16
+            })
+            .collect();
+        // 一次性喂入（含 flush 收尾）
+        let mut one = StreamResampler::new(24000);
+        one.push_pcm(&pcm_i16_bytes(&src_i16));
+        let a = one.take_frames(48000, 2, true);
+        assert!(!a.is_empty());
+        // 分三片喂入（边界故意错开整数步长）
+        let mut many = StreamResampler::new(24000);
+        let mut b_all = Vec::new();
+        for w in [0usize, 137, 666, src_i16.len()].windows(2) {
+            many.push_pcm(&pcm_i16_bytes(&src_i16[w[0]..w[1]]));
+            b_all.extend(many.take_frames(48000, 2, false));
+        }
+        b_all.extend(many.take_frames(48000, 2, true));
+        assert_eq!(a.len(), b_all.len(), "分片与整段输出长度一致");
+        assert_eq!(&a[..], &b_all[..], "分片与整段逐样本一致");
+    }
+
+    /// 槽位收口语义（B4 核心）：流式槽（open=true）播穿槽底=填静音不算完；
+    /// END 收口（open=false）后播到槽底才该收——瞬时空槽绝不误判成段尾。
+    #[test]
+    fn slot_advance_done_only_after_end_marker() {
+        let mut seg = SegSlot {
+            data: vec![0.5, -0.5, 0.5], pos: 0, done: None,
+            seq: 1, text: "t".into(), open: true,
+        };
+        let mut out = [0f32; 4];   // 一次回调 4 帧 > 3 样本：播穿槽底
+        assert!(!slot_advance(&mut seg, &mut out), "流式槽播穿不算完");
+        assert_eq!(out, [0.5, -0.5, 0.5, 0.0], "槽底填静音");
+        seg.open = false;          // END 收口
+        let mut out2 = [0f32; 1];
+        assert!(slot_advance(&mut seg, &mut out2), "已收尾且在槽底 → 该收");
+    }
+
+    /// 迟到分片零残留：接收端被 play_stream 取走/打断丢弃后，分片 send
+    /// 失败即弃（不落 WAV 解码、不进播放队列）。
+    #[test]
+    fn late_stream_chunks_drop_after_receiver_gone() {
+        let (tx, rx) = std::sync::mpsc::channel::<StreamItem>();
+        drop(rx);
+        assert!(tx.send(StreamItem::Data(vec![1, 2])).is_err());
+        assert!(tx.send(StreamItem::End(true)).is_err());
+    }
+
+    /// 裸 PCM 16bit LE 解码（i16 → [-1,1) 浮点）与预缓冲判据
+    #[test]
+    fn stream_resampler_push_pcm_and_buffered() {
+        let mut rs = StreamResampler::new(24000);
+        assert_eq!(rs.buffered(), 0);
+        rs.push_pcm(&pcm_i16_bytes(&[0, 16384, -16384, 32767, -32768]));
+        assert_eq!(rs.buffered(), 5);
+        // 定点校验：±0.5、满幅
+        let v = rs.take_frames(24000, 1, true);
+        assert_eq!(v.len(), 5);
+        assert_eq!(v[0], 0.0);
+        assert!((v[1] - 0.5).abs() < 1e-6 && (v[2] + 0.5).abs() < 1e-6);
+        assert!((v[3] - 32767.0 / 32768.0).abs() < 1e-6);
+        assert!((v[4] + 1.0).abs() < 1e-6);
     }
 }
 

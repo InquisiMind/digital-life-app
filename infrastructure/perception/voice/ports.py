@@ -26,6 +26,24 @@ class PlaybackPort(Protocol):
         """收货裁决点。True=已推页面；False=判定拒绝（丢弃）；None=本进程无该
         实例会话（调用方走跨进程兜底）。"""
 
+    def push_tts_stream_start(self, instance_id: str, seq: int, text: str,
+                              t0: float = 0.0, reply_ts: float = 0.0) -> "str | None":
+        """流式段首片裁决（B4）。判定一次裁定整段，返回：
+        "ok"=判定通过，后续分片逐片直发；"hold"=扣住（攒整段走旧扣住路，
+        hold_tts_stream 收尾）；"drop"=判定拒绝（丢弃剩余分片）；
+        None=本进程无该实例会话（调用方攒整段走跨进程兜底）。"""
+
+    def push_tts_stream_data(self, instance_id: str, seq: int, pcm: bytes) -> bool:
+        """已通过裁决的流式段：一片裸 PCM（24k/16bit/mono）直推页面。"""
+
+    def push_tts_stream_end(self, instance_id: str, seq: int, ok: bool) -> bool:
+        """流式段收尾：发结束标记（壳据此判定本段播完）。ok=False=合成中断，
+        页面把半截段按失败收尾。"""
+
+    def hold_tts_stream(self, instance_id: str, wav_bytes: bytes, text: str,
+                        seq: int = -1, t0: float = 0.0, reply_ts: float = 0.0) -> bool:
+        """扣住的流式段收尾：攒成的整段 WAV 按旧扣住路进 hold 队（语义不变）。"""
+
     def drop_tts_from(self, instance_id: str, ts: float) -> float:
         """设清空水位；返回生效水位。"""
 
@@ -55,6 +73,20 @@ class _NoSession:
     def push_tts_audio(self, instance_id: str, wav_bytes: bytes, text: str,
                        seq: int = -1, t0: float = 0.0, reply_ts: float = 0.0) -> bool | None:
         return None                      # None=本进程无该实例会话 → 调用方走跨进程投递
+
+    def push_tts_stream_start(self, instance_id: str, seq: int, text: str,
+                              t0: float = 0.0, reply_ts: float = 0.0) -> str | None:
+        return None                      # 无会话 → 调用方攒整段走跨进程兜底
+
+    def push_tts_stream_data(self, instance_id: str, seq: int, pcm: bytes) -> bool:
+        return False
+
+    def push_tts_stream_end(self, instance_id: str, seq: int, ok: bool) -> bool:
+        return False
+
+    def hold_tts_stream(self, instance_id: str, wav_bytes: bytes, text: str,
+                        seq: int = -1, t0: float = 0.0, reply_ts: float = 0.0) -> bool:
+        return False
 
     def drop_tts_from(self, instance_id: str, ts: float) -> float:
         return ts if instance_id else 0.0
