@@ -588,8 +588,16 @@ class WeChatDriver:
             self._type_like_human(element, text, name)
             steps.append("write")
             self._sleep(0.2)
-            state = self._observe()[1]
-            value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
+            # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
+            # 而此时 Return 还没按——报失败实际没发还算安全，但这条路径在 Return 之前）。
+            # 强拍新帧重读三轮，任何一帧对上就继续。
+            value_ok = False
+            for _ in range(3):
+                state = self._observe(force=True)[1]
+                value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
+                if value_ok and self._name_read_matches(state.chat_name, name):
+                    break
+                self._sleep(0.4)
             if not value_ok or not self._name_read_matches(state.chat_name, name):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
