@@ -561,6 +561,12 @@ class WeChatDriver:
         """往 name 发一条文字。返回三态：发出并核实了 / 确定没发出去 / 做了动作但核实不了。"""
         start = self._clock()
         steps: list[str] = []
+        # 每步耗时记进 detail（step_seconds）：「为啥这么慢」从此有账可查，不用猜
+        marks: dict[str, float] = {}
+
+        def mark(step: str) -> None:
+            steps.append(step)
+            marks[step] = round(self._clock() - start, 2)
         self.stop.check()
         self.policy.check_send(name)
         if not (text or "").strip():
@@ -574,7 +580,7 @@ class WeChatDriver:
         self.quota.check(name)
         idx, state = self._ensure_ax_tree(*self._observe())  # 先确认界面树活着，别在塌掉的树上找控件
         self.open_chat(name)
-        steps.append("open")
+        mark("open")
         try:
             idx, state = self._observe()
             if not self._name_read_matches(state.chat_name, name):
@@ -595,13 +601,13 @@ class WeChatDriver:
             # 发送前无条件清空输入框（见 _clear_input_box）：不读框里有什么再决定，
             # 幻影草稿读数本身不可靠，无条件清是唯一不受读数噪声影响的写法
             self._clear_input_box(element)
-            steps.append("clear-input")
+            mark("clear-input")
             self.quota.acquire(name)
             # 段间守门的快路参照：确认会话没错后取一次标题带像素（复用刚拍的缓存帧，
             # 不额外截图）。之后每段守门先比像素，说不准才跑 OCR。
             band_ref = self._title_band_pixels(self._cv()) if self._cv_mode else None
             self._type_like_human(element, text, name, band_ref=band_ref)
-            steps.append("write")
+            mark("write")
             self._sleep(0.2)
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
             # 而此时 Return 还没按——报失败实际没发还算安全，但这条路径在 Return 之前）。
@@ -622,9 +628,9 @@ class WeChatDriver:
             if not cleared and self.send_policy.fallback_command_return:
                 self.backend.post_key(self.pid, "return", ("cmd",))
                 cleared = self._wait_input_empty(timeout_s=2.5)
-                steps.append("return-cmd" if cleared else "return-cmd-no-effect")
+                mark("return-cmd" if cleared else "return-cmd-no-effect")
             else:
-                steps.append("return")
+                mark("return")
             state = "sent"
             reason = ""
             if not cleared:
@@ -646,15 +652,19 @@ class WeChatDriver:
                     text_seen = seen is not None and (
                         self._value_matches(text, seen[0]) if self._cv_mode else seen[0] == text)
                     if not text_seen:
-                        if self._chat_blocked() and self._row_carries_message(name, text):
-                            steps.append("verify-by-row")   # 气泡被内嵌面板盖住：会话行的预览/时间刚被这条消息更新
+                        # 气泡没读到不一定是没发出去：Return 后全窗重绘，头几帧里新气泡
+                        # 可能还没画出来。会话行永远看得见，预览/时间刚被这条消息更新——
+                        # 行核验不再只在内嵌面板遮挡时兜底，平时也兜一道。
+                        if self._row_carries_message(name, text):
+                            mark("verify-by-row")
                         else:
                             state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
                     elif seen[1] not in (None, "right"):
                         state, reason = UNKNOWN, "新气泡不在右侧"
-            steps.append("verify")
+            mark("verify")
             result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
-                                seconds=self._clock() - start, reason=reason, steps=steps)
+                                seconds=self._clock() - start, reason=reason, steps=steps,
+                                detail={"step_seconds": dict(marks)})
         except OperatorError as exc:
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
                                  seconds=self._clock() - start, reason=exc.code, mode="silent")
