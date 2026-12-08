@@ -285,28 +285,10 @@ def read_last_thought() -> Optional[str]:
     return last_entry(text)
 
 
-_MAX_SENT_LOG = 20
-
-
-def log_sent_message(text: str) -> None:
-    """记录发出去的消息 — 委托给 conversation_log DB 表。"""
-    try:
-        from domain.messages import log_conversation
-        log_conversation(platform="feishu", conversation_id="unknown", chat_type="dm",
-                         direction="out", text=text)
-    except Exception:
-        pass
-
-
-def read_recent_sent(n: int = 5) -> str:
-    """读最近 N 条发送记录 — 委托给 conversation_log DB 表。"""
-    try:
-        from domain.messages import read_recent_sent_from_db
-        return read_recent_sent_from_db(limit=n)
-    except Exception:
-        return "（还没有发送过消息）"
-
-
+# log_sent_message / read_recent_sent 已退役（批C，2026-12-08）：零调用方，
+# 且前者向账本写 conversation_id="unknown" 假通道行（污染飞书对话清单）。
+# 出站落账统一走通道写口（voice_channel / action_tools），读最近发送走
+# domain.messages.read_recent_sent_from_db。
 # ---- 日记 / 长期记忆辅助 ----
 
 _WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -1210,6 +1192,4 @@ __all__ = [
     "add_planned_item",
     "complete_planned_item",
     "check_daily",
-    "log_sent_message",
-    "read_recent_sent",
 ]
