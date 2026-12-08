@@ -2952,7 +2952,8 @@ const EV_ZH_FALLBACK={awaiting_reply:"等待回复",task_momentum:"任务惯性"
 function evZh(kind){const t=_evTypes.find(x=>x.type_id===kind);return (t&&t.display_name)||EV_ZH_FALLBACK[kind]||kind;}
 /* 人话摘要：按类型定制（小白视角——"发生了什么"一句话），兜底走通用提取 */
 const EV_SUM={
-  perception_signal:p=>(p.summary||p.transcript||"").replace(/^未知说话人[:：]\s*/,""),
+  /* 说话人占位名两代措辞都剥（新「说话人」/存量「未知说话人」，源=domain.contacts） */
+  perception_signal:p=>(p.summary||p.transcript||"").replace(/^(?:未知说话人|说话人)[:：]\s*/,""),
   message:p=>[p.sender_name,p.text].filter(Boolean).join("："),
   group_message:p=>[p.sender_name||p.sender_id,p.text].filter(Boolean).join("："),
   initiative:p=>`TA 闲了 ${p.hours_idle!=null?Math.round(p.hours_idle):"?"} 小时，主动找事做`,
@@ -4298,7 +4299,9 @@ switch(m.type){
     break;}
   case "sentence":{renderLivePill("");setAsrChip("listen");break;}   // 成句：胶囊清空，等投递或下一句
   case "event_sent":{
-    const speaker=m.speaker||"";const isUser=m.is_user!==false&&speaker!=="未知说话人";
+    /* 占位名两代措辞都算「未识别」（新「说话人」/存量「未知说话人」）——占位不是身份 */
+    const speaker=m.speaker||"";
+    const isUser=m.is_user!==false&&speaker!=="未知说话人"&&speaker!=="说话人";
     const raw=m.text||"";const body=speaker&&raw.startsWith(speaker+"：")?raw.slice(speaker.length+1):raw;
     closeReply();
     if(m.row_id)_wsSeenIn=Math.max(_wsSeenIn,int0(m.row_id));   // id 贯穿（12-08 丢行根修）：本行已由 ws 实时上屏，投影不再重画
@@ -4793,7 +4796,9 @@ let histChAfter=0,histChTimer=null,_wsLiveAt=0,_wsSeenIn=0;   // _wsSeenIn=ws �
 function stripWhoPrefix(text,sp){   // 读侧剥离：who 行已显示说话人，正文里历史落库拼的"{sp}："前缀冗余
   let t=text||"";
   if(sp&&t.startsWith(sp+"："))t=t.slice(sp.length+1);
+  // 占位名两代措辞（新「说话人」/存量「未知说话人」，源=domain.contacts）
   else if(t.startsWith("未知说话人："))t=t.slice(6);
+  else if(t.startsWith("说话人："))t=t.slice(4);
   return t;
 }
 async function tickHist(){

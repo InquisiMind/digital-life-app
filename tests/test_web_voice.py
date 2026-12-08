@@ -106,7 +106,7 @@ def test_sentence_emitted_with_quick_first_reply(cfg, marker):
     mock_emit.assert_called_once()
     args, kwargs = mock_emit.call_args
     assert args[0] == "iid-x"
-    assert args[1] == "未知说话人：帮我查个东西。"  # 声纹不可用=未知说话人（utterance 级前缀）
+    assert args[1] == "说话人：帮我查个东西。"  # 声纹不可用=占位名「说话人」（utterance 级前缀）
     ep = kwargs["extra_payload"]
     assert ep["quick_first_reply"] is True and "notes" in ep
     assert {"type": "sentence", "text": "帮我查个东西。"} in pushed
@@ -115,9 +115,9 @@ def test_sentence_emitted_with_quick_first_reply(cfg, marker):
     # 子集匹配（2026-11-02 event_sent 加 ts 字段后精确 dict 比较不再成立）
     _ev = next(m for m in pushed if m.get("type") == "event_sent")
     assert _ev["event_id"] == 7
-    assert _ev["text"] == "未知说话人：帮我查个东西。"
+    assert _ev["text"] == "说话人：帮我查个东西。"
     assert _ev["in_progress"] is False
-    assert _ev["speaker"] == "未知说话人" and _ev["is_user"] is False
+    assert _ev["speaker"] == "说话人" and _ev["is_user"] is False
 
 
 def test_sentence_dropped_while_tts_active(cfg, marker):
@@ -1459,7 +1459,7 @@ def test_partial_tail_rescued_on_final(cfg, marker):
         assert mock_emit.call_count == 1
         a1, k1 = mock_emit.call_args_list[0]
         _strip = lambda s: "".join(c for c in s if c not in "，。？！!?；、：: ")
-        assert _strip(a1[1].replace("未知说话人：", "", 1)) == "你回的太慢了我只说了一次啊"
+        assert _strip(a1[1].replace("说话人：", "", 1)) == "你回的太慢了我只说了一次啊"
         assert k1["extra_payload"]["voice_in_progress"] is False   # 终断=说完了
         assert session._utterance_open is False
 
@@ -2385,7 +2385,7 @@ def test_speaker_check_abstains_during_playback(cfg, marker):
         # ① 播报窗内：即使 identify 高置信命中（0.7），也弃权
         with patch.object(session, "_tts_echo_suspect", return_value=True):
             session._on_sentence("播报中传来的一句。")
-        assert session._current_speaker_label == "未知说话人"   # 不打档案标签
+        assert session._current_speaker_label == "说话人"   # 不打档案标签
         assert session._voiceprint_matched is False             # 不认身份
         assert session._utt_matched_id == ""                    # 标注归属不落档
         assert session._last_user_hit_at == 0.0                 # 命中基准不被动

@@ -854,7 +854,7 @@ def test_floor_submission_is_recorded_in_facts(cfg, stops, monkeypatch):
     s._on_sentence("我想问一下。", 0, 900)
     s._flush_pending(force=True)
     assert submit.call_count == 1
-    assert s._core.facts.submissions[-1][1] == "未知说话人：我想问一下。"
+    assert s._core.facts.submissions[-1][1] == "说话人：我想问一下。"
     assert any(m.get("type") == "event_sent" and m.get("text", "").endswith("我想问一下。")
                for m in pushed)
 

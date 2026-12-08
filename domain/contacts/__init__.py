@@ -19,8 +19,10 @@
   is_blocked(platform, platform_id)
 """
 from domain.contacts.store import (
+    LEGACY_UNKNOWN_SPEAKER_NAMES,
     UNKNOWN_SPEAKER_NAME,
     ensure_schema,
+    is_placeholder_speaker_name,
     list_contacts,
     get_contact,
     create_contact,
@@ -50,6 +52,8 @@ from domain.contacts.store import (
 
 __all__ = [
     "UNKNOWN_SPEAKER_NAME",
+    "LEGACY_UNKNOWN_SPEAKER_NAMES",
+    "is_placeholder_speaker_name",
     "ensure_schema",
     "list_contacts",
     "get_contact",

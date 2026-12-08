@@ -53,6 +53,15 @@ from infrastructure.perception.voice import keywords, ns, silent, transcript
 from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.voice import stream as voice_stream
 from infrastructure.perception.voice.gates import deliver
+
+
+def _unknown_speaker() -> str:
+    """说话人占位名（措辞单一来源=domain.contacts，2026-12-08 zhp：未知说话人→说话人）。
+
+    会话层对 domain 层只许延迟 import（分层守卫 test_voice_ports）——占位名
+    在运行期取，措辞改动不用碰本模块。"""
+    from domain.contacts import UNKNOWN_SPEAKER_NAME
+    return UNKNOWN_SPEAKER_NAME
 from infrastructure.perception.voice.gates import echo
 from infrastructure.perception.voice.gates import speak as speak_gate
 from infrastructure.perception.voice.gates import stream as stream_gate
@@ -229,7 +238,7 @@ class WebVoiceSession:
         self._last_fast_lane_at = 0.0  # 最近快速道投递（对话惯性余温锚，2026-12-03 语音 lane）
         self._pending_speaker_att = False          # 归属段说话人是否在关注集合
         self._current_speaker_att = False          # 最近一句说话人是否在关注集合
-        self._pending_speaker_label = "未知说话人"  # 显示名（主人/未知说话人/其他档案名）
+        self._pending_speaker_label = _unknown_speaker()  # 显示名（主人/占位「说话人」/其他档案名）
 
         self._utterance_open = False      # 本轮 utterance 进行中（首句→终断 flush）
         self._last_loud_at = 0.0  # 能量门控：最近一次过门槛人声时刻
@@ -1821,7 +1830,7 @@ class WebVoiceSession:
                 # 对原误配档案记负样，不吸锚不建档。语义=「认错人了」的纠错。
                 if not matched_id:
                     return {"ok": False,
-                            "reason": "这段当时没被认成任何档案（未知说话人），无需记负样本"}
+                            "reason": "这段当时没被认成任何档案（说话人占位），无需记负样本"}
                 if emb is None:
                     return {"ok": False, "quality": quality,
                             "reason": "这段音质一般，嵌入不可靠——负样本请挑干净的语音记"}
@@ -2862,7 +2871,7 @@ class WebVoiceSession:
         # ── 渐进式声纹识别（2026-10-30 zhp：自动注册，不需要提前录）──
         # 安全容器：声纹模型不可用/崩溃 → 直接跳过，绝不阻塞成句链路
         self._current_speaker_id = ""
-        self._current_speaker_label = "未知说话人"
+        self._current_speaker_label = _unknown_speaker()
         # TTS 回声在声纹段之后的公共路径有覆盖率门（echo gate dropped，
         # :echo_cov 0.6 + ≥6 字）——单机版无声纹时同样可达，不在此重复设门。
         if (os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg()
@@ -3042,7 +3051,7 @@ class WebVoiceSession:
                         # 否则新建。几个人说话立即可见；hover 归属把临时身份转正。
                         _tmp = self._vp_tmp_assign(emb) if self._vp_cluster else ""
                         self._current_speaker_id = ""
-                        self._current_speaker_label = _tmp or "未知说话人"
+                        self._current_speaker_label = _tmp or _unknown_speaker()
                         self._current_speaker_att = self._vp_degraded()
                         self.debug_log("speaker_unknown_pass",
                                        sim=round(sim, 2), called=called, text=text[:30])
@@ -3350,7 +3359,7 @@ class WebVoiceSession:
         _kw = self._silent_keyword_hit(text)
         if _kw is not None:
             self._last_dialogue_voice_at = time.time()
-            self._silent_flush(f"{self._current_speaker_label or '未知说话人'}：{text}")
+            self._silent_flush(f"{self._current_speaker_label or _unknown_speaker()}：{text}")
             # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
             # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）
             self._buf.consume(force=True)
@@ -3551,14 +3560,14 @@ class WebVoiceSession:
         self._flush_fire_reason = reason
         final = True
         _flush_speaker = self._pending_speaker  # 组装出队文本前捕获（下面清空）
-        _flush_label = self._pending_speaker_label or "未知说话人"
+        _flush_label = self._pending_speaker_label or _unknown_speaker()
         # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
         logger.info("web-voice flush as %r (id=%r)", _flush_label, _flush_speaker)
         # 信号成立：全部出队、清空队列（zhp：投递所有消息，清空队列）
         text = buf.consume(force=True)
         self._core_event("other_done")   # 判定门核心（B3）：对方的话出队，发言权归还
         self._pending_speaker = None
-        self._pending_speaker_label = "未知说话人"
+        self._pending_speaker_label = _unknown_speaker()
         if not text:
             return
         self._last_flush_at = time.time()
@@ -3970,7 +3979,7 @@ class WebVoiceSession:
         # recent 均为带说话人前缀与 [HH:MM] 的行，前端剥前缀与时间戳。
         # speaker_label 取触发句的真实说话人前缀（此前写死固定人名——前端
         # 剥前缀对不上会整句带前缀上气泡）
-        _fl = trigger_sentence.split("：", 1)[0] if "：" in trigger_sentence else "未知说话人"
+        _fl = trigger_sentence.split("：", 1)[0] if "：" in trigger_sentence else _unknown_speaker()
         # 静默期暂存的打断材料随唤醒汇总事件带出（新鲜度 120s：暂存太久
         # 的位置/文本已失语境，丢弃防污染——与断点注入时效同参）
         pend = getattr(self, "_silent_intr_pending", None)
@@ -4004,7 +4013,7 @@ class WebVoiceSession:
         return None
 
     def _emit_to_instance(self, text: str, *, in_progress: bool = False,
-                          speaker_label: str = "未知说话人",
+                          speaker_label: str = "",
                           speaker_is_user: bool = False,
                           silent_ack: bool = False,
                           silent_meta: dict | None = None,
@@ -4168,12 +4177,12 @@ class WebVoiceSession:
                 instance_id=self.instance_id, text=text, media="voice",
                 channel_id=self.channel_id,
                 # 落账用形参（_flush_pending 捕获的声纹判定名）——不能读
-                # self._pending_speaker_label：flush 已把槽清空回"未知说话人"，
-                # 读槽恒占位名 → 联系人自动建档全是"未知说话人"（21:0x 实锤：
+                # self._pending_speaker_label：flush 已把槽清空回占位名，
+                # 读槽恒占位名 → 联系人自动建档全是占位名（21:0x 实锤：
                 # 同一条消息文本前缀是具体人名、落账名却是未知说话人）。
                 # 客户语音会话：声纹门强制关=判定名恒空 → 兜底握手带的客户名
-                # （消息流显示真名，不是"未知说话人"）
-                speaker_label=speaker_label or (self.customer_name or "未知说话人"),
+                # （消息流显示真名，不是占位名）
+                speaker_label=speaker_label or (self.customer_name or _unknown_speaker()),
                 extra_payload=extra,
                 # 静默注入 meta 随落账存档（回放时前端才能还原折叠结构；
                 # 此前只随 event_sent 下发，历史回放退化为整段旧式气泡）

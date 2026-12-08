@@ -226,7 +226,7 @@ class UtteranceBuffer:
 
         pending_content 含 live（进行中转写）：连续说话时 live 几乎恒有
         内容，以它做"新 utterance 起点"判据=归属更新死锁（2026-11-07 实测
-        五连命中 zhp 全标"未知说话人"：owner set 永不触发，flush 恒用初始
+        五连命中 zhp 全标占位名（当时措辞"未知说话人"）：owner set 永不触发，flush 恒用初始
         值）。utterance 归属只关心上一段定稿是否还没 flush。"""
         return bool(self._strip("".join(self._done)))
 

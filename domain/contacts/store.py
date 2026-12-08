@@ -23,9 +23,19 @@ from domain.lifecycle.clock import now_iso as _now_iso
 logger = logging.getLogger(__name__)
 
 # 占位档案名（2026-11-09 zhp：机制而非一次性修复）——声纹未判出人时落账
-# 名落进 contacts.name，此后被当"已有真名"挡住一切补名 → 档案永久叫
-# "未知说话人"。占位不是名字：补名守卫和写入守卫都认它。
-UNKNOWN_SPEAKER_NAME = "未知说话人"
+# 名落进 contacts.name，此后被当"已有真名"挡住一切补名 → 档案永久叫占位
+# 名。占位不是名字：补名守卫和写入守卫都认它。
+# 措辞（2026-12-08 zhp 拍板）：占位显示名「说话人」；旧数据里还有存量
+# 「未知说话人」，占位判定两类都认（判断一律走 is_placeholder_speaker_name，
+# 不要裸比常量——存量行与存量档案才会被正确放行补名）。
+UNKNOWN_SPEAKER_NAME = "说话人"
+LEGACY_UNKNOWN_SPEAKER_NAMES = ("未知说话人",)
+
+
+def is_placeholder_speaker_name(name: str | None) -> bool:
+    """说话人占位名判定（含历史措辞）：占位不是名字，补名/写名守卫用它。"""
+    n = str(name or "").strip()
+    return not n or n == UNKNOWN_SPEAKER_NAME or n in LEGACY_UNKNOWN_SPEAKER_NAMES
 
 
 def _state_db_path() -> Path:

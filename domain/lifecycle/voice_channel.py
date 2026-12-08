@@ -147,21 +147,22 @@ def _register_voice_contact(instance_id: str, sender_id: str,
     label > 不命名（stub 留空，agent 可见 ID）。
 
     占位不是名字（2026-11-09 zhp：机制而非一次性修复）：档案现有名为空或
-    占位"未知说话人"时都允许刷新；候选名本身是占位值（声纹没判出）也不配
-    当真名写入——否则占位永久挡住真名（小满实锤）。
+    占位名（现措辞「说话人」，存量「未知说话人」）时都允许刷新；候选名本身
+    是占位值（声纹没判出）也不配当真名写入——否则占位永久挡住真名（小满
+    实锤）。占位判定统一走 is_placeholder_speaker_name（两类措辞都认）。
     """
     from domain.contacts import (
-        UNKNOWN_SPEAKER_NAME, get_or_create_stub, update_contact,
+        get_or_create_stub, is_placeholder_speaker_name, update_contact,
     )
 
     stub = get_or_create_stub("voice", sender_id, kind="human")
     if stub is None:
         return
     cur = (stub.get("name") or "").strip()
-    if cur and cur != UNKNOWN_SPEAKER_NAME:
+    if not is_placeholder_speaker_name(cur):
         return
     name = (speaker_label or "").strip()
-    if name == UNKNOWN_SPEAKER_NAME:
+    if is_placeholder_speaker_name(name):
         name = ""
     if not name and sender_name and sender_name.strip() not in ("", "对方") \
             and sender_name.strip() != (sender_id or "").strip():
@@ -177,7 +178,7 @@ def _register_voice_contact(instance_id: str, sender_id: str,
                 name = (profile.label or "").strip()
         except Exception:
             name = ""
-    if name and name != UNKNOWN_SPEAKER_NAME:
+    if not is_placeholder_speaker_name(name):
         update_contact(stub["id"], name=name)
 
 
