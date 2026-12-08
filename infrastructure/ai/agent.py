@@ -1268,6 +1268,16 @@ class AIAgent:
                 pass
             from infrastructure.ai.tool_stream import TextFieldSentenceStream
 
+            # 缴械后同一 send_message 调用的后续 args 分片仍会进来——只喂流
+            # 不再重建：重建会把 _voice_prespeak_chars/_voice_emitted_text 清零
+            # （2026-12-08 实锤双重播报：customer:zhp_voice 被误判缴械后新分片
+            # 重建流，dispatch 拿偏移 0 把已念全文重播一遍）。
+            if getattr(self, "_voice_early_renounced", False):
+                stream = self._voice_sentence_stream
+                if stream is not None:
+                    stream.feed(args_fragment)
+                return
+
             if self._voice_sentence_stream is None:
                 self._voice_sentence_stream = TextFieldSentenceStream()
                 self._voice_reply_fmt = ""   # 007 US1/T022：format 嗅探定格（找到即不再变）
@@ -1277,6 +1287,7 @@ class AIAgent:
                 self._voice_msg_spoke_any = False
                 self._voice_prespeak_chars = 0
                 self._voice_early_dead = False   # 提交失败置位：本条消息余下交给 dispatch 补播
+                self._voice_early_renounced = False   # 新流=新 send_message 调用，缴械标记随流重置
                 # 回复起点标记（2026-11-09 zhp 需求2）：此后所有段携带此刻=
                 # 同一回复归属——用户提交后 armed 的新回复放行，提交前的旧
                 # 回复尾巴作废（收货点裁决）。
@@ -1307,12 +1318,19 @@ class AIAgent:
             # 甄别到就止损。多通道单调用（channels 数组含 voice）不受影响。
             import re as _re
 
+            from domain.lifecycle.conversation_log import is_voice_channel
+
             m = _re.search(r'"(?:chat_id|channel)"\s*:\s*"([^"]{0,64})', stream.raw_args)
-            if m and m.group(1) and not m.group(1).startswith("voice"):
+            # 判据走 is_voice_channel 单一来源（2026-12-08 实锤修正）：旧内联
+            # startswith("voice") 是 11-05 通道抽象前的复制品，漏了 customer:*_voice
+            # 族——小满对主人语音的回复被误判缴械（本次双重播报第一半）。
+            if m and m.group(1) and not is_voice_channel(m.group(1)):
                 if self._voice_prespeak_chars or stream.emitted_chars:
                     logger.info("voice early-speak DISARMED (non-voice target %r after %d chars)",
                                 m.group(1)[:24], stream.emitted_chars)
-                self._voice_sentence_stream = None
+                # 缴械不再毁流清账：流留着让 dispatch flush_tail 收口，偏移
+                # 账本原样交给 dispatch 对账（text[偏移:] 只补未念尾巴）。
+                self._voice_early_renounced = True
                 return
             # 逐句提交（B5b，2026-12-07）：句子完整即提交合成（经 master 合
             # 成路），首句出声时刻≈模型写完首句而不是整响应结束。11-10「发
@@ -1508,6 +1526,7 @@ class AIAgent:
         self._voice_prespeak_chars = 0
         self._voice_prespeak_spoken = 0   # 已提前念出的字数（长文封顶用）
         self._voice_sentence_stream = None
+        self._voice_early_renounced = False   # 非语音目标缴械标记（见 _maybe_voice_early_speak）
         # 回复起点（2026-11-09 zhp"整段未播"根修）：每轮 LLM 生成开始即标记，
         # early-speak 流式与 express 全量两条 TTS 路径的段都带本轮起点——
         # 只在 armed 标记会漏全量路径（其段带上一轮旧起点→被旧尾巴作废整条拦光）

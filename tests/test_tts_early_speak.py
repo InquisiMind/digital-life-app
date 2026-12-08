@@ -186,6 +186,35 @@ def test_cap_stops_submits(voice_env, monkeypatch):
     assert ag._voice_prespeak_chars == 8
 
 
+def test_customer_voice_target_does_not_disarm(voice_env):
+    """customer:*_voice 是语音通道（判据=is_voice_channel 单一来源）：目标键
+    流到 chat_id 也不缴械，整句照常逐句提交（2026-12-08 双重播报实锤：
+    旧内联 startswith("voice") 漏 customer 族，小满对主人语音被误判缴械）。"""
+    ag = _bare_agent()
+    _feed(ag, '{"text": "醒着呢，浩普。有事儿你说。", "chat_id": "customer:zhp_voice"}')
+    assert [t for t, _, _ in voice_env] == ["醒着呢，浩普。", "有事儿你说。"]
+    assert ag._voice_early_renounced is False
+    assert ag._voice_prespeak_chars == 13   # 两句 raw 句界（text 值内偏移）
+
+
+def test_non_voice_disarm_keeps_stream_and_ledger(voice_env):
+    """真非语音目标（feishu）缴械：流与偏移账保留，后续分片只喂流不清账。
+
+    2026-12-08 实锤第二半：旧实现缴械毁流 → 新分片重建流把偏移清零 →
+    dispatch 拿偏移 0 把已念全文重播一遍。缴械后 dispatch 仍按偏移对账
+    （text[偏移:] 只补未念尾巴）。"""
+    ag = _bare_agent()
+    _feed(ag, '{"text": "先记下了。')          # value 未闭合：首句已完整 → 提交
+    assert [t for t, _, _ in voice_env] == ["先记下了。"]   # text 先流出，首句已提交
+    _feed(ag, '", "chat_id": "feishu:ou123"}')
+    assert ag._voice_early_renounced is True
+    assert ag._voice_prespeak_chars == 5                     # 账本原样
+    assert ag._voice_sentence_stream is not None             # 流没被毁
+    _feed(ag, ', "channel": "feishu:ou123"}')
+    assert ag._voice_prespeak_chars == 5                     # 后续分片不清账
+    assert len(voice_env) == 1                               # 缴械后不再提交
+
+
 def test_reply_ledger_reset_tripwire():
     """回复域账本复位 tripwire：run_conversation 每 wake 清账（防跨回复误去重）。"""
     src = inspect.getsource(agent_mod.AIAgent.run_conversation)
