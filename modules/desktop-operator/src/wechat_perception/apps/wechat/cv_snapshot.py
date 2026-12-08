@@ -30,7 +30,8 @@ DEFAULT_PROFILE = LayoutProfile(
         "list": (0.126, 0.0, 1.0, 1.0),    # 左缘 0.126（50pt）：未读点在头像左上（面板比 0.13–0.20），导航栏仍在框外
         "search": (0.211, 0.018, 0.523, 0.032),
         "chat": (0.0, 0.0, 1.0, 1.0),
-        "title": (0.042, 0.02, 0.861, 0.08),
+        # 标题贴面板缘：窄条只装真标题，右侧浮窗（独立聊天窗/小程序页）抢不走
+        "title": (0.005, 0.02, 0.45, 0.08),
         # 输入区右缘收在 0.807（再往右是发送键，"发送"会被当成草稿）；
         # 下缘收在 0.93（底下是表情/加号那排图标，OCR 会认成杂字符）
         "input": (0.042, 0.845, 0.766, 0.085),
@@ -261,7 +262,8 @@ PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音"
 def input_state(screen: CVScreen) -> InputState:
     title_box = screen.profile.box("title", screen.win_chat)
     title_lines = screen.ocr(title_box)
-    chat_name = max(title_lines, key=lambda line: line.box[3] - line.box[1]).text if title_lines else None
+    # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
+    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
 
     input_box = screen.profile.box("input", screen.win_chat)
     draft_lines = screen.ocr(input_box)
@@ -389,7 +391,8 @@ def layout(screen: CVScreen) -> Layout:
     rows = session_rows(screen)
     title_box = screen.profile.box("title", screen.win_chat)
     title_lines = screen.ocr(title_box)
-    chat_name = max(title_lines, key=lambda line: line.box[3] - line.box[1]).text if title_lines else None
+    # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
+    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
     return Layout(
         session_list=screen.profile.box("list", screen.win_list),
         session_rows=[row.frame for row in rows],
@@ -421,7 +424,8 @@ def element_table(screen: CVScreen) -> list[Element]:
 
     title_box = screen.profile.box("title", screen.win_chat)
     title_lines = screen.ocr(title_box)
-    chat_name = max(title_lines, key=lambda line: line.box[3] - line.box[1]).text if title_lines else None
+    # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
+    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
     if chat_name:
         elements.append(Element(id="title", kind="chat-title", bbox=title_box, text=chat_name))
 

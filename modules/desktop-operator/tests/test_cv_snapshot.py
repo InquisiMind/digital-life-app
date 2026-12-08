@@ -227,7 +227,16 @@ def test_panel_split_survives_window_resize() -> None:
     img2, world2 = list_scene()
     target2 = make_target(W, H, origin=(0.0, 0.0))
     screen2 = cv_snapshot.open_screen(make_frame(img2, target2), WorldOCR(world2))
-    a = [(r.name, r.unread, r.flags, r.time_text) for r in screen.session_rows()]
-    b = [(r.name, r.unread, r.flags, r.time_text) for r in screen2.session_rows()]
+    a = [(r.name, r.unread, r.flags, r.time_text) for r in cv_snapshot.session_rows(screen)]
+    b = [(r.name, r.unread, r.flags, r.time_text) for r in cv_snapshot.session_rows(screen2)]
     assert a == b
-    assert a[3].unread == 1 and "unread-dot" in a[7].flags   # 红点和数字角标都在
+    assert "unread-dot" in a[3][2] and a[7][1] == 2   # 行3纯点（flags），行7数字角标（unread）
+
+
+def test_title_picks_the_line_hugging_the_panel_edge() -> None:
+    """浮窗压进聊天区时标题条里会有两行字：真标题贴面板缘，取最靠左的行，行高会挑错。"""
+    img, world = chat_scene()
+    world.append(("浮窗标题字更大", 800.0, 43.0))   # 更靠右、更高（框高 16 同 WorldOCR，位置在标题带内）
+    screen = make_screen(img, world)
+    state = cv_snapshot.input_state(screen)
+    assert state.chat_name == "甲乙对话"
