@@ -37,6 +37,74 @@ def _report_alert(kind: str, message: str, instance_id: str = "") -> None:
     except Exception:
         pass
 
+
+# ── 回声判别数据源（2026-12-08 zhp：回声问题优先）─────────────────────────
+# 事故：23:18:18 小满播「在吗？」→ +2.0s sauc definite '在吗？' → EMIT 5155
+# 自唤。播放事实源在本模块（speak 收文本），web_voice 的回声闸读这里。
+# 仅覆盖 master 侧 speak（B5 豆包路）；重型引擎 worker 本地合成不经此处，
+# 该路回声闸失明（挂账）。
+_PLAYED_RING: deque = deque(maxlen=8)          # (text, t_submit, t_est_end)
+_PLAYED_RING_LOCK = threading.Lock()
+
+
+def _record_played_text(clean: str) -> None:
+    """speak 入队即登记。t_end 用字数估（中文 ~4.5 字/秒 + 起播/缓冲 1s）。"""
+    now = time.time()
+    est = len(clean) / 4.5 + 1.0
+    with _PLAYED_RING_LOCK:
+        _PLAYED_RING.append((clean, now, now + est))
+
+
+def recent_played_texts() -> list:
+    with _PLAYED_RING_LOCK:
+        return list(_PLAYED_RING)
+
+
+def reset_played_ring_for_test() -> None:
+    with _PLAYED_RING_LOCK:
+        _PLAYED_RING.clear()
+
+
+_ECHO_STRIP_RE = None   # 惰性编译
+
+
+def _echo_norm(s: str) -> str:
+    global _ECHO_STRIP_RE
+    if _ECHO_STRIP_RE is None:
+        import re as _re
+        _ECHO_STRIP_RE = _re.compile(r"[\s，。？！,.?!：:；;·—…]")
+    return _ECHO_STRIP_RE.sub("", s or "")
+
+
+def echo_gate_shadow_verdict(text: str, now: float | None = None) -> str:
+    """回声自食判别（shadow 口径）：命中返回判定描述，未命中返回空串。
+
+    出句落在「播放窗+2s 尾巴」内且文本与刚播高度吻合 → 判回声。
+    文本不同 = 真插话，永远放行（误伤插话比漏放回声更伤）。
+    enforce 由调用方决定（现 shadow 只观察不拦）。"""
+    try:
+        import difflib
+
+        now = now if now is not None else time.time()
+        norm = _echo_norm(text)
+        if not norm:
+            return ""
+        with _PLAYED_RING_LOCK:
+            snapshot = list(_PLAYED_RING)
+        for played, t0, t_end in snapshot:
+            if now > t_end + 2.0:
+                continue
+            p = _echo_norm(played)
+            if not p:
+                continue
+            ratio = difflib.SequenceMatcher(None, norm, p).ratio()
+            if norm in p or p in norm or ratio >= 0.6:
+                return (f"would drop definite {norm[:24]!r} (matches played "
+                        f"{p[:24]!r}, +{now - t0:.1f}s after submit)")
+    except Exception:
+        pass
+    return ""
+
 # edge-tts 二进制解析：PATH 优先，绝对路径兜底（agent 子进程 PATH 常是极简版，
 # 找不到 edge-tts 会 FileNotFoundError 降级 say —— 9/16 云熙切换踩坑）。
 # 兜底清单四形态：开发 venv（unix/Windows 布局）+ 打包 deps --target（bin/Scripts）。
@@ -290,6 +358,7 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     clean = _clean_text_for_tts(text)
     if not clean:
         return False
+    _record_played_text(clean)   # 回声判别数据源（master 侧播放登记）
     # 实例 ID 必须在调用线程（唤醒线程，ContextVar 有效）捕获——合成/播放
     # 线程没有实例上下文，web sink 推送会找错对象（2026-10-28 实测踩坑）。
     # master 侧调用方（如 web_voice 假打断恢复）没有 ContextVar，显式传

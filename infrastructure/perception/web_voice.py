@@ -3664,6 +3664,16 @@ class WebVoiceSession:
             _intr_text, _cut_pos = "", None
         if not self._in_silent():
             self._last_dialogue_voice_at = time.time()   # 对话提交=活动（自动静默基准）
+        # 回声自食闸（shadow 先行，2026-12-08 zhp 回声问题优先）：definite 与
+        # 刚播文本高度吻合=自己的 TTS 被 ASR 转回来了（23:18 实锤），enforce
+        # 前只记日志观察一夜。真插话文本不同，永远放行。
+        try:
+            from infrastructure.perception.voice_output import echo_gate_shadow_verdict
+            _echo_v = echo_gate_shadow_verdict(text)
+            if _echo_v:
+                logger.info("echo gate[shadow]: %s", _echo_v)
+        except Exception:
+            pass
         self._emit_to_instance(text, in_progress=False,
                                speaker_label=_flush_label,
                                speaker_is_user=_flush_speaker not in ("", None),
