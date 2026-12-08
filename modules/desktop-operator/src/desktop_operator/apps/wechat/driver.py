@@ -191,10 +191,12 @@ class WeChatDriver:
 
     # ---- 读 ----------------------------------------------------------------------------
 
-    def _observe(self) -> tuple[AXIndex, InputState]:
+    def _observe(self, *, force: bool = False) -> tuple[AXIndex, InputState]:
         """读一次当前状态。树暴露时用树；树被微信收起来时掉 CV 档（截图+本机识别重建）。
 
         CV 档一次要截图加识别（约 0.3~0.8 秒），树好着的时候不会走到。
+        force=绕过帧缓存强拍新帧：打字会触发全窗重绘，缓存里的半绘帧标题 OCR 是空的，
+        守卫的重试必须真的拍到新画面才有意义。
         """
         self.perceiver.refresh_target()
         idx = self.perceiver.ax.index()
@@ -206,16 +208,16 @@ class WeChatDriver:
         if rows:
             self._cv_mode, self._cv_last = False, False
             return idx, state
-        cv = self._cv()
+        cv = self._cv(force=force)
         self._cv_mode = cv is not None
         self._cv_last = self._cv_mode
         if cv is not None:
             return idx, cv.input_state()
         return idx, state
 
-    def _cv(self) -> WechatCvBackend | None:
+    def _cv(self, *, force: bool = False) -> WechatCvBackend | None:
         try:
-            frame = self.perceiver.frame()
+            frame = self.perceiver.frame(force=force)
         except Exception:  # noqa: BLE001 - 截不了图（锁屏、窗口没了）按没有 CV 档处理
             return None
         return WechatCvBackend(frame, self.perceiver.ocr_engine)
@@ -825,11 +827,13 @@ class WeChatDriver:
             current = self._observe()[1].chat_name
             if self._name_read_matches(current, chat):
                 return
-            # 单帧识别会撞上标题带的瞬时杂行：重读一轮再下结论，别把坏帧当「被切走」
-            self._sleep(0.5)
-            current = self._observe()[1].chat_name
-            if self._name_read_matches(current, chat):
-                return
+            # 打字触发全窗重绘，缓存帧/半绘帧的标题 OCR 会是空的：强拍新帧重读三轮，
+            # 任何一帧对上都继续；三轮全不对才认「被切走」。
+            for _ in range(3):
+                self._sleep(0.4)
+                current = self._observe(force=True)[1].chat_name
+                if self._name_read_matches(current, chat):
+                    return
             self._clear_ours(text)
             raise ChatChanged(
                 "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字（整段或前缀）已顺手清掉；"
