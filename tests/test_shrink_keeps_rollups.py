@@ -92,5 +92,20 @@ def test_multi_wake_active_session_middle_long_keeps_rollups():
     assert any(m.get("segment_index") == 2 for m in out), "当前段不折"
 
 
+def test_pointer_row_keeps_segment_index():
+    """CMP 指针化不丢段号：重建行透传 segment_index（多苏醒行段归属）。"""
+    agent = _agent()
+    agent._get_tool_history_depth = lambda: 2
+    agent._get_tool_mid_depth = lambda: 4
+    agent._get_tool_compact_min_chars = lambda: 100
+    msgs = []
+    for i in range(8):
+        msgs.extend(_round(1, i))
+    out = agent._compact_old_tool_messages(msgs)
+    ptrs = [m for m in out if str(m.get("content") or "").startswith("{CMP}")]
+    assert ptrs, "中段应有指针行"
+    assert all(m.get("segment_index") == 1 for m in ptrs), "指针行透传段号"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

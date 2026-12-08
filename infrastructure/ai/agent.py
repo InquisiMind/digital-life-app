@@ -2842,7 +2842,10 @@ class AIAgent:
                     continue
                 tid = str(m.get("tool_call_id") or "")
                 name = str(m.get("name") or "")
+                # {**m} 透传段号盖章等元数据（2026-12-08 批5 实案：重建裸 dict
+                # 丢 segment_index，多苏醒场景行失去段归属）
                 result.append({
+                    **m,
                     "role": "tool",
                     "tool_call_id": tid,
                     "name": name,
