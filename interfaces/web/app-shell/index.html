@@ -4312,7 +4312,7 @@ switch(m.type){
     } else if(body)_vpLine=settleDraft(body,speaker,isUser);   // 投递成功才进对话流（通道投影）
     if(_vpLine&&m.aid)attachVpAnnotate(_vpLine,m.aid,m.quality);   // 声纹日常标注（hover 才显示）
     pillSay();
-    if(curTurn){curTurn.querySelector(".tq").textContent=body;}
+    if(curTurn){const _tq=curTurn.querySelector(".tq");if(_tq)_tq.textContent=body;}   // curTurn 可能是回复合/执行过程泡（无 .tq）——空指针会炸断本帧后续处理（18:43 实锤 19 连炸）
     _restSeen=false;break;}
   case "draft_state":{   // 收音明细数据（已录未上屏：待注入+静默累计统一时间线）
     recState={pending:m.pending||"",silent:!!m.silent,silent_n:m.silent_n||0,silent_texts:m.silent_texts||[]};
