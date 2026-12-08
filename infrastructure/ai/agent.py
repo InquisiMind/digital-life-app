@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -346,6 +347,9 @@ class AIAgent:
             (一次 mid-session, 一次 wake 主入口)，改成 wake_signal 后模型只看不动口，
             完成手头工作就 rest。
         """
+        import time as _t
+
+        _t_entry = _t.monotonic()   # 唤醒前置段计时起点（段号推进/消息装配/落库）
         session_id = self.session_id or task_id or "adhoc"
         # 逐句提交的回复域账本（B5b）：每个 wake 清一次——同回复内跨 _chat
         # 调用/失败重试存活（dedup 靠它），回复边界清零防连续两条回复开头
@@ -445,6 +449,8 @@ class AIAgent:
 
         tool_calls_seen: list[dict[str, Any]] = []
         self._write_log(messages)
+        # 前置段毫秒（wake assemble timing 的 pre= 值；首次 _chat 报告时消费）
+        self._entry_ms = (_t.monotonic() - _t_entry) * 1000
         if not self._can_call_llm():
             final = "本地 L4 运行时已启动，但当前未配置可用的 OpenAI-compatible 模型接口。"
             self._append_message(session_id, "assistant", final)
@@ -1396,54 +1402,87 @@ class AIAgent:
             logger.debug("early speak submit failed", exc_info=True)
             return False
 
+    @contextmanager
+    def _stage(self, name: str):
+        """组装分段计时（观测性，2026-12-08 zhp 拍板）：累计本调用内 name 段毫秒。
+
+        账本在 _chat 入口清零（每次调用一份账），「LLM call」行旁落一行
+        wake assemble timing 汇总（按耗时降序）。当日取证背景：唤醒组装
+        2~7s 成串但 payload 仅 12k、零网络调用、纯本地，日志无法再拆归
+        属——本埋点是拆它的眼睛。零行为变化，异常绝不外漏。"""
+        import time as _t
+
+        _t0 = _t.monotonic()
+        try:
+            yield
+        finally:
+            try:
+                book = getattr(self, "_stage_times", None)
+                if book is not None:
+                    book[name] = book.get(name, 0.0) + (_t.monotonic() - _t0) * 1000
+            except Exception:
+                pass
+
     def _chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        consumed_normal = self._inject_signalled_events(messages)
-        consumed_normal = self._inject_due_db_events(messages) or consumed_normal
-        self._inject_entity_recall(messages)
+        self._stage_times = {}   # 每次调用一份账（_stage 累计；LLM call 行旁汇总）
+        with self._stage("signalled"):
+            consumed_normal = self._inject_signalled_events(messages)
+        with self._stage("due_db"):
+            consumed_normal = self._inject_due_db_events(messages) or consumed_normal
+        with self._stage("recall"):
+            self._inject_entity_recall(messages)
         # 孤儿 recall 裁剪：每次调用前跑（不等 inject 触发）。
         # 接续回灌的孤儿在 inject 首次触发前会随每次调用重复计费
         # （实测 wake_3311 修复后 call 序列仍带 48 孤儿——旧位置在
         # inject 内，触发条件没到就一直烧）。
-        self._prune_orphan_recalls(messages)
+        with self._stage("prune"):
+            self._prune_orphan_recalls(messages)
         url = self._chat_url()
         headers = self._protocol.headers(self.api_key)
+        # 两层压缩串联（计时包衰）：1. _maybe_compress_messages — segment 级
+        # 叙事化(用 narrative_xxx 替换整段) 2. _compact_old_tool_messages —
+        # 同段/跨段真实 tool 行就地压成指针。两者都只改 payload、DB 不动。
+        with self._stage("compress"):
+            _compressed = self._compact_old_tool_messages(
+                self._maybe_compress_messages(messages, system_prompt=None, ref_context=None),
+            )
+        with self._stage("tools_def"):
+            _tool_defs = registry.get_definitions(self._full_schema_tools(), quiet=True)
         payload: dict[str, Any] = {
             "model": self.model,
-            # 两层压缩串联：
-            #   1. _maybe_compress_messages — segment 级叙事化(用 narrative_xxx 替换整段)
-            #   2. _compact_old_tool_messages — 同段/跨段真实 tool 行就地压成指针
-            # 两者都只改 payload、DB 不动。
-            "messages": self._compact_old_tool_messages(
-                self._maybe_compress_messages(messages, system_prompt=None, ref_context=None),
-            ),
             # 注意力分层（2026-12-01 zhp 任务5）：tools 只装 full schema 面
             # （常驻核心∪通行证∪近期高频），低频授权工具走索引块+tool_more。
-            "tools": registry.get_definitions(self._full_schema_tools(), quiet=True),
+            "messages": _compressed,
+            "tools": _tool_defs,
         }
         # ── 最终 payload 清洗（必须在压缩之后）────────────────────────────
         # 2026-09-21 zero 案例：清洗曾放在压缩前——两层压缩会删父 assistant
         # 留 tool 结果，清理后重新制造孤儿头顶 → GLM 1214 → 400 退避死循环
         # （15:20 实测：清洗剪 18 条、压缩再造 2 条、发出仍脏）。段折叠偶然
         # 产出干净头才自愈。因此清洗必须作为最后一道工序，作用于最终 payload。
-        _sanitize_payload_messages(payload["messages"])
+        with self._stage("sanitize"):
+            _sanitize_payload_messages(payload["messages"])
         # ── 图片直传（2026-11-06 ⑤，zhp"直传得看模型类型"）────────────────
         # 本 wake 事件带图片附件 + 型号支持识图（model.vision_inline=auto 按
         # 名单/on 强制/off 关闭）→ 把 wake prompt 那条 user 消息从纯文本
         # 升级为 OpenAI 兼容 content-parts（text + image_url data URL）。
         # 无图片或型号不支持时零改动（payload 字节不变，prefix cache 不破）；
         # 不支持的图走原 sense_image 提示兜底，两路互斥不重复。
-        self._apply_inline_images(payload)
+        with self._stage("inline_img"):
+            self._apply_inline_images(payload)
         # ── 视觉跟随（2026-11-14 zhp：源与模式解耦）──────────────────────
         # 模式开 + 脑子具备视觉 → 源（desktop/摄像头…）的当前帧贴到消息末尾。
         # wire 层临时 user 消息不落库：每轮都是注入时刻抓的当下帧（即时性），
         # 历史零积累（成本恒定每轮一图）。源经注册表取（vision_inline）。
-        self._apply_follow_frame(payload)
+        with self._stage("follow"):
+            self._apply_follow_frame(payload)
         # ── 低频工具索引块（2026-12-01 zhp 任务5）────────────────────────
         # 注入语义与近期经历一致：每次新唤醒重新计算注入，同醒去重
         # （agent 每 wake 新建，_tool_index_shown 旗标随实例天然复位）。
         # 挂唤醒 user 消息而非 system prompt——面每醒会变（用量晋升/授予），
         # 动态内容进 system 会破坏跨醒共享前缀（见 system_prompts 头注纪律）。
-        self._inject_tool_index(payload)
+        with self._stage("tool_index"):
+            self._inject_tool_index(payload)
         # provider 是模型知识的唯一家园 —— reasoning_effort / tools 格式
         # / extra_body 这些"按家族差异"的字段全部由 provider.customize_payload 决定，
         # agent.py 不识别"现在是 GLM 还是 o1 还是 Claude"。
@@ -1456,17 +1495,28 @@ class AIAgent:
         # 例外（2026-11-29 zhp「事件首轮不思考，后续执行要思考」，由 10-28 的
         # 语音例外扩到所有事件）：first_call_depth 让本 wake 第一次调用降档速答
         # ——先应一声，首答延迟是硬伤；之后的调用回基本档（干活可以思考）。
-        reasoning_config = self._effective_reasoning_config()
-        payload = self._provider.customize_payload(
-            payload,
-            reasoning_config=reasoning_config,
-        )
+        with self._stage("customize"):
+            reasoning_config = self._effective_reasoning_config()
+            payload = self._provider.customize_payload(
+                payload,
+                reasoning_config=reasoning_config,
+            )
         logger.info(
             "LLM call depth=%s reasoning_effort=%s protocol=%s",
             (reasoning_config or {}).get("depth", "-"),
             payload.get("reasoning_effort", "-"),
             self._protocol.name,
         )
+        # 组装分段账（观测性，2026-12-08）：按耗时降序落一行；pre=run_conversation
+        # 进入到首次 _chat 的前置段（本 wake 首调才有意义，辅助调用沿用旧值）。
+        _stages = getattr(self, "_stage_times", None) or {}
+        if _stages:
+            _top = sorted(_stages.items(), key=lambda kv: -kv[1])
+            logger.info(
+                "wake assemble timing: pre=%.0fms %s",
+                getattr(self, "_entry_ms", 0.0) or 0.0,
+                " ".join(f"{k}={v:.0f}ms" for k, v in _top),
+            )
         # ── wire 化（2026-11-07 协议层）：内部 OpenAI 形状 → 协议 wire payload。
         # OpenAI 协议下字节序不变（model/messages/tools 先、家族字段随 update
         # 追加=原序）；anthropic 协议做 system 抽顶/tool_result 归并/工具 schema
