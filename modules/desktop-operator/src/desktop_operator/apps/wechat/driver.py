@@ -635,7 +635,7 @@ class WeChatDriver:
                                  seconds=self._clock() - start, reason=exc.code, mode="silent")
             if "write" in steps:
                 try:
-                    self._clear_input(expected=text)   # 打出去一半炸了的字残留在别人输入框里，最误事
+                    self._clear_ours(text)   # 打出去一半炸了的字残留在别人输入框里，最误事
                 except OperatorError:
                     pass
             if not keep_open:
@@ -787,6 +787,32 @@ class WeChatDriver:
         )
         typist.type_text(text)
 
+    def _clear_ours(self, text: str) -> None:
+        """清掉我们自己打进去的字：整段对上、或打到一半的前缀（text 的开头，含单字）。
+
+        这个清理只从「我们打字的失败路径」调用：打字逐段进，中途炸掉留下的必然是
+        text 的前缀，在途的那几个字也是我们打的。别人的草稿不会恰好是我们要发的
+        那句话的开头。
+        """
+        idx, state = self._observe()
+        value = (state.value or "").strip()
+        if not value:
+            return
+        target = text.strip()
+        if value != target and not target.startswith(value):
+            return
+        if self._cv_mode:
+            self._ensure_front()
+            ok, why = self._cv_click(self._cv_input_point())
+            if not ok:
+                return
+            self._sleep(0.15)
+            self.backend.post_key(self.pid, "a", ("cmd",))
+            self._sleep(0.1)
+            self.backend.post_key(self.pid, "delete")
+        else:
+            self.writes.set_value(idx.get(SELECTORS["input"]), "")
+
     def _typing_guard(self, chat: str, text: str):
         """打字每段之间守门：先看急停，再看当前会话还是不是目标。
 
@@ -799,10 +825,15 @@ class WeChatDriver:
             current = self._observe()[1].chat_name
             if self._name_read_matches(current, chat):
                 return
-            self._clear_input(expected=text)
+            # 单帧识别会撞上标题带的瞬时杂行：重读一轮再下结论，别把坏帧当「被切走」
+            self._sleep(0.5)
+            current = self._observe()[1].chat_name
+            if self._name_read_matches(current, chat):
+                return
+            self._clear_ours(text)
             raise ChatChanged(
-                "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字且能整段对上，已顺手清掉；"
-                "混着别人草稿的不敢动。目标会话里可能留下已打的前缀草稿，请人工看一眼。",
+                "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字（整段或前缀）已顺手清掉；"
+                "混着别人草稿的不敢动。目标会话里可能留下没清干净的打字前缀，请人工看一眼。",
                 detail={"chat": mask(chat), "seen": mask(current) if current else None},
             )
 
