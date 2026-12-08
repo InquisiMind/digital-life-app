@@ -2986,7 +2986,7 @@ mod device_leak_tests {
 
     #[test]
     fn headphone_names_do_not_leak() {
-        assert_eq!(leak_name_hint("zhanghaopu的airpods pro"), Some(false));
+        assert_eq!(leak_name_hint("xiaoming的airpods pro"), Some(false));
         assert_eq!(leak_name_hint("耳机"), Some(false));
         assert_eq!(leak_name_hint("usb headset"), Some(false));
         assert_eq!(leak_name_hint("蓝牙耳麦"), Some(false));
