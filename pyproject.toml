@@ -58,6 +58,9 @@ capabilities = [
     # 拖走 → 成句后 8~17s 才出事件。onnxruntime/silero-vad 两行是旧方案
     # 残留（vad.py 从不 import），保留待清理。
     "sherpa-onnx>=1.10",
+    # 值守 KWS 影子（audio_sense/standby.py）：唤醒词 → 拼音 token 生成
+    # keywords 文件（纯 python，零二进制）。2026-12-09 ASR 降级批。
+    "pypinyin>=0.51",
     "onnxruntime>=1.17",
     "silero-vad>=5.1",       # 仅取其打包的 ONNX 权重；运行时不 import 该包（它顶层 import torch）
     # 电脑控制（computer 工具集）：_computer_available 探测 import mss+Quartz——

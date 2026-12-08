@@ -1346,6 +1346,23 @@ class WebVoiceSession:
             self._asr_heard_abs, self._pcm_dropped + len(self._pcm_ring) - 32000
         )
 
+    def _standby_shadow(self):
+        """值守 KWS 影子（懒构建一次；模型缺失/env 关=None，不再重试）。
+
+        False 标记「构建过但没有」——会话寿命内不重复探模型（缺模型时
+        每帧探盘=自找的 hot loop）。"""
+        sb = getattr(self, "_standby_shadow_obj", None)
+        if sb is None:
+            try:
+                from infrastructure.perception.audio_sense.standby import (
+                    build_standby_shadow,
+                )
+                sb = build_standby_shadow(self.instance_id)
+            except Exception:
+                sb = None
+            self._standby_shadow_obj = sb if sb is not None else False
+        return sb or None
+
     def feed_pcm(self, pcm: bytes) -> None:
         # 声纹切片：先写环缓再喂 RTASR
         self._pcm_ring.extend(pcm)
@@ -1364,6 +1381,12 @@ class WebVoiceSession:
         # 杂音都进不了 ASR；人声后 settings.SPEAK_HOLD_S 内全量放行（含句尾静音，
         # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
         vad_speech = self._vad.feed(pcm)
+        # 值守 KWS 影子（2026-12-08 zhp：ASR 降级第一步）：与云 ASR 并行听同
+        # 一路音频、只记命中日志零行为改变——为「值守期关云流」拍板拿召回
+        # 实数。模型缺失自动 no-op（见 audio_sense/standby.py）。
+        _sb = self._standby_shadow()
+        if _sb is not None:
+            _sb.feed(pcm)
         # ── 降噪剥离判据（zhp 规则：剥离为空不投递）──────────────────
         # 只在睡着期（流缺位）裁决开流；对话中零干预。shadow 只记分歧
         # （原始 VAD 说有人声、剥离后没有=幽灵）；enforce 剥离空不开流。
