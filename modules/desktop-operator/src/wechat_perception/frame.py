@@ -334,21 +334,25 @@ def helper_source() -> Path:
     return Path(__file__).with_name("native") / "capture.c"
 
 
-def helper_path(source: Path | None = None) -> Path:
-    """助手的可执行文件路径。名字里带源码的指纹：源码一改就是另一个文件，旧的不影响正在用它的进程。"""
+def helper_path(source: Path | None = None, *, role: str = "") -> Path:
+    """助手的可执行文件路径。名字里带源码的指纹：源码一改就是另一个文件，旧的不影响正在用它的进程。
+
+    role 非空时是另一个可执行路径（capture-<指纹>-<role>）：系统对并发截图按可执行
+    路径配对，同路径撞上就互卡 ~30 秒（replayd 实证）；给高频路和低频路各发一个名字，
+    永不配对。"""
     src = source if source is not None else helper_source()
     digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
-    return helper_root() / f"capture-{digest}"
+    return helper_root() / (f"capture-{digest}-{role}" if role else f"capture-{digest}")
 
 
-def helper_available() -> bool:
+def helper_available(*, role: str = "") -> bool:
     try:
-        return os.access(helper_path(), os.X_OK)
+        return os.access(helper_path(role=role), os.X_OK)
     except OSError:
         return False
 
 
-def build_helper(*, runner=subprocess.run, selector=subprocess.run) -> Path | None:
+def build_helper(*, runner=subprocess.run, selector=subprocess.run, role: str = "") -> Path | None:
     """编译截图助手，返回可执行文件的路径。编不了就返回 None，不抛。
 
     先问 xcode-select 有没有命令行工具：没有的时候直接调 cc，系统的垫片会弹出"要不要安装"的窗口。
@@ -359,7 +363,7 @@ def build_helper(*, runner=subprocess.run, selector=subprocess.run) -> Path | No
             return None
         if selector(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
             return None
-        target = helper_path(source)
+        target = helper_path(source, role=role)
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         command = [
@@ -373,20 +377,29 @@ def build_helper(*, runner=subprocess.run, selector=subprocess.run) -> Path | No
             return None
         os.chmod(staging, 0o755)
         os.replace(staging, target)
+        # 清旧指纹的助手（别的进程下次用到会自动重编，删是安全的）；同指纹的其他
+        # 角色副本留着——那是别的路（高频轮询/操作流）正在用的可执行路径
+        digest_prefix = f"capture-{hashlib.sha256(source.read_bytes()).hexdigest()[:12]}"
         for old in target.parent.glob("capture-*"):
-            if old != target:
-                old.unlink(missing_ok=True)
+            if old == target or old.name.startswith(digest_prefix):
+                continue
+            old.unlink(missing_ok=True)
         return target
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("截图助手没编成：%s", exc)
         return None
 
 
-def ensure_helper() -> Path | None:
+def ensure_helper(*, role: str = "") -> Path | None:
     """助手在就用，不在就编。编不了返回 None。"""
-    if helper_available():
-        return helper_path()
-    return build_helper()
+    if helper_available(role=role):
+        return helper_path(role=role)
+    return build_helper(role=role)
+
+
+def helper_lock_path(role: str = "") -> Path:
+    """助手的按次锁。不同角色的助手是不同可执行路径，可以真并发，所以各用各的锁。"""
+    return helper_root() / (f"helper-{role}.lock" if role else HELPER_LOCK_NAME)
 
 
 def decode_helper_output(data: bytes) -> tuple[np.ndarray, int, int]:
@@ -555,15 +568,21 @@ class FrameSource:
         微信 4.2 的搜索下拉是独立悬浮窗：按窗口 id 截主窗看不见它，壳的窗口清单又
         不给多数窗口吐在屏标记（按窗口找悬浮窗不靠谱）；全屏矩形里它就在。这帧不进
         短缓存——_last 是窗口帧的，区域帧不和它混。截图模式掉进 in-process 时走
-        本进程直截兜底，矩形截取不能因为模式锁死而永远失败。"""
+        本进程直截兜底，矩形截取不能因为模式锁死而永远失败。
+
+        区域帧走独立角色（"-region"）的助手二进制和锁：搜索切换一轮要用 3-6 张区域
+        帧，和高频轮询的主路径分道走，replayd 按可执行路径配对就永远配不上——同名
+        并发一撞就是 30 秒互卡（2026-12-08 深夜实测：王雷切换一轮吃 8-10 秒卡顿）。"""
         l, t, r, b = bounds
         rgba = None
         image = None
         if self._capture != "in-process" and self._mode != "in-process":
-            helper = ensure_helper()
+            helper = ensure_helper(role="region")
             if helper is not None:
                 self._mode = "helper"
-                rgba, _, _ = _capture_window_via_helper(f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper)
+                rgba, _, _ = _capture_window_via_helper(
+                    f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper,
+                    lock_path=str(helper_lock_path("region")))
             elif self._capture == "helper":
                 raise FrameError(HELPER_UNAVAILABLE)
         if rgba is None:

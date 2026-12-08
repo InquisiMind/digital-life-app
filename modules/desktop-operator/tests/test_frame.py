@@ -386,18 +386,18 @@ def test_the_helper_lock_is_per_capture_and_waits_for_the_other_process(tmp_path
 def test_capture_region_builds_rect_spec(tmp_path, monkeypatch):
     from wechat_perception import frame
 
-    helper = tmp_path / "capture-abc"
+    helper = tmp_path / "capture-abc-region"
     asked: list = []
 
-    def via_helper(spec, helper=None, **_):
-        asked.append(spec)
+    def via_helper(spec, helper=None, lock_path=None, **_):
+        asked.append((spec, lock_path))
         return frame.decode_helper_output(_helper_bytes(368, 284))
 
-    monkeypatch.setattr(frame, "ensure_helper", lambda: helper)
+    monkeypatch.setattr(frame, "ensure_helper", lambda **_: helper)
     monkeypatch.setattr(frame, "_capture_window_via_helper", via_helper)
     store = frame.FrameSource(capture="helper")
     got = store.capture_region((100.0, 130.0, 468.0, 414.0))
-    assert asked == ["rect:100.0,130.0,368.0,284.0"]
+    assert asked == [("rect:100.0,130.0,368.0,284.0", str(frame.helper_lock_path("region")))]
     assert got.width == 368 and got.height == 284
     assert got.target.bounds == (100.0, 130.0, 468.0, 414.0)
     assert got.target.scale == 1.0
@@ -408,3 +408,13 @@ def test_capture_region_builds_rect_spec(tmp_path, monkeypatch):
     monkeypatch.setattr(frame, "_cg_image_size", lambda image: (368, 284))
     got2 = store2.capture_region((0.0, 0.0, 368.0, 284.0))
     assert got2.how == "in-process" and got2.width == 368 and got2.target.bounds == (0.0, 0.0, 368.0, 284.0)
+
+
+def test_helper_role_paths_never_collide() -> None:
+    """角色助手是另一个可执行路径和另一把锁：replayd 按可执行路径配对并发截图，
+    高频轮询（主路径）和操作流的区域帧（region）各用各的，永不配上。"""
+    from wechat_perception.frame import helper_lock_path, helper_path
+
+    main, region = helper_path(), helper_path(role="region")
+    assert main.name.endswith("-region") is False and region.name.startswith(main.name) and region != main
+    assert helper_lock_path("region") != helper_lock_path()
