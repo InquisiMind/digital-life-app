@@ -39,10 +39,15 @@ DEFAULT_TOKEN_HOURLY_LIMIT = 50_000_000   # = daily, 实际不拦，留配置位
 DEFAULT_TOKEN_DAILY_LIMIT = 50_000_000    # 每天每实例 5000 万
 
 # 高优先级事件即使超预算也放行（真人交互不能被基础设施故障挡住）
+# 2026-12-08 事故：语音道两个 kind 漏在名单外——小满日预算越线后 zhp 当面
+# 喊话全部「入队成功→拒唤→退避5分钟」死循环，说了话像没说。语音=真人
+# 当面交互，与私聊/群聊同语义，必须穿透。
 HIGH_PRIORITY_KINDS: Set[str] = {
-    "message",          # 人类私聊
-    "group_message",    # 人类群聊（@机器人）
-    "birth",            # 实例初始化（理论上不会在运行中超预算）
+    "message",             # 人类私聊
+    "group_message",       # 人类群聊（@机器人）
+    "birth",               # 实例初始化（理论上不会在运行中超预算）
+    "perception_signal",   # 语音对话道（当面喊话）
+    "voice_note",          # 语音软注道（同样是人说的）
 }
 
 

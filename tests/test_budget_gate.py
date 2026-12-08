@@ -52,6 +52,12 @@ def test_hour_limit_blocks_non_priority():
         assert ok3 is True
         ok4, reason4, _ = should_allow_wake("birth", "x")
         assert ok4 is True
+        # 语音道两个 kind 同属真人交互（2026-12-08 事故锁：当面喊话
+        # 不能被预算闸拦住）
+        ok5, reason5, _ = should_allow_wake("perception_signal", "x")
+        assert ok5 is True, f"perception_signal 应穿透, reason={reason5}"
+        ok6, reason6, _ = should_allow_wake("voice_note", "x")
+        assert ok6 is True, f"voice_note 应穿透, reason={reason6}"
 
 
 def test_daily_limit_blocks_non_priority():
