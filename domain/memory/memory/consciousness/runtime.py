@@ -291,7 +291,7 @@ _MAX_SENT_LOG = 20
 def log_sent_message(text: str) -> None:
     """记录发出去的消息 — 委托给 conversation_log DB 表。"""
     try:
-        from domain.lifecycle.conversation_log import log_conversation
+        from domain.messages import log_conversation
         log_conversation(platform="feishu", conversation_id="unknown", chat_type="dm",
                          direction="out", text=text)
     except Exception:
@@ -301,7 +301,7 @@ def log_sent_message(text: str) -> None:
 def read_recent_sent(n: int = 5) -> str:
     """读最近 N 条发送记录 — 委托给 conversation_log DB 表。"""
     try:
-        from domain.lifecycle.conversation_log import read_recent_sent_from_db
+        from domain.messages import read_recent_sent_from_db
         return read_recent_sent_from_db(limit=n)
     except Exception:
         return "（还没有发送过消息）"

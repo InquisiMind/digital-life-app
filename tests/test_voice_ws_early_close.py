@@ -125,12 +125,12 @@ def test_normal_flow_hello_then_stop(fake_hub):
 
 def test_customer_handshake_skips_channel_resolution(fake_hub, monkeypatch):
     """客户会话自带通道（customer:<cid>）：路由不解析，传给会话的是空串。"""
-    from domain.lifecycle import conversation_log
+    from domain.lifecycle import voice_channel
 
     def _must_not_resolve(iid: str) -> str:
         raise AssertionError("客户会话不应触达通道解析")
 
-    monkeypatch.setattr(conversation_log, "resolve_bound_voice_channel", _must_not_resolve)
+    monkeypatch.setattr(voice_channel, "resolve_bound_voice_channel", _must_not_resolve)
     hub = fake_hub
 
     async def client(port: int) -> None:

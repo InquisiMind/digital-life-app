@@ -79,7 +79,7 @@ def _voice_channel_for(instance_id: str, customer: str) -> str:
     """
     if customer:
         return ""
-    from domain.lifecycle.conversation_log import resolve_bound_voice_channel
+    from domain.lifecycle.voice_channel import resolve_bound_voice_channel
 
     return resolve_bound_voice_channel(instance_id)
 
@@ -637,7 +637,7 @@ async def _handle_voice_message(request: web.Request) -> web.Response:
             status=400,
         )
 
-    from domain.lifecycle.conversation_log import submit_voice_channel_message
+    from domain.lifecycle.voice_channel import submit_voice_channel_message
     from infrastructure.perception.web_voice import get_web_voice_hub
 
     sender_id = str(body.get("sender_id") or "zhp")
@@ -1091,7 +1091,7 @@ async def _handle_voice_channel_history(request: web.Request) -> web.Response:
         reset_current_instance_id,
         set_current_instance_id,
     )
-    from domain.lifecycle.conversation_log import read_conversation
+    from domain.messages import read_conversation
 
     instance_id = str(request.query.get("instance") or "").strip()
     try:

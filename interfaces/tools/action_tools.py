@@ -107,11 +107,11 @@ def _guess_target_windows(*, small: int = 6, top: int = 5) -> dict:
     windows: list[dict] = []
     try:
         from domain.contacts import list_chats as _lch
-        from domain.lifecycle.conversation_log import (
-            group_id_from_channel,
-            is_app_group_channel,
-            is_voice_channel,
-        )
+        from domain.messages import (
+    group_id_from_channel,
+    is_app_group_channel,
+    is_voice_channel,
+    )
         for w in (_lch(limit=50) or []):
             cid = (w.get("chat_id") or "").strip()
             if is_app_group_channel(cid):
@@ -888,7 +888,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
     # ── 语音输出路径（本地 TTS 播放，不依赖飞书）──
     # 通道判定走 is_voice_channel（2026-11-05 zhp 通道抽象：channel=通道 ID，
     # customer:*_voice 即语音通道；类型是通道属性，不再要求 voice: 前缀）
-    from domain.lifecycle.conversation_log import is_voice_channel
+    from domain.messages import is_voice_channel
 
     if is_voice_channel(channel):
         # 附件与群聊/飞书一致（2026-11-10 zhp：通道差异工具内化，agent 无感）——
@@ -1455,7 +1455,7 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
         except Exception as _ce:
             logger.debug("clear_all_reactions failed: %s", _ce)
         try:
-            from domain.lifecycle.conversation_log import log_conversation
+            from domain.messages import log_conversation
             parts = channel.split(":")
             _raw_pf = parts[0] if parts else "feishu"
             # 归一平台前缀：历史存量可能写 lark/feishu，统一记 feishu。
@@ -2922,11 +2922,11 @@ def _send_app_group(channel: str, text: str, attach_files: list, fmt: str = "tex
         member_context,
         policy_for_member,
     )
-    from domain.lifecycle.conversation_log import (
+    from domain.messages import (
         group_id_from_channel,
         log_conversation,
-        submit_voice_channel_message,
     )
+    from domain.lifecycle.voice_channel import submit_voice_channel_message
     from infrastructure.config import get_app_instance_id, get_instance_display_name
 
     gid = group_id_from_channel(channel)
@@ -3153,14 +3153,14 @@ def _send_voice_local(
     # 写 conversation_log（维护语音对话历史，sense_conversation 可查）
     if sent:
         try:
-            from domain.lifecycle.conversation_log import log_conversation
+            from domain.messages import log_conversation
             from infrastructure.config import get_instance_display_name
 
             # 通道归属（2026-11-05 zhp 通道抽象定稿）：输出的通道=当前对话场域
             # 的 chat_id（类型=音频，通道=具体 ID），不再是写死的无主假通道
             # voice_local_speaker——对话窗口是本通道 IM，渲染=库的投影。
             # 上下文缺 chat_id 时查库跟随输入侧已定义的通道（resolve 内置兜底）。
-            from domain.lifecycle.conversation_log import resolve_voice_channel
+            from domain.lifecycle.voice_channel import resolve_voice_channel
 
             _voice_channel = resolve_voice_channel()
 
@@ -3386,7 +3386,7 @@ def _send_wechat_clawbot(
             first_seg = segments[0]
             log_text = first_seg if len(segments) == 1 else first_seg + " ……（共 %d 段）" % len(segments)
             try:
-                from domain.lifecycle.conversation_log import log_conversation
+                from domain.messages import log_conversation
                 from infrastructure.config import get_instance_display_name
                 out_sender = (get_instance_display_name() or "").strip() or "我"
                 log_conversation(

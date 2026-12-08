@@ -4,9 +4,10 @@
 已被 Phase 4 删除,设计参见 docs/architecture/decentralized-message-bus.md。
 
 本测试锁定新机制下:
-1. publish_chat_message 写入出站消息时,chat_id 必须完整(无截断、无省略号),
+1. 出站写口(record_outbound/log_conversation)写账时 chat_id 必须完整(无截断、无省略号),
    历史 BUG: 模板用 {chat_id_short} 让模型回传飞书拒 230001。
-2. broadcast_outbound 由 publish_chat_message 自动触发(对 sender_kind='bot')。
+2. broadcast_outbound 判定已内联 send_message feishu 分支（@-bot 检测），
+   旧 publish 参数锁随 domain/conversations shim 退役删除（批B）。
 3. receive_broadcast 写入的 messages.db 行 sender_role='bot-broadcast',
    让模型明确区分这是兄弟实例的发言。
 """
@@ -35,19 +36,19 @@ def _setup(tmp_path, monkeypatch, request):
     return M
 
 
-def test_publish_chat_message_writes_complete_chat_id(tmp_path, monkeypatch, request):
-    """publish_chat_message 写入 messages.db 时 chat_id 必须完整无截断。"""
+def test_outbound_write_keeps_complete_chat_id(tmp_path, monkeypatch, request):
+    """出站写口写入 messages.db 时 chat_id 必须完整无截断。"""
     M = _setup(tmp_path, monkeypatch, request)
-    from domain.conversations import publish_chat_message
+    from domain.messages import record_outbound
 
     full_chat_id = "oc_0123456789abcdef0123456789abcdef"
-    publish_chat_message(
+    record_outbound(
         chat_id=full_chat_id,
-        sender_id="self-iid",
-        sender_name="zero",
+        self_instance_id="self-iid",
+        self_display_name="zero",
         text="hi",
         msg_id="om_1",
-        sender_kind="bot",
+        source="feishu",
     )
     msgs = M.list_messages(full_chat_id, limit=5)
     assert len(msgs) == 1
@@ -56,20 +57,3 @@ def test_publish_chat_message_writes_complete_chat_id(tmp_path, monkeypatch, req
     assert msgs[0]["sender_role"] == "self"
     # 不应含 chat_id_short 截断后的 …
     assert "…" not in (msgs[0].get("text") or "")
-
-
-def test_publish_chat_message_sender_kind_non_bot_skips_broadcast(tmp_path, monkeypatch, request):
-    """sender_kind != 'bot' 时不广播(入站记录不广播给 peer)。"""
-    M = _setup(tmp_path, monkeypatch, request)
-    # 验证 sender_kind='human' 的 publish 只写 messages.db,不触发 broadcast
-    from domain.conversations import publish_chat_message
-
-    publish_chat_message(
-        chat_id="oc_x", sender_id="someone", sender_name="张三",
-        text="hi", msg_id="om_h", sender_kind="human",
-    )
-    msgs = M.list_messages("oc_x", limit=5)
-    # 注意:sender_kind='human' 走 record_outbound? 不,新 publish 对非 bot 也写
-    # 出方向,因为语义上 publish_chat_message 总是写"我"出去的消息。
-    # 这里只验证消息写进 messages.db
-    assert len(msgs) >= 1

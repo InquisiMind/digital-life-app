@@ -1783,10 +1783,8 @@ async def post_group_messages(request: web.Request) -> web.Response:
     全部查看=每条触发（窗口=emit 防抖合批）、被艾特查看=默认、不查看=只进账本。
     """
     from domain.app_groups import get_group, member_context, policy_for_member
-    from domain.lifecycle.conversation_log import (
-        group_channel_id,
-        submit_voice_channel_message,
-    )
+    from domain.messages import group_channel_id
+    from domain.lifecycle.voice_channel import submit_voice_channel_message
 
     gid = request.match_info["gid"]
     group = get_group(gid)

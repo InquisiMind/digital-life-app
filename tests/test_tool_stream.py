@@ -149,7 +149,7 @@ def test_send_voice_local_speaks_remainder(monkeypatch, tmp_path):
     try:
         with patch.dict(at.__dict__, {}, clearing=False):
             # 只测 speak 剥离语义：直接构造最小调用（log_conversation 路径 mock 掉）
-            with patch("domain.lifecycle.conversation_log.log_conversation"):
+            with patch("domain.messages.log_conversation"):
                 out = at._send_voice_local("voice:speaker", full_text, {}, [])
     finally:
         reset_voice_prespeak_offset()
@@ -219,7 +219,7 @@ def test_send_voice_local_full_prespeak_no_repeat(monkeypatch):
     full = "在的，张总。"
     set_voice_prespeak_offset(len(full))   # 整句已提前播
     try:
-        with patch("domain.lifecycle.conversation_log.log_conversation"):
+        with patch("domain.messages.log_conversation"):
             out = at._send_voice_local("voice:speaker", full, {}, [])
     finally:
         reset_voice_prespeak_offset()

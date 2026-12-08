@@ -706,8 +706,8 @@ def _emit_l4_human_event(
             rid: int | None = None
             inserted = True
             try:
-                from domain.conversations import record_inbound_message
-                rid, inserted = record_inbound_message(
+                from domain.messages import record_inbound
+                rid, inserted = record_inbound(
                     chat_id,
                     sender_id=sender_id,
                     sender_name=sender_name,
@@ -724,7 +724,7 @@ def _emit_l4_human_event(
             except Exception as exc:
                 # 之前是 except: pass + 引用了未定义的 msg 变量,导致聚合库 5 天 0 条 human 消息。
                 # 改为 warning 暴露根因,便于定位。闸门侧:异常按"落库失败"处理,照投事件。
-                logger.warning("record_inbound_message failed (chat=%s sender=%s): %s",
+                logger.warning("record_inbound failed (chat=%s sender=%s): %s",
                                chat_id[:16], sender_name, exc, exc_info=True)
                 rid, inserted = None, True
             if inserted is False and rid is not None:
@@ -770,8 +770,8 @@ def _emit_l4_human_event(
         rid_dm: int | None = None
         inserted_dm = True
         try:
-            from domain.conversations import record_inbound_message
-            rid_dm, inserted_dm = record_inbound_message(
+            from domain.messages import record_inbound
+            rid_dm, inserted_dm = record_inbound(
                 chat_id,
                 sender_id=sender_id,
                 sender_name=sender_name,
@@ -784,7 +784,7 @@ def _emit_l4_human_event(
                 chat_type="group" if is_group else "dm",
             )
         except Exception as exc:
-            logger.warning("record_inbound_message failed (dm chat=%s sender=%s): %s",
+            logger.warning("record_inbound failed (dm chat=%s sender=%s): %s",
                            chat_id[:16], sender_name, exc, exc_info=True)
             rid_dm, inserted_dm = None, True
         if inserted_dm is False and rid_dm is not None:

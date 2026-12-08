@@ -106,12 +106,13 @@ def test_group_send_attachments_note_truthful(two_instances):
 
     # 账本：自己落 out 全文（无提示行——提示行只在广播副本）；成员落 in
     # 全文 + 提示行（模型感知投影不变，FR-018）；两侧附件都在账
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     for iid, direction in (("i-a", "out"), ("i-b", "in")):
         tok = ic.set_current_instance_id(iid)
         try:
-            rows = cl.read_conversation(platform="app", conversation_id="app:group:g1",
+            rows = _dm.read_conversation(platform="app", conversation_id="app:group:g1",
                                         limit=5, offset=0)
         finally:
             ic.reset_current_instance_id(tok)
@@ -179,11 +180,12 @@ def test_voice_markdown_not_spoken(two_instances, monkeypatch):
     assert hub.voice_replies[0]["format"] == "markdown"
     assert hub.voice_replies[0]["text"] == md_text
 
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     tok = ic.set_current_instance_id("i-a")
     try:
-        rows = cl.read_conversation(platform="voice", direction="out",
+        rows = _dm.read_conversation(platform="voice", direction="out",
                                     limit=5, offset=0)
     finally:
         ic.reset_current_instance_id(tok)
@@ -322,11 +324,12 @@ def test_markdown_local_images_registered_and_deduped(two_instances, monkeypatch
     assert res["sent"] is True
     assert res.get("attachments_error") in (None, ""), res
 
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     tok = ic.set_current_instance_id("i-a")
     try:
-        rows = cl.read_conversation(platform="voice", direction="out",
+        rows = _dm.read_conversation(platform="voice", direction="out",
                                     limit=5, offset=0)
     finally:
         ic.reset_current_instance_id(tok)

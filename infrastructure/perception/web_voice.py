@@ -3916,7 +3916,7 @@ class WebVoiceSession:
         # 下面时效闸丢弃的过期行同样归本 flush 独占，不再回流水。
         if entries:
             try:
-                from domain.lifecycle.conversation_log import mark_stream_delivered
+                from domain.lifecycle.voice_channel import mark_stream_delivered
                 mark_stream_delivered(self.channel_id, min(ts for ts, _ in entries))
             except Exception:
                 logger.debug("mark_stream_delivered failed", exc_info=True)
@@ -4155,7 +4155,7 @@ class WebVoiceSession:
             # 声纹/终断）在入通道之前完成，成句即交通道——落入通道、由通道
             # 触发事件，本模块不再直接 emit_event。audio_sense 的非通道感知
             # 注入仍走 emit_segment_to_instance，不在此列。）
-            from domain.lifecycle.conversation_log import submit_voice_channel_message
+            from domain.lifecycle.voice_channel import submit_voice_channel_message
             # 投递分级（2026-12-03 zhp 语音 lane）：判定在会话层做——对话
             # 惯性事实只有本会话知道；判据策略归 voice_lane 模块。
             from infrastructure.perception.voice_lane import Lane, judge_lane

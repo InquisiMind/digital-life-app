@@ -9,7 +9,7 @@ import datetime as _dt
 import pytest
 
 from domain.lifecycle import clock
-from domain.lifecycle.conversation_log import log_conversation, read_conversation
+from domain.messages import log_conversation, read_conversation
 
 
 @pytest.fixture

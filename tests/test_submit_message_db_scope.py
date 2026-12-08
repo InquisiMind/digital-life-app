@@ -45,7 +45,7 @@ def test_non_default_message_lands_in_own_db(two_instances, monkeypatch):
     monkeypatch.delenv("DIGITAL_LIFE_EMPLOYEE_ID", raising=False)
 
     # record_voice_inbound 会写消息库——mock 掉，只测 emit 落库
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
     monkeypatch.setattr(cl, "record_voice_inbound",
                         lambda **kw: (1, True), raising=False)   # (row_id, inserted) 三态契约 12-08
 

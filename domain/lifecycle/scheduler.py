@@ -317,7 +317,7 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
     limit（多取 3 倍再裁尾）。
     """
     try:
-        from domain.lifecycle.conversation_log import pop_stream_delivered
+        from domain.lifecycle.voice_channel import pop_stream_delivered
         _wm = pop_stream_delivered(chat_id)
         if _wm > created_before:
             created_before = _wm

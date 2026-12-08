@@ -101,7 +101,7 @@ def test_projection_message_view_keys_and_meta(one_instance, monkeypatch):
          "conversation_id": "customer:zhp_voice"},
     ]
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_conversation",
+        "domain.messages.read_conversation",
         lambda **kw: rows, raising=False)
 
     async def _run():
@@ -136,7 +136,7 @@ def test_projection_media_marker_rows_without_new_keys(monkeypatch):
              "created_at": "2026-11-09T17:12:22", "meta": {"media": "text"},
              "conversation_id": "customer:zhp_voice"}]
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_conversation",
+        "domain.messages.read_conversation",
         lambda **kw: rows, raising=False)
 
     async def _run():

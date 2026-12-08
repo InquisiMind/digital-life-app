@@ -33,23 +33,25 @@ def one_instance(tmp_path, monkeypatch):
 
 def _read_rows(platform="voice", limit=10):
     import infrastructure.config as ic
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     token = ic.set_current_instance_id("i-a")
     try:
-        return cl.read_conversation(platform=platform, limit=limit, offset=0)
+        return _dm.read_conversation(platform=platform, limit=limit, offset=0)
     finally:
         ic.reset_current_instance_id(token)
 
 
 def test_format_column_created_and_default_text(one_instance):
     """新写入缺省 format="text"；读回带 format 键。"""
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
     import infrastructure.config as ic
 
     token = ic.set_current_instance_id("i-a")
     try:
-        cl.log_conversation(platform="voice", conversation_id="customer:zhp_voice",
+        _dm.log_conversation(platform="voice", conversation_id="customer:zhp_voice",
                             chat_type="dm", direction="out", text="你好", sender_name="甲")
     finally:
         ic.reset_current_instance_id(token)
@@ -106,7 +108,8 @@ def test_format_column_migration_idempotent(one_instance):
 
 def test_inbound_attachments_persisted_and_hint_in_text(one_instance):
     """入站附件：账本 attachments_json 非空 + 正文仍带提示行（模型感知投影不变）。"""
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     att = {"path": "/tmp/x.png", "name": "x.png", "kind": "image",
            "attachment_id": "local:t1"}
@@ -142,7 +145,8 @@ def test_strip_attachment_hint_inverse(one_instance):
 
 def test_full_text_stored_no_write_truncation(one_instance):
     """写入侧不再截 2000：3000 字正文全文入库（FR-019）。"""
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     long_text = "长" * 3000
     cl.submit_voice_channel_message(

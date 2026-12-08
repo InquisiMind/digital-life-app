@@ -847,7 +847,7 @@ def test_floor_submission_is_recorded_in_facts(cfg, stops, monkeypatch):
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     submit = MagicMock(return_value={"inserted": True, "lane": "fast", "event_id": 7})
-    monkeypatch.setattr("domain.lifecycle.conversation_log.submit_voice_channel_message", submit)
+    monkeypatch.setattr("domain.lifecycle.voice_channel.submit_voice_channel_message", submit)
     monkeypatch.setattr("infrastructure.perception.voice_output.consume_breakpoint",
                         lambda iid: None)
     s._on_partial("我想问一下")

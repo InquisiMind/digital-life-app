@@ -171,7 +171,7 @@ def test_session_started_at_missing_db_returns_zero(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _clear_delivered_watermark():
-    from domain.lifecycle import conversation_log as cl
+    from domain.lifecycle import voice_channel as cl
     cl._STREAM_DELIVERED.clear()
     yield
     cl._STREAM_DELIVERED.clear()
@@ -180,7 +180,7 @@ def _clear_delivered_watermark():
 def test_fetch_excludes_delivered_window_once(monkeypatch, tmp_path):
     """静默期收集随事件送达后：本 wake 流水排除同批行（含触发句）；
     水位一次性消费——下一 wake 拉取回归历史照常引导。"""
-    from domain.lifecycle import conversation_log as cl
+    from domain.lifecycle import voice_channel as cl
     from domain.lifecycle.clock import parse_iso
     msgs = [
         {"chat_id": "customer:zhp_voice", "sender_name": "浩普", "text": "旧历史", "created_at": "2026-12-03T16:20:00+08:00"},
@@ -204,7 +204,7 @@ def test_fetch_excludes_delivered_window_once(monkeypatch, tmp_path):
 
 def test_mark_watermark_takes_max():
     """重复登记取更大水位（窗口重叠不回退）。"""
-    from domain.lifecycle import conversation_log as cl
+    from domain.lifecycle import voice_channel as cl
     cl.mark_stream_delivered("c:x", 100.0)
     cl.mark_stream_delivered("c:x", 50.0)
     assert cl.pop_stream_delivered("c:x") == 100.0

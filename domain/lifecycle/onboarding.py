@@ -30,11 +30,11 @@ def _display_name(instance_id: str) -> str:
 def _resolve_channel(instance_id: str) -> str:
     """兜底对话的窗口 = 本实例绑定的语音单聊通道（壳单聊窗口唯一投影源）。"""
     try:
-        from domain.lifecycle.conversation_log import resolve_bound_voice_channel
+        from domain.lifecycle.voice_channel import resolve_bound_voice_channel
 
         return resolve_bound_voice_channel(instance_id)
     except Exception:
-        from domain.lifecycle.conversation_log import voice_channel_chat_id
+        from domain.messages import voice_channel_chat_id
 
         return voice_channel_chat_id("zhp")
 
@@ -46,7 +46,7 @@ def _say(instance_id: str, text: str) -> None:
     实例环境里（worker 正常在，但端点路径不一定）。
     """
     from infrastructure.config import reset_current_instance_id, set_current_instance_id
-    from domain.lifecycle.conversation_log import log_conversation
+    from domain.messages import log_conversation
 
     token = set_current_instance_id(instance_id)
     try:

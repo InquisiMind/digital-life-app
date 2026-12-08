@@ -66,72 +66,9 @@ def test_any_id_is_bot(tmp_path, monkeypatch):
     assert cs.any_id_is_bot("feishu", []) is False
 
 
-# ── 2. publish_chat_message: broadcast 开关 ──────────────────────────────
-
-
-def test_publish_chat_message_skips_broadcast_when_flag_off(tmp_path, monkeypatch):
-    """broadcast=False 时, 仍写本地 messages.db, 但不调 broadcast_outbound。"""
-    import domain.messages as M
-    monkeypatch.setattr(M, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
-    M._ensure_schema()
-
-    # 拦截 broadcast: 若被调用即失败
-    called = {"n": 0}
-
-    def _fake_broadcast(**kwargs):
-        called["n"] += 1
-        return 0
-
-    import domain.messages.broadcast as B
-    monkeypatch.setattr(B, "broadcast_outbound", _fake_broadcast)
-
-    # 让 config 拿到稳定 instance id / display name
-    import infrastructure.config as cfg
-    monkeypatch.setattr(cfg, "get_app_instance_id", lambda: "uuid_self")
-    monkeypatch.setattr(cfg, "get_instance_display_name", lambda: "self")
-
-    from domain.conversations import publish_chat_message
-    rid = publish_chat_message(
-        chat_id="oc_g", sender_id="uuid_self", sender_name="self",
-        text="hi @bot", msg_id="", sender_kind="bot", broadcast=False,
-    )
-    assert rid is not None
-    assert called["n"] == 0, "broadcast=False 时不应触发 broadcast_outbound"
-
-    # 出站记录仍写入
-    m = M.list_messages("oc_g", limit=1)[0]
-    assert m["direction"] == "out"
-    assert m["text"] == "hi @bot"
-
-
-def test_publish_chat_message_broadcasts_when_flag_on(tmp_path, monkeypatch):
-    """broadcast=True(默认) 时正常触发广播。"""
-    import domain.messages as M
-    monkeypatch.setattr(M, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
-    M._ensure_schema()
-
-    called = {"n": 0}
-
-    def _fake_broadcast(**kwargs):
-        called["n"] += 1
-        return 1
-
-    import domain.messages.broadcast as B
-    monkeypatch.setattr(B, "broadcast_outbound", _fake_broadcast)
-
-    import infrastructure.config as cfg
-    monkeypatch.setattr(cfg, "get_app_instance_id", lambda: "uuid_self")
-    monkeypatch.setattr(cfg, "get_instance_display_name", lambda: "self")
-
-    from domain.conversations import publish_chat_message
-    publish_chat_message(
-        chat_id="oc_g", sender_id="uuid_self", sender_name="self",
-        text="普通群消息没人@", msg_id="", sender_kind="bot",
-    )
-    assert called["n"] == 1
-
-
-# ── 3. NormalizedMessage: sender_is_bot 默认 + feishu 提取 ────────────────
+# ── 2. NormalizedMessage: sender_is_bot 默认 + feishu 提取 ────────────────
+# （旧 publish_chat_message broadcast 开关锁已随 domain/conversations shim
+#  退役删除：@-bot 跳广播判定现居 send_message feishu 分支内联，2026-12-08 批B）
 
 
 def test_open_id_regex_matches_underscore_and_hyphen():
