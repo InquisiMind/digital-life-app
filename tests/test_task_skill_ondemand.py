@@ -129,7 +129,6 @@ def test_todo_start_returns_methodology(monkeypatch, tmp_path):
                         if tid == "t1" else None)
     monkeypatch.setattr(tt, "update_task",
                         lambda tid, **kw: {"ok": True})
-    monkeypatch.setattr(tt, "_task_session_trail", lambda tid: [])
     monkeypatch.setattr(tt, "list_tasks", lambda *a, **kw: [])
     import domain.todos as dt
     monkeypatch.setattr(dt, "resolve_skill_for_task_type", lambda t: "开工方法论全文")
