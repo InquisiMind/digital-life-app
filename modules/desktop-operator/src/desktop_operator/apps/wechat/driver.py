@@ -16,6 +16,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import numpy as np
+
 from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
 from wechat_perception.apps.wechat.snapshot import InputState
@@ -144,6 +146,15 @@ class SwitchRecord:
     switched: bool = False
     how: str = ""
     seconds: float = 0.0
+
+
+def title_band_diff(band: np.ndarray | None, ref: np.ndarray) -> float | None:
+    """标题带像素 diff（守门快路的纯函数）：两帧同一画面 diff≈0（截屏是确定性拷贝），
+    会话名变了字必然变、diff 明显；带子拿不到或尺寸对不上（窗口缩放/面板线漂了）说不准，
+    返回 None 让调用方退回 OCR 守门。"""
+    if band is None or band.shape != ref.shape:
+        return None
+    return float(np.abs(band.astype(np.int16) - ref.astype(np.int16)).mean())
 
 
 class WeChatDriver:
@@ -586,7 +597,10 @@ class WeChatDriver:
             self._clear_input_box(element)
             steps.append("clear-input")
             self.quota.acquire(name)
-            self._type_like_human(element, text, name)
+            # 段间守门的快路参照：确认会话没错后取一次标题带像素（复用刚拍的缓存帧，
+            # 不额外截图）。之后每段守门先比像素，说不准才跑 OCR。
+            band_ref = self._title_band_pixels(self._cv()) if self._cv_mode else None
+            self._type_like_human(element, text, name, band_ref=band_ref)
             steps.append("write")
             self._sleep(0.2)
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
@@ -782,7 +796,7 @@ class WeChatDriver:
                 "had_draft": before,
                 **({"note": "内嵌面板盖着聊天区，清没清干净读不可信；输入框点击已落在可见段左侧"} if blocked else {})}
 
-    def _type_like_human(self, element: Any, text: str, chat: str) -> None:
+    def _type_like_human(self, element: Any, text: str, chat: str, band_ref: np.ndarray | None = None) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
 
         首选真按键（定向投给微信进程）；读回对不上就改成分段写值，一次发送里自愈。
@@ -797,7 +811,7 @@ class WeChatDriver:
             # 识别，噪声会误触自愈。这里分段真按键 + 段间守门（急停、切会话都拦得住），
             # 整段核验交给 send 里最后那次读回比对。
             for kind, payload in plan(text, rng=self._rng_factory()):
-                self._typing_guard(chat, text)()
+                self._typing_guard(chat, text, band_ref=band_ref)()
                 if kind == "type":
                     self.backend.post_text(self.pid, str(payload))
                 else:
@@ -839,7 +853,33 @@ class WeChatDriver:
         else:
             self.writes.set_value(idx.get(SELECTORS["input"]), "")
 
-    def _typing_guard(self, chat: str, text: str):
+    def _title_band_pixels(self, cv: WechatCvBackend) -> np.ndarray | None:
+        """标题带的像素矩阵，守门像素 diff 的参照。面板自检失败（win_chat=整窗）也能用，
+        只是带子取的位置偏宽——参照和后续比对用的是同一套几何，不影响"变没变"的判断。"""
+        try:
+            box = cv.screen.profile.box("title", cv.screen.win_chat)
+            l, t, r, b = cv.screen.frame.to_pixels(box)
+            px = cv.screen.pixels()[max(0, t):max(0, b), max(0, l):max(0, r)]
+            return px if px.size else None
+        except Exception:  # noqa: BLE001 - 几何或像素拿不到就退回 OCR 守门
+            return None
+
+    def _title_band_unchanged(self, ref: np.ndarray | None) -> bool | None:
+        """只截图不识别的守门：标题带和参照几乎一样 → 还是那个会话。
+
+        依据：标题带里只有会话名，名字不同像素必然不同；同一名字同一画面 diff≈0
+        （截屏是确定性拷贝，没有传感器噪声）。说不准（截不到图/带子尺寸变了/差别明显）
+        返回 None，调用方走原来的 OCR 守门——快路只省时间，绝不放松安全。"""
+        if ref is None:
+            return None
+        cv = self._cv(force=True)
+        if cv is None:
+            return None
+        band = self._title_band_pixels(cv)
+        diff = title_band_diff(band, ref)
+        return None if diff is None else diff <= 2.0
+
+    def _typing_guard(self, chat: str, text: str, band_ref: np.ndarray | None = None):
         """打字每段之间守门：先看急停，再看当前会话还是不是目标。
 
         被切走时按发送键是绝对禁止的——键盘投给进程，落到哪全看当时焦点。
@@ -848,6 +888,10 @@ class WeChatDriver:
 
         def guard() -> None:
             self.stop.check()
+            # 快路：像素 diff 说"没变"就不用跑整窗 OCR（识别一帧 0.3~2 秒，是打字
+            # 「看着卡住」的主要来源）。说不准才落到下面的 OCR 守门。
+            if band_ref is not None and self._title_band_unchanged(band_ref):
+                return
             current = self._observe()[1].chat_name
             if self._name_read_matches(current, chat):
                 return

@@ -195,6 +195,42 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
     assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
 
 
+def test_title_band_diff_unchanged_is_zero_for_identical_pixels() -> None:
+    """像素 diff 快路的纯函数：一样≈0（截屏无传感器噪声），不一样大，尺寸变了说不准。"""
+    import numpy as np
+    from desktop_operator.apps.wechat.driver import title_band_diff
+
+    a = np.full((30, 200, 3), 250, dtype=np.uint8)
+    assert title_band_diff(a, a.copy()) == 0.0
+    b = a.copy()
+    b[5:15, 40:120] = 60          # 名字变了：黑字进白带
+    assert title_band_diff(a, b) > 2.0
+    assert title_band_diff(a, b[:20]) is None
+
+
+def test_typing_guard_fast_path_skips_the_ocr(tmp_path) -> None:
+    """像素说「没变」的段间守门直接放行，不跑整窗识别——打字「看着卡住」的主要来源。"""
+    import numpy as np
+
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    calls = []
+    driver._title_band_unchanged = lambda ref: calls.append("fast") or True
+    driver._typing_guard(FTS, "你好", band_ref=np.zeros((4, 4, 3), dtype=np.uint8))()
+    assert calls == ["fast"] and world.keys == []   # 没触发任何读层动作
+
+
+def test_typing_guard_fast_path_unsure_falls_back_to_ocr(tmp_path) -> None:
+    """像素说不准（None）→ 原样走 OCR 守门，安全不放松。"""
+    import numpy as np
+
+    world = World(current=OTHER_CHAT)
+    driver, _, _, _ = build(world, tmp_path)
+    driver._title_band_unchanged = lambda ref: None
+    with pytest.raises(ChatChanged):
+        driver._typing_guard(FTS, "你好", band_ref=np.zeros((4, 4, 3), dtype=np.uint8))()
+
+
 def test_a_foreign_draft_in_the_switched_to_chat_is_not_touched(tmp_path) -> None:
     """守门发现会话被切走时，框里不是我们打的字就不清——那是别人的草稿。"""
     world = World(current=OTHER_CHAT)
