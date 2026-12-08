@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from pathlib import Path
 
 from aiohttp import web
@@ -2836,12 +2837,19 @@ def _llm_dumps_dir(instance_id: str) -> Path:
 
 
 async def get_instance_llm_dumps(request: web.Request) -> web.Response:
-    """GET /api/app/instances/{id}/llm-dumps?session=<sid> —— LLM 调用输入 dump 清单。
+    """GET /api/app/instances/{id}/llm-dumps[?session=<sid>][&source=full] —— LLM 调用输入 dump 清单。
 
-    执行明细抽屉「模型输入 JSON」的数据源①：列出本会话的全部 dump 文件
-    （文件名 <session>__wake_<n>__call_<k>.json，全平铺在 sessions_dumps/，
-    按 session 前缀过滤）。清单只回头部元数据（model/call_seq/timestamp，
+    执行明细抽屉「模型输入 JSON」的数据源①：带 session 列出本会话的全部
+    dump 文件（文件名 <session>__wake_<n>__call_<k>.json，全平铺在
+    sessions_dumps/）。清单只回头部元数据（model/call_seq/timestamp，
     部分读取不碰大 messages），内容按名取（llm-dump）。2026-12-01 zhp 需求4。
+
+    排序=**最新在前**（2026-12-08 zhp：查看器从最上面读最新，旧实现按
+    (wake,call) 升序把最旧放顶=反着来的）。
+
+    不带 session：跨会话汇总（2026-12-08 zhp「到底是哪个 session」）——
+    按会话分组（条数+最新落盘时刻），最新会话在前；查看器据此出会话
+    选择器，先选会话再看清单。
     """
     try:
         iid = request.match_info["instance_id"]
@@ -2850,7 +2858,7 @@ async def get_instance_llm_dumps(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(e)}, status=e.status)
     sid = (request.query.get("session") or "").strip()
     safe = sid.replace("/", "").replace("\\", "")
-    if not safe or safe != sid or ".." in safe:
+    if safe != sid or ".." in safe:
         return web.json_response({"ok": False, "error": "invalid session"}, status=400)
     prefix = f"{safe}__"
     # source=full → llm_payload_dumps/（HTTP 发出的完整字节流，含 tools/
@@ -2862,6 +2870,29 @@ async def get_instance_llm_dumps(request: web.Request) -> web.Response:
         name_re = _LLM_PAYLOAD_NAME_RE
     else:
         name_re = _LLM_DUMP_NAME_RE
+    # ── 跨会话汇总（不带 session）：分组账 + 最新会话在前 ──────────────
+    if not safe:
+        sessions: dict[str, dict] = {}
+        try:
+            for p in d.glob("*.json"):
+                if not name_re.match(p.name):
+                    continue
+                grp = p.name.split("__wake_")[0]
+                if not grp:
+                    continue
+                try:
+                    mt = p.stat().st_mtime
+                except OSError:
+                    continue
+                s = sessions.setdefault(grp, {"session": grp, "count": 0, "latest_mtime": 0.0})
+                s["count"] += 1
+                s["latest_mtime"] = max(s["latest_mtime"], mt)
+        except OSError:
+            pass
+        out = sorted(sessions.values(), key=lambda x: -x["latest_mtime"])
+        for s in out:
+            s["latest"] = time.strftime("%m-%d %H:%M:%S", time.localtime(s.pop("latest_mtime")))
+        return web.json_response({"ok": True, "sessions": out})
     dumps = []
     try:
         for p in sorted(d.glob("*.json")):
@@ -2906,7 +2937,8 @@ async def get_instance_llm_dumps(request: web.Request) -> web.Response:
             })
     except OSError:
         return web.json_response({"ok": True, "dumps": []})
-    dumps.sort(key=lambda x: (x["wake"], x["call"]))
+    # 最新在前（2026-12-08 zhp）：查看器从最上面读最新；同秒内按 call 降序稳定
+    dumps.sort(key=lambda x: (x["wake"], x["call"]), reverse=True)
     return web.json_response({"ok": True, "dumps": dumps})
 
 

@@ -1403,7 +1403,7 @@ svg.ic{width:14px;height:14px}
          （时间/call/模型）右栏渲染 JSON 本体；只服务于排查 -->
       <div id="dumpOv">
         <div id="dumpPanel">
-          <div class="dump-head"><span class="dump-title">模型输入</span><span class="dump-sess" id="dumpSess"></span>
+          <div class="dump-head"><span class="dump-title">模型输入</span><select id="dumpSessSel" class="dump-sess" style="cursor:pointer" title="选择会话（按最新落盘排序）"></select>
             <span class="dump-tg" id="dumpFold"><span data-f="exp">全开</span><span data-f="col">全收</span></span>
             <span class="dump-tg" id="dumpTg"><span data-v="tree" class="on">树</span><span data-v="raw">文本</span></span>
             <button class="dclose" id="dumpClose" title="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
@@ -5483,17 +5483,38 @@ $("btnDrawer").addEventListener("click",()=>{showDrawer();});
    独立弹窗左列调用清单右栏渲染 JSON 本体；执行流零打扰，只服务于排查 ═══ */
 let dumpLoadedFile="";
 async function openDumpModal(prefFile){
-  if(!selId||!sessSelId){toast("会话还没就绪，稍候一下");return;}
-  $("dumpSess").textContent=sessSelId;
+  if(!selId){toast("会话还没就绪，稍候一下");return;}
   $("dumpOv").classList.add("open");
   $("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">加载中…</div>';
   $("dumpDetail").innerHTML='<div class="mutedNote" style="padding:10px">左侧选一次调用</div>';
   dumpLoadedFile="";dumpCache=null;
+  // 会话选择器（2026-12-08 zhp「到底是哪个 session」）：跨会话汇总账填选项
+  let startSess=sessSelId||"";
   try{
-    const r=await fetch("/api/app/instances/"+selId+"/llm-dumps?session="+encodeURIComponent(sessSelId)+"&source=full",{cache:"no-store"});
+    const sr=await fetch("/api/app/instances/"+selId+"/llm-dumps?source=full",{cache:"no-store"});
+    const sd=await sr.json();
+    const groups=sd.sessions||[];
+    if(groups.length){
+      if(!groups.some(g=>g.session===startSess))startSess=groups[0].session;  // 当前会话没 dump 就看最新会话
+      $("dumpSessSel").innerHTML=groups.map(g=>
+        `<option value="${esc(g.session)}"${g.session===startSess?" selected":""}>${esc(g.session)} · ${g.count} 条 · ${esc(g.latest||"")}</option>`).join("");
+      $("dumpSessSel").onchange=()=>loadDumpList($("dumpSessSel").value,"");
+    }else{
+      $("dumpSessSel").innerHTML=startSess?`<option>${esc(startSess)}</option>`:"<option>（暂无记录）</option>";
+    }
+  }catch(_){ $("dumpSessSel").innerHTML=startSess?`<option>${esc(startSess)}</option>`:"<option>（汇总加载失败）</option>"; }
+  loadDumpList(startSess,prefFile);
+}
+/* 单会话清单（最新在前，2026-12-08 zhp：从最上面读最新——旧实现升序反着来） */
+async function loadDumpList(session,prefFile){
+  $("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">加载中…</div>';
+  $("dumpDetail").innerHTML='<div class="mutedNote" style="padding:10px">左侧选一次调用</div>';
+  dumpLoadedFile="";dumpCache=null;
+  try{
+    const r=await fetch("/api/app/instances/"+selId+"/llm-dumps?session="+encodeURIComponent(session||"")+"&source=full",{cache:"no-store"});
     const d=await r.json();
     const list=(d.dumps||[]);
-    if(!list.length){$("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">本会话暂无模型输入<br><span style="font-size:10px">完整请求记录保留 12 小时，更早的已过期</span></div>';return;}
+    if(!list.length){$("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">该会话暂无模型输入<br><span style="font-size:10px">完整请求记录保留 12 小时，更早的已过期</span></div>';return;}
     $("dumpList").innerHTML=list.map(x=>{
       const t=Date.parse((x.timestamp||"").replace("+00:00","Z"));
       const ts=t?hhmmssms(t/1000):"";
@@ -5507,7 +5528,7 @@ async function openDumpModal(prefFile){
     $("dumpList").querySelectorAll(".dump-item").forEach(it=>{
       it.addEventListener("click",()=>renderDumpItem(it));
     });
-    let sel=$("dumpList").lastElementChild;
+    let sel=$("dumpList").firstElementChild;   // 清单最新在前 → 缺省选最新=第一条
     if(prefFile){const hit=[...$("dumpList").querySelectorAll(".dump-item")].find(x=>x.dataset.file===prefFile);if(hit)sel=hit;}
     if(sel)renderDumpItem(sel);   // 缺省选最新一条；带 pref 则定位到该时机
   }catch(_){$("dumpList").innerHTML='<div class="mutedNote" style="padding:10px">加载失败</div>';}
