@@ -15,7 +15,7 @@ from typing import Callable, TypeVar
 
 from wechat_perception import pixels, target as target_module, validate
 from wechat_perception.apps.wechat import snapshot
-from wechat_perception.apps.wechat.cv_snapshot import WechatCvBackend
+from wechat_perception.apps.wechat.cv_snapshot import WechatCvBackend, chat_blocked
 from wechat_perception.apps.wechat.snapshot import InputState, SessionRow
 from wechat_perception.ax_provider import AXProvider, NullAXProvider
 from wechat_perception.errors import AXError, FrameError, PerceptionError
@@ -43,11 +43,16 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class Peek:
-    """一次只读无障碍树读到的全部：会话行、输入状态、当前会话露出来的消息。不截图，判不了左右。"""
+    """一次读到的全部：会话行、输入状态、当前会话露出来的消息。
+
+    blocked=聊天侧被内嵌面板盖住（视频号/小程序半屏）：CV 档的消息列表混着面板文字，
+    消费方（监听）该整段跳过消息、基线不动；行在列表面板里，不受影响。
+    """
 
     rows: list[SessionRow]
     state: InputState
     messages: list[snapshot.ChatMessage]
+    blocked: bool = False
 
 CHAT_ENTRANCE_QUERY = "左侧导航栏里的聊天按钮"
 
@@ -466,6 +471,7 @@ class Perceiver:
             rows = snapshot.read_session_rows(self.ax, idx, None)
             messages = snapshot.read_messages(self.ax, idx, None, chat_name=state.chat_name)
             source = "ax"
+            blocked = False
             ok = bool(rows) or state.chat_name is not None
             if not ok:
                 # 树被微信收起来了：掉 CV 档，从同一帧截图重建
@@ -476,9 +482,12 @@ class Perceiver:
                     messages = cv.messages(chat_name=state.chat_name)
                     ok = bool(rows) or state.chat_name is not None
                     source = "cv"
+                    blocked = chat_blocked(cv.screen)
+            else:
+                blocked = False
             return Result(
                 ok=ok,
-                data=Peek(rows=rows, state=state, messages=messages),
+                data=Peek(rows=rows, state=state, messages=messages, blocked=blocked),
                 source=source,
                 confidence=1.0 if ok else 0.0,
                 fallbacks=["cv:fallback"] if source == "cv" else [],

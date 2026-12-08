@@ -102,6 +102,7 @@ class Poll:
     rows: list[dict[str, Any]]
     chat: str | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
+    blocked: bool = False
 
 
 @dataclass
@@ -112,6 +113,8 @@ class _Pending:
     preview: str
     time_text: str
     last_ts: float
+    texts: list[str] = field(default_factory=list)   # 打开会话那条路读到的消息全文；发事件时优先带全文
+    role: str | None = None
 
 
 def fresh_tail(previous: list[str], current: list[str]) -> int:
@@ -164,9 +167,22 @@ class SessionWatcher:
         now = self._clock()
         snippet = (text or "").strip()
         return any(
-            c == chat and now - ts < OWN_WINDOW_S and (snippet == t.strip() or (len(snippet) >= 12 and t.strip().startswith(snippet)))
+            c == chat and now - ts < OWN_WINDOW_S and self._own_text_match(snippet, t.strip())
             for c, t, ts in self._outbox
         )
+
+    @staticmethod
+    def _own_text_match(snippet: str, sent: str) -> bool:
+        """发件箱比对要扛 CV 识别噪字：整段相等、前缀，或者足够像（OCR 中途错一两个字）。"""
+        if snippet == sent:
+            return True
+        if len(snippet) >= 12 and sent.startswith(snippet):
+            return True
+        if min(len(snippet), len(sent)) >= 12:
+            import difflib
+
+            return difflib.SequenceMatcher(None, snippet, sent).ratio() >= 0.85
+        return False
 
     # ---- 基线 ------------------------------------------------------------------------------
 
@@ -193,8 +209,11 @@ class SessionWatcher:
             poll = self._source()
             self.stats["ticks"] += 1
             if poll is not None:
-                self._track_rows(poll.rows)
-                self._track_messages(poll.chat, poll.messages)
+                self._track_rows(poll.rows)          # 行在列表面板里，遮挡不影响
+                if poll.blocked:
+                    self.stats["blocked_skips"] += 1  # 聊天侧被内嵌面板盖住：消息混着面板文字，基线也不许动
+                else:
+                    self._track_messages(poll.chat, poll.messages)
             else:
                 self.stats["errors"] += 1
             self._flush()
@@ -253,6 +272,7 @@ class SessionWatcher:
         prev = self._last_messages
         kept = fresh_tail(prev, current)
         self._set_baseline(chat, current)
+        fresh: list[dict[str, Any]] = []
         if kept == 0:
             self.stats["resets"] += 1  # 尾巴对不上（滚动、重载、CV 识别噪声）：先当基线重建
             # CV 档的本机识别每帧有字符级噪声，长尾巴精确对不上是常态。退一步只认
@@ -265,32 +285,57 @@ class SessionWatcher:
             text = str(last.get("text") or "")
             if not text or _fuzzy_in(text, prev):
                 return
-            if self._is_own(chat, text):
-                self.stats["self_filtered"] += 1
-                return
-            self._emit(MESSAGE, chat=chat, text=text, role=last.get("role"),
-                       time_text=str(last.get("time_text") or ""), preview=text)
-            return
+            fresh = [last]
+        else:
+            fresh = messages[kept:]
         if chat is None or not self._allowed(chat):
             return
-        for message in messages[kept:]:
+        texts: list[str] = []
+        role = None
+        time_text = ""
+        for message in fresh:
             if message.get("kind") not in ("text", "media"):
                 continue
             text = str(message.get("text") or "")
+            if message.get("kind") == "text" and not text:
+                continue  # 文字类的空行是识别噪声；media 空文本是张图，要报
             if self._is_own(chat, text):
                 self.stats["self_filtered"] += 1
                 continue
-            self._emit(MESSAGE, chat=chat, text=text, role=message.get("role"), time_text=str(message.get("time_text") or ""),
-                       preview=text)
+            texts.append(text)
+            role = message.get("role")
+            time_text = str(message.get("time_text") or "")
+        if not texts:
+            return
+        # 出口归一：和行路径进同一个去抖队列，每个会话每个静默窗口只出一条事件
+        pending = self._pending.get(chat)
+        if pending is None:
+            self._pending[chat] = _Pending(chat=chat, unread=0, delta=0, preview="", time_text=time_text,
+                                           last_ts=self._clock(), texts=texts, role=role)
+        else:
+            pending.texts = (pending.texts + texts)[-8:]
+            pending.role = role or pending.role
+            if time_text:
+                pending.time_text = time_text
+            pending.last_ts = self._clock()
 
     def _flush(self) -> None:
-        """去抖窗口里没有再变化的会话，把攒下的事件发出去。"""
+        """去抖窗口里没有再变化的会话，把攒下的事件发出去。
+
+        两条感知路（行、打开会话的消息）在这里汇成一条：同一会话同一静默窗口只出
+        一条事件，读到消息全文就发 message（行信息捎带上），只有行变化就发 preview。
+        """
         now = self._clock()
         for name in [n for n, p in self._pending.items() if now - p.last_ts >= self.policy.debounce_s]:
             pending = self._pending.pop(name)
-            sender, snippet = split_sender(pending.preview)
-            self._emit(PREVIEW, chat=pending.chat, unread=pending.unread, unread_delta=pending.delta,
-                       sender=sender, text=snippet, time_text=pending.time_text, preview=pending.preview)
+            if pending.texts:
+                self._emit(MESSAGE, chat=pending.chat, text="\n".join(pending.texts), role=pending.role,
+                           time_text=pending.time_text, preview=pending.texts[-1],
+                           unread=pending.unread, unread_delta=pending.delta)
+            else:
+                sender, snippet = split_sender(pending.preview)
+                self._emit(PREVIEW, chat=pending.chat, unread=pending.unread, unread_delta=pending.delta,
+                           sender=sender, text=snippet, time_text=pending.time_text, preview=pending.preview)
 
     def _emit(self, kind: str, **fields: Any) -> InboundEvent:
         event = self.inbox.append(kind=kind, **fields)

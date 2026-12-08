@@ -514,6 +514,7 @@ class Operator:
             rows=[{"name": row.name, "unread": self._unread_signal(row), "preview": row.preview or "", "time_text": row.time_text or ""} for row in peek.rows],
             chat=peek.state.chat_name,
             messages=[{"kind": m.kind, "text": m.text or "", "role": m.role, "time_text": m.time_text or ""} for m in peek.messages],
+            blocked=peek.blocked,
         )
 
     def _poll_interval(self) -> float:

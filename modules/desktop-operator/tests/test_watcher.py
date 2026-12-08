@@ -225,6 +225,8 @@ def test_a_new_bubble_in_the_open_chat_carries_the_full_text(tmp_path) -> None:
     watcher.tick()
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}, {"kind": "time", "text": "12:05"},
                                                              {"kind": "text", "text": "晚", "role": None}])
+    assert watcher.tick() == []          # 消息路也进去抖队列了：出口归一，静默后才发
+    clock.advance(2.0)
     events = watcher.tick()
     assert [(e.kind, e.text) for e in events] == [("message", "晚")] and events[0] is emitted[0]
     assert events[0].time_text == "" and inbox.latest_seq == 1
@@ -252,7 +254,7 @@ def test_switching_chats_resets_the_message_baseline(tmp_path) -> None:
 
 def test_a_scrolled_or_reloaded_list_is_not_guessed(tmp_path) -> None:
     """往上翻了历史、或者列表重载：对不上就不报，重新立基线，之后的尾巴照常。"""
-    watcher, _, state, _, emitted = build(tmp_path)
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": t} for t in ("一", "二", "三")])
     watcher.tick()
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": t} for t in ("零", "一", "二", "三")])
@@ -261,6 +263,8 @@ def test_a_scrolled_or_reloaded_list_is_not_guessed(tmp_path) -> None:
     watcher.tick()  # 读空了一次：不动基线
     assert emitted == [] and watcher.stats["resets"] == 1
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": t} for t in ("零", "一", "二", "三", "四")])
+    watcher.tick()
+    clock.advance(2.0)
     assert [e.text for e in watcher.tick()] == ["四"]
 
 
@@ -274,21 +278,28 @@ def test_an_empty_read_after_the_switch_does_not_let_history_through(tmp_path) -
     assert emitted == []
 
 
-def test_the_same_text_twice_is_two_messages(tmp_path) -> None:
-    watcher, _, state, _, emitted = build(tmp_path)
+def test_the_same_text_twice_merges_into_one_event_with_both_lines(tmp_path) -> None:
+    """出口归一：同一会话同一静默窗口只出一条事件，两条同文消息合成一行的两行全文。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "好的"}, {"kind": "text", "text": "好的"}])
     watcher.tick()
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "好的"}] * 3)
-    assert [e.text for e in watcher.tick()] == ["好的"]
+    watcher.tick()
+    clock.advance(2.0)
+    events = watcher.tick()
+    assert len(events) == 1 and events[0] is emitted[0]
+    assert events[0].text == "好的"   # 基线里已有两条，新增的是第三条
 
 
 def test_our_own_bubble_is_filtered_and_media_is_passed_through(tmp_path) -> None:
-    watcher, _, state, _, emitted = build(tmp_path)
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
     watcher.tick()
     watcher.note_sent(FTS, "自动确认")
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "自动确认"},
                                                              {"kind": "media", "text": ""}])
+    watcher.tick()
+    clock.advance(2.0)
     events = watcher.tick()
     assert [(e.kind, e.text) for e in events] == [("message", "")] and events[0].preview == ""  # 图片气泡没有文字
 
@@ -350,10 +361,12 @@ def test_a_message_that_arrived_while_blind_is_caught_after_the_restart(tmp_path
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "中午见"}])
     watcher.tick()
     assert emitted == []
-    restarted, _, state2, _, emitted2 = build(tmp_path, baseline=True)
+    restarted, _, state2, clock2, emitted2 = build(tmp_path, baseline=True)
     state2["poll"] = Poll(chat=FTS, rows=[row(FTS)],
                           messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "中午见"},
                                     {"kind": "text", "text": "晚上吃火锅"}])
+    assert restarted.tick() == []     # 进去抖队列
+    clock2.advance(2.0)
     events = restarted.tick()
     assert [(e.kind, e.text) for e in events] == [("message", "晚上吃火锅")] and events[0] is emitted2[0]
 
