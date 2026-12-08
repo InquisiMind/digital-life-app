@@ -28,6 +28,15 @@ from pathlib import Path
 
 from infrastructure.perception.voice.ports import playback_port
 
+
+def _report_alert(kind: str, message: str, instance_id: str = "") -> None:
+    """上报告警中心（壳告警条可见面）；失败静默——告警绝不炸播报链路。"""
+    try:
+        from infrastructure.observability.alerts import report_alert
+        report_alert(kind, message, instance_id)
+    except Exception:
+        pass
+
 # edge-tts 二进制解析：PATH 优先，绝对路径兜底（agent 子进程 PATH 常是极简版，
 # 找不到 edge-tts 会 FileNotFoundError 降级 say —— 9/16 云熙切换踩坑）。
 # 兜底清单四形态：开发 venv（unix/Windows 布局）+ 打包 deps --target（bin/Scripts）。
@@ -659,6 +668,7 @@ def _synth_worker_loop() -> None:
                     data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
         except Exception as exc:
             logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
+            _report_alert("tts_failed", f"语音合成失败：{exc}", iid or "")
             if streamed["any"]:
                 # 已经流出分片：补失败结束片，让壳把半截段收尾（槽位不悬挂）
                 _outbox_put_end(seq, False, text, iid, t0, reply_ts)
@@ -791,8 +801,9 @@ def _send_one_item(seq: int, item) -> None:
         data, text, iid, t0, reply_ts = item
         try:
             _send_web_tts(data, text, iid, seq, t0, reply_ts)
-        except Exception:
+        except Exception as exc:
             logger.exception("TTS send failed seq=%d (loop continues)", seq)
+            _report_alert("tts_failed", f"语音下发失败（seq={seq}）：{exc}", iid or "")
         finally:
             with _send_outbox_lock:
                 _send_inflight.discard(seq)

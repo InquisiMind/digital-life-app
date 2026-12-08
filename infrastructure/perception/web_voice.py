@@ -62,6 +62,18 @@ def _unknown_speaker() -> str:
     在运行期取，措辞改动不用碰本模块。"""
     from domain.contacts import UNKNOWN_SPEAKER_NAME
     return UNKNOWN_SPEAKER_NAME
+
+
+def _report_alert(kind: str, message: str, instance_id: str = "") -> None:
+    """上报告警中心（壳告警条可见面，2026-12-08 zhp：拦了/崩了必须告出来）。
+
+    失败静默——告警绝不炸语音链路。基础设施层无分层顾虑（web_voice 顶层
+    禁 import 的是 domain 层，observability 同属 infrastructure）。"""
+    try:
+        from infrastructure.observability.alerts import report_alert
+        report_alert(kind, message, instance_id)
+    except Exception:
+        pass
 from infrastructure.perception.voice.gates import echo
 from infrastructure.perception.voice.gates import speak as speak_gate
 from infrastructure.perception.voice.gates import stream as stream_gate
@@ -3726,6 +3738,8 @@ class WebVoiceSession:
         # 引擎自己留一份：此前只推给页面，正式日志里只有页面回传的副本——页面不在
         # 就查无此事（2026-12-06 23:16 云端 55000000 内部错误，判案时才发现）
         logger.warning("voice-asr error: %s", message[:300])
+        _report_alert("asr_broken", f"语音识别异常：{message[:200]}",
+                      getattr(self, "instance_id", "") or "")
         self._push({"type": "asr_error", "message": message})
 
     # ── 内部 ────────────────────────────────────────────────────────────────

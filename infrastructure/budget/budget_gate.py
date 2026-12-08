@@ -32,11 +32,13 @@ logger = logging.getLogger(__name__)
 # 2026-06-16 调整：实测 2000万/天 + 200万/小时 在多实例同时长跑场景容易
 # 打穿——任意一实例连续工作 1 小时就超 200万 → 事件被退避循环 → routine
 # 等待 5 小时才执行。
-# 按用户决策（2026-06-16），开发期统一挂 5000万/天 当顶配，
-# 同时把 hourly 也设成 5000万（实际不会拦），不再有 hourly 限制。
+# 2026-12-08 再调整（zhp 拍板「5 亿我觉得还好」）：5000万/天被真实消耗
+# 打穿（当天纯真实对话+后台工作即 50.4M），且越线时语音道未在豁免名单
+# 导致 zhp 当面喊话整晚失联。闸只该拦真跑飞，不该在正常工作量级就跳——
+# 上限提到 5 亿/天，hourly 同步（实际不拦，留配置位）。
 # 生产部署可以用 env 调小。
-DEFAULT_TOKEN_HOURLY_LIMIT = 50_000_000   # = daily, 实际不拦，留配置位以备未来
-DEFAULT_TOKEN_DAILY_LIMIT = 50_000_000    # 每天每实例 5000 万
+DEFAULT_TOKEN_HOURLY_LIMIT = 500_000_000  # = daily, 实际不拦，留配置位以备未来
+DEFAULT_TOKEN_DAILY_LIMIT = 500_000_000   # 每天每实例 5 亿
 
 # 高优先级事件即使超预算也放行（真人交互不能被基础设施故障挡住）
 # 2026-12-08 事故：语音道两个 kind 漏在名单外——小满日预算越线后 zhp 当面
@@ -94,6 +96,19 @@ def _limits() -> Tuple[int, int]:
     )
 
 
+def _report_refusal(msg: str, instance_id: str) -> None:
+    """拒绝必须告出来（zhp 2026-12-08：拦了不能只有日志，人要看得见）。
+
+    12-08 事故的次生教训：拒绝只写 stdout.log，zhp 体感=「崩了但不知道
+    为什么」。上报告警中心后壳页告警条可见；失败静默（告警绝不炸闸）。
+    """
+    try:
+        from infrastructure.observability.alerts import report_alert
+        report_alert("budget_exhausted", f"预算闸拦截：{msg}", instance_id)
+    except Exception:
+        pass
+
+
 def get_budget_state(instance_id: str = "") -> BudgetState:
     """读 token_tracker + limits 拼 BudgetState 快照。"""
     try:
@@ -142,12 +157,14 @@ def should_allow_wake(
         msg = (f"token daily budget exceeded — {state.day_used}/{state.day_limit}; "
                f"resets at {state.day_resets_at}")
         logger.warning("L4: %s", msg)
+        _report_refusal(msg, instance_id)
         return False, msg, state
 
     if state.hour_exceeded:
         msg = (f"token hourly budget exceeded — {state.hour_used}/{state.hour_limit}; "
                f"resets at {state.hour_resets_at}")
         logger.warning("L4: %s", msg)
+        _report_refusal(msg, instance_id)
         return False, msg, state
 
     return True, "", state

@@ -1330,6 +1330,20 @@ async def post_client_log(request: "web.Request") -> "web.Response":
     return web.json_response({"ok": True})
 
 
+async def get_alerts(request: "web.Request") -> "web.Response":
+    """引擎故障告警（2026-12-08 zhp：预算/LLM/TTS/ASR 异常要有地方看见）。
+
+    按 kind 聚合的最近窗口告警；壳告警条轮询消费。读失败返回空表不 500
+    （告警面自身故障不该在页面上炸出第二层故障）。"""
+    try:
+        max_age_s = int(request.query.get("max_age_s", "3600"))
+    except (ValueError, TypeError):
+        max_age_s = 3600
+    from infrastructure.observability.alerts import recent_alerts
+
+    return web.json_response({"ok": True, "alerts": recent_alerts(max_age_s=max_age_s)})
+
+
 def add_app_config_routes(app) -> None:
     app.router.add_post("/internal/client-log", post_client_log)
     app.router.add_get("/api/app/instances/{instance_id}/persona", get_persona)
@@ -1368,6 +1382,8 @@ def add_app_config_routes(app) -> None:
     app.router.add_get("/api/app/instances/{instance_id}/event-subscriptions", get_event_subscriptions)
     app.router.add_put("/api/app/instances/{instance_id}/event-subscriptions", put_event_subscriptions)
     app.router.add_get("/api/app/conversations", get_conversations)
+    # 引擎告警中心（2026-12-08 zhp：故障必须告出来，壳告警条轮询此口）
+    app.router.add_get("/api/alerts", get_alerts)
     # 群聊通道（静态段 /groups 无变量竞争；messages 必须先于 /{gid} 类变量路由成组注册）
     app.router.add_post("/api/app/groups", post_app_groups)
     app.router.add_delete("/api/app/groups/{gid}", delete_app_group)
