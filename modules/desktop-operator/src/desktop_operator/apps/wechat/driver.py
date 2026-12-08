@@ -503,18 +503,19 @@ class WeChatDriver:
         查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
         开的是「搜一搜」全网面板，不是会话。"""
         self._ensure_front()
-        self.perceiver.refresh_target()
-        box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
-        l, t, r, b = self.perceiver.target.bounds
-        w, h = r - l, b - t
-        results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
         why = "没试"
         for attempt in range(3):
             self._ensure_front()   # 每轮重新确保前台
+            self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 王雷轮），每轮重取几何
+            box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
+            l, t, r, b = self.perceiver.target.bounds
+            w, h = r - l, b - t
+            results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
             ok, why = self._cv_click(box_center(box))
             if not ok:
                 return False, f"搜索框没点成：{why}"
             activated = False
+            probe_cv = None
             for _ in range(6):
                 self._sleep(0.5)
                 try:
@@ -522,12 +523,15 @@ class WeChatDriver:
                 except Exception:  # noqa: BLE001 - 截不到就再等一轮
                     continue
                 cv_probe = WechatCvBackend(probe, self.perceiver.ocr_engine)
+                probe_cv = cv_probe
                 texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
                 if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
                     activated = True
                     break
             if not activated:
                 why = "搜索浮层没出现（等了 3 秒）"
+                if probe_cv is not None:
+                    self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
                 self.backend.post_key(self.pid, "escape")
                 self._sleep(1.0)
                 continue

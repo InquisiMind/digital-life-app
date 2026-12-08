@@ -404,5 +404,7 @@ def test_capture_region_builds_rect_spec(tmp_path, monkeypatch):
     assert got.how == "helper" and store.last is None  # 区域帧不进窗口短缓存
 
     store2 = frame.FrameSource(capture="in-process")
-    with pytest.raises(FrameError, match="矩形截取只走截图助手"):
-        store2.capture_region((0.0, 0.0, 10.0, 10.0))
+    monkeypatch.setattr(frame, "_capture_region_inprocess", lambda bounds: object())
+    monkeypatch.setattr(frame, "_cg_image_size", lambda image: (368, 284))
+    got2 = store2.capture_region((0.0, 0.0, 368.0, 284.0))
+    assert got2.how == "in-process" and got2.width == 368 and got2.target.bounds == (0.0, 0.0, 368.0, 284.0)

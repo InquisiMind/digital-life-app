@@ -444,6 +444,29 @@ def _cg_image_size(image) -> tuple[int, int]:
     return int(Quartz.CGImageGetWidth(image)), int(Quartz.CGImageGetHeight(image))
 
 
+def _capture_region_inprocess(bounds: Box):
+    """本进程直接按屏幕矩形截（CGWindowListCreateImage 合成区域上所有在屏窗口）。
+
+    常驻进程别常用这条路（见 _capture_lease 的 30 秒互踢），它是 helper 不可用时的兜底：
+    截图模式一旦掉进 in-process 就回不去了，矩形截取不能因此变成永远失败。"""
+    import Quartz
+
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        raise FrameError(HELPER_NO_PERMISSION)
+    l, t, r, b = bounds
+    with _capture_lease(), warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        image = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectMake(float(l), float(t), float(r) - float(l), float(b) - float(t)),
+            Quartz.kCGWindowListOptionOnScreenOnly,
+            Quartz.kCGNullWindowID,
+            Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageBestResolution,
+        )
+    if image is None:
+        raise FrameError("区域截图失败：矩形可能不在任何屏幕上")
+    return image
+
+
 class FrameSource:
     """截帧并做短缓存。同一个窗口、同一个几何、在时限内的帧直接复用。
 
@@ -527,19 +550,28 @@ class FrameSource:
         return frame
 
     def capture_region(self, bounds: Box) -> Frame:
-        """按屏幕矩形截一帧（全局逻辑点，图里合成该区域上所有在屏窗口）。只走截图助手。
+        """按屏幕矩形截一帧（全局逻辑点，图里合成该区域上所有在屏窗口）。优先截图助手。
 
         微信 4.2 的搜索下拉是独立悬浮窗：按窗口 id 截主窗看不见它，壳的窗口清单又
         不给多数窗口吐在屏标记（按窗口找悬浮窗不靠谱）；全屏矩形里它就在。这帧不进
-        短缓存——_last 是窗口帧的，区域帧不和它混。"""
-        if self._capture == "in-process":
-            raise FrameError("矩形截取只走截图助手；in-process 模式不支持")
-        helper = ensure_helper()
-        if helper is None:
-            raise FrameError(HELPER_UNAVAILABLE)
+        短缓存——_last 是窗口帧的，区域帧不和它混。截图模式掉进 in-process 时走
+        本进程直截兜底，矩形截取不能因为模式锁死而永远失败。"""
         l, t, r, b = bounds
-        rgba, _, _ = _capture_window_via_helper(f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper)
-        height, width = rgba.shape[0], rgba.shape[1]
+        rgba = None
+        image = None
+        if self._capture != "in-process" and self._mode != "in-process":
+            helper = ensure_helper()
+            if helper is not None:
+                self._mode = "helper"
+                rgba, _, _ = _capture_window_via_helper(f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper)
+            elif self._capture == "helper":
+                raise FrameError(HELPER_UNAVAILABLE)
+        if rgba is None:
+            self._mode = "in-process"
+            image = _capture_region_inprocess(bounds)
+            width, height = _cg_image_size(image)
+        else:
+            height, width = rgba.shape[0], rgba.shape[1]
         if width <= 1 or height <= 1:
             raise FrameError("区域截图尺寸无效")
         target = WindowTarget(pid=0, bundle_id="", app_name="", window_id=0, title="屏幕区域",
@@ -552,9 +584,9 @@ class FrameSource:
             target=target,
             width=width,
             height=height,
-            cg_image=None,
+            cg_image=image,
             rgba=rgba,
-            how="helper",
+            how=self._mode,
         )
 
     def region_changed(self, target: WindowTarget, region: Box, *, threshold: float = 0.002) -> bool:
