@@ -116,6 +116,10 @@ class CVScreen:
         self._ocr = ocr
         self.profile = profile or LayoutProfile()
         self.win = frame.target.bounds
+        # 左右面板参照框。open_screen 里做面板自检后改写；检测不了就都退回整窗
+        # （旧档常数的参照系），行为和改造前一致。
+        self.win_list = self.win
+        self.win_chat = self.win
         self._px: np.ndarray | None = None
 
     # ---- 像素原语 -----------------------------------------------------------------------

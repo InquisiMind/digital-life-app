@@ -49,15 +49,27 @@ class WorldOCR:
         return sorted(hits, key=lambda line: (line.box[1], line.box[0]))
 
 
-def list_scene(*, rows: int = 10, selected: int = 5, unread: int = 3, missing_time: int = 4):
-    """画一张会话列表：selected 行选中（整行更暗），unread 行有红点，missing_time 行的时间不识别（测补插）。"""
-    img = canvas(W, H, LIST_BG)
+def list_scene(*, width: float = W, rows: int = 10, selected: int = 5, unread: int = 3,
+               missing_time: int = 4, digit_badge: int = 7):
+    """画一张会话列表：selected 行选中（整行更暗），unread 行有红点（无数字），
+    digit_badge 行有红底数字角标（4.2.1 活体实测：数字角标在头像右上、圆心距窗左 0.130 个
+    窗宽；纯点在头像左上、圆心距窗左 0.075 个窗宽；都在行中心上方约 0.010 个窗高），
+    missing_time 行的时间不识别（测补插）。
+    面板宽固定 485：真实微信列表面板不随窗拉伸，换 width 只改聊天侧。"""
+    img = canvas(width, H, LIST_BG)
+    rect(img, (485, 0, width, 55), WHITE)    # 聊天面板标题栏白条：面板自检的特征（真窗恒有）
     world: list[tuple[str, float, float]] = []
+    dot_x, badge_x = 75.0, 130.0         # 活体实测：纯点在头像左上，数字角标在头像右上（面板比 0.155/0.268）
+    badge_dy = 0.01 * H
     for i in range(rows):
         cy = Y0 + i * PITCH
-        rect(img, (110.0, cy - PITCH / 2 + 2, W, cy + PITCH / 2 - 2), SEL if i == selected else LIST_BG)
+        rect(img, (110.0, cy - PITCH / 2 + 2, width, cy + PITCH / 2 - 2), SEL if i == selected else LIST_BG)
         if i == unread:
-            disc(img, 200.0, cy - 10.0, 5.0, COLORS["badge"])
+            disc(img, dot_x, cy - badge_dy, 6.0, COLORS["badge"])
+        if i == digit_badge:
+            disc(img, badge_x, cy - badge_dy, 7.0, COLORS["badge"])
+        if i == digit_badge:
+            world.append(("2", badge_x, cy - badge_dy))
         world.append((f"联系人{i}", 160.0, cy - 10.0))
         world.append((f"预览{i}", 210.0, cy + 12.0))
         if i != missing_time:
@@ -68,6 +80,7 @@ def list_scene(*, rows: int = 10, selected: int = 5, unread: int = 3, missing_ti
 def chat_scene():
     """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。"""
     img = canvas(W, H, CHAT_BG)
+    rect(img, (485, 0, W, 55), WHITE)    # 聊天面板标题栏白条：面板自检的特征
     rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)
     rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)
     rect(img, (700.0, 600.0, 940.0, 660.0), GREEN)
@@ -127,6 +140,8 @@ def test_session_rows_names_dot_and_filled_anchor() -> None:
     assert [row.name for row in rows] == [f"联系人{i}" for i in range(10)]
     assert rows[3].flags == ("unread-dot",)
     assert all("unread-dot" not in row.flags for i, row in enumerate(rows) if i != 3)
+    assert rows[7].unread == 2 and rows[7].flags == ()  # 数字角标：直接读数，不用红点兜底
+    assert all(row.unread is None for i, row in enumerate(rows) if i != 7)
     assert rows[4].time_text == ""  # 时间没识别出来，行还在
     assert all(row.time_text == "14:03" for i, row in enumerate(rows) if i != 4)
     assert rows[0].preview == "预览0"
@@ -197,3 +212,22 @@ def test_sessions_without_a_frame_stays_honest() -> None:
     )
     result = perceiver.sessions()
     assert not result.ok and result.source == "ax" and result.data == []
+
+
+def test_panel_split_survives_window_resize() -> None:
+    """拉伸窗口上层零影响的核心测试：微信列表面板是固定宽，窗宽 1000→1400 面板线不动，
+    面板自检按标题栏白条找到同一条线，会话行解析结果原样。"""
+    img, world = list_scene(width=1400.0)
+    target = make_target(1400.0, H, origin=(0.0, 0.0))
+    screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
+    assert screen.win_list[2] == pytest.approx(485.0, abs=0.5)   # 找到固定面板线，不是整窗
+    rows = screen.profile.box("list", screen.win_list)
+    assert rows[0] == pytest.approx(61.0, abs=0.2)               # 列表常数仍在面板内换算
+    # 同一场景窄窗下解析出的行应逐字段一致
+    img2, world2 = list_scene()
+    target2 = make_target(W, H, origin=(0.0, 0.0))
+    screen2 = cv_snapshot.open_screen(make_frame(img2, target2), WorldOCR(world2))
+    a = [(r.name, r.unread, r.flags, r.time_text) for r in screen.session_rows()]
+    b = [(r.name, r.unread, r.flags, r.time_text) for r in screen2.session_rows()]
+    assert a == b
+    assert a[3].unread == 1 and "unread-dot" in a[7].flags   # 红点和数字角标都在
