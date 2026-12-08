@@ -1062,8 +1062,23 @@ class AIAgent:
         # <think> 标签流式剥离（跨 chunk 状态机）：content 形态思考不漏进正文
         from infrastructure.ai.providers import ThinkTagStreamSplitter
         _think = ThinkTagStreamSplitter()
+        # 流式路 chunk 间隔超时（2026-12-08 18:42 实锤）：read=360 是给非流式
+        # 「生成完才回第一个字节」定的；流式路复用它=服务端排队/挂死要等满
+        # 360s 才超时重试，单执行体被挂 385s（DeepSeek 首字节零返回 6 分半，
+        # zhp 连喊 5 次全排队）。SSE 语义下真正要管的是块间隔——正常生成
+        # （含 reasoner 的 thinking）逐 token 吐字节，间隔秒级；60s 看不到任何
+        # 字节=服务端异常，快速暴露走既有退避重试。请求级 timeout 覆盖
+        # client 级（httpx 语义），非流式路的 360s 不受影响。
+        _stream_read = float(__import__("os").getenv(
+            "DIGITAL_LIFE_API_STREAM_READ_TIMEOUT", "60"))
         with client.stream(
-            "POST", url, headers=headers, json=stream_payload
+            "POST", url, headers=headers, json=stream_payload,
+            timeout=httpx.Timeout(
+                connect=float(__import__("os").getenv("DIGITAL_LIFE_API_CONNECT_TIMEOUT", "5")),
+                read=_stream_read,
+                write=float(__import__("os").getenv("DIGITAL_LIFE_API_WRITE_TIMEOUT", "10")),
+                pool=float(__import__("os").getenv("DIGITAL_LIFE_API_POOL_TIMEOUT", "5")),
+            ),
         ) as response:
             if response.status_code >= 400:
                 # 4xx 响应体入日志（2026-12-01 排障 400 Bad Request：httpx 默认
