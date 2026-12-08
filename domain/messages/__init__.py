@@ -162,6 +162,7 @@ def _ensure_schema(instance_id: str | None = None) -> None:
     with _SCHEMA_LOCK:
         conn = _connect(p)
         try:
+            # 表本体先建（新库直带全列；旧库 IF NOT EXISTS 空操作）
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS messages (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,16 +181,6 @@ def _ensure_schema(instance_id: str | None = None) -> None:
                     format          TEXT NOT NULL DEFAULT '',
                     UNIQUE (source, msg_ref)
                 );
-                CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
-                    ON messages(chat_id, ts DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_chat_id_ts
-                    ON messages(chat_id, id DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_sender_dir
-                    ON messages(platform_sender, direction, id DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_platform_chat_ts
-                    ON messages(platform, chat_id, ts DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_dir_ts
-                    ON messages(direction, ts DESC);
             """)
             # 增列迁移：ALTER TABLE ADD COLUMN 没有 IF NOT EXISTS 原生支持，
             # 需要先 PRAGMA table_info 判断（仓库惯例，social/contacts 同款）
@@ -212,6 +203,24 @@ def _ensure_schema(instance_id: str | None = None) -> None:
             ):
                 if _col not in cols:
                     conn.execute(_ddl)
+            conn.commit()
+            # 索引必须在加列之后建：旧库的新列是 ALTER 补的，先建引用新列的
+            # 索引会 no such column 炸掉整个 _ensure_schema（12-08 活库事故：
+            # 重启后所有落账静默失败、迁移永不触发、壳输入不渲染）。
+            # executescript 非事务性：炸点之前的语句已生效， schema 会停在
+            # 半途——顺序即正确性。
+            conn.executescript("""
+                CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
+                    ON messages(chat_id, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_chat_id_ts
+                    ON messages(chat_id, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_sender_dir
+                    ON messages(platform_sender, direction, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_platform_chat_ts
+                    ON messages(platform, chat_id, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_dir_ts
+                    ON messages(direction, ts DESC);
+            """)
             # 迁移记账表（conversation_log 回填的幂等 marker，migration.py 用）
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS _ledger_meta (
