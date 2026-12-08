@@ -165,6 +165,19 @@ def title_band_diff(band: np.ndarray | None, ref: np.ndarray) -> float | None:
     return float(np.abs(band.astype(np.int16) - ref.astype(np.int16)).mean())
 
 
+def _search_click_point(bounds: Box, win_list: Box, panel_fallback_pt: float) -> Point:
+    """搜索框的点击点（纯函数）。参照系必须是列表面板：比例档左侧区域按面板宽标定，
+    面板宽固定、不随窗口伸缩；拿整窗比例硬算，宽窗上搜索框会被算到聊天工具栏里
+    （实测 1174 宽窗点在 (604,128)）。面板自检失败时 win_list 退成了整窗，这里按
+    固定面板宽兜底。"""
+    left, _, right, _ = bounds
+    pl, pt, pr, pb = win_list
+    win_w = right - left
+    if pr - pl > win_w - 1.0:   # 自检没过、退了整窗：收在固定面板宽当参照
+        pr = pl + min(win_w, max(0.42 * win_w, panel_fallback_pt))
+    return box_center(DEFAULT_PROFILE.box("search", (pl, pt, pr, pb)))
+
+
 class WeChatDriver:
     """对着一个微信窗口干活。所有会动微信的操作都从这里出去，别处不要直接碰。"""
 
@@ -501,17 +514,23 @@ class WeChatDriver:
         剪贴板。④浮层激活认签名（「搜索网络结果/最近在搜」），没等到不写词。⑤候选精确
         匹配优先、逐个试点，每点一个自己核标题，不对就 Esc 换下一条；一个候选都没有才
         查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
-        开的是「搜一搜」全网面板，不是会话。"""
+        开的是「搜一搜」全网面板，不是会话。⑦搜索框点位必须按列表面板参照算：比例档
+        左侧区域是按面板宽标定的，面板宽固定、不随窗口伸缩；拿整窗比例硬算，宽窗上
+        搜索框被算进聊天工具栏（20:4x 王雷轮实证点在 (604,128)），浮层永远出不来。"""
         self._ensure_front()
         why = "没试"
         for attempt in range(3):
             self._ensure_front()   # 每轮重新确保前台
             self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 王雷轮），每轮重取几何
-            box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
+            cv = self._cv(force=True)   # 面板参照要新帧：自检在开帧时做，旧帧的 win_list 可能是挪动前的
+            if cv is None:
+                return False, "主窗帧截不到，搜索定位做不了"
+            point = _search_click_point(self.perceiver.target.bounds, cv.screen.win_list,
+                                        DEFAULT_PROFILE.num("panel_fallback_pt", 397.0))
             l, t, r, b = self.perceiver.target.bounds
             w, h = r - l, b - t
             results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
-            ok, why = self._cv_click(box_center(box))
+            ok, why = self._cv_click(point)
             if not ok:
                 return False, f"搜索框没点成：{why}"
             activated = False
@@ -552,7 +571,8 @@ class WeChatDriver:
             compact = "".join(name.split())
             lines = [x for x in cv_ov.screen.ocr(results_region)
                      if self._name_read_matches(x.text or "", name)
-                     and (x.box[2] - x.box[0]) >= 40]
+                     and (x.box[2] - x.box[0]) >= 16]   # 只挡单字符杂点：两字名实测 ~28pt，
+                                                        # 40 会把短名全杀掉（20:57 王雷轮实证）
             lines.sort(key=lambda x: ("".join((x.text or "").split()) != compact, x.box[1]))
             if not lines:
                 # 一个候选都没有：查字粘歪没有（点击没落时会进聊天输入条），并落盘现场

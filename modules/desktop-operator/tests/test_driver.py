@@ -208,6 +208,26 @@ def test_title_band_diff_unchanged_is_zero_for_identical_pixels() -> None:
     assert title_band_diff(a, b[:20]) is None
 
 
+def test_search_click_point_uses_panel_reference() -> None:
+    """搜索框点位按列表面板参照：面板自检成功时落点在真搜索框横带内（面板左半、窗顶）。"""
+    from desktop_operator.apps.wechat.driver import _search_click_point
+
+    bounds = (50.0, 100.0, 1224.0, 925.0)     # 2026-12-08 拉宽后的实窗
+    panel = (50.0, 100.0, 447.0, 925.0)       # 面板自检实测 win_list
+    x, y = _search_click_point(bounds, panel, 397.0)
+    assert 150.0 <= x <= 330.0 and 110.0 <= y <= 145.0
+
+
+def test_search_click_point_falls_back_to_fixed_panel() -> None:
+    """自检失败退整窗时按固定面板宽兜底：宽窗上不再被整窗比例算进聊天工具栏
+    （回归 20:4x 王雷轮：整窗硬算点在 (604,128)，浮层永远出不来）。"""
+    from desktop_operator.apps.wechat.driver import _search_click_point
+
+    bounds = (50.0, 100.0, 1224.0, 925.0)
+    x, y = _search_click_point(bounds, bounds, 397.0)   # win_list 退成了整窗
+    assert 150.0 <= x <= 360.0 and 110.0 <= y <= 145.0  # 落点回到搜索框横带
+
+
 def test_typing_guard_fast_path_skips_the_ocr(tmp_path) -> None:
     """像素说「没变」的段间守门直接放行，不跑整窗识别——打字「看着卡住」的主要来源。"""
     import numpy as np

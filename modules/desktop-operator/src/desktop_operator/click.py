@@ -65,16 +65,28 @@ def hit_test(point: Point) -> tuple[int | None, str, str]:
 
 
 def post_click(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
-    """发移动、按下、抬起。走 HID 这一层，和真人点一样。
+    """发移动、按下、抬起。优先走点击小助手，编不出来再本进程直发。
 
-    两件事实测都不能省（2026-12-08 壳运行时四种写法矩阵：普通 HID 被微信 4.2 的
-    Qt 整个吞掉——连搜索框的焦点态都不出现；AppKit 老控件如菜单栏不挑，所以
-    此前一直误以为点击发出去了）：
-    1. 先把真实光标挪到点位再点。合成点击只带事件坐标、不动光标，Qt 有的控件
-       按光标位置命中；单独真移光标（CGWarp）即可让点击被收。
-    2. 事件挂显式 HID 系统事件源。源状态为默认（组合会话态）的合成点击单独
-       也会被吞；显式 HID 源即可被收。两个修法独立起效，这里双保险都用上。
-    """
+    血统事实（2026-12-08 深夜录屏实证）：终端血统的进程（CLI 拉起的服务、探针）发
+    合成点击，真移光标 + 显式 HID 事件源即可被微信 4.2 收；**壳血统的进程（引擎拉起
+    的服务）无论怎么写都被整口吞掉**——连搜索框焦点态都不出现。所以生产路线照截图
+    助手的方子：点击交给独占可执行文件路径的编译小程序（wechat_perception/native/
+    click_helper.c），截完即退，不背 python 进程的锅。"""
+    import subprocess
+
+    helper = _ensure_click_helper()
+    if helper is not None:
+        try:
+            subprocess.run([str(helper), f"{float(point[0]):.1f},{float(point[1]):.1f}"],
+                           check=True, timeout=5, capture_output=True)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass  # 助手跑不起来就退回本进程直发，别让点击卡死
+    _post_click_inprocess(point, sleep=sleep)
+
+
+def _post_click_inprocess(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """本进程直发：真移光标 + 显式 HID 事件源。终端血统的进程用这条路是通的。"""
     import Quartz
 
     try:
@@ -96,6 +108,50 @@ def post_click(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> 
         Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, 1)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
         sleep(0.05)
+
+
+def _click_helper_source():
+    from pathlib import Path
+
+    import wechat_perception
+
+    return Path(wechat_perception.__file__).with_name("native") / "click_helper.c"
+
+
+def _ensure_click_helper():
+    """点击小助手的可执行文件；编不了返回 None（post_click 会退回本进程直发）。
+
+    编译一次，名字带源码指纹（同截图助手），常驻进程只在第一次点击时编。"""
+    import hashlib
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from wechat_perception.frame import helper_root
+
+    try:
+        source = _click_helper_source()
+        if not source.is_file():
+            return None
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+        target = helper_root() / f"click-{digest}"
+        if target.exists() and os.access(target, os.X_OK):
+            return target
+        if subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
+            return None
+        staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        proc = subprocess.run(
+            ["/usr/bin/cc", "-O2", "-std=c11", "-mmacosx-version-min=14.0",
+             "-framework", "CoreGraphics", "-o", str(staging), str(source)],
+            capture_output=True, timeout=120)
+        if proc.returncode != 0 or not staging.exists():
+            staging.unlink(missing_ok=True)
+            return None
+        os.chmod(staging, 0o755)
+        staging.replace(target)
+        return target
+    except Exception:
+        return None
 
 
 def system_clicker(front_pid: Callable[[], int | None]) -> Clicker:
