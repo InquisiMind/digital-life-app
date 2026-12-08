@@ -24,14 +24,16 @@ def row(name: str, unread: int = 0, preview: str = "", time_text: str = "12:00")
     return {"name": name, "unread": unread, "preview": preview, "time_text": time_text}
 
 
-def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False):
+def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False,
+          wake_on_own_chats: frozenset[str] = frozenset()):
     clock = Clock()
     state = {"poll": Poll(rows=[], chat=None, messages=[])}
     inbox = Inbox(tmp_path / "inbox.jsonl", clock=clock)
     emitted = []
     watcher = SessionWatcher(lambda: state["poll"], inbox, policy=EventPolicy(debounce_s=debounce_s),
                              allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance,
-                             baseline_path=tmp_path / "watch_baseline.json" if baseline else None)
+                             baseline_path=tmp_path / "watch_baseline.json" if baseline else None,
+                             wake_on_own_chats=wake_on_own_chats)
     return watcher, inbox, state, clock, emitted
 
 
@@ -388,3 +390,29 @@ def test_a_stale_baseline_file_is_discarded(tmp_path) -> None:
     watcher, _, state, _, emitted = build(tmp_path, baseline=True)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "很久以前"}, {"kind": "text", "text": "今早"}])
     assert watcher.tick() == [] and emitted == []  # 过期基线被丢：这一轮先立新基线
+
+
+def test_right_bubbles_wake_only_in_the_test_chat(tmp_path) -> None:
+    """监控要的是别人的消息：本账号发的（right）在真实会话不叫醒；
+    测试通道（FTZ）例外——它全是自发言（right），人类干预也算动静，照常叫醒。"""
+    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
+    watcher.tick()
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                         messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "手机上发的", "role": "right"},
+                                   {"kind": "text", "text": "对方说的", "role": "left"}])
+    watcher.tick()
+    clock.advance(2.0)
+    events = watcher.tick()
+    assert [(e.kind, e.text) for e in events] == [("message", "手机上发的\n对方说的")]
+
+
+def test_right_bubbles_in_a_real_chat_never_wake(tmp_path) -> None:
+    watcher, _, state, clock, emitted = build(tmp_path)  # 没有测试通道
+    state["poll"] = Poll(chat="张三群", rows=[row("张三群")], messages=[{"kind": "text", "text": "早"}])
+    watcher.tick()
+    state["poll"] = Poll(chat="张三群", rows=[row("张三群")],
+                         messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "我在群里说的", "role": "right"}])
+    watcher.tick()
+    clock.advance(2.0)
+    assert watcher.tick() == [] and emitted == []

@@ -133,7 +133,8 @@ class SessionWatcher:
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
                  guard: Any = None, after_tick: Callable[[], None] | None = None,
                  interval: Callable[[], float] | None = None,
-                 baseline_path: Path | None = None) -> None:
+                 baseline_path: Path | None = None,
+                 wake_on_own_chats: frozenset[str] = frozenset()) -> None:
         self._source = source
         self._interval = interval
         self._guard = guard if guard is not None else nullcontext()
@@ -141,6 +142,7 @@ class SessionWatcher:
         self.inbox = inbox
         self.policy = policy
         self._allowed = allowed
+        self._wake_on_own_chats = wake_on_own_chats
         self._on_emit = on_emit
         self._clock = clock
         self._sleep = sleep
@@ -296,6 +298,7 @@ class SessionWatcher:
         texts: list[str] = []
         role = None
         time_text = ""
+        wake_own = chat in self._wake_on_own_chats
         for message in fresh:
             if message.get("kind") not in ("text", "media"):
                 continue
@@ -306,6 +309,12 @@ class SessionWatcher:
                 continue  # 时间分隔条被分类成文本气泡（16:09 那次）：纯时间串永远不是消息
             if self._is_own(chat, text):
                 self.stats["self_filtered"] += 1
+                continue
+            # 监控要的是别人的消息：本账号发的（right，任何设备——人手打、手机、小满）
+            # 不叫醒，测试通道例外（FTZ 里人手打的字是干预，测试期照常叫醒；
+            # 发件箱滤掉小满自己的）。识别不出的（role=None）宁滥勿缺，照报。
+            if message.get("role") == "right" and not wake_own:
+                self.stats["own_bubble_filtered"] = self.stats.get("own_bubble_filtered", 0) + 1
                 continue
             texts.append(text)
             role = message.get("role")

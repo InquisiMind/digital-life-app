@@ -163,6 +163,8 @@ class Operator:
             self._poll, self.inbox, policy=config.events, allowed=self.policy.allows_events,
             clock=monotonic, sleep=sleep, guard=self._op, interval=self._poll_interval,
             baseline_path=self.home / "watch_baseline.json",
+            # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
+            wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
         )
         # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。
         self._watching = watching
@@ -341,10 +343,11 @@ class Operator:
 
     def send_message(self, *, chat: str, text: str, client_msg_id: str | None = None, keep_open: bool = True,
                      confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+        # 发之前就记发件箱：Return 按下到核验读完有几秒窗，监听轮询会先读到自家气泡，
+        # 事后补记赶不上。失败的发送留一条用不上的记录无害（两分钟过期）。
+        self.watcher.note_sent(chat, text)
         with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_text(chat, text, client_msg_id=client_msg_id or None, keep_open=bool(keep_open))
-        if result.state in (SENT, UNKNOWN) and not result.replayed:
-            self.watcher.note_sent(chat, text)
         return result.to_dict()
 
     def release(self, *, caller: str = AGENT) -> dict[str, Any]:
