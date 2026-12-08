@@ -81,6 +81,7 @@ def chat_scene():
     """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。"""
     img = canvas(W, H, CHAT_BG)
     rect(img, (485, 0, W, 55), WHITE)    # 聊天面板标题栏白条：面板自检的特征
+    rect(img, (505.0, 700.0, 960.0, 766.0), WHITE)   # 输入框白条：输入条特征检测的目标（活体：底带大白带）
     rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)
     rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)
     rect(img, (700.0, 600.0, 940.0, 660.0), GREEN)
@@ -240,3 +241,27 @@ def test_title_picks_the_line_hugging_the_panel_edge() -> None:
     screen = make_screen(img, world)
     state = cv_snapshot.input_state(screen)
     assert state.chat_name == "甲乙对话"
+
+
+def test_input_strip_found_by_feature() -> None:
+    """输入框是底部白条这个特征找出来的，不是比例常数钉的。"""
+    img, world = chat_scene()
+    screen = make_screen(img, world)
+    found = cv_snapshot.input_strip(screen)
+    assert found is not None
+    box, truncated = found
+    assert box[0] == pytest.approx(505.0, abs=3.0)
+    assert box[2] == pytest.approx(930.0, abs=3.0)   # 白带的可见右缘=第一个非白物（合成里是发送键；真窗是框右缘）
+    assert not truncated
+    state = cv_snapshot.input_state(screen)
+    assert state.value == "草稿一句"
+
+
+def test_truncated_input_strip_means_blocked() -> None:
+    """内嵌面板盖住聊天侧右半：输入条白带右缘从 0.96 缩到 0.70 窗宽——截断即盖住的证据。"""
+    img, world = chat_scene()
+    rect(img, (700.0, 100.0, 990.0, 760.0), (247, 247, 247))   # 面板压进来，盖掉输入条右段和发送键
+    screen = make_screen(img, world)
+    found = cv_snapshot.input_strip(screen)
+    assert found is not None and found[1]                       # 白带被截断
+    assert cv_snapshot.chat_blocked(screen)

@@ -66,6 +66,12 @@ class DraftConflict(OperatorError):
     code = "draft_conflict"
 
 
+class ChatBlocked(OperatorError):
+    """微信内嵌面板（视频号/小程序半屏，非 OS 窗）盖住聊天侧右半，发送与核验都不可信。"""
+
+    code = "chat_blocked"
+
+
 class ChatChanged(OperatorError):
     """发送途中当前会话被切走。立刻停手不按发送键；落进别人输入框的字，能对上的清掉，混了别人草稿的不动。"""
 

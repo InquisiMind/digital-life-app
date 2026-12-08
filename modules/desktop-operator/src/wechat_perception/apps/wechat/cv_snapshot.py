@@ -131,6 +131,11 @@ def is_red(rgb):
     return (r > 150) & (rgb[..., 1] < 90) & (rgb[..., 2] < 90)
 
 
+def is_overlay_gray(rgb):
+    """内嵌面板（视频号/小程序半屏）的底色 (247,247,247)，和聊天底 (240,240,242)、白气泡 (255) 都不同。"""
+    return (abs(rgb[..., 0] - 247) <= 2) & (abs(rgb[..., 1] - 247) <= 2) & (abs(rgb[..., 2] - 247) <= 2)
+
+
 def is_send_green(rgb):
     """发送键的实心绿。"""
     return (rgb[..., 1] > 180) & (rgb[..., 0] < 120) & (rgb[..., 2] < 160)
@@ -255,6 +260,67 @@ def selected_row(screen: CVScreen, rows: list[SessionRow]) -> str | None:
 
 # ---- 聊天区 -------------------------------------------------------------------------
 
+def chat_blocked(screen: CVScreen) -> bool:
+    """微信内嵌面板（视频号/小程序半屏，不是独立 OS 窗，CGWindowList 看不见）盖住聊天侧右半时
+    返回 True。它切过输入区右段和发送键：OCR 会把面板内容读成草稿（永远"清不掉"），
+    点发送键会点到面板上，读回核验也会读到面板文字——盖着的时候聊天侧的读写都不可信，
+    调用方应如实拒绝而不是硬来。特征：右半中部出现大面积面板底灰（12-08 活体量得 247,247,247，
+    聊天底 240/白气泡 255 都不在带内）。"""
+    left, top, right, bottom = screen.win_chat
+    width, height = right - left, bottom - top
+    probe = (left + 0.55 * width, top + 0.25 * height, left + 0.95 * width, top + 0.75 * height)
+    sx, sy = screen.frame.scale_x, screen.frame.scale_y
+    area = (probe[2] - probe[0]) * sx * (probe[3] - probe[1]) * sy   # 像素²，和 count_where 同单位
+    gray = screen.count_where(probe, is_overlay_gray)
+    if gray > 0.5 * area:
+        return True
+    found = input_strip(screen)                                     # 面板底色不典型时看输入条有没有被截断
+    return bool(found and found[1])
+
+
+def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
+    """按特征找输入框：底部一条大白带（列表右侧模块的下沿）。
+
+    逐列看 0.845-0.93 窗高的带里"亮像素占比 ≥0.55"，从 0.40 窗宽往右找长度 ≥0.10 窗宽
+    的白段、左缘落在 [0.30, 0.60] 窗宽的那条。返回 (可见框, 右缘是否被截断)——
+    内嵌面板/别的窗盖住右半时，白带右缘自然缩短，截断就是盖住的证据（12-08 活体：
+    面板把白带从窗宽 0.97 截到 0.65）。找不到返回 None，调用方退回比例档。
+    草稿文字只占带高的下段，55% 亮门限在有空和有字两种状态都站得住。
+    """
+    left, top, right, bottom = screen.win
+    width, height = right - left, bottom - top
+    try:
+        px = screen.pixels()[:, :, :3].astype(float)
+    except Exception:
+        return None
+    h, w = px.shape[:2]
+    sx, sy = screen.frame.scale_x, screen.frame.scale_y
+    y_a, y_b = int(0.845 * h), int(0.93 * h)
+    band = px[y_a:y_b]
+    bright = (band.min(axis=2) >= 248).mean(axis=0) >= 0.55     # 每列：带内亮像素占比
+    x_start = int(0.32 * w)
+    runs: list[tuple[int, int]] = []                            # 白段 (起px, 止px)
+    run = 0
+    for x in range(x_start, w):
+        if bright[x]:
+            run += 1
+        else:
+            if run >= 0.10 * w:
+                runs.append((x - run, x))
+            run = 0
+    if run >= 0.10 * w:
+        runs.append((w - run, w))
+    for left_px, right_px in runs:
+        left_pt = left + left_px / sx
+        if not (0.30 * width <= (left_pt - left) <= 0.60 * width):
+            continue
+        right_edge_pt = left + right_px / sx                    # 白段自身的右缘（发送键/盖住物都是非白，自然断开）
+        truncated = (right_edge_pt - left) < 0.75 * width       # 12-08 活体：全宽右缘 ~0.87 窗宽，被面板截到 0.65
+        box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
+        return box, truncated
+    return None
+
+
 PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音"}
 """输入框空时的占位提示（去空格后比对）。OCR 把它当文字读进来，得过滤掉。"""
 
@@ -265,7 +331,8 @@ def input_state(screen: CVScreen) -> InputState:
     # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
     chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
 
-    input_box = screen.profile.box("input", screen.win_chat)
+    found = input_strip(screen)
+    input_box = found[0] if found else screen.profile.box("input", screen.win_chat)
     draft_lines = screen.ocr(input_box)
     value = "\n".join(line.text for line in draft_lines) if draft_lines else ""
     if value.replace(" ", "").replace("\n", "") in PLACEHOLDERS:

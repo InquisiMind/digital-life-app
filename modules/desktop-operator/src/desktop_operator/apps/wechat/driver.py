@@ -20,14 +20,14 @@ from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
 from wechat_perception.apps.wechat.snapshot import InputState
 from wechat_perception.ax_provider import AXIndex
-from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend
+from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend, chat_blocked, input_strip
 from wechat_perception.fusion import Perceiver
 from wechat_perception.geometry import box_center
 from wechat_perception.types import Box, Point
 
 from desktop_operator.click import INPUT_ROLES, centre
 from desktop_operator.config import ForegroundPolicy, SendPolicy
-from desktop_operator.errors import Busy, ChatChanged, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
+from desktop_operator.errors import Busy, ChatBlocked, ChatChanged, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
 from desktop_operator.safety.policy import ChatPolicy, Quota, mask, same_chat
 from desktop_operator.safety.state import SendLog, StopToken, Tracer
 from desktop_operator.types import SendResult, SessionSnapshot
@@ -226,13 +226,42 @@ class WeChatDriver:
         if cv is None:
             return None
         for row in cv.session_rows():
-            if same_chat(row.name, name):
+            if self._name_read_matches(row.name, name):
                 return row.frame
         return None
 
     def _cv_input_point(self) -> Point:
-        """CV 档下输入框的中心：点它一下放焦点，等于人点输入框。"""
+        """CV 档下输入框的放焦点位置：特征找输入条（底部大白带），点可见段的左 1/4——
+        内嵌面板从右侧盖进来时，可见段以左是安全的。找不到退回比例档中心。"""
+        cv = self._cv()
+        if cv is not None:
+            found = input_strip(cv.screen)
+            if found:
+                box = found[0]
+                return (box[0] + 0.25 * (box[2] - box[0]), (box[1] + box[3]) / 2)
         return box_center(DEFAULT_PROFILE.box("input", self.perceiver.target.bounds))
+
+    def _name_read_matches(self, read: str | None, name: str) -> bool:
+        """CV 档读回的会话名带识别噪声（错一个字是常态），状态比对要容错。
+
+        只容忍"同长、至多错一个字"——树档保持精确。安全策略不放行这里：授权查的
+        永远是目标名本身（policy），这里只判断"现在开着的是不是目标"。刻意不容忍
+        长度不同的读法，"目标名+后缀"的邻会话不能因为读得像就混过来。
+        """
+        if same_chat(read, name):
+            return True
+        if not self._cv_mode or not read:
+            return False
+        a, b = read.replace(" ", ""), name.replace(" ", "")
+        return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1
+
+    def _chat_blocked(self) -> bool:
+        """内嵌面板盖住聊天侧右半时 True：草稿读数会把面板文字当草稿、点发送会点到面板、
+        读回核验会读到面板文字——盖着的时候聊天侧的写操作一律如实拒绝。"""
+        if not self._cv_mode:
+            return False
+        cv = self._cv()
+        return cv is not None and chat_blocked(cv.screen)
 
     def _cv_click(self, point: Point) -> tuple[bool, str]:
         """CV 档的点击守卫：界面树关着时 AX 命中测试必然落空，改查前台和窗口范围。
@@ -343,7 +372,7 @@ class WeChatDriver:
         """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下，再把前台还回去。"""
         self.stop.check()
         _, state = self._observe()
-        if same_chat(state.chat_name, name):
+        if self._name_read_matches(state.chat_name, name):
             self._pinned = name
             self.last_operation = self._clock()
             return SwitchRecord(switched=False, how="already")  # 本来就开着：用完不用切回，也没有前台动作
@@ -440,7 +469,7 @@ class WeChatDriver:
         cv = self._cv()
         if cv is None:
             return False, "截图拿不到，搜索结果读不了"
-        hit = next((row for row in cv.session_rows() if same_chat(row.name, name)), None)
+        hit = next((row for row in cv.session_rows() if self._name_read_matches(row.name, name)), None)
         if hit is None:
             self.backend.post_key(self.pid, "escape")
             return False, "搜索结果里没有名字对上的行"
@@ -455,7 +484,7 @@ class WeChatDriver:
     def _wait_chat(self, name: str, *, timeout_s: float) -> bool:
         start = self._clock()
         while True:
-            if same_chat(self._observe()[1].chat_name, name):
+            if self._name_read_matches(self._observe()[1].chat_name, name):
                 return True
             if self._clock() - start >= timeout_s:
                 return False
@@ -469,13 +498,13 @@ class WeChatDriver:
         """把我们切过去的会话切回用户原来开着的那个。用户自己已经换过会话时不动他的。"""
         _, state = self._observe()
         current = state.chat_name
-        if self._pinned is None or not same_chat(current, self._pinned):
+        if self._pinned is None or not self._name_read_matches(current, self._pinned):
             self._forget()
             return {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
         if not self._switched_by_us:
             self._forget()
             return {"restored": False, "reason": "这个会话本来就开着，不是我们切过去的，不用切回"}
-        if self._prev_chat is None or same_chat(self._prev_chat, self._pinned):
+        if self._prev_chat is None or self._name_read_matches(self._prev_chat, self._pinned):
             self._forget()
             return {"restored": False, "reason": "切之前微信没有打开任何会话，就让现在这个开着"}
         if not self.foreground.allowed:
@@ -535,9 +564,10 @@ class WeChatDriver:
         steps.append("open")
         try:
             idx, state = self._observe()
-            if not same_chat(state.chat_name, name):
+            if not self._name_read_matches(state.chat_name, name):
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if (state.value or "").strip():
+                # 草稿读数来自输入条可见段（input_strip），面板盖右半也读不到面板内容
                 raise DraftConflict("输入框里有没发出去的草稿，不覆盖")
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
@@ -558,7 +588,7 @@ class WeChatDriver:
             self._sleep(0.2)
             state = self._observe()[1]
             value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
-            if not value_ok or not same_chat(state.chat_name, name):
+            if not value_ok or not self._name_read_matches(state.chat_name, name):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
@@ -577,7 +607,13 @@ class WeChatDriver:
                 state, reason = FAILED, "按了发送键，输入框没有清空"
             else:
                 self._sleep(0.4)
-                if not same_chat(self._observe()[1].chat_name, name):
+                chat_ok = self._name_read_matches(self._observe()[1].chat_name, name)
+                for _ in range(2):          # 单帧识别会撞上标题带的瞬时杂行（飘着的时间签等），重读两轮
+                    if chat_ok:
+                        break
+                    self._sleep(0.5)
+                    chat_ok = self._name_read_matches(self._observe()[1].chat_name, name)
+                if not chat_ok:
                     state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
                 else:
                     seen = self._last_message()
@@ -585,7 +621,10 @@ class WeChatDriver:
                     text_seen = seen is not None and (
                         self._value_matches(text, seen[0]) if self._cv_mode else seen[0] == text)
                     if not text_seen:
-                        state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
+                        if self._chat_blocked() and self._row_carries_message(name, text):
+                            steps.append("verify-by-row")   # 气泡被内嵌面板盖住：会话行的预览/时间刚被这条消息更新
+                        else:
+                            state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
                     elif seen[1] not in (None, "right"):
                         state, reason = UNKNOWN, "新气泡不在右侧"
             steps.append("verify")
@@ -594,6 +633,11 @@ class WeChatDriver:
         except OperatorError as exc:
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
                                  seconds=self._clock() - start, reason=exc.code, mode="silent")
+            if "write" in steps:
+                try:
+                    self._clear_input(expected=text)   # 打出去一半炸了的字残留在别人输入框里，最误事
+                except OperatorError:
+                    pass
             if not keep_open:
                 self.release()
             if self.tracer is not None:
@@ -607,6 +651,34 @@ class WeChatDriver:
         if not keep_open:
             self.release()
         return result
+
+    def _row_carries_message(self, name: str, text: str) -> bool:
+        """内嵌面板盖住聊天区时的替代核验：会话行在列表面板里永远看得见。
+
+        发出去的行会带着这条消息的预览（或时间跳到刚刚）。预览在 watcher 那边量过会从
+        邻行错拿，所以两头都要对得上才算：文本模糊匹配，退一步比时间。
+        """
+        cv = self._cv()
+        if cv is None:
+            return False
+        now = time.strftime("%H:%M")
+        prev_minute = time.strftime("%H:%M", time.localtime(time.time() - 60))
+        wanted = (text or "").replace(" ", "")
+        for row in cv.session_rows():
+            if not self._name_read_matches(row.name or "", name):
+                continue
+            # 微信把长预览截成「前缀…」：去掉省略号后比前缀；OCR 也会掉字，两个方向都模糊兜一道
+            preview = (row.preview or "").replace(" ", "").rstrip("…")
+            if wanted and len(preview) >= 10 and wanted.startswith(preview):
+                return True
+            if wanted and wanted in preview:
+                return True
+            if self._value_matches(text, row.preview or ""):
+                return True
+            if row.time_text in (now, prev_minute):   # Return 跨分钟线时行还挂着上一分钟
+                return True
+            return False
+        return False
 
     def _value_matches(self, expected: str, actual: str) -> bool:
         """CV 档的读回比对：本机识别对整段文字可能有字符级噪声，按序列相似度判等。
@@ -677,7 +749,12 @@ class WeChatDriver:
             self.writes.set_value(idx.get(SELECTORS["input"]), "")
         self._sleep(0.15)
         after = self._observe()[1]
-        return {"chat": mask(state.chat_name or ""), "cleared": not (after.value or "").strip(), "had_draft": before}
+        blocked = self._chat_blocked()
+        cleared = not (after.value or "").strip()
+        return {"chat": mask(state.chat_name or ""),
+                "cleared": None if blocked else cleared,
+                "had_draft": before,
+                **({"note": "内嵌面板盖着聊天区，清没清干净读不可信；输入框点击已落在可见段左侧"} if blocked else {})}
 
     def _type_like_human(self, element: Any, text: str, chat: str) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
@@ -720,7 +797,7 @@ class WeChatDriver:
         def guard() -> None:
             self.stop.check()
             current = self._observe()[1].chat_name
-            if same_chat(current, chat):
+            if self._name_read_matches(current, chat):
                 return
             self._clear_input(expected=text)
             raise ChatChanged(
@@ -743,6 +820,8 @@ class WeChatDriver:
         self.policy.check_read(name)
         record = self.open_chat(name)
         try:
+            if self._chat_blocked():
+                raise ChatBlocked("微信内嵌面板（视频号/小程序）盖住聊天区，读到的消息会混入面板内容，请先关掉它")
             result = self.perceiver.read_chat(limit=limit, pixels=pixels)
             if not result.ok or result.data is None:
                 raise OperatorError(result.error or "没读到消息", code="read_failed")
