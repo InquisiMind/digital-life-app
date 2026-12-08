@@ -351,6 +351,11 @@ class AIAgent:
 
         _t_entry = _t.monotonic()   # 唤醒前置段计时起点（段号推进/消息装配/落库）
         session_id = self.session_id or task_id or "adhoc"
+        # T-w 阶段纪要（批2）：wake 域状态随 wake 清零。生成线程若跨 wake
+        # 才落账会在这里被丢弃——纪要只服务本 wake 的组装，原文永在 DB，
+        # 段叙事照常接管（一个 fold 一生，不重复留形态）。
+        self._wake_digest = None
+        self._digest_gen_busy = False
         # 逐句提交的回复域账本（B5b）：每个 wake 清一次——同回复内跨 _chat
         # 调用/失败重试存活（dedup 靠它），回复边界清零防连续两条回复开头
         # 同句被误去重。打断抢占重拼在 run_conversation 循环内 continue，
@@ -2595,9 +2600,7 @@ class AIAgent:
         non_system = [m for m in messages if m.get("role") != "system"]
 
         def _est(rows: list[dict[str, Any]]) -> int:
-            # Token 估算：中文为主时 ~1.5-1.6 chars/token，英文 ~4 chars/token。
-            # 改用 /1.8：中文混合场景下偏保守，确保该压缩时能真正触发。
-            return int(sum(len(str(m.get("content") or "")) for m in rows) / 1.8)
+            return self._est_tokens(rows)
 
         # 硬成本（system 消息 + ref_context + tools schema）永不压缩，先扣预算；
         # 触发判定只看可压部分（CMP 后的非 system 消息）是否超「余量」。
@@ -2655,11 +2658,14 @@ class AIAgent:
             # 所有旧段都处理过了，追加当前段
             compressed.extend(current_segment)
 
-        # 兜底阀（纯保险，2026-12-08 语义修正）：折叠后可压部分仍超余量
-        # 才保留最近 50 条（不含 system）+ system 拼回。旧实现无条件最后一刀，
-        # 把阀当主路径——单 wake 长任务史被从中间剁掉、无任何承接。
+        # 兜底阀（纯保险，2026-12-08 语义修正）：折叠后可压部分仍超余量，
+        # 先过 T-w 阶段纪要吸收层（手动总结直用 / 后台纪要消费），阀只兜
+        # 纪要未就绪/仍超的部分——旧实现无条件最后一刀当主路径，单 wake
+        # 长任务史被从中间剁掉、无任何承接。
         if _est(compressed) > var_limit:
-            return self._compact_messages(system_msgs + compressed[-50:])
+            return self._compact_messages(
+                system_msgs + self._maybe_fold_wake_digest(compressed, var_limit)
+            )
         return self._compact_messages(system_msgs + compressed)
 
     def _get_compression_threshold(self) -> int:
@@ -3076,6 +3082,177 @@ class AIAgent:
             return segment
         # 保留前2条和后2条
         return segment[:2] + segment[-2:]
+
+    # ── T-w 当前轮阶段纪要（批2，2026-12-08 zhp）────────────────────────
+    # 折叠链第一环：活 wake 自己的折叠形态（经历流「一个 fold 一生」的
+    # 出生前移——wake 结束由 consolidation 段叙事接管，纪要随内存消亡）。
+    # 优先级：手动总结（record_thought tag=stage_summary，区间内最近一条，
+    # 零延迟直用）> 后台就绪纪要（call_llm 走 model.summary 摘要档）。
+    # 触发非阻塞：超限即后台生成，组装侧不等待（读路径纪律不破）；
+    # 未就绪期间由兜底阀先顶。纪要纯内存、不入正文历史、不入 DB。
+    _WAKE_DIGEST_TAIL = 50               # verbatim 尾巴条数（与兜底阀同一数字）
+    _WAKE_DIGEST_ROW_CLAMP = 400         # 生成原料逐行截断
+    _WAKE_DIGEST_PROMPT_CLAMP = 100_000  # 生成原料总字符钳制（保生成调用可进上下文）
+
+    def _est_tokens(self, rows: list[dict[str, Any]]) -> int:
+        """token 估算：中文为主 ~1.5-1.6 chars/token，英文 ~4——/1.8 保守口径，
+        确保该压缩时能真正触发。"""
+        return int(sum(len(str(m.get("content") or "")) for m in rows) / 1.8)
+
+    def _refold_watermark(self, var_limit: int) -> int:
+        """替换水位（两水位之 B）：可压部分超过它且纪要覆盖点已落后 → 重生成。
+        生成水位 A = var_limit 本身。防抖是天然的：折叠后尾部要重新长出
+        ~TAIL 条新内容切点才会推进。"""
+        try:
+            ratio = float(os.environ.get("COMPRESSION_DIGEST_REFOLD_RATIO", "1.3"))
+        except Exception:
+            ratio = 1.3
+        return int(var_limit * max(ratio, 1.0))
+
+    def _maybe_fold_wake_digest(
+        self, compressed: list[dict[str, Any]], var_limit: int
+    ) -> list[dict[str, Any]]:
+        """超限后的第一吸收层（在兜底阀之前）。返回非 system 行。"""
+        fold_point = len(compressed) - self._WAKE_DIGEST_TAIL
+        if fold_point <= 0:
+            return compressed[-50:]
+
+        manual = self._scan_manual_summary(compressed[:fold_point])
+        dg = getattr(self, "_wake_digest", None)
+        auto_usable = (
+            dg and dg.get("text")
+            and dg.get("session_id") == getattr(self, "session_id", None)
+            and isinstance(dg.get("covered"), int) and 0 < dg["covered"] <= fold_point
+        )
+        if manual:
+            text, covered, source = manual, fold_point, "manual"
+        elif auto_usable:
+            text, covered, source = dg["text"], dg["covered"], "auto"
+        else:
+            text, covered, source = "", 0, ""
+
+        if text:
+            payload = self._digest_row(text, covered, source) + compressed[covered:]
+            if self._est_tokens(payload) <= var_limit:
+                logger.info(
+                    "wake digest fold: covered=%d tail=%d source=%s",
+                    covered, len(compressed) - covered, source,
+                )
+                return payload
+            # 纪要在手但仍超（纪要太老/尾巴太重）→ 掉到触发/阀判定
+
+        # 触发后台生成（非阻塞，组装侧不等）：无【可用】纪要必触发（他
+        # session 残留/覆盖点落后的不算数）；有可用旧纪要且超替换水位且
+        # 覆盖点已落后才重触发。手动总结在场时不自动生成（尊重优先级：
+        # 模型自己写的比机械摘要可信，尾巴过重由阀兜）。
+        need_gen = (
+            not manual
+            and not getattr(self, "_digest_gen_busy", False)
+            and (
+                not text
+                or (dg and isinstance(dg.get("covered"), int)
+                    and dg["covered"] < fold_point
+                    and self._est_tokens(compressed) > self._refold_watermark(var_limit))
+            )
+        )
+        if need_gen:
+            self._spawn_digest_generation(compressed[:fold_point], fold_point)
+        return compressed[-50:]
+
+    def _scan_manual_summary(self, rows: list[dict[str, Any]]) -> str:
+        """扫描折叠区间内最近一条手动阶段总结（record_thought tag=stage_summary）。
+
+        用 tag 精确判定、不做模糊猜测（2026-12-08 zhp：有手动总结就直接用，
+        零生成延迟、质量更高）；没有返回空串。"""
+        best = ""
+        for m in rows:
+            if m.get("role") != "assistant":
+                continue
+            calls = m.get("tool_calls") or []
+            if isinstance(calls, str):
+                try:
+                    calls = json.loads(calls)
+                except Exception:
+                    continue
+            for call in calls if isinstance(calls, list) else []:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn, dict) or fn.get("name") != "record_thought":
+                    continue
+                args = fn.get("arguments")
+                try:
+                    args = json.loads(args) if isinstance(args, str) else (args or {})
+                except Exception:
+                    continue
+                if str((args or {}).get("tag") or "").strip() != "stage_summary":
+                    continue
+                content = str((args or {}).get("text") or "").strip()
+                if content:
+                    best = content  # 区间内最后一条
+        return best
+
+    def _digest_row(self, text: str, covered: int, source: str) -> list[dict[str, Any]]:
+        """纪要行：伪工具对（与 segment_narrative 同形，payload sanitize 兼容）；
+        dump 可见（进 payload → llm_payload_dumps 全量源）。"""
+        tid = "wake_digest_000"
+        label = "手动总结" if source == "manual" else "后台纪要"
+        content = f"> [当前轮阶段纪要 · 已折叠 {covered} 条 · {label}]\n\n{text}"
+        return [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": tid, "type": "function",
+                             "function": {"name": "wake_digest", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": tid, "name": "wake_digest", "content": content},
+        ]
+
+    def _build_digest_prompt(self, rows: list[dict[str, Any]]) -> str:
+        """生成原料：逐行截断 + 总量钳制（钳掉最旧端，保住近端），
+        按时间序输出。"""
+        parts: list[str] = []
+        total = 0
+        for m in reversed(rows):
+            content = str(m.get("content") or "").strip()
+            if not content:
+                continue
+            if len(content) > self._WAKE_DIGEST_ROW_CLAMP:
+                content = content[: self._WAKE_DIGEST_ROW_CLAMP] + "…（截断）"
+            if total + len(content) > self._WAKE_DIGEST_PROMPT_CLAMP:
+                parts.append("…（更早内容已省略）")
+                break
+            parts.append(f"[{m.get('role') or '?'}] {content}")
+            total += len(content)
+        parts.reverse()
+        return "以下是我本阶段的工作过程记录，请压缩成阶段纪要：\n\n" + "\n".join(parts)
+
+    def _spawn_digest_generation(self, rows: list[dict[str, Any]], covered: int) -> None:
+        """后台线程生成当前轮阶段纪要（非阻塞；失败/为空静默降级为阀）。"""
+        self._digest_gen_busy = True
+        prompt = self._build_digest_prompt(rows)
+        session_id = getattr(self, "session_id", None)
+
+        def _work():
+            import time as _t
+            _t0 = _t.monotonic()
+            try:
+                from infrastructure.ai.llm import call_llm
+                text = (call_llm(prompt, system_prompt=(
+                    "你是执行阶段纪要助手。把一段工作过程压缩成简明纪要："
+                    "正在做什么/已得到的关键结果与结论/还剩什么没做。"
+                    "只输出纪要正文，500 字以内，不要客套。")) or "").strip()
+                if text:
+                    self._wake_digest = {
+                        "session_id": session_id, "covered": covered,
+                        "text": text, "source": "auto",
+                    }
+                    logger.info("wake digest gen: done covered=%d chars=%d in %.1fs",
+                                covered, len(text), _t.monotonic() - _t0)
+                else:
+                    logger.info("wake digest gen: empty covered=%d", covered)
+            except Exception:
+                logger.info("wake digest gen: failed covered=%d", covered, exc_info=True)
+            finally:
+                self._digest_gen_busy = False
+
+        logger.info("wake digest gen: start covered=%d rows=%d", covered, len(rows))
+        threading.Thread(target=_work, daemon=True, name="wake-digest").start()
 
     # ──────────────────── Tool Output Archiving ────────────────────
 
