@@ -449,12 +449,15 @@ def test_min_chars_zero_compacts_all_sizes(monkeypatch):
 
 
 def test_default_values_when_env_unset(monkeypatch):
-    """env 未设时,默认 depth=8 / min_chars=100。"""
+    """env 未设时,默认 depth=10（2026-12-08 zhp 梯度分层：近端全量窗 8→10）
+    / mid=20 / min_chars=100。"""
     monkeypatch.delenv("DIGITAL_LIFE_TOOL_HISTORY_DEPTH", raising=False)
+    monkeypatch.delenv("DIGITAL_LIFE_TOOL_MID_DEPTH", raising=False)
     monkeypatch.delenv("DIGITAL_LIFE_TOOL_COMPACT_MIN_CHARS", raising=False)
 
     agent = _make_agent()
-    assert agent._get_tool_history_depth() == 8
+    assert agent._get_tool_history_depth() == 10
+    assert agent._get_tool_mid_depth() == 20
     assert agent._get_tool_compact_min_chars() == 100
 
 

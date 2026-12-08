@@ -2731,12 +2731,22 @@ class AIAgent:
         return any(p.match(tid) for p in self._REAL_TOOL_ID_PATTERNS)
 
     def _get_tool_history_depth(self) -> int:
-        """最近 N 轮真实 tool 消息不入压缩，给活跃窗口。默认 8。"""
+        """近端全量窗：最近 N 轮真实 tool 消息一字不动。默认 10（2026-12-08 zhp
+        梯度分层：10 轮左右保留全量，保证近期任务无损）。"""
         try:
             import os
-            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_HISTORY_DEPTH", "8")))
+            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_HISTORY_DEPTH", "10")))
         except Exception:
-            return 8
+            return 10
+
+    def _get_tool_mid_depth(self) -> int:
+        """中段边界：full<轮≤mid 走指针+摘要（现状）；轮>mid 远端激省
+        （指针海卷行 + 历史 sys 注入过期标记）。默认 20。"""
+        try:
+            import os
+            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_MID_DEPTH", "20")))
+        except Exception:
+            return 20
 
     def _get_tool_compact_min_chars(self) -> int:
         """content 字符数低于此值的 tool 行不压（短结果压成指针反而变大）。默认 100。"""
@@ -2746,17 +2756,25 @@ class AIAgent:
         except Exception:
             return 100
 
+    # 远端激省常量（梯度第三档）
+    _SYS_INJECT_KEEP_CHARS = 600   # 历史 sys 环境注入超此长度才标过期
+    _ROLLUP_MIN_RUN = 4            # 连片不足此数不卷（避免微卷行）
+
     def _compact_old_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """就地压缩 payload 里的旧 tool 消息——只改 content，不动 DB。
 
-        两层压缩:
-        1. tool response 的 content → CMP 指针 (原有)
-        2. assistant 的 tool_calls 参数 → 摘要指针 (新增, 白名单豁免)
+        三层压缩（2026-12-08 zhp 梯度分层，不一刀切）：
+        1. tool response content → CMP 指针（>full 轮；原有）
+        2. assistant tool_calls 参数 → 摘要指针（>full 轮，白名单豁免；原有）
+        3. 远端激省（>mid 轮）：指针海按连片卷成一个伪工具对 +
+           历史 sys 环境注入过期标记
 
-        条件（AND）：真实 tool 行 且 > depth 轮之前。
-        fake（sys_/narrative_/fake_ 前缀）一律跳过。
+        条件（AND）：真实 tool 行 且 > full 轮之前。
+        fake（sys_/narrative_/fake_ 前缀）一律跳过（Layer 3 例外：sys 注入
+        按「远端 + 超长」标记，不算入 depth 计数）。
         """
         depth = self._get_tool_history_depth()
+        mid_depth = max(depth, self._get_tool_mid_depth())
         min_chars = self._get_tool_compact_min_chars()
 
         # 从后往前数真实 tool 行，定位"最近 depth 个真实 tool 行"之前的那些行
@@ -2777,6 +2795,16 @@ class AIAgent:
         if not candidates_to_compress:
             return list(messages)
 
+        # 梯度第三档边界：远端 = mid 轮以前的所有行（含 sys 注入）。
+        # 锚 = 第 mid_depth 新的真实行在输入里的下标。
+        far_call_ids: set[str] = set()
+        if len(real_tool_indices) > mid_depth:
+            boundary_input_idx = real_tool_indices[-mid_depth]
+            for idx in real_tool_indices[:-mid_depth]:
+                far_call_ids.add(str(messages[idx].get("tool_call_id") or ""))
+        else:
+            boundary_input_idx = -1
+
         # ── 收集旧轮 tool_call_id → 工具名映射 (用于关联 assistant 的 tool_calls) ──
         # 一个 assistant 消息的 tool_calls 里有多个调用, 每个有 id;
         # 对应的 tool response 也有 tool_call_id。如果某个 tool_call_id
@@ -2792,6 +2820,19 @@ class AIAgent:
         result: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             role = m.get("role")
+            # ── Layer 3: 远端 sys 环境注入过期标记（价值密度，2026-12-08）──
+            # 旧 wake 的 schedule/workspace/T0 注入对模型只剩噪音（新 wake
+            # 已有新份、经历流已吸收语义），原文永在 DB。
+            if (role == "tool"
+                    and str(m.get("tool_call_id") or "").startswith("sys_")
+                    and boundary_input_idx >= 0 and idx < boundary_input_idx):
+                c = str(m.get("content") or "")
+                if len(c) > self._SYS_INJECT_KEEP_CHARS:
+                    result.append({
+                        **m,
+                        "content": f"[历史唤醒环境注入已过期省略，原文{len(c)}字在库]",
+                    })
+                    continue
             # ── Layer 1: 压缩 tool response content (原有) ──
             if idx in candidates_to_compress and role == "tool":
                 content = str(m.get("content") or "")
@@ -2842,7 +2883,85 @@ class AIAgent:
                     continue
 
             result.append(m)
+        if far_call_ids:
+            result = self._consolidate_far_pointer_runs(result, far_call_ids)
         return result
+
+    def _consolidate_far_pointer_runs(
+        self, rows: list[dict[str, Any]], far_call_ids: set[str]
+    ) -> list[dict[str, Any]]:
+        """远端指针海卷行（刀 B，2026-12-08 zhp）：连片的 (assistant 调用 +
+        CMP 指针结果) 全部远端 → 卷成一个伪工具对（name 计数 + 最近三例 id）。
+
+        连片被任何「非本模式行」打断：user/system 行、非指针/非远端结果、
+        混有非远端调用的 assistant 行、带正文的 assistant 行。
+        卷行只动 payload，DB 不动；伪对与 segment_narrative 同形（sanitize
+        已验证兼容）；id 不入 real 白名单 → 天然免疫后续压缩。
+        """
+        out: list[dict[str, Any]] = []
+        run: list[dict[str, Any]] = []
+        run_tools: list[tuple[str, str]] = []  # (工具名, tid)
+
+        def _is_far_pointer(m: dict[str, Any]) -> bool:
+            return (m.get("role") == "tool"
+                    and str(m.get("content") or "").startswith("{CMP}")
+                    and str(m.get("tool_call_id") or "") in far_call_ids)
+
+        def _is_far_caller(m: dict[str, Any]) -> bool:
+            if m.get("role") != "assistant" or m.get("content"):
+                return False
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list) or not tcs or self._is_sys_tool_msg(m):
+                return False
+            return all(str(tc.get("id") or "") in far_call_ids for tc in tcs
+                       if isinstance(tc, dict))
+
+        def _flush() -> None:
+            nonlocal run, run_tools
+            if not run:
+                return
+            if len(run_tools) < self._ROLLUP_MIN_RUN:
+                out.extend(run)
+            else:
+                counts: dict[str, int] = {}
+                for name, _ in run_tools:
+                    counts[name] = counts.get(name, 0) + 1
+                top = sorted(counts.items(), key=lambda kv: -kv[1])[:6]
+                head = "、".join(f"{n}×{c}" for n, c in top)
+                extra = len(run_tools) - len(top)
+                more = f" 等{len(run_tools)}项" if extra > 0 else ""
+                samples = " ".join(f"recall_tool_result({t})" for _, t in run_tools[-3:])
+                tid = f"cmp_rollup_{len(out):04d}"
+                out.append({
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": tid, "type": "function",
+                                    "function": {"name": "tool_history_rollup",
+                                                 "arguments": "{}"}}],
+                })
+                out.append({
+                    "role": "tool",
+                    "tool_call_id": tid,
+                    "name": "tool_history_rollup",
+                    "content": f"[远端工具明细已卷收] {head}{more}。逐条原文在库；最近三例: {samples}",
+                })
+            run = []
+            run_tools = []
+
+        for m in rows:
+            if _is_far_caller(m) or _is_far_pointer(m):
+                run.append(m)
+                if m.get("role") == "tool":
+                    fn_name = ""
+                    tid = str(m.get("tool_call_id") or "")
+                    # 名字从 result 行 name 字段拿（指针行自带）
+                    fn_name = str(m.get("name") or "?")
+                    run_tools.append((fn_name, tid))
+            else:
+                _flush()
+                out.append(m)
+        _flush()
+        return out
 
     @staticmethod
     def _render_tool_pointer(m: dict[str, Any], tid: str, name: str) -> str:
@@ -3096,8 +3215,15 @@ class AIAgent:
 
     def _est_tokens(self, rows: list[dict[str, Any]]) -> int:
         """token 估算：中文为主 ~1.5-1.6 chars/token，英文 ~4——/1.8 保守口径，
-        确保该压缩时能真正触发。"""
-        return int(sum(len(str(m.get("content") or "")) for m in rows) / 1.8)
+        确保该压缩时能真正触发。**含 args**：tool_calls 的 JSON（id/name/
+        arguments 线格式）真实进 payload，旧口径漏计 ≈38%（2026-12-08
+        实测 230 行调用 ≈4.3万字符）——预算数学必须算它。"""
+        total = 0
+        for m in rows:
+            total += len(str(m.get("content") or ""))
+            if m.get("tool_calls"):
+                total += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+        return int(total / 1.8)
 
     def _refold_watermark(self, var_limit: int) -> int:
         """替换水位（两水位之 B）：可压部分超过它且纪要覆盖点已落后 → 重生成。
