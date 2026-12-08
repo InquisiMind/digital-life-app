@@ -265,3 +265,23 @@ def test_truncated_input_strip_means_blocked() -> None:
     found = cv_snapshot.input_strip(screen)
     assert found is not None and found[1]                       # 白带被截断
     assert cv_snapshot.chat_blocked(screen)
+
+
+def test_preview_band_does_not_steal_the_neighbor_line(tmp_path=None) -> None:
+    """列表移位错位时（锚点插到两行中间），预览带收进 ±0.45 行距就不会把邻行的长预览捞成自己的。"""
+    world = []
+    y0 = 90.0
+    for i in range(4):
+        cy = y0 + i * 60.0
+        world.append((f"联系人{i}", 160.0, cy - 10.0))
+        world.append(("本行自己的短预览" if i == 1 else f"预览{i}", 210.0, cy + 12.0))
+        world.append(("14:03", 430.0, cy))
+    # 邻行的超长预览：落在行 1 中心下方 40pt（旧宽带 ±47 会捞到，新紧带 ±27 不会）
+    world.append(("邻行的非常非常长的预览文字这一条很长", 240.0, y0 + 60.0 + 40.0))
+    img = canvas(W, H, LIST_BG)
+    rect(img, (485, 0, W, 55), WHITE)
+    target = make_target(W, H, origin=(0.0, 0.0))
+    screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
+    rows = cv_snapshot.session_rows(screen)
+    mine = next((r for r in rows if r.name == "联系人1"), None)
+    assert mine is not None and mine.preview == "本行自己的短预览"

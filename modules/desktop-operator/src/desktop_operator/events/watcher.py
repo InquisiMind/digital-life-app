@@ -173,15 +173,16 @@ class SessionWatcher:
 
     @staticmethod
     def _own_text_match(snippet: str, sent: str) -> bool:
-        """发件箱比对要扛 CV 识别噪字：整段相等、前缀，或者足够像（OCR 中途错一两个字）。"""
+        """发件箱比对要扛两件事：CV 识别噪字；行预览/气泡被截断（行预览会被「XX：」
+        分词切掉头、OCR 会掉尾）。整段相等、互相包含、或足够像（≥12 字相似度 ≥0.8）。"""
         if snippet == sent:
             return True
-        if len(snippet) >= 12 and sent.startswith(snippet):
+        if len(snippet) >= 10 and (sent.startswith(snippet) or sent.endswith(snippet) or snippet in sent or sent in snippet):
             return True
         if min(len(snippet), len(sent)) >= 12:
             import difflib
 
-            return difflib.SequenceMatcher(None, snippet, sent).ratio() >= 0.85
+            return difflib.SequenceMatcher(None, snippet, sent).ratio() >= 0.8
         return False
 
     # ---- 基线 ------------------------------------------------------------------------------
@@ -248,6 +249,8 @@ class SessionWatcher:
             sender, snippet = split_sender(preview)
             if delta <= 0 and sender == "我":
                 continue
+            if delta <= 0 and preview and sum(1 for r in rows if str(r.get("preview") or "") == preview) > 1:
+                continue  # 同一拍里两行带着同一条预览：邻行渗漏（列表移位错位），不是本行的动静
             if not self._allowed(name):
                 self.stats["ignored_chats"] += 1
                 continue
@@ -299,6 +302,8 @@ class SessionWatcher:
             text = str(message.get("text") or "")
             if message.get("kind") == "text" and not text:
                 continue  # 文字类的空行是识别噪声；media 空文本是张图，要报
+            if len(text) <= 10 and _time_like(text):
+                continue  # 时间分隔条被分类成文本气泡（16:09 那次）：纯时间串永远不是消息
             if self._is_own(chat, text):
                 self.stats["self_filtered"] += 1
                 continue

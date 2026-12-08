@@ -189,7 +189,11 @@ def session_rows(screen: CVScreen) -> list[SessionRow]:
             continue  # 时间锚点附近没有任何文字：不会有这样的会话行
         center = anchor  # 锚点就是行心（时间行和名字行同一行高）
         row_box: Box = (lx0, center - half, lx1, center + half)
-        time_line = next((line for line in band if is_time_anchor(line.text)), None)
+        # 时间行取离行心最近的那个锚——带比行距宽，列表移位时邻行的时间会渗进来，
+        # 取「第一个命中」会拿到邻行的（12-08 晚：别的群的行跳到顶，整列下移半行，
+        # FTZ 槽位的时间/预览全是邻行的，造出假事件）。
+        time_candidates = [line for line in band if is_time_anchor(line.text)]
+        time_line = min(time_candidates, key=lambda line: abs(CVScreen.line_cy(line) - center)) if time_candidates else None
         rest = [line for line in band if line is not time_line]
         if not rest:
             continue
@@ -214,7 +218,12 @@ def session_rows(screen: CVScreen) -> list[SessionRow]:
                            and CVScreen.line_cx(line) - left < badge_max_x
                            and -badge_dy0 < CVScreen.line_cy(line) - center < badge_dy1), None)
         unread = int(badge_line.text) if badge_line else None
-        others = [line for line in rest if line is not name_line and line is not badge_line]
+        # 预览收进 ±0.45 行距的紧带：名字行下面那条才是本行预览，宽带会把邻行的长预览
+        # 捞进来（带内取最长，邻行更长必赢）——列表一移位就造出「FTZ 收到别的群的消息」。
+        preview_half = pitch_pts * 0.45
+        others = [line for line in rest
+                  if line is not name_line and line is not badge_line
+                  and abs(CVScreen.line_cy(line) - center) < preview_half]
         preview = max(others, key=lambda line: len(line.text)).text if others else ""
         flags: tuple[str, ...] = ()
         if unread is None and _unread_dot(screen, row_box):
