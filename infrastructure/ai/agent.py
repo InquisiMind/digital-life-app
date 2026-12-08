@@ -3195,12 +3195,34 @@ class AIAgent:
             return time.strftime('%m-%d %H:%M', start)
         return ""
 
+    def _is_rollup_row(self, m: dict[str, Any]) -> bool:
+        """判定是否卷行对的成员（assistant 占位行或 tool 结果行）。"""
+        if str(m.get("tool_call_id") or "").startswith("cmp_rollup_"):
+            return True
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            return any(
+                str(tc.get("id") or "").startswith("cmp_rollup_")
+                for tc in tcs if isinstance(tc, dict)
+            )
+        return False
+
     def _shrink_segment(self, segment: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """降级处理：只保留段首尾消息。"""
+        """降级处理：保留段内卷行摘要 + 段首尾消息（保序）。
+
+        2026-12-08 zhp 批5：活会话的历史段必然无叙事（consolidation 只在
+        session end 生成），旧降级=首尾各 2 条——把 CMP 卷行摘要一并扔掉，
+        长中段工作的可追溯性归零（多轮苏醒场景实案）。改为：卷行对全保留
+        （已是紧凑计数摘要+可召回 id）+ 首尾各 2 条。
+        """
         if len(segment) <= 4:
             return segment
-        # 保留前2条和后2条
-        return segment[:2] + segment[-2:]
+        keep = set(range(2)) | set(range(len(segment) - 2, len(segment)))
+        out: list[dict[str, Any]] = []
+        for i, m in enumerate(segment):
+            if i in keep or self._is_rollup_row(m):
+                out.append(m)
+        return out
 
     # ── T-w 当前轮阶段纪要（批2，2026-12-08 zhp）────────────────────────
     # 折叠链第一环：活 wake 自己的折叠形态（经历流「一个 fold 一生」的
