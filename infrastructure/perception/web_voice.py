@@ -4191,11 +4191,15 @@ class WebVoiceSession:
                 # 标注用），quality=质量档（前端警示低质量段）。aid=0=无音频
                 _aid, _quality = self._register_annotatable(text, speaker_label)
                 # text 随下行（2026-10-30 zhp：前端把这段 utterance 落成用户消息气泡）
+                # row_id 随下行（12-08 丢行挂账根修）：账本行 id 贯穿 ws 帧——
+                # 前端 tickHist 会话中分支以「id > 已见」判 ws 漏发的语音行并
+                # 补渲染，不再盲跳整个语音行段（断连/半开 ws 期的行此前永久丢）
                 _down = {"type": "event_sent", "event_id": event_id,
                          "text": text, "in_progress": in_progress,
                          "speaker": speaker_label,
                          "is_user": speaker_is_user,
                          "aid": _aid, "quality": _quality,
+                         "row_id": _res.get("row_id"),
                          "ts": round(time.time(), 3)}
                 if silent_meta:
                     # 静默唤醒折叠渲染（2026-11-05 zhp）：明细+触发句结构化下行，

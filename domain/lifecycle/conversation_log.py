@@ -45,7 +45,7 @@ def record_voice_inbound(
     attachments: list[dict] | None = None,
     meta_json: str = "",
     format: str = "text",
-) -> bool:
+) -> tuple["int | None", bool]:
     """语音通道入站统一账务入口（2026-11-05 zhp 通道抽象：入口必须唯一，
     落账不随调用方分叉）。一次写：签收（UNIQUE(source,msg_ref) 幂等）+ 对话
     正文 + 渲染元数据同体落账本（2026-12-08 归一：旧 record_inbound+
@@ -54,11 +54,14 @@ def record_voice_inbound(
     按入口分，落账不允许。
 
     Returns:
-        True=新消息（或落账失败——宁重复不丢失，事件照发）；False=平台级
-        重复（重放/双投，拦截事件）。
+        (row_id, inserted) 三态契约（同 record_message）：inserted=True=
+        新消息（row_id=账本行 id，随 event_sent 帧下行——tickHist 会话中
+        分支据此精确去重，12-08 丢行挂账根修）；inserted=False 且
+        row_id>0=平台级重复（重放/双投，拦截事件）；row_id=None=落账失败
+        （宁重复不丢失，事件照发）。
     """
     if not instance_id or not (text or "").strip():
-        return False
+        return None, False
     # 通道 ID：会话建立即绑定的优先（VAD/ASR 整条感知链路带着它），
     # 否则按约定生成（未连会话的文字入口）
     chat = (channel_id or "").strip() or voice_channel_chat_id(sender_id)
@@ -124,14 +127,14 @@ def record_voice_inbound(
             if not inserted and _row is not None:
                 # 明确的平台重复（重放）→ 拦截；row_id=None 是落库异常
                 # （如沙箱无 DB）→ 宁重复不丢失，照常放行
-                return False
-            return True
+                return _row, False
+            return _row, True
         finally:
             reset_current_instance_id(token)
     except Exception:
         # 整个账务失败（如沙箱无 DB）不拦截事件——宁重复不丢失
         logger.debug("record_voice_inbound failed (non-blocking)", exc_info=True)
-        return False
+        return None, False
 
 
 def _register_voice_contact(instance_id: str, sender_id: str,
@@ -215,8 +218,10 @@ def submit_voice_channel_message(
     缺省 None=投递点冷状态兜底判定。通道不理解其语义，只透传。
 
     Returns:
-        {"inserted": bool, "event_id": int, "lane": str|None}——inserted=False
-        为重复消息（或落账失败），调用方不应下发 event_sent。
+        {"inserted": bool, "event_id": int, "lane": str|None, "row_id":
+        int|None}——inserted=False 为重复消息（或落账失败），调用方不应下发
+        event_sent；row_id=账本行 id（12-08 起随 event_sent 帧下行，前端
+        tickHist 会话中分支精确去重的实据——丢行挂账根修）。
     """
     if media == "text" and not (channel_id or "").strip():
         # 单聊文字输入 → 打断残局作废（2026-11-09 zhp"下一事件非语音→打断
@@ -241,7 +246,7 @@ def submit_voice_channel_message(
 
     _hint = compose_attachment_hint(atts)
     text_out = ((text + "\n") if (text and _hint) else text) + _hint
-    inserted = record_voice_inbound(
+    row_id, inserted = record_voice_inbound(
         instance_id=instance_id, text=text_out, channel_id=channel_id,
         speaker_label=speaker_label,
         sender_id=sender_id, sender_name=sender_name,
@@ -254,7 +259,8 @@ def submit_voice_channel_message(
     chat = (channel_id or "").strip() or voice_channel_chat_id(sender_id)
     if not emit:
         # 只落账不投递（群响应策略：不查看/未被艾特——房间可见、不唤醒）
-        return {"inserted": True, "event_id": 0, "no_event": True}
+        return {"inserted": True, "event_id": 0, "no_event": True,
+                "row_id": row_id}
     try:
         from domain.lifecycle.events import (
             emit_event,
@@ -315,7 +321,8 @@ def submit_voice_channel_message(
                     lane=lane,
                 ) or 0
                 return {"inserted": True, "event_id": event_id,
-                        "lane": lane.value if lane is not None else None}
+                        "lane": lane.value if lane is not None else None,
+                        "row_id": row_id}
             payload.update({
                 "text": text_out,
                 "media": "image" if any(a.get("kind") == "image" for a in atts) else "text",
@@ -334,7 +341,7 @@ def submit_voice_channel_message(
             if extra_payload:
                 payload.update(extra_payload)
             event_id = emit_event("message", payload)
-            return {"inserted": True, "event_id": event_id}
+            return {"inserted": True, "event_id": event_id, "row_id": row_id}
         finally:
             reset_instance_context(evt_token)
             if db_token is not None:
@@ -344,7 +351,7 @@ def submit_voice_channel_message(
                     pass
     except Exception:
         logger.warning("submit_voice_channel_message emit failed", exc_info=True)
-        return {"inserted": True, "event_id": 0}
+        return {"inserted": True, "event_id": 0, "row_id": row_id}
 
 
 def resolve_voice_channel() -> str:

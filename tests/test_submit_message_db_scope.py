@@ -47,7 +47,7 @@ def test_non_default_message_lands_in_own_db(two_instances, monkeypatch):
     # record_voice_inbound 会写消息库——mock 掉，只测 emit 落库
     import domain.lifecycle.conversation_log as cl
     monkeypatch.setattr(cl, "record_voice_inbound",
-                        lambda **kw: True, raising=False)
+                        lambda **kw: (1, True), raising=False)   # (row_id, inserted) 三态契约 12-08
 
     # 捕获 emit_event 时 infrastructure 解析到的 state.db
     captured = {}

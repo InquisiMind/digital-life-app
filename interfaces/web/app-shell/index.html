@@ -4301,6 +4301,7 @@ switch(m.type){
     const speaker=m.speaker||"";const isUser=m.is_user!==false&&speaker!=="未知说话人";
     const raw=m.text||"";const body=speaker&&raw.startsWith(speaker+"：")?raw.slice(speaker.length+1):raw;
     closeReply();
+    if(m.row_id)_wsSeenIn=Math.max(_wsSeenIn,int0(m.row_id));   // id 贯穿（12-08 丢行根修）：本行已由 ws 实时上屏，投影不再重画
     const sm=m.silent_meta||m.silentMeta;   // 引擎下行键=silent_meta（snake，web_voice._emit_to_instance）；silentMeta=旧拼写兜底（2026-11-11 同构根修：此前键名不匹配→活帧恒走整段原文分支）
     let _vpLine=null;
     if(sm){   // 静默唤醒：与历史投影共用折叠函数（renderSilentFlush）——活渲染=重开投影同构
@@ -4788,7 +4789,7 @@ function setMicMuted(on){micMuted=on;
 /* 通道库投影（2026-11-05 zhp 通道抽象）：对话窗口=本通道 IM，渲染=按通道读库。
    任何输入（本页文字/本页麦克风/壳麦克风）与任何输出（音频+文字）落库即上屏，
    不再依赖页面 ws 会话持有者——音频走谁、文字都从库投影出来。 */
-let histChAfter=0,histChTimer=null,_wsLiveAt=0;
+let histChAfter=0,histChTimer=null,_wsLiveAt=0,_wsSeenIn=0;   // _wsSeenIn=ws 帧已实时上屏的最大账本行 id（12-08 id 贯穿根修：投影据此只补漏发行）
 function stripWhoPrefix(text,sp){   // 读侧剥离：who 行已显示说话人，正文里历史落库拼的"{sp}："前缀冗余
   let t=text||"";
   if(sp&&t.startsWith(sp+"："))t=t.slice(sp.length+1);
@@ -4804,10 +4805,19 @@ async function tickHist(){
       const d=await r.json();
       if(d&&d.ok&&d.items&&d.items.length){
         for(const it of d.items||[]){
+          const iid=int0(it.id);
           if(it.direction==="in"&&it.meta&&it.meta.media==="text"){
             const el=addUserMsg(stripWhoPrefix(it.text,(it.sender_name||"").trim()),Date.parse(it.created_at),null,"tx");
             el.querySelector(".who").innerHTML=esc("我")+" · "+when(Date.parse(it.created_at));
             renderMessageBody(el,it,selId);   // 007 切片A：统一入口（打字行也可能带结构化附件）
+          } else if(it.direction==="in"&&iid>_wsSeenIn){
+            // 语音行 ws 漏发补渲染（12-08 id 贯穿根修）：event_sent 帧带 row_id，
+            // 上屏过的行 _wsSeenIn 已推进；id 更大的语音行=断连/半开 ws 期漏发，
+            // 由投影补上。此前盲跳整个语音行段=丢行挂账（id 贯穿 ws 帧根修）
+            const sp=(it.sender_name||"").trim();
+            const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,"");
+            el.querySelector(".who").innerHTML=esc(sp||"我")+" · "+when(Date.parse(it.created_at));
+            renderMessageBody(el,it,selId);
           }
           // 出生引导表单卡分支已随对话式引导退役（2026-11-11）：out 行由 ws 流照常渲染
         }

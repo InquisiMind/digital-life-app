@@ -409,7 +409,7 @@ def test_submit_text_media_triggers_breakpoint_close(monkeypatch):
     import infrastructure.perception.web_voice as wv
 
     monkeypatch.setattr(wv, "get_web_voice_hub", lambda: _Hub(), raising=False)
-    monkeypatch.setattr(cl, "record_voice_inbound", lambda **kw: True, raising=False)
+    monkeypatch.setattr(cl, "record_voice_inbound", lambda **kw: (1, True), raising=False)
 
     cl.submit_voice_channel_message(
         instance_id="inst-x", text="打字", media="text", emit=False)

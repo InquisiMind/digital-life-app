@@ -115,8 +115,11 @@ def test_inbound_attachments_persisted_and_hint_in_text(one_instance):
         sender_id="zhp", sender_name="对方", attachments=[att],
     )
     assert res["inserted"] is True
+    assert isinstance(res.get("row_id"), int) and res["row_id"] > 0, \
+        f"row_id 必须随返回（event_sent 帧贯穿 ws 用，丢行根修）：{res}"
     rows = _read_rows()
     row = next(r for r in rows if "看看这个" in str(r.get("text") or ""))
+    assert row["id"] == res["row_id"], f"row_id 必须等于账本行 id：{res} vs {row['id']}"
     atts = json.loads(row.get("attachments_json") or "[]")
     assert atts and atts[0]["attachment_id"] == "local:t1", f"入站附件未落账：{atts}"
     assert "[附件·图片]" in row["text"], f"提示行丢失（模型感知投影必须不变）：{row['text']!r}"
