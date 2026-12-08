@@ -859,10 +859,17 @@ class WeChatDriver:
                 if self._name_read_matches(current, chat):
                     return
             self._clear_ours(text)
+            if current:
+                raise ChatChanged(
+                    "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字（整段或前缀）已顺手清掉；"
+                    "混着别人草稿的不敢动。目标会话里可能留下没清干净的打字前缀，请人工看一眼。",
+                    detail={"chat": mask(chat), "seen": mask(current), "reason": "chat_switched"},
+                )
+            # 读不出≠切走了：标题连续几帧强拍都空（重绘/遮挡），读不出就确认不了，同样不按发送键
             raise ChatChanged(
-                "发送途中会话被切走，已停手，没有按发送键。刚切到的会话输入框里若是我们打的字（整段或前缀）已顺手清掉；"
-                "混着别人草稿的不敢动。目标会话里可能留下没清干净的打字前缀，请人工看一眼。",
-                detail={"chat": mask(chat), "seen": mask(current) if current else None},
+                "发送途中标题读不出来，会话确认不了，已停手，没有按发送键。"
+                "目标会话输入框里可能留着打字前缀，请人工看一眼。",
+                detail={"chat": mask(chat), "seen": None, "reason": "title_unreadable"},
             )
 
         return guard
