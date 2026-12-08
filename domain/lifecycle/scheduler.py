@@ -301,17 +301,18 @@ def _patch_dangling_tool_calls(messages: list[dict]) -> list[dict]:
 
 def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
                        created_before: float = 0.0) -> list[dict]:
-    """读一条对话流的近期消息（跨双库，读取侧统一）。
+    """读一条对话流的近期消息（单一来源：conversation_log 对话账本）。
 
-    数据源（历史遗留双库）：
-      - messages.db（domain.messages）——群聊 ingress/广播写入
-      - state.db conversation_log——私聊/语音等路径写入（messages.db 里为 0，
-        实测私聊 519 条只在此库；chat_stream 旧实现只读 messages.db，
-        私聊 wake 注入的"近期流水"是空白——chat_stream 注入与
-        check_before_send 拦截加载共用此函数，修复私聊无内容问题）
+    数据源（2026-12-08 读口倒置，zhp「近期流水只有我说的、没有他说的话」
+    根修）：旧实现「优先 messages.db，空才查 conversation_log」在实库上
+    塌缩成只读 messages.db——它全库只有入站行（各通道出站只落
+    conversation_log：语音 out 2112 / 群 out 90 / 飞书私聊 out 132，
+    messages.db 全库 out=0），近期流水块与发送拦截加载双双变成只有对方
+    没有我。实测 conversation_log 对每个通道都是超集（入站计数持平、
+    出站独有），对话流水归一对话账本；messages.db 只剩账本缺席时的兜底
+    （保留 12-02 双库动机对无窗口账通道的残余价值）。
 
-    返回 dict 含 sender_name / text / created_at。优先 messages.db，空则查
-    conversation_log。
+    返回 dict 含 sender_name / text / created_at。
 
     created_before（epoch 秒，0=不限）：会话边界过滤（2026-12-02 zhp 收口
     改制）——只取会话开始前的消息，会话内流水由 T0 原始带承载，续轮重带
@@ -326,14 +327,6 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
             created_before = _wm
     except Exception:
         logger.debug("stream delivered watermark lookup failed", exc_info=True)
-    try:
-        from domain.conversations import list_chat_messages
-        msgs = list_chat_messages(chat_id, limit=limit * 3 if created_before else limit)
-        msgs = _filter_before(msgs, created_before, limit)
-        if msgs:
-            return msgs
-    except Exception:
-        logger.debug("stream msgs from messages.db failed", exc_info=True)
 
     try:
         import sqlite3 as _sql
@@ -349,14 +342,27 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
         # 倒序取出 → 反转成时间正序；007 切片A（FR-018/019）：写入侧已改存
         # 全文，模型回看的 2000 裁剪移到本读取侧——只对 voice/app 行截（飞书
         # 等外部平台从未截过，保持不变），字数与旧行为持平。
-        return _filter_before(
+        msgs = _filter_before(
             [{"sender_name": r["sender_name"],
               "text": (r["text"][:2000]
                        if (r["platform"] or "") in ("voice", "app") else r["text"]),
               "created_at": r["created_at"]} for r in reversed(rows)],
             created_before, limit)
+        if msgs:
+            return msgs
     except Exception:
         logger.debug("stream msgs from conversation_log failed", exc_info=True)
+
+    # 兜底：对话账本无此通道 → 回退 messages.db（保留 12-02 双库动机对
+    # 无窗口账通道的覆盖；正常通道不会走到这里——见 docstring 读口倒置）
+    try:
+        from domain.conversations import list_chat_messages
+        msgs = list_chat_messages(chat_id, limit=limit * 3 if created_before else limit)
+        msgs = _filter_before(msgs, created_before, limit)
+        if msgs:
+            return msgs
+    except Exception:
+        logger.debug("stream msgs from messages.db failed", exc_info=True)
     return []
 
 
