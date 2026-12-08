@@ -3625,6 +3625,7 @@ def _start_waiter(bin_path: str, device_code: str) -> None:
 
 async def _handle_lark_auth_start(request: web.Request) -> web.Response:
     """POST /api/system/lark/auth/start —— 发起 Device Flow 并后台等待确认。"""
+    import subprocess  # except 匹配子句在异常传播时求值，名字必须在本作用域
     try:
         d = await _lark_flow_start()
     except FileNotFoundError:

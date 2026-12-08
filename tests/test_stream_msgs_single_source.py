@@ -161,5 +161,53 @@ def test_migration_layout_guard_never_touches_real_machine_db(monkeypatch, tmp_p
     assert marker and marker[0] == "done", "布局不一致必须落 done（防反复探测）"
 
 
+
+def test_migration_preserves_original_created_at(monkeypatch, tmp_path):
+    """迁移 ts 保留锁（12-08 活库缺陷回归）：搬运行必须带原账 created_at，
+    绝不许盖成迁移时刻——历史行的时序是事实，盖了=伪造历史（读投影会把
+    几年历史叠到同一天，12-08 活库 2432 行实锤）。"""
+    from domain.messages.migration import migrate_conversation_log
+
+    old = sqlite3.connect(str(tmp_path / "state.db"))
+    old.execute(
+        "CREATE TABLE conversation_log (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " platform TEXT, conversation_id TEXT, chat_type TEXT, direction TEXT,"
+        " text TEXT, sender_name TEXT, created_at TEXT, meta_json TEXT DEFAULT '',"
+        " attachments_json TEXT DEFAULT '[]', format TEXT DEFAULT '')"
+    )
+    old.executemany(
+        "INSERT INTO conversation_log (platform, conversation_id, chat_type,"
+        " direction, text, sender_name, created_at) VALUES (?,?,?,?,?,?,?)",
+        [
+            ("voice", "customer:zhp_voice", "dm", "out",
+             "去年的行", "小满", "2026-01-15T09:30:00.000+08:00"),
+            ("voice", "customer:zhp_voice", "dm", "in",
+             "上月的行", "未知说话人", "2026-11-20T14:00:00.000+08:00"),
+        ],
+    )
+    old.commit()
+    old.close()
+
+    import domain.messages as dm
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
+    monkeypatch.setattr(
+        "infrastructure.config.get_instance_state_db_path",
+        lambda: tmp_path / "state.db")
+
+    stats = migrate_conversation_log()
+    assert stats["imported"] == 2, stats
+
+    conn = sqlite3.connect(str(tmp_path / "messages.db"))
+    try:
+        rows = dict(conn.execute(
+            "SELECT text, ts FROM messages WHERE source='chlog'").fetchall())
+    finally:
+        conn.close()
+    assert rows["去年的行"] == "2026-01-15T09:30:00.000+08:00", (
+        f"迁移行 ts 必须保留原账 created_at：{rows}")
+    assert rows["上月的行"] == "2026-11-20T14:00:00.000+08:00", rows
+
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

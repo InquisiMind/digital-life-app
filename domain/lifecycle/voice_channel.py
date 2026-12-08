@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import uuid as _uuid
+from typing import TYPE_CHECKING
 
 from domain.messages import (
     VOICE_LEGACY_CHANNEL,
@@ -22,8 +23,13 @@ from domain.messages import (
     channel_platform,
     group_id_from_channel,
     is_app_group_channel,
+    read_conversation,
     voice_channel_chat_id,
 )
+
+if TYPE_CHECKING:
+    # 仅注解用（submit 的 lane 形参）；运行时零耦合——lane 实例由调用方传入
+    from infrastructure.perception.voice_lane import Lane
 
 logger = logging.getLogger(__name__)
 

@@ -259,6 +259,7 @@ def record_message(
     chat_type: str = "",
     meta_json: str = "",
     format: str = "",
+    ts: str = "",
 ) -> tuple[Optional[int], bool]:
     """写入一条消息，返回 (row_id, inserted)。
 
@@ -270,6 +271,8 @@ def record_message(
     通道账本列（2026-12-08 归一）：platform=通道家族（voice/feishu/wechat/
     app，由适配层显式传——source 不是可靠平台字段）；chat_type=dm|group；
     meta_json=结构化渲染元数据；format=作者契约格式（''=纯文本存量行）。
+    ts=原账时间戳（迁移搬运唯一合法用途——历史行的时序是事实，盖迁移
+    时刻=伪造历史；缺省空=当前时刻）。
     """
     if not chat_id or text is None or not str(text).strip():
         return None, False
@@ -279,7 +282,7 @@ def record_message(
         p = messages_db_path(instance_id)
         if not msg_ref:
             msg_ref = f"local_{direction}_{int(time.time() * 1000)}_{(platform_sender or sender_name or 'x')[:8]}_{_uuid.uuid4().hex[:6]}"
-        now = _now_iso()
+        now = (ts or "").strip() or _now_iso()
         attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else ""
 
         conn = _connect(p)

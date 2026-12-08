@@ -245,7 +245,10 @@ class EmployeeConsoleAPIService:
                 from domain.lifecycle.schema import deactivate_personal_assistant
                 deactivate_personal_assistant(iid)
             except Exception as exc:
-                logger.warning("deactivate_personal_assistant failed: %s", exc)
+                # 本模块惯例：函数内取 logger（模块头无全局 logger）
+                import logging
+                logging.getLogger(__name__).warning(
+                    "deactivate_personal_assistant failed: %s", exc)
 
             return web.json_response({"ok": True, "note": "授权已解除, 项目已停, 待办已清理"})
         except Exception as exc:

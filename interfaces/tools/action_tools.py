@@ -850,7 +850,10 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
         target_chat_id = ""
     try:
         from domain.lifecycle.communication import check_before_send
-        block = check_before_send(text, session_id=session_id, target_chat_id=target_chat_id)
+        # session_id 形参从未在本作用域定义（开源底版遗留）——此前每次
+        # NameError 被 except 吞掉，这道发送关卡整体静默失效。关卡本就
+        # 不依赖 session（缺省 ""），去掉假实参让关卡真正执行。
+        block = check_before_send(text, target_chat_id=target_chat_id)
         if block:
             return _j(block)
     except Exception:

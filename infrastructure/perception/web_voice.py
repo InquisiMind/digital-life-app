@@ -3092,7 +3092,9 @@ class WebVoiceSession:
                 if _vp_ok:
                     stopped = False
                     try:
-                        from infrastructure.perception.voice_output import stop_playback
+                        from infrastructure.perception.voice_output import (
+                            arm_cut_signal, stop_playback,
+                        )
 
                         stopped = stop_playback(instance_id=self.instance_id)
                         # 收声闸（长时效）：白字成句=确凿插话，在飞 turn 立刻收声，

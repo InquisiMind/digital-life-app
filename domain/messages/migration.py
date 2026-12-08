@@ -194,6 +194,8 @@ def _migrate_locked(instance_id: str | None, new_path, stats: dict[str, int]) ->
                 format=r["format"] or "",
                 attachments=atts,
                 instance_id=instance_id,
+                ts=created,  # 原账时序是事实：搬运不得盖迁移时刻（历史行的
+                             # ts 失真会让读投影把几年历史叠到同一天）
             )
             # 三态契约：inserted=False = 重入/并发已导入同一 cl_ ref → 计 skip
             if inserted:

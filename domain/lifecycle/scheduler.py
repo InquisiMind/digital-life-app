@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from contextvars import copy_context
-from typing import Any
+from typing import Any, Dict, List, Optional
 
 
 # NOTE: 原本从 wakeup_policy 引入 next_retry_delay_minutes / retry_intent_meta，

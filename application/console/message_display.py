@@ -29,17 +29,6 @@ class MessageDisplayBlock:
         }
 
 
-def _tool_call_name(call: dict[str, Any]) -> str:
-    """Check if this message involves send_message."""
-    if tool_name == "send_message":
-        return True
-    for call in tool_calls:
-        name = _tool_call_name(call)
-        if name == "send_message":
-            return True
-    return False
-
-
 def _is_send_message(tool_calls: list[dict[str, Any]], tool_name: str | None) -> bool:
     """Check if this message involves send_message."""
     if tool_name == "send_message":

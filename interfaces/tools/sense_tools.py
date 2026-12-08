@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from typing import Any, Dict, List
@@ -48,6 +49,8 @@ from domain.memory.memory.consciousness.runtime import (
 )
 
 from interfaces.tools.registry import registry
+
+logger = logging.getLogger(__name__)
 
 
 def _j(obj: Any) -> str:
