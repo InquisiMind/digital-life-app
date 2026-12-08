@@ -92,26 +92,21 @@ def test_record_inbound_outbound_pass_through(tmp_path, monkeypatch):
     assert o1[1] is True and o2[1] is False
 
 
-def test_publish_chat_message_keeps_int_contract(tmp_path, monkeypatch):
-    """conversations.publish_chat_message 对外仍返回 int(内部解包)。"""
+def test_record_outbound_keeps_int_contract(tmp_path, monkeypatch):
+    """出站写口幂等契约：同 msg_id 重复发布两次都是 int，第二次命中既有行。"""
     M = _setup_messages(tmp_path, monkeypatch)
-    import domain.messages.broadcast as B
-    monkeypatch.setattr(B, "broadcast_outbound", lambda **kw: 0)
-    import infrastructure.config as cfg
-    monkeypatch.setattr(cfg, "get_app_instance_id", lambda: "uuid_self")
-    monkeypatch.setattr(cfg, "get_instance_display_name", lambda: "self")
-    from domain.conversations import publish_chat_message
-    rid = publish_chat_message(
-        chat_id="oc_1", sender_id="uuid_self", sender_name="self",
-        text="hi", msg_id="", sender_kind="bot", broadcast=False,
+    from domain.messages import record_outbound
+    rid, inserted = record_outbound(
+        chat_id="oc_1", self_instance_id="uuid_self", self_display_name="self",
+        text="hi", msg_id="om_1", source="feishu",
     )
-    assert isinstance(rid, int) and rid > 0
-    # 出站幂等: 同 msg_id 重复发布, 返回已有行 id 仍是 int
-    rid2 = publish_chat_message(
-        chat_id="oc_1", sender_id="uuid_self", sender_name="self",
-        text="hi", msg_id="", sender_kind="bot", broadcast=False,
+    assert isinstance(rid, int) and rid > 0 and inserted is True
+    rid2, inserted2 = record_outbound(
+        chat_id="oc_1", self_instance_id="uuid_self", self_display_name="self",
+        text="hi", msg_id="om_1", source="feishu",
     )
     assert isinstance(rid2, int) and rid2 > 0
+    assert inserted2 is False and rid2 == rid, "重复 msg_id 必须命中既有行（签收幂等）"
 
 
 # ── 2. messages 连接 busy_timeout 保护 ─────────────────────────────────
@@ -164,7 +159,7 @@ def _emit_l4(monkeypatch, record_ret):
     """调 _emit_l4_human_event, 打桩 record 与 emit_event, 返回 (ret, emit_calls)。"""
     import application.ingress.handler as H
     import domain.lifecycle.events as EV
-    import domain.conversations as CV
+    import domain.messages as CV
 
     calls = {"emit": 0}
 
@@ -175,7 +170,7 @@ def _emit_l4(monkeypatch, record_ret):
         calls["emit"] += 1
         return 12345
 
-    monkeypatch.setattr(CV, "record_inbound_message", _fake_record_inbound)
+    monkeypatch.setattr(CV, "record_inbound", _fake_record_inbound)
     monkeypatch.setattr(EV, "emit_event", _fake_emit)
     ret = H._emit_l4_human_event(
         "hi", is_group=True, sender_name="u", sender_id="ou_x",
@@ -214,7 +209,7 @@ def _emit_l4_dm(monkeypatch, record_ret):
     """is_group=False 驱动 DM 分支，打桩 record 与 emit_event。"""
     import application.ingress.handler as H
     import domain.lifecycle.events as EV
-    import domain.conversations as CV
+    import domain.messages as CV
 
     calls = {"emit": 0}
 
@@ -226,7 +221,7 @@ def _emit_l4_dm(monkeypatch, record_ret):
         assert kind == "message", f"DM 分支应投 message 事件，实投 {kind}"
         return 12345
 
-    monkeypatch.setattr(CV, "record_inbound_message", _fake_record_inbound)
+    monkeypatch.setattr(CV, "record_inbound", _fake_record_inbound)
     monkeypatch.setattr(EV, "emit_event", _fake_emit)
     ret = H._emit_l4_human_event(
         "你帮我查一下，麦德龙集团，9月份的销售额", is_group=False,

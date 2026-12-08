@@ -398,7 +398,7 @@ def test_submit_text_media_triggers_breakpoint_close(monkeypatch):
     与语音会话同通道，与 chat 默认逻辑同构）触发 close_breakpoint；
     voice（ASR 麦）/群文字/agent 群广播（显式 channel_id，非用户输入或
     跨通道）一律不清——残局只归本通道语音会话。"""
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
 
     calls: list[str] = []
 

@@ -1333,7 +1333,7 @@ def test_silent_flush_drops_entries_older_than_ttl(cfg, marker):
         "infrastructure.perception.voice_router.emit_segment_to_instance",
         return_value=83,
     ) as mock_emit, patch(
-        "domain.lifecycle.conversation_log.mark_stream_delivered"
+        "domain.lifecycle.voice_channel.mark_stream_delivered"
     ) as mock_mark:
         session._silent_keywords = ["小满"]
         session.enter_silent_period(minutes=0, reason="测试")
@@ -1703,7 +1703,7 @@ def test_start_session_eviction_flush_records_history_without_deadlock(local_cfg
         lambda self, pcm, sr: "帮我查个东西。",
     )
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.submit_voice_channel_message",
+        "domain.lifecycle.voice_channel.submit_voice_channel_message",
         lambda **k: {"inserted": True, "event_id": 7},
     )
     monkeypatch.setattr(
@@ -1743,7 +1743,7 @@ def test_web_interrupted_remaining_reaches_injection(local_cfg, monkeypatch):
     s.note_interrupted_at_seq(2)   # 浏览器回报：停播时正播第 2 段（含=只听到一半）
     captured: dict = {}
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.submit_voice_channel_message",
+        "domain.lifecycle.voice_channel.submit_voice_channel_message",
         lambda **k: (captured.update(k), {"inserted": True, "event_id": 7})[1],
     )
     monkeypatch.setattr(

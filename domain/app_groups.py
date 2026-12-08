@@ -143,7 +143,7 @@ def member_context(
 def policy_for_member(instance_id: str, gid: str) -> str:
     """读成员对某群的响应策略：all/mentioned/none（空档默认 mentioned）。"""
     from domain.contacts import get_chat_policy
-    from domain.lifecycle.conversation_log import group_channel_id
+    from domain.messages import group_channel_id
     from infrastructure.config import (
         reset_current_instance_id,
         set_current_instance_id,
@@ -159,7 +159,7 @@ def policy_for_member(instance_id: str, gid: str) -> str:
 def set_member_policy(instance_id: str, gid: str, policy: str) -> None:
     """写成员对某群的响应策略（写进该成员自己库的窗口档案）。"""
     from domain.contacts import set_chat_policy
-    from domain.lifecycle.conversation_log import group_channel_id
+    from domain.messages import group_channel_id
     from infrastructure.config import (
         reset_current_instance_id,
         set_current_instance_id,

@@ -70,11 +70,11 @@ def test_voice_channel_resolved_by_route_layer(monkeypatch):
     """「这次语音挂到哪个通道」由路由层（应用层）解析后传给会话：客户会话自带
     通道、不解析；其余走实例的通道绑定。"""
     from application.api import voice_ws_routes as routes
-    from domain.lifecycle import conversation_log
+    from domain.lifecycle import voice_channel
 
     calls: list[str] = []
     monkeypatch.setattr(
-        conversation_log, "resolve_bound_voice_channel",
+        voice_channel, "resolve_bound_voice_channel",
         lambda iid: calls.append(iid) or f"customer:{iid}_voice")
     assert routes._voice_channel_for("iid-shell", "") == "customer:iid-shell_voice"
     assert calls == ["iid-shell"]

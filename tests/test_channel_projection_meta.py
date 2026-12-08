@@ -39,7 +39,8 @@ def one_instance(tmp_path, monkeypatch):
 def test_typed_message_meta_roundtrip(one_instance):
     """打字入口 meta.media="text" 落库 → read_conversation 读回。"""
     import infrastructure.config as ic
-    import domain.lifecycle.conversation_log as cl
+    import domain.lifecycle.voice_channel as cl
+    import domain.messages as _dm
 
     cl.submit_voice_channel_message(
         instance_id="i-a", text="现在问题出现了", media="text",
@@ -48,7 +49,7 @@ def test_typed_message_meta_roundtrip(one_instance):
     )
     token = ic.set_current_instance_id("i-a")
     try:
-        rows = cl.read_conversation(platform="voice", limit=10, offset=0)
+        rows = _dm.read_conversation(platform="voice", limit=10, offset=0)
     finally:
         ic.reset_current_instance_id(token)
     hit = [r for r in rows if "现在问题出现了" in str(r.get("text") or "")]
@@ -70,7 +71,7 @@ def test_projection_exposes_media_marker(monkeypatch):
          "conversation_id": "customer:zhp_voice"},
     ]
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_conversation",
+        "domain.messages.read_conversation",
         lambda **kw: rows, raising=False,
     )
 
@@ -119,7 +120,7 @@ def test_projection_meta_untouched_by_rich_keys(monkeypatch):
          "attachments_json": "[]"},
     ]
     monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.read_conversation",
+        "domain.messages.read_conversation",
         lambda **kw: rows, raising=False)
 
     async def _run() -> dict:

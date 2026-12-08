@@ -8,13 +8,11 @@
 - 字段 sender_id 是平台视角(per-app open_id),永不跨实例输出
 - 不维护"全局统一同一个人"映射(unified_contacts 那套伪需求)
 
-与 ``domain/conversations`` 的关系:Phase 4 之前,conversations 老的
-``list_chat_messages``/``record_inbound_message``/``publish_chat_message``
-会被重写成 forwards 到本模块。Phase 4 才彻底删 conversations 那套
-(unified_contacts / chats.db)。
-
-本模块只管"读写实例本地 messages.db"。广播是 publish_chat_message 的副作用,
-单独函数做(HTTP 端点在 Phase 3 加)。
+本模块是全系统唯一对话账本（2026-12-08 zhp 拍板"一切过通道"：进=写通道账
+签收+触发事件，出=写通道账）。曾经的 domain/conversations shim 与
+lifecycle/conversation_log 双账本时代已退役——通道入口（ingress/voice_channel/
+broadcast）调 record_inbound/record_outbound/record_message，出站旁路写口走
+log_conversation，读面统一 read_channel_history（别名 read_conversation）。
 """
 from __future__ import annotations
 
@@ -685,6 +683,60 @@ def read_channel_history(
         return []
 
 
+# ── 对话正账薄 API（2026-12-08 批B 模块归位：自 lifecycle.conversation_log
+#    迁入正家。调用方（≈20 处）直连本模块，不再经旧模块中转）──────────
+
+
+def log_conversation(
+    *,
+    platform: str,
+    conversation_id: str,
+    chat_type: str,
+    direction: str,
+    text: str,
+    sender_name: str = "",
+    meta_json: str = "",
+    attachments: list[dict] | None = None,
+    format: str = "text",
+) -> None:
+    """写入一条对话记录（出站/旁路写口的薄写口——入站统一走各自通道入口）。
+
+    source=签收身份：出站无平台重推问题，用 ``chlog:<platform>`` 家族+自动
+    合成 msg_ref（UNIQUE 稳定不撞）；入站走各自入口的显式 source。
+    """
+    record_message(
+        direction=direction,
+        source=f"chlog:{platform or 'internal'}",
+        chat_id=conversation_id,
+        text=(text or "").strip(),
+        sender_name=sender_name or "",
+        sender_role="self" if direction == "out" else "human",
+        platform=platform or "",
+        chat_type=chat_type or "",
+        meta_json=meta_json or "",
+        format=(format or "").strip() or "text",
+        attachments=attachments or None,
+    )
+
+
+# 读投影别名：签名与语义同 read_channel_history（conversation_id/created_at
+# 键名同构）。保留旧名 = ≈20 个调用点的直连面，批C 视存量决定是否归一。
+read_conversation = read_channel_history
+
+
+def read_recent_sent_from_db(limit: int = 5) -> str:
+    """从统一账本读取最近发出的消息（替代 read_recent_sent MD 版本）。"""
+    rows = read_channel_history(direction="out", limit=limit)
+    if not rows:
+        return "（还没有发送过消息）"
+    lines = []
+    for r in rows:
+        ts = r["created_at"]
+        text = r["text"][:200]
+        lines.append(f"{ts} | {text}")
+    return "\n".join(lines)
+
+
 def list_plain_text(chat_id: str, limit: int = 30) -> str:
     """格式化成 chat_stream 段渲染需要的纯文本。
 
@@ -732,6 +784,9 @@ __all__ = [
     "record_outbound",
     "record_broadcast_in",
     "read_channel_history",
+    "read_conversation",
+    "log_conversation",
+    "read_recent_sent_from_db",
     "list_messages",
     "list_plain_text",
     "last_inbound_per_sender",

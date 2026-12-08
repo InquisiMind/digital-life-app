@@ -23,7 +23,7 @@ def _redirect(monkeypatch, tmp_path):
 
 def _seed_via_log(rows):
     """经兼容委托写账（= 生产写路的真实路径）。"""
-    from domain.lifecycle.conversation_log import log_conversation
+    from domain.messages import log_conversation
 
     for r in rows:
         log_conversation(

@@ -174,7 +174,7 @@ def test_migration_backfills_voice_window_by_convention(temp_db):
 def test_register_voice_contact_refreshes_placeholder_name(temp_db, monkeypatch):
     """占位不是名字：档案现名"未知说话人"时，声纹判定名要能刷掉它。"""
     from domain.contacts import get_contact, get_or_create_stub
-    from domain.lifecycle.conversation_log import _register_voice_contact
+    from domain.lifecycle.voice_channel import _register_voice_contact
 
     class _NoProfile:
         def get_user_profile(self):
@@ -194,7 +194,7 @@ def test_register_voice_contact_refreshes_placeholder_name(temp_db, monkeypatch)
 def test_register_voice_contact_rejects_sender_id_as_name(temp_db, monkeypatch):
     """ID 不是名字（zero 实锤）：sender_name 传了 sender_id 本身 → 不命名。"""
     from domain.contacts import get_contact, get_or_create_stub
-    from domain.lifecycle.conversation_log import _register_voice_contact
+    from domain.lifecycle.voice_channel import _register_voice_contact
 
     class _NoProfile:
         def get_user_profile(self):
