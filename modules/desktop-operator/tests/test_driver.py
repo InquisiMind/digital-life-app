@@ -10,7 +10,7 @@ from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBacken
 from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
 from desktop_operator.errors import (
-    Busy, ChatChanged, DraftConflict, NeedsConfirmation, NotAllowed, OperatorError, QuotaExceeded, Stopped,
+    Busy, ChatChanged, NeedsConfirmation, NotAllowed, OperatorError, QuotaExceeded, Stopped,
     SwitchFailed, VerificationFailed,
 )
 from desktop_operator.safety.policy import ChatPolicy, Quota
@@ -53,7 +53,7 @@ def test_send_in_the_open_chat_is_silent(tmp_path) -> None:
     world = World(current=FTS)
     driver, _, send_log, _ = build(world, tmp_path)
     result = driver.send_text(FTS, "你好")
-    assert result.state == "sent" and result.steps == ["open", "write", "return", "verify"]
+    assert result.state == "sent" and result.steps == ["open", "clear-input", "write", "return", "verify"]
     assert world.chats[FTS][-1] == ("right", "你好") and world.input == ""
     assert world.activations == 0 and world.clicks == [] and world.front == OTHER_PID
     assert [r["state"] for r in send_log._log.read()] == ["sent"]
@@ -91,12 +91,13 @@ def test_stop_token_blocks_every_side_effect(tmp_path) -> None:
     assert world.keys == [] and world.chats[FTS] == [("right", "早"), ("left", "晚")]
 
 
-def test_a_draft_in_the_input_is_never_overwritten(tmp_path) -> None:
+def test_send_clears_whatever_is_in_the_input_first(tmp_path) -> None:
+    """发送是工具，清输入框是它的内务：框里有残留（人的半句/幻影读数）也照发，不再报 draft_conflict。"""
     world = World(current=FTS, input_value="没写完的话")
     driver, _, _, _ = build(world, tmp_path)
-    with pytest.raises(DraftConflict):
-        driver.send_text(FTS, "你好")
-    assert world.input == "没写完的话" and world.keys == []
+    result = driver.send_text(FTS, "你好")
+    assert result.state == "sent"   # 不再报 draft_conflict
+    assert world.chats[FTS][-1] == ("right", "你好")   # 发出去的是新话，不是「没写完的话你好」
 
 
 def test_no_switch_while_the_user_is_working(tmp_path) -> None:

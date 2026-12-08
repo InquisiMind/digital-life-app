@@ -69,7 +69,7 @@ def test_send_and_the_answers(rig) -> None:
     run, world, _, _ = rig
     code, out, err = run("send", FTS, "你好", "--release")
     assert code == 0 and err == ""
-    assert out.startswith("✓ 已发出并核实：文件传输助手，2 字，") and "步骤 open → write → return → verify" in out
+    assert out.startswith("✓ 已发出并核实：文件传输助手，2 字，") and "步骤 open → clear-input → write → return → verify" in out
     assert world.current == OTHER_CHAT  # 不常驻时发完就切回
     code, out, err = run("--agent", "send", OTHER_CHAT, "在吗")
     assert code == 1 and out == "" and err.strip().startswith("✗ needs_confirmation：")

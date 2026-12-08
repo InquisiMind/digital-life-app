@@ -51,7 +51,7 @@ def register(mcp, remote: Remote) -> None:
     ) -> dict[str, Any]:
         """往一个会话发一条文字。结果 state 三态：sent 发出并核实了；failed 确定没发出去，可以重试；
         unknown 做了动作但核实不了，先 wechat_read_chat 看一眼，不要直接重发。
-        输入框里有用户没发完的草稿时不覆盖（draft_conflict）。切换会话要等用户停手，返回 busy 就过一会儿再试。"""
+        发送前自动清空输入框（残留草稿、识别噪声一并了结，是工具自己的内务）。切换会话要等用户停手，返回 busy 就过一会儿再试。"""
         return remote.call("send_message", {"chat": chat, "text": text, "client_msg_id": client_msg_id, "keep_open": keep_open})
 
     @mcp.tool()

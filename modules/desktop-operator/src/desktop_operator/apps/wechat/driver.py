@@ -27,7 +27,7 @@ from wechat_perception.types import Box, Point
 
 from desktop_operator.click import INPUT_ROLES, centre
 from desktop_operator.config import ForegroundPolicy, SendPolicy
-from desktop_operator.errors import Busy, ChatBlocked, ChatChanged, DraftConflict, OperatorError, SwitchFailed, VerificationFailed, WrongChat
+from desktop_operator.errors import Busy, ChatBlocked, ChatChanged, OperatorError, SwitchFailed, VerificationFailed, WrongChat
 from desktop_operator.safety.policy import ChatPolicy, Quota, mask, same_chat
 from desktop_operator.safety.state import SendLog, StopToken, Tracer
 from desktop_operator.types import SendResult, SessionSnapshot
@@ -568,9 +568,6 @@ class WeChatDriver:
             idx, state = self._observe()
             if not self._name_read_matches(state.chat_name, name):
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
-            if (state.value or "").strip():
-                # 草稿读数来自输入条可见段（input_strip），面板盖右半也读不到面板内容
-                raise DraftConflict("输入框里有没发出去的草稿，不覆盖")
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
             element = idx.get(SELECTORS["input"])
@@ -584,6 +581,10 @@ class WeChatDriver:
             elif not state.input_focused:
                 self.writes.set_focused(element)
                 self._sleep(0.15)
+            # 发送前无条件清空输入框（见 _clear_input_box）：不读框里有什么再决定，
+            # 幻影草稿读数本身不可靠，无条件清是唯一不受读数噪声影响的写法
+            self._clear_input_box(element)
+            steps.append("clear-input")
             self.quota.acquire(name)
             self._type_like_human(element, text, name)
             steps.append("write")
@@ -721,6 +722,21 @@ class WeChatDriver:
             return None
         real = [m for m in result.data.messages if not m.is_time_marker]
         return (real[-1].text or "", real[-1].role) if real else None
+
+    def _clear_input_box(self, element: Any) -> None:
+        """发送前把输入框无条件清空：框是我们这次操作的草稿纸。
+
+        幻影草稿（OCR 噪字）、上次失败的残留、人没发完的半句都在这里一并了结，
+        不再把 draft_conflict 漏给模型——清理是工具的内务，不是模型的事。
+        调用前提：输入框已聚焦（CV 档刚点过输入框放焦）。守门与失败路径不走这里，
+        那两处仍只清自己打的字（_clear_input），别人的草稿不动。"""
+        if self._cv_mode:
+            self.backend.post_key(self.pid, "a", ("cmd",))
+            self._sleep(0.1)
+            self.backend.post_key(self.pid, "delete")
+        else:
+            self.writes.set_value(element, "")
+        self._sleep(0.15)
 
     def _clear_input(self, *, expected: str) -> None:
         """只清掉我们自己弄进去的字：框里是它的全文，或是打字中途留下的前缀。别的内容不动。"""
