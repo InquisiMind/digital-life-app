@@ -228,21 +228,21 @@ def test_helper_failures_are_named(tmp_path) -> None:
         return _Done(code, _helper_bytes() if code == 0 else b"", b"window capture failed\n")
 
     runner.code = 0
-    rgba, width, height = frame._capture_window_via_helper(42, helper=helper, runner=runner, lock_path=str(tmp_path / "lock"))
+    rgba, width, height = frame._capture_window_via_helper("42", helper=helper, runner=runner, lock_path=str(tmp_path / "lock"))
     assert (width, height) == (3, 2) and rgba.shape == (2, 3, 4)
     assert calls[-1] == [str(helper), "42"] and (tmp_path / "lock").exists()
     for code, words in ((2, "参数"), (3, "录屏权限"), (4, "最小化"), (5, "内存"), (9, "异常退出")):
         runner.code = code
         with pytest.raises(FrameError, match=words):
-            frame._capture_window_via_helper(42, helper=helper, runner=runner, lock_path=str(tmp_path / "lock"))
+            frame._capture_window_via_helper("42", helper=helper, runner=runner, lock_path=str(tmp_path / "lock"))
     with pytest.raises(FrameError, match="跑不起来"):
-        frame._capture_window_via_helper(42, helper=helper, runner=lambda *a, **k: (_ for _ in ()).throw(OSError("no")), lock_path=str(tmp_path / "lock"))
+        frame._capture_window_via_helper("42", helper=helper, runner=lambda *a, **k: (_ for _ in ()).throw(OSError("no")), lock_path=str(tmp_path / "lock"))
 
     def slow(*args, **kwargs):
         raise __import__("subprocess").TimeoutExpired(cmd="capture", timeout=12)
 
     with pytest.raises(FrameError, match="12 秒内没有返回"):
-        frame._capture_window_via_helper(42, helper=helper, runner=slow, lock_path=str(tmp_path / "lock"))
+        frame._capture_window_via_helper("42", helper=helper, runner=slow, lock_path=str(tmp_path / "lock"))
 
 
 def test_helper_is_built_only_when_the_command_line_tools_exist(tmp_path, monkeypatch) -> None:
@@ -323,7 +323,7 @@ def test_frame_source_picks_how_to_capture(tmp_path, monkeypatch) -> None:
     assert strict.mode == "helper" and strict.describe() == {
         "capture": "helper", "mode": "helper", "helper": str(frame.helper_path()), "helper_built": frame.helper_available()}
     grabbed = strict.capture(target)
-    assert asked == [(target.window_id, helper)]
+    assert asked == [(str(target.window_id), helper)]
     assert grabbed.how == "helper" and grabbed.rgba is not None and grabbed.cg_image is None
     assert (grabbed.width, grabbed.height, grabbed.scale_x) == (600, 400, 2.0) and strict.capture(target) is grabbed  # 短缓存
     monkeypatch.setattr(frame, "ensure_helper", no_helper)
@@ -381,3 +381,28 @@ def test_the_helper_lock_is_per_capture_and_waits_for_the_other_process(tmp_path
         fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 出来就放掉了：按次的锁，不像本进程截图的租约那样持有到退出
     finally:
         again.close()
+
+
+def test_capture_region_builds_rect_spec(tmp_path, monkeypatch):
+    from wechat_perception import frame
+
+    helper = tmp_path / "capture-abc"
+    asked: list = []
+
+    def via_helper(spec, helper=None, **_):
+        asked.append(spec)
+        return frame.decode_helper_output(_helper_bytes(368, 284))
+
+    monkeypatch.setattr(frame, "ensure_helper", lambda: helper)
+    monkeypatch.setattr(frame, "_capture_window_via_helper", via_helper)
+    store = frame.FrameSource(capture="helper")
+    got = store.capture_region((100.0, 130.0, 468.0, 414.0))
+    assert asked == ["rect:100.0,130.0,368.0,284.0"]
+    assert got.width == 368 and got.height == 284
+    assert got.target.bounds == (100.0, 130.0, 468.0, 414.0)
+    assert got.target.scale == 1.0
+    assert got.how == "helper" and store.last is None  # 区域帧不进窗口短缓存
+
+    store2 = frame.FrameSource(capture="in-process")
+    with pytest.raises(FrameError, match="矩形截取只走截图助手"):
+        store2.capture_region((0.0, 0.0, 10.0, 10.0))

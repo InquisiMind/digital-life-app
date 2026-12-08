@@ -81,6 +81,20 @@ class SystemKeys:
             if key_down:
                 self._sleep(hold_s)
 
+    def clipboard_write(self, text: str) -> None:
+        """把纯文本写进系统剪贴板。粘贴大法：整串一次到位，不依赖逐键事件被不被应用认。"""
+        from AppKit import NSPasteboard
+
+        board = NSPasteboard.generalPasteboard()
+        board.clearContents()
+        board.setString_forType_(text, "public.utf8-plain-text")
+
+    def clipboard_read(self) -> str:
+        """读系统剪贴板里的纯文本；空剪贴板或不是文本时返回空串。"""
+        from AppKit import NSPasteboard
+
+        return NSPasteboard.generalPasteboard().stringForType_("public.utf8-plain-text") or ""
+
 
 def send(key_sink: Callable[..., None], pid: int, key: str, mods: Iterable[str] = ()) -> None:
     """把按键发出去，并把系统的失败转成带原因的错误。"""

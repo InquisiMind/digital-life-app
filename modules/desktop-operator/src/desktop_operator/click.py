@@ -65,11 +65,34 @@ def hit_test(point: Point) -> tuple[int | None, str, str]:
 
 
 def post_click(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
-    """发一对按下、抬起。走 HID 这一层，和真人点一样。"""
+    """发移动、按下、抬起。走 HID 这一层，和真人点一样。
+
+    两件事实测都不能省（2026-12-08 壳运行时四种写法矩阵：普通 HID 被微信 4.2 的
+    Qt 整个吞掉——连搜索框的焦点态都不出现；AppKit 老控件如菜单栏不挑，所以
+    此前一直误以为点击发出去了）：
+    1. 先把真实光标挪到点位再点。合成点击只带事件坐标、不动光标，Qt 有的控件
+       按光标位置命中；单独真移光标（CGWarp）即可让点击被收。
+    2. 事件挂显式 HID 系统事件源。源状态为默认（组合会话态）的合成点击单独
+       也会被吞；显式 HID 源即可被收。两个修法独立起效，这里双保险都用上。
+    """
     import Quartz
 
+    try:
+        source = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    except Exception:
+        source = None
+    try:
+        Quartz.CGAssociateMouseAndMouseCursorPosition(False)
+        Quartz.CGDisplayMoveCursorToPoint(Quartz.CGMainDisplayID(), point)
+        Quartz.CGAssociateMouseAndMouseCursorPosition(True)
+    except Exception:
+        pass
+    sleep(0.08)
+    move = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventMouseMoved, point, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    sleep(0.08)
     for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
-        event = Quartz.CGEventCreateMouseEvent(None, kind, point, Quartz.kCGMouseButtonLeft)
+        event = Quartz.CGEventCreateMouseEvent(source, kind, point, Quartz.kCGMouseButtonLeft)
         Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, 1)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
         sleep(0.05)

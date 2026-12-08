@@ -416,16 +416,17 @@ _HELPER_ERRORS = {
 
 
 def _capture_window_via_helper(
-    window_id: int, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
+    spec: str, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
 ) -> tuple[np.ndarray, int, int]:
-    """让截图助手截一个窗口，返回 (像素, 宽, 高)。助手是同一个可执行文件，同时跑两个会互踢，所以按次加锁。"""
+    """让截图助手截一个窗口（"窗口id"）或屏幕矩形（"rect:X,Y,W,H"），返回 (像素, 宽, 高)。
+    助手是同一个可执行文件，同时跑两个会互踢，所以按次加锁。"""
     path = helper if helper is not None else ensure_helper()
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
         try:
-            proc = runner([str(path), str(window_id)], capture_output=True, timeout=HELPER_TIMEOUT_S)
+            proc = runner([str(path), spec], capture_output=True, timeout=HELPER_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             raise FrameError(f"截图助手 {HELPER_TIMEOUT_S:.0f} 秒内没有返回") from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -483,7 +484,7 @@ class FrameSource:
             helper = ensure_helper()
             if helper is not None:
                 self._mode = "helper"
-                rgba, _, _ = _capture_window_via_helper(window_id, helper=helper)
+                rgba, _, _ = _capture_window_via_helper(str(window_id), helper=helper)
                 return rgba, None
             if self._capture == "helper":
                 raise FrameError(HELPER_UNAVAILABLE)
@@ -524,6 +525,37 @@ class FrameSource:
         )
         self._last = frame
         return frame
+
+    def capture_region(self, bounds: Box) -> Frame:
+        """按屏幕矩形截一帧（全局逻辑点，图里合成该区域上所有在屏窗口）。只走截图助手。
+
+        微信 4.2 的搜索下拉是独立悬浮窗：按窗口 id 截主窗看不见它，壳的窗口清单又
+        不给多数窗口吐在屏标记（按窗口找悬浮窗不靠谱）；全屏矩形里它就在。这帧不进
+        短缓存——_last 是窗口帧的，区域帧不和它混。"""
+        if self._capture == "in-process":
+            raise FrameError("矩形截取只走截图助手；in-process 模式不支持")
+        helper = ensure_helper()
+        if helper is None:
+            raise FrameError(HELPER_UNAVAILABLE)
+        l, t, r, b = bounds
+        rgba, _, _ = _capture_window_via_helper(f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper)
+        height, width = rgba.shape[0], rgba.shape[1]
+        if width <= 1 or height <= 1:
+            raise FrameError("区域截图尺寸无效")
+        target = WindowTarget(pid=0, bundle_id="", app_name="", window_id=0, title="屏幕区域",
+                              bounds=(float(l), float(t), float(r), float(b)),
+                              scale=width / max(1e-6, float(r) - float(l)), on_screen=True)
+        self._seq += 1
+        return Frame(
+            frame_id=f"{time.time_ns() // 1_000_000:x}-{self._seq:x}",
+            captured_at=time.monotonic(),
+            target=target,
+            width=width,
+            height=height,
+            cg_image=None,
+            rgba=rgba,
+            how="helper",
+        )
 
     def region_changed(self, target: WindowTarget, region: Box, *, threshold: float = 0.002) -> bool:
         """强制截一张新帧，和上一帧比这个区域。差异像素占比超过 threshold（默认千分之二）算变了。"""

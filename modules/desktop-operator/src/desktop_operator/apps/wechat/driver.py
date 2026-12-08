@@ -55,6 +55,8 @@ class Backend(Protocol):
     def post_click(self, point: Point) -> None: ...
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None: ...
     def post_text(self, pid: int, text: str) -> None: ...
+    def clipboard_write(self, text: str) -> None: ...
+    def clipboard_read(self) -> str: ...
 
 
 class Writes(Protocol):
@@ -110,6 +112,12 @@ class MacBackend:
 
     def post_text(self, pid: int, text: str) -> None:
         self._keys.post_text(pid, text)
+
+    def clipboard_write(self, text: str) -> None:
+        self._keys.clipboard_write(text)
+
+    def clipboard_read(self) -> str:
+        return self._keys.clipboard_read()
 
 
 class MacWrites:
@@ -301,7 +309,13 @@ class WeChatDriver:
             raise Busy("你正在用电脑，没等到不碰键盘鼠标的空档")
         if self.backend.activate(self.pid) is None:
             raise OperatorError("没能把微信提到前台", code="activate_failed")
-        self._sleep(0.25)
+        # 激活是异步的：窗口要等 macOS 把它变成 key window 才收点击（实测 0.25 秒
+        # 不够——激活后立刻点的搜索框会被整个吞掉）。轮询到前台确认真归位再动手。
+        for _ in range(12):
+            self._sleep(0.25)
+            if self.backend.front_pid() == self.pid:
+                self._sleep(0.4)   # 前台归位后再稳一下，Qt 才收得进第一下点击
+                return
 
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
         """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。
@@ -468,62 +482,88 @@ class WeChatDriver:
         if search is not None and (self.perceiver.ax.value(search) or ""):
             self.writes.set_value(search, "")
 
-    def _open_by_search_cv(self, name: str) -> tuple[bool, str]:
-        """CV 档的搜索定位：点搜索框、清旧字、键入名字、等结果渲染，找名字对得上的结果点进去。
+    def _read_is_ours(self, text: str, name: str) -> bool:
+        """识别行是不是我们刚打的字（打歪进输入条时的认领）：去空白后，一方包含另一方。"""
+        a = "".join((text or "").split())
+        b = "".join((name or "").split())
+        if len(a) < 3 or len(b) < 3:
+            return False
+        return b in a or a in b
 
-        三个实测出来的坑：①搜索框焦点可能没落上，字会进聊天输入框——整个序列重试；
-        ②结果页要 2 秒上下才渲染（搜索连聊天记录一起索引），等少了读到的还是旧列表；
-        ③结果页按分区排（功能/群聊/聊天记录/联系人），同名的条目可能有好几个——
-        候选从上往下逐个试点，每点一个自己核标题，不对就 Esc 换下一条。"""
+    def _open_by_search_cv(self, name: str) -> tuple[bool, str]:
+        """CV 档的搜索定位（识流同款架构，对照 biz-E-send-search-layout）：
+        点搜索框 → 认浮层签名才写词 → 剪贴板粘贴 → 候选逐个试点+标题后验。
+
+        实证事实（录屏+壳运行时事件矩阵+识流源码）：①下拉是独立悬浮窗，按窗口 id 截
+        主窗看不见它——按屏幕矩形截（capture_region，图里合成悬浮窗）；壳的窗口清单
+        不吐在屏标记，按窗口找悬浮窗永远找不到。②壳运行时的合成点击必须真移光标+显式
+        HID 事件源（post_click 已改）。③搜索词走剪贴板粘贴，整串一次到位，粘完还人家
+        剪贴板。④浮层激活认签名（「搜索网络结果/最近在搜」），没等到不写词。⑤候选精确
+        匹配优先、逐个试点，每点一个自己核标题，不对就 Esc 换下一条；一个候选都没有才
+        查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
+        开的是「搜一搜」全网面板，不是会话。"""
         self._ensure_front()
+        self.perceiver.refresh_target()
         box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
+        l, t, r, b = self.perceiver.target.bounds
+        w, h = r - l, b - t
+        results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
         why = "没试"
         for attempt in range(3):
+            self._ensure_front()   # 每轮重新确保前台
             ok, why = self._cv_click(box_center(box))
             if not ok:
                 return False, f"搜索框没点成：{why}"
-            self._ensure_front()   # 每轮都重新确保前台（守卫的 front 读数偶发抖动）
-            # 搜索页要 2~4 秒才打开（首次载入索引），打早了字全丢——轮询等页面真开了再打字，
-            # 等待期对搜索框补点（合成点击约三次才中一次）。
-            if not self._wait_search_page_open(box):
-                why = "搜索页没打开（等了 12 秒含补点）"
-                cv_miss = self._cv(force=True)
-                if cv_miss is not None:
-                    self._dump_search_scene(name, cv_miss, how=f"page-not-open-{attempt}")
+            activated = False
+            for _ in range(6):
+                self._sleep(0.5)
+                try:
+                    probe = self.perceiver.frames.capture_region(results_region)
+                except Exception:  # noqa: BLE001 - 截不到就再等一轮
+                    continue
+                cv_probe = WechatCvBackend(probe, self.perceiver.ocr_engine)
+                texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
+                if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
+                    activated = True
+                    break
+            if not activated:
+                why = "搜索浮层没出现（等了 3 秒）"
                 self.backend.post_key(self.pid, "escape")
                 self._sleep(1.0)
                 continue
-            self.backend.post_key(self.pid, "a", ("cmd",))   # 清掉上一次留下的字
-            self._sleep(0.1)
-            self.backend.post_key(self.pid, "delete")
-            self._sleep(0.2)
-            self.backend.post_text(self.pid, name)
-            self._sleep(2.2)   # 结果页渲染要 2 秒上下，等少了读到的是没换装的旧列表
-            cv = self._cv(force=True)
-            if cv is None:
-                return False, "截图拿不到，搜索结果读不了"
-            # 候选从上往下试：①「块」——和面板底色不一样的实心连通块（任何颜色：选中卡、
-            # 白卡、灰悬浮都算），块内 OCR 到名字才算条目（通用元素块检测，颜色不参与）；
-            # ②会话行解析命中；③裸文字行兜底。
-            points: list[Point] = []
-            search_box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
-            left, top, right, bottom = cv.screen.win_list
-            scan_box = (left + 5, search_box[3] + 4, right - 5, bottom - 5)
-            hit = next((row for row in cv.session_rows() if self._name_read_matches(row.name, name)), None)
-            if hit is not None:
-                points.append(centre(hit.frame))
-            for blk in self._result_blocks(cv, scan_box):
-                if any(self._name_read_matches(line.text or "", name)
-                       and self._inside(line.box, blk)
-                       for line in cv.screen.ocr(blk)):
-                    points.append(box_center(blk))
-            search_band = (box[1] - 5, box[3] + 5)
-            for line in self._name_lines_in_list(name, cv):
-                if not (search_band[0] <= (line[1] + line[3]) / 2 <= search_band[1]):
-                    points.append(box_center(line))
-            self._dump_search_scene(name, cv, how=f"try{attempt}-{len(points)}候选")
+            previous = self.backend.clipboard_read()
+            self.backend.clipboard_write(name)
+            self.backend.post_key(self.pid, "v", ("cmd",))
+            self._sleep(1.2)   # 下拉实时搜，结果渲染要一拍
+            if previous:
+                self.backend.clipboard_write(previous)   # 还人家剪贴板
+            try:
+                region_frame = self.perceiver.frames.capture_region(results_region)
+            except Exception:  # noqa: BLE001 - 截不到就当这轮没结果
+                why = "下拉结果区截不到"
+                self.backend.post_key(self.pid, "escape")
+                self._sleep(1.0)
+                continue
+            cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
+            compact = "".join(name.split())
+            lines = [x for x in cv_ov.screen.ocr(results_region)
+                     if self._name_read_matches(x.text or "", name)
+                     and (x.box[2] - x.box[0]) >= 40]
+            lines.sort(key=lambda x: ("".join((x.text or "").split()) != compact, x.box[1]))
+            if not lines:
+                # 一个候选都没有：查字粘歪没有（点击没落时会进聊天输入条），并落盘现场
+                cv_main = self._cv(force=True)
+                if cv_main is not None:
+                    strip = (l + 0.04 * w, t + 0.80 * h, l + 0.90 * w, t + 0.90 * h)
+                    if any(self._read_is_ours(x.text or "", name) for x in cv_main.screen.ocr(strip)):
+                        self.backend.post_key(self.pid, "a", ("cmd",))
+                        self._sleep(0.1)
+                        self.backend.post_key(self.pid, "delete")
+                        why = "字粘进了聊天输入条（搜索框没点中），已清掉自己粘的"
+                self._dump_search_scene(name, cv_ov, how=f"noresult-{attempt}")
             opened = False
-            for point in points:
+            for line in lines:
+                point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
                 ok, why = self._cv_click(point)
                 if not ok:
                     continue
@@ -532,79 +572,13 @@ class WeChatDriver:
                 if self._wait_chat(name, timeout_s=1.5):
                     opened = True
                     break
-                # 没开成目标会话（点了联系人名片/功能条目）：Esc 已收起，试下一条候选
+                # 没开成目标会话（点了名片/功能条目）：Esc 已收起，试下一条候选
             if opened:
                 return True, "cv-search"
             self.backend.post_key(self.pid, "escape")
             self._sleep(1.0)   # 等列表恢复原样，再试一轮
         return False, f"搜索三轮都没找到结果（最后一轮：{why}）"
 
-    _SEARCH_PAGE_MARKS = ("搜索网络结果", "搜索指定结果", "朋友圈", "公众号", "视频号", "聊天记录")
-
-    def _wait_search_page_open(self, box: Any) -> bool:
-        """等搜索页真的打开，期间对搜索框补点。
-
-        录屏实测两个事实：①点击后页面要 2~4 秒才换装，打早了字全丢；
-        ②合成点击约三次才成功一次——所以等的同时每 2.5 秒补点一次，
-        开着时补点只是重新聚焦输入框，无害。判据：列表面板顶带出现
-        「搜索网络结果」等分区字样（活体帧逐字核过）。"""
-        box_center_pt = box_center(box)
-        for round_ in range(5):
-            for _ in range(2):
-                self._sleep(1.2)
-                cv = self._cv(force=True)
-                if cv is None:
-                    continue
-                list_box = cv.screen.profile.box("list", cv.screen.win_list)
-                band = (list_box[0], list_box[1], list_box[2], list_box[1] + (list_box[3] - list_box[1]) * 0.45)
-                for line in cv.screen.ocr(band):
-                    text = line.text or ""
-                    if any(mark in text for mark in self._SEARCH_PAGE_MARKS):
-                        return True
-            ok, _ = self._cv_click(box_center_pt)   # 还没开：补点一次
-        return False
-
-    @staticmethod
-    def _inside(line: Box, blk: Box) -> bool:
-        """文字行的中心落在块里。"""
-        cx, cy = (line[0] + line[2]) / 2, (line[1] + line[3]) / 2
-        return blk[0] <= cx <= blk[2] and blk[1] <= cy <= blk[3]
-
-    def _result_blocks(self, cv: WechatCvBackend, scan_box: Box) -> list[Box]:
-        """结果下拉里的「块」：和面板底色不一样的实心连通块——任何颜色都算（选中的绿卡、
-        普通白卡、灰悬浮卡），颜色不参与判定。尺寸像条目（横跨面板大半、高 24~140）。
-        这是通用元素块检测的第一步：块出来之后，「点哪块」交给名字匹配或模型。"""
-        px = cv.screen.pixels()
-        l, t, r, b = cv.screen.frame.to_pixels(scan_box)
-        reg = px[max(0, t):max(0, b), max(0, l):max(0, r)]
-        if not reg.size:
-            return []
-        bg = np.median(reg.reshape(-1, 3), axis=0)   # 面板底色用多数票，不被条目带偏
-        panel_w = scan_box[2] - scan_box[0]
-
-        def not_background(rgb) -> bool:
-            return bool(np.abs(np.asarray(rgb, dtype=float) - bg).max() > 14)
-
-        blocks = []
-        for blk in cv.screen.color_components(scan_box, not_background):
-            w, h = blk[2] - blk[0], blk[3] - blk[1]
-            if w >= panel_w * 0.5 and 24 <= h <= 140:
-                blocks.append(blk)
-        return sorted(blocks, key=lambda k: k[1])
-
-    def _name_lines_in_list(self, name: str, cv: WechatCvBackend) -> list[Box]:
-        """搜索结果下拉里名字对得上的文字行，从上往下。
-
-        结果下拉有自己的排版：绿卡（头像+名字）贴在搜索框正下方，比会话列表的起点
-        高得多——不能用会话列表的比例档（实测恰好把绿卡裁在区域外，候选永远是 0）。
-        扫描区从搜索框下沿扫到面板底；搜索框里的输入回显天然在区外。"""
-        search_box = DEFAULT_PROFILE.box("search", self.perceiver.target.bounds)
-        left, top, right, bottom = cv.screen.win_list
-        scan_box = (left + 5, search_box[3] + 4, right - 5, bottom - 5)
-        lines = [line.box for line in cv.screen.ocr(scan_box)
-                 if self._name_read_matches(line.text or "", name)
-                 and (line.box[2] - line.box[0]) >= 40]
-        return sorted(lines, key=lambda b: b[1])
 
     def _dump_search_scene(self, name: str, cv: WechatCvBackend, how: str = "miss") -> None:
         """人专用排障：搜索现场的截图落盘到 /tmp（整窗半尺寸截图 + 全窗识别行框，文字只留长度）。

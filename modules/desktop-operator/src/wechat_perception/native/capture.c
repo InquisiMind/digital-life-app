@@ -45,25 +45,57 @@ static void put_u32(unsigned char *p, uint32_t value) {
 
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] == '\0') {
-        fputs("usage: capture WINDOW_ID\n", stderr);
+        fputs("usage: capture WINDOW_ID | capture rect:X,Y,W,H\n", stderr);
         return 2;
     }
-    char *end = NULL;
-    unsigned long parsed = strtoul(argv[1], &end, 10);
-    if (end == NULL || *end != '\0' || parsed == 0 || parsed > 0xFFFFFFFFul) {
-        fputs("window id must be a positive integer\n", stderr);
-        return 2;
-    }
-    CGWindowID window_id = (CGWindowID)parsed;
     if (!CGPreflightScreenCaptureAccess()) {
         fputs("no screen capture permission\n", stderr);
         return 3;
     }
-    CGImageRef image = CGWindowListCreateImage(
-        CGRectNull, kCGWindowListOptionIncludingWindow, window_id,
-        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+    /* rect:X,Y,W,H —— 按屏幕矩形截（全局逻辑点，X/Y 是矩形左上角）。合成所有叠在该
+     * 区域上的在屏窗口，所以独立悬浮窗（微信搜索下拉）也在图里；按窗口 id 截主窗
+     * 是看不见它的。坐标系和 CGWindowBounds 一致：主屏左上角为原点。 */
+    CGImageRef image = NULL;
+    if (strncmp(argv[1], "rect:", 5) == 0) {
+        char *p = argv[1] + 5;
+        char *end = NULL;
+        double v[4];
+        for (int i = 0; i < 4; i++) {
+            v[i] = strtod(p, &end);
+            if (end == p) {
+                fputs("rect needs four numbers: rect:X,Y,W,H\n", stderr);
+                return 2;
+            }
+            p = end;
+            if (i < 3) {
+                if (*p != ',') {
+                    fputs("rect numbers must be comma separated\n", stderr);
+                    return 2;
+                }
+                p++;
+            }
+        }
+        if (*p != '\0' || !(v[2] > 0 && v[3] > 0)) {
+            fputs("rect must have positive width and height\n", stderr);
+            return 2;
+        }
+        image = CGWindowListCreateImage(
+            CGRectMake(v[0], v[1], v[2], v[3]), kCGWindowListOptionOnScreenOnly, kCGNullWindowID,
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+    } else {
+        char *end = NULL;
+        unsigned long parsed = strtoul(argv[1], &end, 10);
+        if (end == NULL || *end != '\0' || parsed == 0 || parsed > 0xFFFFFFFFul) {
+            fputs("window id must be a positive integer\n", stderr);
+            return 2;
+        }
+        CGWindowID window_id = (CGWindowID)parsed;
+        image = CGWindowListCreateImage(
+            CGRectNull, kCGWindowListOptionIncludingWindow, window_id,
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+    }
     if (image == NULL) {
-        fputs("window capture failed\n", stderr);
+        fputs("capture failed: window closed or rect off screen\n", stderr);
         return 4;
     }
     size_t width = CGImageGetWidth(image);
