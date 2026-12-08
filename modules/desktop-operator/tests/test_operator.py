@@ -125,9 +125,9 @@ def test_names_and_previews_are_masked_unless_listed(tmp_path) -> None:
     world.previews = {FTS: "早", OTHER_CHAT: "在吗"}
     operator, _, _, _ = make(tmp_path, world)
     rows = operator.dispatch("sessions", caller=AGENT)["result"]
-    assert rows["rows"][0] == {"name": FTS, "unread": 0, "time_text": "", "muted": False, "pinned": False, "preview": "早"}
+    assert rows["rows"][0] == {"name": FTS, "unread": None, "time_text": "", "muted": False, "pinned": False, "flags": [], "preview": "早"}
     other = rows["rows"][1]
-    assert other["name"] == "S(2#" + other["name"][4:] and other["preview"] == "S(2#" + other["preview"][4:] and other["unread"] == 0
+    assert other["name"] == "S(2#" + other["name"][4:] and other["preview"] == "S(2#" + other["preview"][4:] and other["unread"] is None
     assert rows["current_chat"].startswith("S(2#") and rows["total_unread"] == 0 and rows["visible"] == 2
     assert operator.dispatch("sessions", {"raw": True}, caller=AGENT)["result"]["rows"][1]["name"].startswith("S(")  # 智能体带 raw 也没用
     person = operator.dispatch("sessions", {"raw": True}, caller=HUMAN)["result"]["rows"][1]
@@ -448,4 +448,15 @@ def test_menu_items_can_be_opened_up_in_the_config(tmp_path, monkeypatch) -> Non
 def test_the_mcp_tools_are_a_subset_that_an_agent_may_call() -> None:
     for name in mcp_server.EXPOSED:
         assert name in TOOLS and not TOOLS[name].human_only, name
-    assert not {"allow", "stop", "resume", "allow_app"} & set(mcp_server.EXPOSED)
+    assert not {"allow", "stop", "resume", "allow_app", "clear_draft"} & set(mcp_server.EXPOSED)
+
+
+def test_only_a_human_may_clear_a_draft(tmp_path) -> None:
+    operator, world, _, _ = make(tmp_path, world=World(current=FTS, input_value="打了一半没发的话"))
+    denied = operator.dispatch("clear_draft", caller=AGENT)
+    assert not denied["ok"] and denied["error"]["code"] == "not_allowed"
+    assert world.input == "打了一半没发的话"  # 拒绝时草稿原样留着
+    done = operator.dispatch("clear_draft", caller=HUMAN)
+    assert done["ok"], done
+    assert done["result"]["cleared"] is True and done["result"]["had_draft"] is True
+    assert world.input == ""

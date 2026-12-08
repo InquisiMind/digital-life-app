@@ -14,20 +14,69 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from desktop_operator.config import EventPolicy
 from desktop_operator.events.inbox import MESSAGE, PREVIEW, InboundEvent, Inbox
 
+logger = logging.getLogger(__name__)
+
 SENDER_RE = re.compile(r"^\s*(.+?)\s*[:：]\s*(.*)$", re.S)
 URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
 OWN_WINDOW_S = 120.0
+BASELINE_MAX_AGE_S = 86400.0
+"""消息基线最多接续一天。超过就当全新开始：多天前的尾巴接着比，会把几天前的旧消息当新报。"""
+
+
+def _load_baseline(path: Path | None) -> tuple[str | None, list[str]]:
+    """换防接续：上次看到的打开会话和它的消息尾巴。进程重启不当这些没发生过——
+    盲区（窗口不可见）或换防期间到的消息，眼睛一恢复才能被认出来，而不是被当成基线吞掉。"""
+    if path is None:
+        return None, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("saved_at") or 0) > BASELINE_MAX_AGE_S:
+            return None, []
+        chat = str(data.get("chat") or "") or None
+        texts = [str(t) for t in (data.get("texts") or [])]
+        return chat, texts
+    except (OSError, ValueError, TypeError):
+        return None, []
+
+
+def _time_like(text: str) -> bool:
+    """像不像一个"最新消息时间"：HH:MM、昨天/前天、周X/星期X。挡识别噪声用。"""
+    if not text:
+        return False
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        return True
+    return text in ("昨天", "前天") or text.startswith(("星期", "周"))
+
+
+def _time_forward(old: str, new: str) -> bool:
+    """时间列是否前进：前进了就是这条会话有了新动静。
+
+    HH:MM 必须变晚；昨天/星期X/空 进到 HH:MM 是"今天来了消息"；HH:MM 退到昨天
+    是午夜翻日，往回走是识别抖动，都不算。"""
+    if not _time_like(new) or old == new:
+        return False
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", new)
+    if match is None:
+        return False  # 新时间是"昨天"类：从 HH:MM 退回去只可能是翻日
+    new_t = (int(match.group(1)), int(match.group(2)))
+    old_match = re.fullmatch(r"(\d{1,2}):(\d{2})", old or "")
+    if old_match is None:
+        return True
+    return new_t > (int(old_match.group(1)), int(old_match.group(2)))
 
 
 def split_sender(preview: str) -> tuple[str, str]:
@@ -80,7 +129,8 @@ class SessionWatcher:
                  allowed: Callable[[str], bool], on_emit: Callable[[InboundEvent], None] | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
                  guard: Any = None, after_tick: Callable[[], None] | None = None,
-                 interval: Callable[[], float] | None = None) -> None:
+                 interval: Callable[[], float] | None = None,
+                 baseline_path: Path | None = None) -> None:
         self._source = source
         self._interval = interval
         self._guard = guard if guard is not None else nullcontext()
@@ -93,8 +143,8 @@ class SessionWatcher:
         self._sleep = sleep
         self._rows: dict[str, tuple[int, str, str]] = {}
         self._pending: dict[str, _Pending] = {}
-        self._last_chat: str | None = None
-        self._last_messages: list[str] = []
+        self._baseline_path = baseline_path
+        self._last_chat, self._last_messages = _load_baseline(baseline_path)
         self._outbox: list[tuple[str, str, float]] = []
         self._primed = False
         self._step: list[InboundEvent] | None = None
@@ -117,6 +167,21 @@ class SessionWatcher:
             c == chat and now - ts < OWN_WINDOW_S and (snippet == t.strip() or (len(snippet) >= 12 and t.strip().startswith(snippet)))
             for c, t, ts in self._outbox
         )
+
+    # ---- 基线 ------------------------------------------------------------------------------
+
+    def _set_baseline(self, chat: str | None, texts: list[str]) -> None:
+        self._last_chat, self._last_messages = chat, texts
+        if self._baseline_path is None:
+            return
+        try:
+            self._baseline_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._baseline_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"chat": chat, "texts": texts, "saved_at": time.time()},
+                                      ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(self._baseline_path)
+        except OSError:
+            logger.warning("记不下消息基线：%s", self._baseline_path, exc_info=True)
 
     # ---- 一步 ------------------------------------------------------------------------------
 
@@ -149,37 +214,62 @@ class SessionWatcher:
             self._rows[name] = key
             if previous is None:
                 delta = unread if self._primed else 0  # 第一次读到的样子是基线
+                time_forward = False
             else:
                 if previous == key:
                     continue
                 delta = unread - previous[0]
-            if delta <= 0:
+                time_forward = _time_forward(previous[2], time_text)
+            # 角标没涨也可能来了新消息：手机上正开着这个会话发消息时，已读同步会把角标
+            # 清在出生之前。判据落在时间列上——它短、稳、有方向：HH:MM 变晚、或
+            # 昨天/星期X 进到今天，都是真动静；HH:MM 变昨天是午夜翻日，不算。预览列
+            # 不参与判据：行的预览会从邻行错拿（带内取最长），拿不准就不拿它当门。
+            if delta <= 0 and not time_forward:
+                continue
+            sender, snippet = split_sender(preview)
+            if delta <= 0 and sender == "我":
                 continue
             if not self._allowed(name):
                 self.stats["ignored_chats"] += 1
                 continue
-            if self._is_own(name, split_sender(preview)[1]):
+            if self._is_own(name, snippet):
                 self.stats["self_filtered"] += 1
                 continue
             pending = self._pending.get(name)
             if pending is None:
-                self._pending[name] = _Pending(chat=name, unread=unread, delta=delta, preview=preview, time_text=time_text, last_ts=now)
+                self._pending[name] = _Pending(chat=name, unread=unread, delta=max(delta, 0), preview=preview, time_text=time_text, last_ts=now)
             else:
                 pending.unread, pending.preview, pending.time_text, pending.last_ts = unread, preview, time_text, now
-                pending.delta += delta
+                pending.delta += max(delta, 0)
         self._primed = True
 
     def _track_messages(self, chat: str | None, messages: list[dict[str, Any]]) -> None:
         current = [str(m.get("text") or "") for m in messages]
         if chat != self._last_chat:
-            self._last_chat, self._last_messages = chat, current
+            self._set_baseline(chat, current)
             return
         if current == self._last_messages or not current:
             return  # 没变；或者这一次读空了，不动基线
-        kept = fresh_tail(self._last_messages, current)
-        self._last_messages = current
+        prev = self._last_messages
+        kept = fresh_tail(prev, current)
+        self._set_baseline(chat, current)
         if kept == 0:
-            self.stats["resets"] += 1  # 列表整个变了（滚动、重载）：重新立基线，不猜
+            self.stats["resets"] += 1  # 尾巴对不上（滚动、重载、CV 识别噪声）：先当基线重建
+            # CV 档的本机识别每帧有字符级噪声，长尾巴精确对不上是常态。退一步只认
+            # "最后一条真消息是全新内容"：模糊比对上一轮、滚动翻出来的旧消息不报。
+            if not prev:
+                return  # 没有基线（刚切会话、读过空的）不推断新消息，历史不许从这条路漏进来
+            last = next((m for m in reversed(messages) if m.get("kind") in ("text", "media")), None)
+            if last is None or chat is None or not self._allowed(chat):
+                return
+            text = str(last.get("text") or "")
+            if not text or _fuzzy_in(text, prev):
+                return
+            if self._is_own(chat, text):
+                self.stats["self_filtered"] += 1
+                return
+            self._emit(MESSAGE, chat=chat, text=text, role=last.get("role"),
+                       time_text=str(last.get("time_text") or ""), preview=text)
             return
         if chat is None or not self._allowed(chat):
             return
@@ -239,3 +329,15 @@ class SessionWatcher:
         if self._thread is not None:
             self._thread.join(timeout=timeout_s)
             self._thread = None
+
+def _fuzzy_same(a: str, b: str) -> bool:
+    """CV 识别的字符级噪声容差：长度门按长度缩放，序列相似度 0.88。"""
+    import difflib
+
+    if abs(len(a) - len(b)) > max(2, max(len(a), len(b)) // 10):
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+
+
+def _fuzzy_in(text: str, texts: list[str]) -> bool:
+    return any(_fuzzy_same(text, t) for t in texts)

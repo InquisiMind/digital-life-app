@@ -240,3 +240,43 @@ class AXProvider:
         return _satisfies(
             ElementInfo(element, self.identifier(element), self.title(element), self.role(element)), selector
         )
+
+
+class NullAXProvider(AXProvider):
+    """没有辅助功能权限时顶位：一切读都空，感知层自然掉 CV 档。
+
+    CV 档读会话、读消息、发消息都不需要界面树；树本来就在的时候这个类不会被用到。
+    """
+
+    def __init__(self, pid: int, *, max_nodes: int = 2000, max_depth: int = 40) -> None:
+        self.pid = pid
+        self._max_nodes = max_nodes
+        self._max_depth = max_depth
+        self.reads = 0
+
+    def wake(self) -> None:
+        pass
+
+    def attribute(self, element: Any, name: str) -> Any:
+        return None
+
+    def identifier(self, element: Any) -> str | None:
+        return None
+
+    def title(self, element: Any) -> str | None:
+        return None
+
+    def value(self, element: Any) -> str | None:
+        return None
+
+    def children(self, element: Any) -> list[Any]:
+        return []
+
+    def frame(self, element: Any) -> Box | None:
+        return None
+
+    def focused_element(self) -> Any | None:
+        return None
+
+    def index(self, root: Any | None = None) -> AXIndex:
+        return AXIndex([])

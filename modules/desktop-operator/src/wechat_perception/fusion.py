@@ -17,8 +17,8 @@ from wechat_perception import pixels, target as target_module, validate
 from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.cv_snapshot import WechatCvBackend
 from wechat_perception.apps.wechat.snapshot import InputState, SessionRow
-from wechat_perception.ax_provider import AXProvider
-from wechat_perception.errors import FrameError, PerceptionError
+from wechat_perception.ax_provider import AXProvider, NullAXProvider
+from wechat_perception.errors import AXError, FrameError, PerceptionError
 from wechat_perception.frame import Frame, FrameSource
 from wechat_perception.geometry import box_center, box_contains_point, clamp_box
 from wechat_perception.ocr_provider import OCRProvider
@@ -76,7 +76,16 @@ class Perceiver:
     ) -> None:
         self.target = target if target is not None else target_module.resolve()
         self.frames = frames if frames is not None else FrameSource(capture=capture)
-        self.ax = ax if ax is not None else AXProvider(self.target.pid)
+        if ax is not None:
+            self.ax = ax
+        else:
+            # 没有辅助功能权限（或权限归属失效）时不再硬性失败：用空树顶位，
+            # 感知自然掉 CV 档——读会话、读消息、发消息走截图这条路都不需要树。
+            try:
+                self.ax = AXProvider(self.target.pid)
+            except AXError as exc:
+                logging.getLogger(__name__).warning("AX 不可用（%s），感知走纯 CV 档", exc)
+                self.ax = NullAXProvider(self.target.pid)
         self.vlm = vlm
         # 引擎属性不能叫 ocr：那会和下面的 ocr() 方法同名
         self.ocr_engine = ocr if ocr is not None else OCRProvider()

@@ -13,6 +13,7 @@ import pytest
 from operator_helpers import FTS, OTHER_CHAT, World, fake_operator
 
 from desktop_operator.config import Config, EventPolicy
+from desktop_operator.service.operator import Operator
 from desktop_operator.events import gateway, pusher as pusher_module
 from desktop_operator.events.gateway import Gateway, Rejected, Unreachable
 from desktop_operator.events.inbox import InboundEvent, Inbox
@@ -440,3 +441,13 @@ def test_switching_to_another_engine_replaces_the_monitoring(tmp_path) -> None:
     finally:
         operator.close()
     assert operator._pusher is None and operator.watcher._thread is None and operator._keeper is None
+
+
+def test_unread_signal_uses_counts_when_the_tree_gives_them_and_dot_otherwise() -> None:
+    """CV 档没有未读条数：红点从无到有就是 1，红点一直在不重复触发；树档永远用条数。"""
+    from types import SimpleNamespace
+
+    signal = Operator._unread_signal
+    assert signal(SimpleNamespace(unread=3, flags=())) == 3
+    assert signal(SimpleNamespace(unread=None, flags=("unread-dot",))) == 1
+    assert signal(SimpleNamespace(unread=None, flags=())) == 0

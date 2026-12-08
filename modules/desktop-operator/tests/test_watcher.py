@@ -24,13 +24,14 @@ def row(name: str, unread: int = 0, preview: str = "", time_text: str = "12:00")
     return {"name": name, "unread": unread, "preview": preview, "time_text": time_text}
 
 
-def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,)):
+def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False):
     clock = Clock()
     state = {"poll": Poll(rows=[], chat=None, messages=[])}
     inbox = Inbox(tmp_path / "inbox.jsonl", clock=clock)
     emitted = []
     watcher = SessionWatcher(lambda: state["poll"], inbox, policy=EventPolicy(debounce_s=debounce_s),
-                             allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance)
+                             allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance,
+                             baseline_path=tmp_path / "watch_baseline.json" if baseline else None)
     return watcher, inbox, state, clock, emitted
 
 
@@ -77,6 +78,115 @@ def test_reading_a_chat_or_a_time_tick_is_not_a_new_message(tmp_path) -> None:
     state["poll"] = Poll(rows=[row(FTS, 0, "早: 早上好", "昨天")])  # 只有时间变
     watcher.tick()
     state["poll"] = Poll(rows=[row(FTS, 0, "我: 好的")])  # 你自己在手机上回了话
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == []
+
+
+def test_a_row_tail_change_without_badge_growth_still_fires(tmp_path) -> None:
+    """手机上正开着会话发消息：已读同步把角标清在出生之前，行变了也要报。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 3, "旧预览", "11:20")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "旧预览", "11:20")])  # 只是被读掉，不报
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "新消息内容", "13:02")])  # 预览+时间一起变
+    watcher.tick()
+    clock.advance(2.0)
+    events = watcher.tick()
+    assert len(events) == 1 and events[0] is emitted[0]
+    event = events[0]
+    assert (event.kind, event.chat, event.unread, event.unread_delta) == ("preview", FTS, 0, 0)
+    assert (event.sender, event.text, event.time_text) == ("", "新消息内容", "13:02")
+
+
+def test_preview_noise_with_the_same_time_is_not_a_message(tmp_path) -> None:
+    """CV 识别抖动：只动预览不动时间的不报。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览", "12:00")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览（抖了一字）", "12:00")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == []
+
+
+def test_a_garbled_time_is_not_a_message(tmp_path) -> None:
+    """新时间读出来不像时间（识别花了）不报，等下一轮读干净了再说。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览", "12:00")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "新预览", "12:0B")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == []
+
+
+def test_time_advance_alone_fires_even_if_the_preview_is_stolen(tmp_path) -> None:
+    """行的预览会从邻行错拿（两拍拿到同一句错预览），时间前进就算新动静。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "臧三：［动画表情］", "13:02")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "臧三：［动画表情］", "13:11")])
+    watcher.tick()
+    clock.advance(2.0)
+    events = watcher.tick()
+    assert len(events) == 1 and events[0].chat == FTS
+    assert (events[0].unread, events[0].unread_delta, events[0].time_text) == (0, 0, "13:11")
+
+
+def test_a_time_going_backwards_or_to_yesterday_is_not_a_message(tmp_path) -> None:
+    """午夜翻日（HH:MM → 昨天）和时间倒退（识别抖动）都不算。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "旧预览", "13:02")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "旧预览", "11:20")])  # 时间倒退
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "旧预览", "昨天")])   # 翻日
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == []
+
+
+def test_a_row_tail_change_without_badge_growth_still_fires(tmp_path) -> None:
+    """手机上正开着会话发消息：已读同步把角标清在出生之前，行变了也要报。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 3, "旧预览", "11:20")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "旧预览", "11:20")])  # 只是被读掉，不报
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "新消息内容", "13:02")])  # 时间前进
+    watcher.tick()
+    clock.advance(2.0)
+    events = watcher.tick()
+    assert len(events) == 1 and events[0] is emitted[0]
+    event = events[0]
+    assert (event.kind, event.chat, event.unread, event.unread_delta) == ("preview", FTS, 0, 0)
+    assert (event.sender, event.text, event.time_text) == ("", "新消息内容", "13:02")
+
+
+def test_preview_noise_with_the_same_time_is_not_a_message(tmp_path) -> None:
+    """CV 识别抖动：只动预览不动时间的不报。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览", "12:00")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览（抖了一字）", "12:00")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == []
+
+
+def test_a_garbled_time_is_not_a_message(tmp_path) -> None:
+    """新时间读出来不像时间（识别花了）不报，等下一轮读干净了再说。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "原预览", "12:00")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 0, "新预览", "12:0B")])
     watcher.tick()
     clock.advance(5.0)
     watcher.tick()
@@ -232,3 +342,36 @@ def test_fresh_tail() -> None:
     assert fresh_tail(["a"], ["x", "a"]) == 0  # 往上翻出了历史
     assert fresh_tail([], ["a"]) == 0
     assert fresh_tail(["a"], []) == 0
+
+
+def test_a_message_that_arrived_while_blind_is_caught_after_the_restart(tmp_path) -> None:
+    # 换防接续：上一代进程的基线落了盘。盲区/重启期间来的消息，眼睛一恢复就报出来，不当基线吞掉。
+    watcher, _, state, _, emitted = build(tmp_path, baseline=True)
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "中午见"}])
+    watcher.tick()
+    assert emitted == []
+    restarted, _, state2, _, emitted2 = build(tmp_path, baseline=True)
+    state2["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                          messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "中午见"},
+                                    {"kind": "text", "text": "晚上吃火锅"}])
+    events = restarted.tick()
+    assert [(e.kind, e.text) for e in events] == [("message", "晚上吃火锅")] and events[0] is emitted2[0]
+
+
+def test_an_unchanged_tail_after_the_restart_does_not_re_report(tmp_path) -> None:
+    # 换防后内容没变：什么都别报
+    watcher, _, state, _, _ = build(tmp_path, baseline=True)
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
+    watcher.tick()
+    restarted, _, state2, _, emitted2 = build(tmp_path, baseline=True)
+    state2["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
+    assert restarted.tick() == [] and emitted2 == []
+
+
+def test_a_stale_baseline_file_is_discarded(tmp_path) -> None:
+    # 基线超过一天就当全新开始：几天前的尾巴接着比，会把旧消息当新报
+    path = tmp_path / "watch_baseline.json"
+    path.write_text('{"chat": "%s", "texts": ["很久以前"], "saved_at": 1000.0}' % FTS, encoding="utf-8")
+    watcher, _, state, _, emitted = build(tmp_path, baseline=True)
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "很久以前"}, {"kind": "text", "text": "今早"}])
+    assert watcher.tick() == [] and emitted == []  # 过期基线被丢：这一轮先立新基线

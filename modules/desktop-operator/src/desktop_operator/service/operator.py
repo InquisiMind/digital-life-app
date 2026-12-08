@@ -93,6 +93,14 @@ TOOLS: dict[str, Tool] = {
                    "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
                    {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
     "release": Tool("把我们切过去的会话切回用户原来开着的那个（要等用户停手）。", {}, side_effect=True),
+        "debug_red": Tool("（只有人）诊断：看一个布局区域里红色连通块在哪，排角标探针用的。", {"region": "布局区域名；省略=整窗"}, human_only=True),
+"clear_draft": Tool("（只有人）清空当前输入框里的草稿。框里可能是没发出去的话，智能体不能清；只清现在开着的会话的输入框，不切会话。",
+                        {}, human_only=True, side_effect=True),
+    "debug_ocr": Tool("（只有人）诊断：截一帧，读一个布局区域的原始识别行（每行的文字、位置比例）。排 CV 版式用的，只读，不进事件。",
+                      {"region": "布局区域名（list/search/chat/title/input…）；省略=整窗",
+                       "box": "窗口比例框 [x, y, w, h]，排没进档的区域用"}, human_only=True),
+    "debug_frame": Tool("（只有人）诊断：服务自己这一帧的缩放、每行未读探针计数和整帧 JPEG（base64），排「服务看到的画面和我看到的不一样」用的。",
+                        {}, human_only=True),
     "allow": Tool("（只有人）放行一个名单外的会话，记在状态目录里，重启后还在。", {"chat": "会话名，或它的掩码 S(长度#哈希)"}, human_only=True),
     "disallow": Tool("（只有人）收回放行。", {"chat": "会话名"}, human_only=True),
     "allow_app": Tool("（只有人）放行一个微信之外的应用：可以启动、退出。", {"app": "应用名或 bundle id"}, human_only=True),
@@ -154,6 +162,7 @@ class Operator:
         self.watcher = SessionWatcher(
             self._poll, self.inbox, policy=config.events, allowed=self.policy.allows_events,
             clock=monotonic, sleep=sleep, guard=self._op, interval=self._poll_interval,
+            baseline_path=self.home / "watch_baseline.json",
         )
         # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。
         self._watching = watching
@@ -291,7 +300,7 @@ class Operator:
         for row in snap.rows:
             known = expose or self._may_see(row["name"])
             rows.append({"name": row["name"] if known else mask(row["name"]), "unread": row["unread"], "time_text": row["time_text"],
-                         "muted": row["muted"], "pinned": row["pinned"],
+                         "muted": row["muted"], "pinned": row["pinned"], "flags": row.get("flags") or [],
                          "preview": row["preview"] if known else mask(row["preview"])})
         return {"rows": rows, "visible": snap.visible, "total_unread": snap.total_unread,
                 "current_chat": self._name(snap.current_chat) if not expose else snap.current_chat,
@@ -340,6 +349,48 @@ class Operator:
 
     def release(self, *, caller: str = AGENT) -> dict[str, Any]:
         return self._require().release()
+
+    def clear_draft(self, *, caller: str = HUMAN) -> dict[str, Any]:
+        return self._require().clear_draft()
+
+    def debug_ocr(self, *, region: str | None = None, box: list[float] | None = None, caller: str = HUMAN) -> dict[str, Any]:
+        fractions = tuple(float(v) for v in box) if box else None
+        return self._require().perceiver.cv_backend().ocr_lines(region, fractions)
+
+    def debug_red(self, *, region: str | None = None, caller: str = HUMAN) -> dict[str, Any]:
+        return self._require().perceiver.cv_backend().debug_red(region)
+
+    def debug_frame(self, caller: str = HUMAN) -> dict[str, Any]:
+        """服务视角的一帧：缩放、逐行未读探针的红像素计数、整帧 JPEG。排像素路问题用。"""
+        import base64
+        import io
+
+        from PIL import Image as PILImage
+        from wechat_perception.apps.wechat.cv_snapshot import is_red
+
+        backend = self._require().perceiver.cv_backend()
+        screen = backend.screen
+        frame = screen.frame
+        rows = backend.session_rows()
+        left, top, right, bottom = screen.win
+        width, height = right - left, bottom - top
+        probes = []
+        for row in rows:
+            cy = (row.frame[1] + row.frame[3]) / 2
+            probe = (left + screen.profile.num("badge_red_x0", 0.060) * width,
+                     cy - screen.profile.num("badge_red_dy0", 0.030) * height,
+                     left + screen.profile.num("badge_red_x1", 0.145) * width,
+                     cy - screen.profile.num("badge_red_dy1", -0.002) * height)
+            probes.append({"unread": row.unread, "dot": "unread-dot" in (row.flags or ()),
+                           "red": screen.count_where(probe, is_red)})
+        img = PILImage.fromarray(frame.pixels()).convert("RGB")
+        img = img.resize((img.width // 2, img.height // 2))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70)
+        return {"scale_x": round(frame.scale_x, 3), "scale_y": round(frame.scale_y, 3),
+                "size": [frame.width, frame.height], "how": frame.how,
+                "row_cy_pt": [round((r.frame[1] + r.frame[3]) / 2, 1) for r in rows],
+                "probes": probes, "jpeg": base64.b64encode(buf.getvalue()).decode("ascii")}
 
     def allow(self, *, chat: str, caller: str = HUMAN) -> dict[str, Any]:
         name = self._resolve_chat(chat)
@@ -431,6 +482,16 @@ class Operator:
             self._driver = self._factory(self.policy, self.quota, self.stop_token, self.send_log, self.tracer)
         return self._driver
 
+    @staticmethod
+    def _unread_signal(row) -> int:
+        """监听触发用的未读信号：树给条数用条数；CV 档没有条数，红点在就算 1。
+
+        红点从无到有 → 0 到 1，增量触发；红点一直在（人没去读）不重复触发。
+        """
+        if row.unread is not None:
+            return row.unread
+        return 1 if "unread-dot" in (row.flags or ()) else 0
+
     def _poll(self) -> Poll | None:
         """监听线程的一次读。读不到就计数，连着几次读不到就丢掉流程对象，下一轮重新找微信。"""
         try:
@@ -450,7 +511,7 @@ class Operator:
         self._driver_failures = 0
         peek = result.data
         return Poll(
-            rows=[{"name": row.name, "unread": row.unread or 0, "preview": row.preview or "", "time_text": row.time_text or ""} for row in peek.rows],
+            rows=[{"name": row.name, "unread": self._unread_signal(row), "preview": row.preview or "", "time_text": row.time_text or ""} for row in peek.rows],
             chat=peek.state.chat_name,
             messages=[{"kind": m.kind, "text": m.text or "", "role": m.role, "time_text": m.time_text or ""} for m in peek.messages],
         )

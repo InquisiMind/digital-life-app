@@ -200,14 +200,15 @@ class WeChatDriver:
         idx = self.perceiver.ax.index()
         state = snapshot.read_input_state(self.perceiver.ax, idx)
         if state.chat_name is not None:
-            self._cv_mode = False
+            self._cv_mode, self._cv_last = False, False
             return idx, state
         rows = snapshot.read_session_rows(self.perceiver.ax, idx)
         if rows:
-            self._cv_mode = False
+            self._cv_mode, self._cv_last = False, False
             return idx, state
         cv = self._cv()
         self._cv_mode = cv is not None
+        self._cv_last = self._cv_mode
         if cv is not None:
             return idx, cv.input_state()
         return idx, state
@@ -261,8 +262,12 @@ class WeChatDriver:
         self._sleep(0.25)
 
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
-        """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。"""
-        if state.chat_name is not None:
+        """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。
+
+        state 可能是 CV 档重建的（_observe 掉档时）——它有 chat_name 不代表树活着，
+        只有树自己读出来的才算数，否则会把 _cv_mode 翻回去、CV 兜底全被跳过。
+        """
+        if state.chat_name is not None and not getattr(self, "_cv_last", False):
             return True
         return len(snapshot.read_session_rows(self.perceiver.ax, idx)) > 0
 
@@ -308,14 +313,15 @@ class WeChatDriver:
                     "name": row.name,
                     "preview": row.preview or "",
                     "time_text": row.time_text or "",
-                    "unread": row.unread or 0,
+                    "unread": row.unread,
                     "muted": row.muted,
                     "pinned": row.pinned,
                     "flags": list(row.flags),
                 }
                 for row in shown
             ],
-            total_unread=sum(row.unread or 0 for row in rows),
+            # 未读合计：数字角标按数，纯点（红点无数字）按 1
+            total_unread=sum((row.unread or 0) or (1 if "unread-dot" in row.flags else 0) for row in rows),
             visible=len(rows),
             current_chat=state.chat_name,
             input_value=state.value,
@@ -649,6 +655,29 @@ class WeChatDriver:
                 self.backend.post_key(self.pid, "delete")
             else:
                 self.writes.set_value(idx.get(SELECTORS["input"]), "")
+
+    def clear_draft(self) -> dict[str, Any]:
+        """人授权的清空：当前输入框里不管是什么都清掉。
+
+        与 _clear_input 的区别：那个只清"整段对得上我们自己打的字"，来路不明的草稿故意不动；
+        这个只给人用（见 Operator.clear_draft），人说了算，清前框里有什么只回掩码信息不回原文。
+        """
+        idx, state = self._observe()
+        before = bool((state.value or "").strip())
+        if self._cv_mode:
+            self._ensure_front()
+            ok, why = self._cv_click(self._cv_input_point())
+            if not ok:
+                raise OperatorError(f"点输入框没点成：{why}", code="input_click_failed")
+            self._sleep(0.15)
+            self.backend.post_key(self.pid, "a", ("cmd",))
+            self._sleep(0.1)
+            self.backend.post_key(self.pid, "delete")
+        else:
+            self.writes.set_value(idx.get(SELECTORS["input"]), "")
+        self._sleep(0.15)
+        after = self._observe()[1]
+        return {"chat": mask(state.chat_name or ""), "cleared": not (after.value or "").strip(), "had_draft": before}
 
     def _type_like_human(self, element: Any, text: str, chat: str) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
