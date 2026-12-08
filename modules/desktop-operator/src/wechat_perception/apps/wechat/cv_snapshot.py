@@ -322,7 +322,22 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
 
 
 PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音"}
-"""输入框空时的占位提示（去空格后比对）。OCR 把它当文字读进来，得过滤掉。"""
+
+
+def _placeholderish(value: str) -> bool:
+    """占位提示过滤：OCR 读它必有噪字（实测「语音」读成「语普」），精确集合匹配会漏。
+
+    同长错至多 2 字、或互相包含，都算占位。真草稿撞上这三条短语的概率可忽略。
+    """
+    text = (value or "").replace(" ", "").replace("\n", "")
+    if not text:
+        return True
+    for entry in PLACEHOLDERS:
+        if text in entry or entry in text:
+            return True
+        if len(text) == len(entry) and sum(x != y for x, y in zip(text, entry)) <= 2:
+            return True
+    return False
 
 
 def input_state(screen: CVScreen) -> InputState:
@@ -335,7 +350,7 @@ def input_state(screen: CVScreen) -> InputState:
     input_box = found[0] if found else screen.profile.box("input", screen.win_chat)
     draft_lines = screen.ocr(input_box)
     value = "\n".join(line.text for line in draft_lines) if draft_lines else ""
-    if value.replace(" ", "").replace("\n", "") in PLACEHOLDERS:
+    if _placeholderish(value):
         value = ""
 
     send_box = screen.profile.box("send", screen.win_chat)

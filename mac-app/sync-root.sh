@@ -23,7 +23,7 @@ rsync -a --delete \
   --exclude '/runtime' --exclude '/deps' \
   --exclude '/mac-app' \
   --exclude 'VERSION' --exclude '.installed_version' \
-  --exclude '*.db' --exclude 'logs' \
+  --exclude '*.db' --exclude '*.db-journal' --exclude '/experiments' --exclude 'logs' \
   "$REPO/" "$ROOT/"
 echo "  ✓ synced → $ROOT"
 
@@ -37,6 +37,7 @@ if [[ -d "$BUNDLE_RES/engine" ]]; then
     --exclude '/apps' --exclude '/config' --exclude '/var' \
     --exclude '/projects' --exclude '/models' --exclude '/data' \
     --exclude '/specs' --exclude '/docs' --exclude '/tests' \
+    --exclude '/experiments' --exclude '*.db-journal' --exclude '*.db' \
     "$REPO/" "$BUNDLE_RES/engine/"
   echo "  ✓ synced → $BUNDLE_RES/engine（防壳回滚）"
 fi
