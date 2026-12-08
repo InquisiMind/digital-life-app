@@ -1439,15 +1439,20 @@ class AIAgent:
             self._prune_orphan_recalls(messages)
         url = self._chat_url()
         headers = self._protocol.headers(self.api_key)
-        # 两层压缩串联（计时包衰）：1. _maybe_compress_messages — segment 级
-        # 叙事化(用 narrative_xxx 替换整段) 2. _compact_old_tool_messages —
-        # 同段/跨段真实 tool 行就地压成指针。两者都只改 payload、DB 不动。
-        with self._stage("compress"):
-            _compressed = self._compact_old_tool_messages(
-                self._maybe_compress_messages(messages, system_prompt=None, ref_context=None),
-            )
+        # 两层压缩串联（计时包衰；2026-12-08 zhp 口径修正）：1. _compact_old_tool_messages
+        # ——工具行就地压成指针；2. _maybe_compress_messages ——按 CMP 之后的真实
+        # 体量判定叙事折叠/兜底阀（旧序先按 raw est 判定，巨石工具结果把 est 顶爆
+        # → 每轮误触发折叠+砸阀）。tools schema 属永不压缩的硬成本，长度在此量好
+        # 传入，触发判定只看「可压部分是否超预算余量」。两者都只改 payload、DB 不动。
         with self._stage("tools_def"):
             _tool_defs = registry.get_definitions(self._full_schema_tools(), quiet=True)
+            _tools_chars = len(json.dumps(_tool_defs, ensure_ascii=False))
+        with self._stage("compress"):
+            _compressed = self._maybe_compress_messages(
+                self._compact_old_tool_messages(messages),
+                system_prompt=None, ref_context=None,
+                tools_chars=_tools_chars,
+            )
         payload: dict[str, Any] = {
             "model": self.model,
             # 注意力分层（2026-12-01 zhp 任务5）：tools 只装 full schema 面
@@ -2563,10 +2568,24 @@ class AIAgent:
         messages: list[dict[str, Any]],
         system_prompt: str | None = None,
         ref_context: str | None = None,
+        tools_chars: int = 0,
     ) -> list[dict[str, Any]]:
-        """检查 token 数，超阈值则用叙事替换历史段。
+        """超预算则折叠历史 wake 段（叙事替换），兜底阀只兜仍超的部分。
 
-        当前段永远不压缩，只对历史段做叙事替换。
+        2026-12-08 zhp 口径修正（三件）：
+        1. **CMP 后判定**：调用方先跑 ``_compact_old_tool_messages``，这里量到的
+           就是 payload 实际形态。旧口径按 raw est 判定，巨石工具结果把 est 顶爆
+           → 折叠+兜底阀每轮误触发（routine 219 call 全程落 -50 窗的根因之一）。
+        2. **硬成本不入预算**：system 消息 + tools schema（tools_chars）+
+           ref_context 永不压缩，先从阈值里扣掉，触发只看可压部分是否超「余量」。
+           旧口径漏算 schema ≈2.5万字符 + system 人设——普通会话近爆线也不触发
+           的静默病灶（T0 400 同族）。
+        3. **分段键 = segment_index**（wake 序号，session_db 单源盖章），与 user
+           实体无关；单 wake 内全部消息 = 单段（当前段，不折叠）。
+
+        当前段永远不折叠；兜底阀（最近 50 条）从「无条件最后一刀」降级为
+        「折叠后仍超才切」的纯保险——旧实现把它当主路径，砸穿「当前段不压缩」
+        不变式（长 wake 工作史从中间蒸发、无任何承接）。
 
         **system message 保护**：messages[0]（role=system）含人设 + 工具约定 +
         行为准则，任何压缩/截断都不能丢。函数入口拆出 system messages，全程保护。
@@ -2575,78 +2594,73 @@ class AIAgent:
         system_msgs = [m for m in messages if m.get("role") == "system"]
         non_system = [m for m in messages if m.get("role") != "system"]
 
-        # Token 估算：中文为主时 ~1.5-1.6 chars/token，英文 ~4 chars/token。
-        # 改用 /1.8：中文混合场景下偏保守，确保该压缩时能真正触发。
-        total_chars = sum(len(str(m.get("content") or "")) for m in non_system)
-        if ref_context:
-            total_chars += len(ref_context)
+        def _est(rows: list[dict[str, Any]]) -> int:
+            # Token 估算：中文为主时 ~1.5-1.6 chars/token，英文 ~4 chars/token。
+            # 改用 /1.8：中文混合场景下偏保守，确保该压缩时能真正触发。
+            return int(sum(len(str(m.get("content") or "")) for m in rows) / 1.8)
 
-        estimated_tokens = int(total_chars / 1.8)
+        # 硬成本（system 消息 + ref_context + tools schema）永不压缩，先扣预算；
+        # 触发判定只看可压部分（CMP 后的非 system 消息）是否超「余量」。
+        hard_tokens = _est(system_msgs)
+        if ref_context:
+            hard_tokens += int(len(ref_context) / 1.8)
+        hard_tokens += int(tools_chars / 1.8)
 
         # 从配置读取阈值（默认 60% 的 128K context = 76K）
         threshold = self._get_compression_threshold()
-        if estimated_tokens < threshold:
-            return self._compact_messages(system_msgs + non_system)
+        var_limit = max(threshold - hard_tokens, 0)
+        if _est(non_system) < var_limit:
+            return self._compact_messages(messages)
 
-        # 分割段（user 消息是段起始 marker）
-        segments = self._split_by_user_message(non_system)
+        segments = self._split_by_wake_boundary(non_system)
+
         if len(segments) <= 1:
-            return self._compact_messages(system_msgs + non_system)
+            # 单段（当前 wake 的工作史）：历史折叠无对象——当前段永不折叠。
+            # 仍超的部分由末尾兜底阀统一处理（批2 起 T-w 阶段纪要在阀之前吸收）。
+            compressed = list(non_system)
+        else:
+            # 当前段不折叠，只折叠历史段（每段带 wake 段号键）
+            historical_segments = segments[:-1]
+            _cur_key, current_segment = segments[-1]
 
-        # 当前段不压缩，只压缩历史段
-        historical_segments = segments[:-1]
-        current_segment = segments[-1]
+            compressed = []
+            # 同文本叙事去重铁闸（2026-12-01 实案：反推段号曾把 19 个段引到同一叙事
+            # ≈38k 纯重复；2026-12-02 反推已退役=根修，本闸保留为防御带）。
+            seen_narratives: set[str] = set()
 
-        compressed: list[dict[str, Any]] = []
-        current_tokens = sum(len(str(m.get("content") or "")) for m in non_system) - sum(
-            len(str(m.get("content") or "")) for m in current_segment
-        )
-        # 同文本叙事去重铁闸（2026-12-01 实案：反推段号曾把 19 个段引到同一叙事
-        # ≈38k 纯重复；2026-12-02 反推已退役=根修，本闸保留为防御带）。
-        seen_narratives: set[str] = set()
+            # 从最旧的段开始逐个替换（所有历史段都给出处：叙事或收缩降级——
+            # 旧实现中途「够用即返回」会把未处理的历史段整体丢弃，无承接）
+            for seg_key, seg in historical_segments:
+                # 保护 sys_tool 注入（wake 上下文）——叙事化只替换真实模型 turns
+                seg_sys = [m for m in seg if self._is_sys_tool_msg(m)]
+                seg_real = [m for m in seg if not self._is_sys_tool_msg(m)]
+                if not seg_real:
+                    # 整段都是 sys_tool → 不需要叙事化，直接保留
+                    compressed.extend(seg)
+                    continue
 
-        # 从最旧的段开始逐个替换
-        for i, seg in enumerate(historical_segments):
-            # 保护 sys_tool 注入（wake 上下文）——叙事化只替换真实模型 turns
-            seg_sys = [m for m in seg if self._is_sys_tool_msg(m)]
-            seg_real = [m for m in seg if not self._is_sys_tool_msg(m)]
-            if not seg_real:
-                # 整段都是 sys_tool → 不需要叙事化，直接保留
-                compressed.extend(seg)
-                continue
-
-            seg_tokens = sum(len(str(m.get("content") or "")) for m in seg)
-
-            # 尝试加载叙事（只跑在真实模型 turns 上）
-            narrative = self._load_narrative_for_segment(seg_real)
-            if narrative and narrative in seen_narratives:
-                # 同文本叙事已贴过 → 本段按「无叙事」走收缩降级，防重复贴雪崩
-                narrative = None
-            if narrative:
-                seen_narratives.add(narrative)
-                narrative_tokens = int(len(narrative) / 1.8)
-                if current_tokens - seg_tokens + narrative_tokens < threshold:
-                    # 替换后满足阈值，追加叙事 + sys_tool 保留 + 剩余段
-                    self._append_narrative_to_messages(compressed, narrative, seg_real, segment_index=i)
+                # 尝试加载叙事（只跑在真实模型 turns 上；段号由分段键直接给）
+                narrative = self._load_narrative_for_segment(seg_real, segment_index=seg_key)
+                if narrative and narrative in seen_narratives:
+                    # 同文本叙事已贴过 → 本段按「无叙事」走收缩降级，防重复贴雪崩
+                    narrative = None
+                if narrative:
+                    seen_narratives.add(narrative)
+                    self._append_narrative_to_messages(compressed, narrative, seg_real, segment_index=seg_key or 0)
                     compressed.extend(seg_sys)
-                    current_tokens = current_tokens - seg_tokens + narrative_tokens
-                    compressed.extend(current_segment)
-                    return self._compact_messages(system_msgs + compressed)
                 else:
-                    # 替换后仍超阈值，继续替换更早的段
-                    self._append_narrative_to_messages(compressed, narrative, seg_real, segment_index=i)
-                    compressed.extend(seg_sys)
-                    current_tokens = current_tokens - seg_tokens + narrative_tokens
-            else:
-                # 无叙事，降级处理：只保留段首尾消息
-                compressed.extend(self._shrink_segment(seg))
-                current_tokens = sum(len(str(m.get("content") or "")) for m in compressed)
+                    # 无叙事，降级处理：只保留段首尾消息
+                    compressed.extend(self._shrink_segment(seg))
 
-        # 所有旧段都处理过了，追加当前段
-        compressed.extend(current_segment)
+            # 所有旧段都处理过了，追加当前段
+            compressed.extend(current_segment)
 
-        # 仍超阈值 → 强制保留最近 50 条（不含 system）+ system 拼回
-        return self._compact_messages(system_msgs + compressed[-50:])
+        # 兜底阀（纯保险，2026-12-08 语义修正）：折叠后可压部分仍超余量
+        # 才保留最近 50 条（不含 system）+ system 拼回。旧实现无条件最后一刀，
+        # 把阀当主路径——单 wake 长任务史被从中间剁掉、无任何承接。
+        if _est(compressed) > var_limit:
+            return self._compact_messages(system_msgs + compressed[-50:])
+        return self._compact_messages(system_msgs + compressed)
 
     def _get_compression_threshold(self) -> int:
         """从配置读取压缩阈值，默认 76K tokens。"""
@@ -2912,33 +2926,46 @@ class AIAgent:
 
         return _j.dumps({"_cmp": f"{name} {hint}".strip()}, ensure_ascii=False)
 
-    def _split_by_user_message(self, messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-        """按 user 消息切分段。
+    def _split_by_wake_boundary(
+        self, messages: list[dict[str, Any]]
+    ) -> list[tuple[int | None, list[dict[str, Any]]]]:
+        """按 wake 段号切分（2026-12-08 zhp：分段与 user 实体无关）。
 
-        只有「真正的 user 消息」才是段（= wake）起始 marker。带 ``_sys_tool``
-        tag 的 user 消息是 slow_ctx 注入项（task_board / chat_stream / digest /
-        consciousness 等），它们随每次 wake 重新注入、不是新对话回合，若当成
-        段起始会导致 segment 切分碎片化、与「segment_index = wake 序号」的
-        语义脱钩（见 ``session_db.append_message`` 的 segment_index 自增规则）。
-        因此这类注入项归入当前段、不触发新段。
+        设计语义本来就是按 wake 切：``session_db.advance_segment`` 每个 wake
+        推进一次，同 wake 全部消息（user/assistant/tool/sys_tool 注入）共享
+        同一 ``segment_index``（单调递增，跨 wake 续跑时由 get_messages 从
+        DB 行带回来）。旧实现按「真实 user 行」切段是与该语义脱钩的残留
+        （docstring 自己承认），今收编到唯一键上。
+
+        返回 ``[(段号, 消息行)]``：无段号字段（wake 内新增的内存行）跟随
+        前一条的段号；全部无段号 = 单段（当前 wake），段号 None。
         """
-        segments: list[list[dict[str, Any]]] = []
+        segments: list[tuple[int | None, list[dict[str, Any]]]] = []
         current: list[dict[str, Any]] = []
+        cur_seg: int | None = None
 
         for m in messages:
-            if m.get("role") == "user" and not m.get("_sys_tool"):
-                if current:
-                    segments.append(current)
-                current = [m]
-            else:
-                current.append(m)
+            si = m.get("segment_index")
+            si = si if isinstance(si, int) and si >= 0 else None
+            if si is not None and si != cur_seg and current:
+                segments.append((cur_seg, current))
+                current = []
+            if si is not None:
+                cur_seg = si
+            current.append(m)
 
         if current:
-            segments.append(current)
+            segments.append((cur_seg, current))
         return segments
 
-    def _load_narrative_for_segment(self, segment: list[dict[str, Any]]) -> str | None:
-        """从段中提取 session_id 和 segment_index，加载叙事（只读）。"""
+    def _load_narrative_for_segment(
+        self, segment: list[dict[str, Any]], segment_index: int | None = None
+    ) -> str | None:
+        """加载段叙事（只读）。
+
+        segment_index 优先用分段键直给的 wake 序号（2026-12-08 起
+        ``_split_by_wake_boundary`` 单源供给）；未提供时回退从段内消息
+        盖章字段提取（旧行为）。"""
         from domain.memory.memory.summaries.consolidation_runtime import (
             load_segment_narrative,
         )
@@ -2968,16 +2995,18 @@ class AIAgent:
         if not session_id:
             return None
 
-        # segment_index 只信 message 自带的持久化字段（wake 序号，
-        # session_db.append_message 逐行盖章；2026-12-02 验证：库内 0 条 NULL/伪 0）。
-        # 「count - user 数 - 1」反推已退役：它在 prev_history 被 slow_ctx 注入的
-        # user 消息污染时算错，曾把 19 个段引到同一条叙事——错误的叙事比
-        # 没有叙事更糟，字段缺失就老实走无叙事（收缩降级）。
-        for m in segment:
-            si = m.get("segment_index")
-            if isinstance(si, int) and si >= 0:
-                segment_index = si
-                break
+        # segment_index：分段键直给优先；否则回退 message 自带的持久化字段
+        # （wake 序号，session_db.append_message 逐行盖章；2026-12-02 验证：
+        # 库内 0 条 NULL/伪 0）。「count - user 数 - 1」反推已退役：它在
+        # prev_history 被 slow_ctx 注入的 user 消息污染时算错，曾把 19 个段
+        # 引到同一条叙事——错误的叙事比没有叙事更糟，字段缺失就老实走无叙事
+        # （收缩降级）。
+        if segment_index is None:
+            for m in segment:
+                si = m.get("segment_index")
+                if isinstance(si, int) and si >= 0:
+                    segment_index = si
+                    break
 
         if not session_id or segment_index is None:
             return None
