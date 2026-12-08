@@ -400,7 +400,8 @@ def receive_broadcast(payload: dict) -> dict:
         iid_token = set_current_instance_id(peer_iid)
         ctx_token = set_instance_context(peer_iid)
         try:
-            # 1. 写入 peer 的 messages.db
+            # 1. 写入 peer 的统一账本（2026-12-08 归一：签收+对话正账一次写，
+            #    旧 record_broadcast_in+log_conversation 双笔退役）
             try:
                 rec = record_broadcast_in(
                     chat_id=chat_id,
@@ -409,8 +410,9 @@ def receive_broadcast(payload: dict) -> dict:
                     text=text,
                     msg_ref=msg_ref if msg_ref else
                         f"broadcast_{from_instance_id[:8]}_{int(time.time()*1000)}",
-                    source_platform=payload.get("source_platform") or "feishu",
+                    source_platform=ledger_platform,
                     instance_id=peer_iid,  # 显式:绕过默认值
+                    chat_type="group",
                 )
             except Exception as exc:
                 errors.append(f"peer {peer_iid[:8]} record failed: {exc}")
@@ -433,25 +435,6 @@ def receive_broadcast(payload: dict) -> dict:
                         peer_iid[:8], from_instance_id[:8], chat_id, msg_ref,
                     )
                     continue
-
-            # 2. 落 conversation_log（窗口账本）。{recent_context}/同窗口上下文只认
-            #    这张表——广播不落账，peer 说过的话就从对方上下文窗口里消失
-            #    （2026-10-10 zhp：实例间对话在"最近对话"里不可见，对错行）。
-            try:
-                from domain.lifecycle.conversation_log import log_conversation
-                log_conversation(
-                    platform=ledger_platform,
-                    conversation_id=chat_id,
-                    chat_type="group",
-                    direction="in",
-                    text=text,
-                    sender_name=from_display_name or from_instance_id[:8],
-                )
-            except Exception:
-                logger.debug(
-                    "receive_broadcast: conversation_log write failed peer=%s",
-                    peer_iid[:8], exc_info=True,
-                )
 
             # 3. emit 一个 group_message 事件(走和飞书入站完全一致的 urgency 分类)
             # 由 peer 自己的 cron + handler 决定立即 wake / 30s 累积。

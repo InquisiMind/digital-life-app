@@ -715,6 +715,11 @@ def _emit_l4_human_event(
                     msg_id=msg_id,
                     sender_kind="human",
                     attachments=attachment_ids if attachment_ids else None,
+                    # 账本归一（2026-12-08）：一次写带全元数据——旧
+                    # record+log_conversation 双笔退役；platform 由适配层
+                    # 显式传（source 受 ingress 时序影响非可靠平台字段）
+                    platform=pf,
+                    chat_type="group",
                 )
             except Exception as exc:
                 # 之前是 except: pass + 引用了未定义的 msg 变量,导致聚合库 5 天 0 条 human 消息。
@@ -755,19 +760,7 @@ def _emit_l4_human_event(
                 channel=f"gateway:{pf}:group",
             )
             logger.info("L4 group event emitted: chat_id=%s sender=%s @=%s", chat_id, sender_name, mentions_bot)
-            # 记录入站消息到 conversation_log（之前在这里 return 漏写了，导致只有 out 没有 in）
-            try:
-                from domain.lifecycle.conversation_log import log_conversation
-                log_conversation(
-                    platform=pf,
-                    conversation_id=chat_id,
-                    chat_type="group",
-                    direction="in",
-                    text=text,
-                    sender_name=sender_name,
-                )
-            except Exception:
-                pass
+            # 对话账已随上面一次写落账本（2026-12-08 归一，log_conversation 补笔退役）
             return event_id
 
         # ── DM 入站落账闸门（11-17 与群分支同构）：群落账、私聊漏账病根——
@@ -786,6 +779,9 @@ def _emit_l4_human_event(
                 msg_id=msg_id,
                 sender_kind="human",
                 attachments=attachment_ids if attachment_ids else None,
+                # 账本归一（2026-12-08）：一次写带全元数据（同群分支）
+                platform=pf,
+                chat_type="group" if is_group else "dm",
             )
         except Exception as exc:
             logger.warning("record_inbound_message failed (dm chat=%s sender=%s): %s",
@@ -817,22 +813,10 @@ def _emit_l4_human_event(
             channel=f"gateway:{pf}:user",
         )
         logger.info("L4 human event emitted")
-        # 记录到对话日志 + 设置当前对话上下文
+        # 对话账已随上面一次写落账本（2026-12-08 归一）；设置当前对话上下文
         try:
             from domain.lifecycle.runtime_context import set_current_conversation_id
             set_current_conversation_id(chat_id)
-        except Exception:
-            pass
-        try:
-            from domain.lifecycle.conversation_log import log_conversation
-            log_conversation(
-                platform=pf,
-                conversation_id=chat_id,
-                chat_type="group" if is_group else "dm",
-                direction="in",
-                text=text,
-                sender_name=sender_name,
-            )
         except Exception:
             pass
         return event_id

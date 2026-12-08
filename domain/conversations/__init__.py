@@ -31,6 +31,10 @@ def record_inbound_message(
     msg_id: str = "",
     sender_kind: str = "human",
     attachments: list[str] | None = None,
+    platform: str = "",
+    chat_type: str = "",
+    meta_json: str = "",
+    format: str = "",
 ) -> tuple[Optional[int], bool]:
     """入站消息(实例自己收到平台消息时调一次)。
 
@@ -38,6 +42,10 @@ def record_inbound_message(
     sender_role='human'/'other',per-app open_id 仅本库可见)。
     返回 (row_id, inserted):inserted=False 即 (source,msg_ref) 重复
     (平台重推/广播重放)——handler 侧事件闸门的关键信号(9/21)。
+
+    platform/chat_type/meta_json/format（2026-12-08 账本归一）：一次写带
+    全渲染元数据——旧 record+log_conversation 双笔退役，platform 由适配层
+    显式传（source 受 ingress 时序影响不是可靠平台字段，微信实锤）。
     """
     from domain.messages import record_inbound
     # 平台前缀: feishu → lark, 其它用平台名自身
@@ -51,6 +59,10 @@ def record_inbound_message(
         chat_id=chat_id, sender_id=sender_id, sender_name=sender_name,
         text=text, msg_id=msg_id, source=_source, sender_kind=sender_kind,
         attachments=attachments,
+        platform=platform or _pf or "feishu",
+        chat_type=chat_type or "",
+        meta_json=meta_json or "",
+        format=(format or "").strip(),
     )
 
 

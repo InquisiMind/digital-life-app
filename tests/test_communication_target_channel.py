@@ -8,6 +8,9 @@
 - 账本不可用时 fail-open（不阻塞发送）
 
 关键回归场景：模拟贝塔 wake355——timer 触发、无事件来源 chat、想发到未查看的 DM 通道。
+
+2026-12-08 账本归一：拦截补历史读 `_fetch_stream_msgs`（messages.db 统一账本），
+旧 patch 目标 domain.conversations.list_chat_messages 已随读口切换退役。
 """
 from __future__ import annotations
 
@@ -68,7 +71,7 @@ class TestTargetChannelGate:
 
     def test_unviewed_target_blocked(self, no_unread_events) -> None:
         """目标通道未查看 → 拦截（BUG #1 核心场景）。"""
-        with patch("domain.conversations.list_chat_messages", return_value=[
+        with patch("domain.lifecycle.scheduler._fetch_stream_msgs", return_value=[
             {"sender_name": "alice", "text": "previous msg"},
         ]):
             result = communication.check_before_send(
@@ -92,7 +95,7 @@ class TestTargetChannelGate:
                 return [{"sender_name": "target_user", "text": "target history"}]
             return []  # event chat 应回空，不应被用到
 
-        with patch("domain.conversations.list_chat_messages", side_effect=fake_list):
+        with patch("domain.lifecycle.scheduler._fetch_stream_msgs", side_effect=fake_list):
             result = communication.check_before_send(
                 "hello", session_id="tx_a", target_chat_id="oc_target"
             )
@@ -110,7 +113,7 @@ class TestTargetChannelGate:
 class TestNoInfiniteLoop:
     def test_block_auto_marks_then_resend_passes(self, no_unread_events) -> None:
         """拦截补历史后自动登记；模型重发同一目标通道时不再被拦。"""
-        with patch("domain.conversations.list_chat_messages", return_value=[
+        with patch("domain.lifecycle.scheduler._fetch_stream_msgs", return_value=[
             {"sender_name": "bob", "text": "ctx"},
         ]):
             result = communication.check_before_send(
@@ -161,7 +164,7 @@ class TestWake355Regression:
     """
 
     def test_timer_wake_to_unviewed_dm_blocked(self, no_unread_events) -> None:
-        with patch("domain.conversations.list_chat_messages", return_value=[
+        with patch("domain.lifecycle.scheduler._fetch_stream_msgs", return_value=[
             {"sender_name": "zhp", "text": "stale DM history"},
         ]):
             result = communication.check_before_send(

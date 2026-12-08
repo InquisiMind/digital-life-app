@@ -118,14 +118,15 @@ def init_all_schemas() -> None:
         failed.append(f"contacts: {exc}")
         logger.warning("schema init contacts failed: %s", exc)
 
-    # 4) conversation_log（sense_conversation 用）
+    # 4) 通道账本统一（2026-12-08：对话账本归一 messages.db——启动即回填
+    # 旧 conversation_log 存量，幂等；旧表随后批次 DROP）
     try:
-        from domain.lifecycle.conversation_log import _ensure_table
-        conn = _ensure_table()
-        conn.close()
+        from domain.messages.migration import migrate_conversation_log
+
+        migrate_conversation_log()
     except Exception as exc:
-        failed.append(f"conversation_log: {exc}")
-        logger.warning("schema init conversation_log failed: %s", exc)
+        failed.append(f"channel ledger migration: {exc}")
+        logger.warning("schema init channel ledger migration failed: %s", exc)
 
     # 5) flow_event_logs / flow_event_log_events
     try:

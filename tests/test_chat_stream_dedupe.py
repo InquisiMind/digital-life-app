@@ -104,29 +104,56 @@ def test_boundary_filter_keeps_only_pre_session():
     assert "无时间戳" in texts            # 解析失败宁带勿丢
 
 
+def _seed_ledger(monkeypatch, tmp_path, rows):
+    """直插统一账本（messages.db messages 表，固定 ts 供边界测试）。
+
+    2026-12-08 账本归一：流水读口只认 messages.db；桩走
+    _INSTANCE_DATA_PATH_OVERRIDE 重定向（monkeypatch 自动还原；布局闸
+    保证迁移器不捞真实库）。
+    """
+    import sqlite3
+
+    import domain.messages as dm
+
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
+    conn = sqlite3.connect(str(tmp_path / "messages.db"))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS messages ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, direction TEXT,"
+        " source TEXT, chat_id TEXT, platform_sender TEXT DEFAULT '',"
+        " sender_name TEXT DEFAULT '', sender_role TEXT DEFAULT '',"
+        " text TEXT, msg_ref TEXT DEFAULT '', platform TEXT DEFAULT '',"
+        " chat_type TEXT DEFAULT '', meta_json TEXT DEFAULT '',"
+        " attachments_json TEXT DEFAULT '', format TEXT DEFAULT '',"
+        " UNIQUE (source, msg_ref))"
+    )
+    for i, r in enumerate(rows):
+        conn.execute(
+            "INSERT INTO messages (ts, direction, source, chat_id, sender_name,"
+            " text, msg_ref, platform, chat_type) VALUES (?,?,?,?,?,?,?,?,?)",
+            (r["created_at"], r.get("direction", "in"), "test",
+             r["chat_id"], r["sender_name"], r["text"], f"seed-{i}",
+             r.get("platform", ""), r.get("chat_type", "dm")),
+        )
+    conn.commit()
+    conn.close()
+
+
 def test_fetch_stream_msgs_boundary(monkeypatch, tmp_path):
     """_fetch_stream_msgs 会话边界：底层多取 3 倍回填，过滤后裁尾 limit。"""
-    import domain.conversations as conv
-
-    many = [{"sender_name": f"u{i}", "text": f"旧{i}",
+    many = [{"chat_id": "oc_a", "sender_name": f"u{i}", "text": f"旧{i}",
              "created_at": f"2026-12-02T1{i % 8}:0{i % 9}:00+08:00"}
             for i in range(30)]
-    many.append({"sender_name": "浩普", "text": "会话内新话",
+    many.append({"chat_id": "oc_a", "sender_name": "浩普", "text": "会话内新话",
                  "created_at": "2026-12-02T18:55:30+08:00"})
-    seen = {}
-
-    def fake_list(chat_id, limit=30):
-        seen["limit"] = limit
-        return many
-
-    monkeypatch.setattr(conv, "list_chat_messages", fake_list)
+    _seed_ledger(monkeypatch, tmp_path, many)
     out = sched._fetch_stream_msgs("oc_a", limit=10, created_before=1796208900.0)
-    assert seen["limit"] == 30, "边界过滤时底层应多取回填"
     assert len(out) == 10
-    assert all(m["text"] != "会话内新话" for m in out)
-    # 不过滤（新会话无边界）走原路径
+    assert all(m["text"] != "会话内新话" for m in out), "会话内行必须被边界滤掉"
+    # 不过滤（新会话无边界）→ 全量取尾
     out2 = sched._fetch_stream_msgs("oc_a", limit=10, created_before=0.0)
     assert len(out2) == 10
+    assert any(m["text"] == "会话内新话" for m in out2), "无边界时不滤"
 
 
 def test_session_started_at_missing_db_returns_zero(monkeypatch, tmp_path):
@@ -150,18 +177,17 @@ def _clear_delivered_watermark():
     cl._STREAM_DELIVERED.clear()
 
 
-def test_fetch_excludes_delivered_window_once(monkeypatch):
+def test_fetch_excludes_delivered_window_once(monkeypatch, tmp_path):
     """静默期收集随事件送达后：本 wake 流水排除同批行（含触发句）；
     水位一次性消费——下一 wake 拉取回归历史照常引导。"""
     from domain.lifecycle import conversation_log as cl
     from domain.lifecycle.clock import parse_iso
     msgs = [
-        {"sender_name": "浩普", "text": "旧历史", "created_at": "2026-12-03T16:20:00+08:00"},
-        {"sender_name": "浩普", "text": "静默期收集行", "created_at": "2026-12-03T16:22:30+08:00"},
-        {"sender_name": "浩普", "text": "哎，小马在吗？", "created_at": "2026-12-03T16:23:10+08:00"},
+        {"chat_id": "customer:zhp_voice", "sender_name": "浩普", "text": "旧历史", "created_at": "2026-12-03T16:20:00+08:00"},
+        {"chat_id": "customer:zhp_voice", "sender_name": "浩普", "text": "静默期收集行", "created_at": "2026-12-03T16:22:30+08:00"},
+        {"chat_id": "customer:zhp_voice", "sender_name": "浩普", "text": "哎，小马在吗？", "created_at": "2026-12-03T16:23:10+08:00"},
     ]
-    monkeypatch.setattr("domain.conversations.list_chat_messages",
-                        lambda chat_id, limit=30: list(msgs))
+    _seed_ledger(monkeypatch, tmp_path, msgs)
     cl.mark_stream_delivered(
         "customer:zhp_voice", parse_iso("2026-12-03T16:22:30+08:00").timestamp())
 
@@ -191,30 +217,12 @@ def test_mark_watermark_takes_max():
 def test_fetch_stream_msgs_read_side_truncates_voice_app_rows(monkeypatch, tmp_path):
     """账本存全文后，chat_stream 流水对 voice/app 行读取时截到 2000
     （旧行为=写入时截，模型回看字数不变）；其余平台从不截。"""
-    import sqlite3
-
-    monkeypatch.setattr(
-        "infrastructure.config.get_instance_state_db_path",
-        lambda: tmp_path / "state.db")
-    monkeypatch.setattr("domain.conversations.list_chat_messages",
-                        lambda chat_id, limit=30: [])
-    db = tmp_path / "state.db"
-    conn = sqlite3.connect(str(db))
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        "CREATE TABLE conversation_log (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " platform TEXT, conversation_id TEXT, chat_type TEXT, direction TEXT,"
-        " text TEXT, sender_name TEXT DEFAULT '', created_at TEXT,"
-        " meta_json TEXT DEFAULT '', attachments_json TEXT DEFAULT '[]')")
     long = "长" * 3000
-    for i, plat in enumerate(("voice", "app", "feishu")):
-        conn.execute(
-            "INSERT INTO conversation_log (platform, conversation_id, chat_type,"
-            " direction, text, sender_name, created_at) VALUES (?,?,?,?,?,?,?)",
-            (plat, "customer:zhp_voice", "dm", "out", f"{long}{plat}",
-             "小满", f"2026-12-05T10:0{i}:00"))
-    conn.commit()
-    conn.close()
+    _seed_ledger(monkeypatch, tmp_path, [
+        {"chat_id": "customer:zhp_voice", "sender_name": "小满", "text": f"{long}{plat}",
+         "created_at": f"2026-12-05T10:0{i}:00", "platform": plat, "direction": "out"}
+        for i, plat in enumerate(("voice", "app", "feishu"))
+    ])
 
     out = sched._fetch_stream_msgs("customer:zhp_voice", limit=10, created_before=0.0)
     # feishu 行未截 → 文本以 "feishu" 结尾可精确定位；voice/app 行被截到 2000

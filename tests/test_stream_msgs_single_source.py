@@ -1,98 +1,164 @@
-"""近期对话流水读口单源化行为锁（tests/test_stream_msgs_single_source.py）。
+"""流水读口单一来源锁（tests/test_stream_msgs_single_source.py）。
 
-2026-12-08 zhp「近期流水只有我说的、没有他说的话」根修：messages.db 全库
-只有入站行（各通道出站只落 conversation_log——语音 out 2112 / 群 out 90 /
-飞书私聊 out 132，messages.db out=0），旧读口「优先 messages.db，空才查
-conversation_log」在实库上塌缩成只读入站，近期流水块与发送拦截加载双双
-单边。锁：conversation_log（对话账本，双向全）为主源，messages.db 只作
-账本缺席兜底。
+演进账：12-08 晨「近期流水只有我说的」→ 读口倒置（conversation_log 主源，
+当日 aa2a817）；同日账本归一（zhp 拍板 conversation_log 并入 messages.db）
+→ 本锁改锁终态：_fetch_stream_msgs 只认 messages.db 一本账，双方向齐全；
+旧账本由 migration 回填进新账（幂等 cl_ refs + 配对去重 + 布局闸）。
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
 
 
-def _make_state_db(tmp_path, chat_id: str, rows: list[tuple]) -> str:
-    """临时 state.db：conversation_log 表 + 指定行 (platform,direction,text,sender,ts)。"""
-    db = tmp_path / "state.db"
-    con = sqlite3.connect(db)
-    con.execute(
-        """CREATE TABLE conversation_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            platform TEXT, conversation_id TEXT, chat_type TEXT,
-            direction TEXT, text TEXT, sender_name TEXT,
-            created_at TEXT, meta_json TEXT DEFAULT '',
-            attachments_json TEXT DEFAULT '', format TEXT DEFAULT '')"""
-    )
-    con.executemany(
-        "INSERT INTO conversation_log (platform, conversation_id, chat_type,"
-        " direction, text, sender_name, created_at) VALUES (?,?,?,?,?,?,?)",
-        [(p, chat_id, "dm", d, t, s, ts) for (p, d, t, s, ts) in rows],
-    )
-    con.commit()
-    con.close()
-    return str(db)
+def _redirect(monkeypatch, tmp_path):
+    """统一账本重定向到 tmp（测试钩子；布局闸使迁移器不捞真实机器库）。"""
+    import domain.messages as dm
+
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
 
 
-def _stub_sources(monkeypatch, db_path: str, messages_db_rows: list[dict]):
-    """messages.db 侧（domain.conversations.list_chat_messages）打桩。"""
-    import infrastructure.config as cfg
-    monkeypatch.setattr(cfg, "get_instance_state_db_path", lambda *a, **k: db_path)
-    import domain.conversations as conv
-    monkeypatch.setattr(conv, "list_chat_messages",
-                        lambda chat_id, limit=10: messages_db_rows)
+def _seed_via_log(rows):
+    """经兼容委托写账（= 生产写路的真实路径）。"""
+    from domain.lifecycle.conversation_log import log_conversation
+
+    for r in rows:
+        log_conversation(
+            platform=r["platform"], conversation_id=r["chat_id"],
+            chat_type=r.get("chat_type", "dm"), direction=r["direction"],
+            text=r["text"], sender_name=r.get("sender_name", ""),
+        )
 
 
-def test_stream_reads_conversation_log_both_directions(tmp_path, monkeypatch):
-    """对话账本双向全：出站行必须进流水，不被 messages.db 入站桩短路。"""
+def test_stream_single_source_both_directions(monkeypatch, tmp_path):
+    """统一账本双向齐全：出站行（我说的）与入站行同源在场，时间正序。"""
+    _redirect(monkeypatch, tmp_path)
+    _seed_via_log([
+        {"platform": "voice", "chat_id": "customer:zhp_voice", "direction": "in",
+         "text": "你好", "sender_name": "未知说话人"},
+        {"platform": "voice", "chat_id": "customer:zhp_voice", "direction": "out",
+         "text": "醒着呢，有事儿你说。", "sender_name": "小满"},
+        {"platform": "voice", "chat_id": "customer:zhp_voice", "direction": "in",
+         "text": "搜个新闻", "sender_name": "未知说话人"},
+    ])
     from domain.lifecycle.scheduler import _fetch_stream_msgs
 
-    db = _make_state_db(tmp_path, "customer:zhp_voice", [
-        ("voice", "in", "你好", "未知说话人", "2026-12-08T10:00:01+08:00"),
-        ("voice", "out", "醒着呢，有事儿你说。", "小满", "2026-12-08T10:00:05+08:00"),
-        ("voice", "in", "搜个新闻", "未知说话人", "2026-12-08T10:00:09+08:00"),
-    ])
-    # messages.db 侧只有入站（= 实库形态：旧读口在此短路，出站永远消失）
-    _stub_sources(monkeypatch, db, [
-        {"sender_name": "未知说话人", "text": "你好",
-         "created_at": "2026-12-08T10:00:01+08:00"},
-    ])
     msgs = _fetch_stream_msgs("customer:zhp_voice", limit=10)
     texts = [m["text"] for m in msgs]
     assert "醒着呢，有事儿你说。" in texts, "出站行（我说的）必须在场"
-    assert "搜个新闻" in texts
-    assert "你好" in texts and texts.count("你好") == 1, "不被 messages.db 桩重复带入"
+    assert "搜个新闻" in texts and "你好" in texts
     assert msgs == sorted(msgs, key=lambda m: m["created_at"]), "时间正序"
 
 
-def test_fallback_to_messages_db_when_ledger_absent(tmp_path, monkeypatch):
-    """对话账本无此通道 → messages.db 兜底仍生效（12-02 动机保留）。"""
-    from domain.lifecycle.scheduler import _fetch_stream_msgs
-
-    db = _make_state_db(tmp_path, "other:chat", [])   # 空账本
-    fallback_rows = [
-        {"sender_name": "路人", "text": "群消息",
-         "created_at": "2026-12-08T11:00:00+08:00"},
-    ]
-    _stub_sources(monkeypatch, db, fallback_rows)
-    msgs = _fetch_stream_msgs("customer:zhp_voice", limit=10)
-    assert [m["text"] for m in msgs] == ["群消息"], "账本缺席走兜底"
-
-
-def test_voice_row_read_side_truncation_kept(tmp_path, monkeypatch):
+def test_stream_voice_row_read_side_truncation_kept(monkeypatch, tmp_path):
     """voice 行 2000 裁剪（FR-018/019）在读口保持。"""
+    _redirect(monkeypatch, tmp_path)
+    _seed_via_log([
+        {"platform": "voice", "chat_id": "customer:zhp_voice", "direction": "out",
+         "text": "长" * 3000, "sender_name": "小满"},
+    ])
     from domain.lifecycle.scheduler import _fetch_stream_msgs
 
-    long_text = "长" * 3000
-    db = _make_state_db(tmp_path, "customer:zhp_voice", [
-        ("voice", "out", long_text, "小满", "2026-12-08T10:00:05+08:00"),
-    ])
-    _stub_sources(monkeypatch, db, [])
     msgs = _fetch_stream_msgs("customer:zhp_voice", limit=10)
     assert len(msgs[0]["text"]) == 2000, "voice 行读侧 2000 裁剪不回退"
+
+
+def test_migration_backfills_old_ledger_idempotent(monkeypatch, tmp_path):
+    """旧 conversation_log 回填进统一账本：幂等（cl_ refs）、配对去重、
+    双向落位。布局闸要求旧 state.db 与新 messages.db 同目录。"""
+    from domain.messages.migration import migrate_conversation_log
+
+    # 同目录布局：tmp 下既有 messages.db（含一条配对入站行）与 state.db
+    # 旧账（两条：一条与 messages 重复、一条出站独有）
+    old = sqlite3.connect(str(tmp_path / "state.db"))
+    old.execute(
+        "CREATE TABLE conversation_log (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " platform TEXT, conversation_id TEXT, chat_type TEXT, direction TEXT,"
+        " text TEXT, sender_name TEXT, created_at TEXT, meta_json TEXT DEFAULT '',"
+        " attachments_json TEXT DEFAULT '[]', format TEXT DEFAULT '')"
+    )
+    old.executemany(
+        "INSERT INTO conversation_log (platform, conversation_id, chat_type,"
+        " direction, text, sender_name, created_at) VALUES (?,?,?,?,?,?,?)",
+        [
+            ("voice", "customer:zhp_voice", "dm", "in", "配对行（messages 已有）",
+             "未知说话人", "2026-12-08T10:00:01.000+08:00"),
+            ("voice", "customer:zhp_voice", "dm", "out", "旧账独有的出站行",
+             "小满", "2026-12-08T10:00:05.000+08:00"),
+        ],
+    )
+    old.commit()
+    old.close()
+
+    import domain.messages as dm
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
+    # 旧账路径必须与测试布局一致（否则 ContextVar 解析到真实机器库 → 布局闸）
+    monkeypatch.setattr(
+        "infrastructure.config.get_instance_state_db_path",
+        lambda: tmp_path / "state.db")
+    # 配对行裸 SQL 播种（不走 record_message——它的 _ensure_schema 尾钩会把
+    # 迁移先跑完，后面的直接调用就只剩空账）
+    conn = sqlite3.connect(str(tmp_path / "messages.db"))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS messages ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, direction TEXT,"
+        " source TEXT, chat_id TEXT, platform_sender TEXT DEFAULT '',"
+        " sender_name TEXT DEFAULT '', sender_role TEXT DEFAULT '',"
+        " text TEXT, msg_ref TEXT DEFAULT '', platform TEXT DEFAULT '',"
+        " chat_type TEXT DEFAULT '', meta_json TEXT DEFAULT '',"
+        " attachments_json TEXT DEFAULT '', format TEXT DEFAULT '',"
+        " UNIQUE (source, msg_ref))"
+    )
+    conn.execute(
+        "INSERT INTO messages (ts, direction, source, chat_id, sender_name,"
+        " sender_role, text, msg_ref, platform, chat_type)"
+        " VALUES ('2026-12-08T10:00:01.000+08:00','in','customer',"
+        "'customer:zhp_voice','未知说话人','human','配对行（messages 已有）','pair-1','voice','dm')"
+    )
+    conn.commit()
+    conn.close()
+
+    stats = migrate_conversation_log()
+    assert stats["imported"] == 1, f"只导入独有行：{stats}"
+    assert stats["skipped_paired"] == 1, f"配对行对账跳过：{stats}"
+
+    # 幂等：重跑零新增
+    stats2 = migrate_conversation_log()
+    assert stats2["imported"] == 0, f"重跑不得重复导入：{stats2}"
+
+    # 读口可见双向（含迁移来的出站行）
+    from domain.lifecycle.scheduler import _fetch_stream_msgs
+
+    msgs = _fetch_stream_msgs("customer:zhp_voice", limit=10)
+    texts = [m["text"] for m in msgs]
+    assert "旧账独有的出站行" in texts, "迁移行必须进读口"
+    assert "配对行（messages 已有）" in texts and texts.count("配对行（messages 已有）") == 1
+
+
+def test_migration_layout_guard_never_touches_real_machine_db(monkeypatch, tmp_path):
+    """布局闸：messages.db 与 state.db 不同目录（测试重定向）→ 不捞
+    ContextVar 解析到的真实机器旧账，直接落 done marker。"""
+    from domain.messages.migration import migrate_conversation_log
+
+    import domain.messages as dm
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
+    # 旧账路径落在别的目录（父目录不同 → 布局闸必须拦，不许捞）
+    monkeypatch.setattr(
+        "infrastructure.config.get_instance_state_db_path",
+        lambda: tmp_path / "elsewhere" / "state.db")
+    stats = migrate_conversation_log()
+    assert stats["imported"] == 0
+    conn = sqlite3.connect(str(tmp_path / "messages.db"))
+    try:
+        marker = conn.execute(
+            "SELECT value FROM _ledger_meta WHERE key='conversation_log_imported'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert marker and marker[0] == "done", "布局不一致必须落 done（防反复探测）"
 
 
 if __name__ == "__main__":

@@ -80,10 +80,66 @@ def _now_iso() -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 通道 ID 语义（2026-12-08 从 lifecycle.conversation_log 搬家：通道约定归
+# 通道库。通道身份由库自洽定义——输入侧落账定义通道，输出侧跟随）
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 语音通道（2026-11-05 zhp 通道抽象定稿）：对话窗口=本通道 IM，与飞书/微信
+# IM 通道同族。VOICE_LEGACY_CHANNEL=迁移期前的假通道（3.0 语音旧账）。
+VOICE_LEGACY_CHANNEL = "voice_local_speaker"
+
+
+def voice_channel_chat_id(sender_id: str = "zhp") -> str:
+    """语音通道 chat_id 约定（与 /internal/voice/message 入口同构）。"""
+    return f"customer:{sender_id}_voice"
+
+
+APP_GROUP_CHANNEL_PREFIX = "app:group:"
+
+
+def is_app_group_channel(channel: str) -> bool:
+    return (channel or "").strip().startswith(APP_GROUP_CHANNEL_PREFIX)
+
+
+def group_channel_id(gid: str) -> str:
+    return f"{APP_GROUP_CHANNEL_PREFIX}{(gid or '').strip()}"
+
+
+def group_id_from_channel(channel: str) -> str:
+    if not is_app_group_channel(channel):
+        return ""
+    return (channel or "").strip()[len(APP_GROUP_CHANNEL_PREFIX):]
+
+
+def is_voice_channel(channel: str) -> bool:
+    """判定通道是否语音（单聊）通道（2026-11-05 zhp 通道抽象定稿：channel=
+    通道 ID，投递类型是通道的属性、由通道 ID 约定承载，不再有 voice:speaker
+    这类把类型塞进通道名的伪通道）。兼容期同时认旧 voice: 前缀。
+    群通道（app:group:*）是另一族，走 is_app_group_channel——语义正交。"""
+    c = (channel or "").strip()
+    if c.startswith("voice:"):
+        return True
+    return c.startswith("customer:") and c.endswith("_voice")
+
+
+def channel_chat_type(channel: str) -> str:
+    """通道的会话类型是通道属性（单一来源=通道 ID 约定）：
+    app:group:* → group，其余单聊窗口 → dm。"""
+    return "group" if is_app_group_channel(channel) else "dm"
+
+
+def channel_platform(channel: str) -> str:
+    """落账平台名按通道派生：群通道记 app（群房视图按 platform=app 读），
+    其余本机单聊窗口记 voice（与既有语音通道账本同族）。"""
+    return "app" if is_app_group_channel(channel) else "voice"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Schema
 # ─────────────────────────────────────────────────────────────────────────────
 
-_SCHEMA_LOCK = threading.Lock()
+# 可重入锁：懒迁移钩子在 _ensure_schema 尾部会重入本函数（2026-12-08）
+_SCHEMA_LOCK = threading.RLock()
 
 
 def _connect(p):
@@ -118,6 +174,10 @@ def _ensure_schema(instance_id: str | None = None) -> None:
                     sender_role     TEXT NOT NULL DEFAULT '',
                     text            TEXT NOT NULL,
                     msg_ref         TEXT NOT NULL DEFAULT '',
+                    platform        TEXT NOT NULL DEFAULT '',
+                    chat_type       TEXT NOT NULL DEFAULT '',
+                    meta_json       TEXT NOT NULL DEFAULT '',
+                    format          TEXT NOT NULL DEFAULT '',
                     UNIQUE (source, msg_ref)
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -126,18 +186,50 @@ def _ensure_schema(instance_id: str | None = None) -> None:
                     ON messages(chat_id, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_messages_sender_dir
                     ON messages(platform_sender, direction, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_platform_chat_ts
+                    ON messages(platform, chat_id, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_dir_ts
+                    ON messages(direction, ts DESC);
             """)
-            # 多模态附件：多模态消息进来时存 attachment_id 列表（JSON array）
-            # migration：老库表已存在时补列。ALTER TABLE ADD COLUMN 没有 IF NOT EXISTS
-            # 原生支持，需要先 PRAGMA table_info 判断
+            # 增列迁移：ALTER TABLE ADD COLUMN 没有 IF NOT EXISTS 原生支持，
+            # 需要先 PRAGMA table_info 判断（仓库惯例，social/contacts 同款）
             cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "attachments_json" not in cols:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''"
                 )
+            # 通道账本统一（2026-12-08 zhp 拍板：conversation_log 并入本表，
+            # 一张账本=签收 UNIQUE(source,msg_ref) + 对话正文 + 渲染元数据）。
+            # platform=通道家族（voice/feishu/wechat/app，由写入口显式传——
+            # source 不是可靠平台字段：ingress 时序曾致微信行落 source='feishu'）；
+            # chat_type=dm|group；meta_json=结构化渲染元数据（静默折叠回放等）；
+            # format=作者契约格式（007 切片A：''=存量行、text/markdown）。
+            for _col, _ddl in (
+                ("platform", "ALTER TABLE messages ADD COLUMN platform TEXT NOT NULL DEFAULT ''"),
+                ("chat_type", "ALTER TABLE messages ADD COLUMN chat_type TEXT NOT NULL DEFAULT ''"),
+                ("meta_json", "ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''"),
+                ("format", "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT ''"),
+            ):
+                if _col not in cols:
+                    conn.execute(_ddl)
+            # 迁移记账表（conversation_log 回填的幂等 marker，migration.py 用）
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS _ledger_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
+            """)
             conn.commit()
         finally:
             conn.close()
+        # 旧对话账本懒回填（幂等，marker 命中即零开销；RLock 可重入）。
+        # 挂在模块咽喉点：任何读写首触即补齐存量历史。
+        try:
+            from domain.messages.migration import maybe_migrate_conversation_log
+
+            maybe_migrate_conversation_log(instance_id)
+        except Exception:
+            logger.debug("lazy conversation_log migration skipped", exc_info=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -155,7 +247,11 @@ def record_message(
     sender_role: str = "other",
     msg_ref: str = "",
     instance_id: str | None = None,
-    attachments: list[str] | None = None,
+    attachments: list | None = None,
+    platform: str = "",
+    chat_type: str = "",
+    meta_json: str = "",
+    format: str = "",
 ) -> tuple[Optional[int], bool]:
     """写入一条消息，返回 (row_id, inserted)。
 
@@ -163,6 +259,10 @@ def record_message(
     空消息返回 (None, False)；落库异常(锁/损坏)返回 (None, False)。
     inserted=True 表示新插入(调用方应继续投递事件)；False 表示重复或
     失败——row_id 区分: >0 重复(跳过投递), None 失败(调用方裁量)。
+
+    通道账本列（2026-12-08 归一）：platform=通道家族（voice/feishu/wechat/
+    app，由适配层显式传——source 不是可靠平台字段）；chat_type=dm|group；
+    meta_json=结构化渲染元数据；format=作者契约格式（''=纯文本存量行）。
     """
     if not chat_id or text is None or not str(text).strip():
         return None, False
@@ -179,10 +279,11 @@ def record_message(
         cursor = conn.execute(
             "INSERT OR IGNORE INTO messages "
             "(ts, direction, source, chat_id, platform_sender, sender_name, "
-            " sender_role, text, msg_ref, attachments_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " sender_role, text, msg_ref, attachments_json, platform, chat_type, meta_json, format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (now, direction, source, chat_id, platform_sender, sender_name,
-             sender_role, text, msg_ref, attachments_json),
+             sender_role, text, msg_ref, attachments_json,
+             platform, chat_type, meta_json or "", (format or "").strip()),
         )
         conn.commit()
         if cursor.rowcount > 0:
@@ -210,7 +311,11 @@ def record_inbound(
     msg_id: str = "",
     source: str = "feishu",
     sender_kind: str = "human",
-    attachments: list[str] | None = None,
+    attachments: list | None = None,
+    platform: str = "",
+    chat_type: str = "",
+    meta_json: str = "",
+    format: str = "",
 ) -> tuple[Optional[int], bool]:
     """记录入站消息。返回 (row_id, inserted)——inserted=False 且 row_id>0
     表示重复(平台重推/广播重放)，调用方应跳过后续事件投递；
@@ -225,6 +330,10 @@ def record_inbound(
         text=text,
         msg_ref=msg_id,
         attachments=attachments,
+        platform=platform,
+        chat_type=chat_type,
+        meta_json=meta_json,
+        format=format,
     )
 
 def record_outbound(
@@ -235,7 +344,11 @@ def record_outbound(
     text: str,
     msg_id: str = "",
     source: str = "feishu",
-    attachments: list[str] | None = None,
+    attachments: list | None = None,
+    platform: str = "",
+    chat_type: str = "",
+    meta_json: str = "",
+    format: str = "",
 ) -> tuple[Optional[int], bool]:
     """出站消息:实例自己发群/私聊消息成功后调。返回 (row_id, inserted)。
 
@@ -251,6 +364,10 @@ def record_outbound(
         text=text,
         msg_ref=msg_id,
         attachments=attachments,
+        platform=platform,
+        chat_type=chat_type,
+        meta_json=meta_json,
+        format=format,
     )
 
 
@@ -263,6 +380,9 @@ def record_broadcast_in(
     msg_ref: str,
     source_platform: str = "feishu",
     instance_id: str | None = None,
+    chat_type: str = "group",
+    meta_json: str = "",
+    format: str = "",
 ) -> tuple[Optional[int], bool]:
     """接收广播:peer 实例 HTTP POST 过来后,本实例写一行 'in'。
 
@@ -272,8 +392,8 @@ def record_broadcast_in(
     source 形如 'broadcast:<from_uuid>',与 (source, msg_ref) 配合做去重。
     sender_role='bot-broadcast' 让模型识别这是兄弟实例说的话。
 
-    source_platform:这条消息原本是哪个平台发的(lark/wechat/dingtalk),
-                    目前仅作信息保留,去重用 source 是 broadcast 前缀。
+    source_platform:这条消息原本是哪个平台发的(lark/wechat/dingtalk)——
+    2026-12-08 账本归一起同时落 platform 列（不再只是信息保留）。
     instance_id:写入目标实例库。master 进程中转广播时必传——若 master 本身
                  不在 ContextVar 默认值匹配的目标实例上,会写到错误的实例库。
     """
@@ -287,6 +407,10 @@ def record_broadcast_in(
         platform_sender=from_instance_id,
         sender_role="bot-broadcast",
         instance_id=instance_id,
+        platform=source_platform or "",
+        chat_type=chat_type,
+        meta_json=meta_json,
+        format=format,
     )
 
 
@@ -464,6 +588,94 @@ def last_inbound_per_sender(senders: list[str]) -> dict[str, dict]:
     return result
 
 
+def read_channel_history(
+    *,
+    platform: str | None = None,
+    conversation_id: str | None = None,
+    chat_type: str | None = None,
+    direction: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    query: str = "",
+    days: float = 0,
+) -> list[dict]:
+    """统一通道账本的读投影（conversation_log.read_conversation 的语义承接）。
+
+    多维过滤：platform / conversation_id（=chat_id）/ chat_type / direction /
+    query（text LIKE 关键词检索）/ days（最近 N 天窗口）。ORDER BY ts DESC
+    LIMIT/OFFSET——调用方自行反转成时间正序。
+
+    Returns:
+        [{id, platform, conversation_id, chat_type, direction, text,
+          sender_name, created_at, meta, attachments_json, format, ...}, ...]
+        （conversation_id/created_at 为 chat_id/ts 的兼容别名；meta 为
+         meta_json 的 JSON 解析结果，空=无）
+    """
+    try:
+        from domain.messages.migration import maybe_migrate_conversation_log
+
+        maybe_migrate_conversation_log()
+    except Exception:
+        logger.debug("conversation_log lazy migration check failed", exc_info=True)
+    try:
+        _ensure_schema()
+        where: list[str] = []
+        params: list = []
+        if platform:
+            where.append("platform=?")
+            params.append(platform)
+        if conversation_id:
+            where.append("chat_id=?")
+            params.append(conversation_id)
+        if chat_type:
+            where.append("chat_type=?")
+            params.append(chat_type)
+        if direction:
+            where.append("direction=?")
+            params.append(direction)
+        if query.strip():
+            where.append("text LIKE ?")
+            params.append(f"%{query.strip()}%")
+        if days and days > 0:
+            from datetime import timedelta
+
+            from domain.lifecycle.clock import now_dt
+
+            cutoff = (now_dt() - timedelta(days=float(days))).isoformat(timespec="seconds")
+            where.append("ts >= ?")
+            params.append(cutoff)
+
+        sql = "SELECT * FROM messages"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY ts DESC LIMIT ? OFFSET ?"
+        params.extend([str(limit), str(offset)])
+
+        conn = _connect(messages_db_path())
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        out = []
+        for r in rows:
+            d = dict(r)
+            # conversation_log 时代的字段别名（≈25 个调用点与 ≈20 个测试的
+            # 兼容面；批C 清扫后由直连读口消费原生字段）
+            d["conversation_id"] = d.get("chat_id", "")
+            d["created_at"] = d.get("ts", "")
+            mj = d.pop("meta_json", "") or ""
+            try:
+                d["meta"] = json.loads(mj) if mj else {}
+            except Exception:
+                d["meta"] = {}
+            out.append(d)
+        return out
+    except Exception as e:
+        logger.warning("read_channel_history failed: %s", e)
+        return []
+
+
 def list_plain_text(chat_id: str, limit: int = 30) -> str:
     """格式化成 chat_stream 段渲染需要的纯文本。
 
@@ -490,7 +702,14 @@ def list_plain_text(chat_id: str, limit: int = 30) -> str:
         # 让 chat_stream 段给模型看到"这里有图，需要用 sense_image 查看"
         atts = m.get("attachments") or []
         if atts:
-            att_hint = ", ".join(f"[附件 {a}]" for a in atts)
+            # 附件两种形态并存（2026-12-08 账本统一）：business 写 id 串、
+            # 通道写 {path,name,kind} 字典——渲染取对双方都有意义的名字
+            def _att_label(a):
+                if isinstance(a, dict):
+                    return str(a.get("name") or a.get("path") or "附件")
+                return str(a)
+
+            att_hint = ", ".join(f"[附件 {_att_label(a)}]" for a in atts)
             line += f" {att_hint}"
         lines.append(line)
     return "\n".join(lines)
@@ -503,8 +722,16 @@ __all__ = [
     "record_inbound",
     "record_outbound",
     "record_broadcast_in",
+    "read_channel_history",
     "list_messages",
     "list_plain_text",
     "last_inbound_per_sender",
+    "voice_channel_chat_id",
+    "is_app_group_channel",
+    "group_channel_id",
+    "group_id_from_channel",
+    "is_voice_channel",
+    "channel_chat_type",
+    "channel_platform",
 ]
 

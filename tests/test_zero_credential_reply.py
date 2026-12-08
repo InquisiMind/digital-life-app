@@ -37,20 +37,20 @@ def instance_dir(isolated_project):
 
 
 def _ledger_rows(iid: str) -> list[sqlite3.Row]:
-    """读实例账本——必须挂显式实例上下文（state.db 按实例定位；
-    裸读会落到兜底路径，全量套件里 ContextVar 还可能被前序测试污染）。"""
+    """读实例账本——必须挂显式实例上下文（账本按实例定位；
+    裸读会落到兜底路径，全量套件里 ContextVar 还可能被前序测试污染）。
+    2026-12-08 账本归一：账本=messages.db messages 表。"""
     import infrastructure.config as config_module
 
     token = config_module.set_current_instance_id(iid)
     try:
-        from domain.lifecycle.conversation_log import _ensure_table
+        from domain.messages import _ensure_schema, messages_db_path
 
-        _ensure_table()   # 建表（引导链退役后无人先写，读前自建）
-        db = config_module.get_instance_state_db_path()
-        conn = sqlite3.connect(str(db))
+        _ensure_schema()   # 建表（读前自建，触发存量回填钩子）
+        conn = sqlite3.connect(str(messages_db_path()))
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT * FROM conversation_log ORDER BY id"
+            "SELECT * FROM messages ORDER BY id"
         ).fetchall()
         conn.close()
         return rows

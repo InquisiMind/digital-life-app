@@ -1468,20 +1468,25 @@ async def get_conversations(request: web.Request) -> web.Response:
         try:
             db = get_instance_state_db_path(iid)
             if db.exists():
-                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-                try:
-                    # 单聊行预览=内部 IM（voice 通道；2026-11-07 zhp 定案：壳
-                    # 是内部 IM，飞书私聊在飞书看）——与对话框渲染严格一致；
-                    # 群消息逐成员落全量账本，也必须排除
-                    row = conn.execute(
-                        "SELECT text, created_at FROM conversation_log "
-                        "WHERE platform='voice' "
-                        "ORDER BY created_at DESC, id DESC LIMIT 1"
-                    ).fetchone()
-                finally:
-                    conn.close()
-                if row:
-                    last_text, last_at = str(row[0] or ""), str(row[1] or "")
+                # 2026-12-08 账本归一：对话账本=messages.db（messages 表）
+                from domain.messages import messages_db_path
+
+                mdb = messages_db_path(iid)
+                if mdb.exists():
+                    conn = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True)
+                    try:
+                        # 单聊行预览=内部 IM（voice 通道；2026-11-07 zhp 定案：壳
+                        # 是内部 IM，飞书私聊在飞书看）——与对话框渲染严格一致；
+                        # 群消息逐成员落全量账本，也必须排除
+                        row = conn.execute(
+                            "SELECT text, ts FROM messages "
+                            "WHERE platform='voice' "
+                            "ORDER BY ts DESC, id DESC LIMIT 1"
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    if row:
+                        last_text, last_at = str(row[0] or ""), str(row[1] or "")
         except Exception:  # noqa: BLE001 — 单实例读取失败只少一条摘要
             pass
         convs.append({
@@ -1494,13 +1499,13 @@ async def get_conversations(request: web.Request) -> web.Response:
         })
     try:
         from domain.app_groups import list_groups
-        from domain.lifecycle.conversation_log import group_channel_id
+        from domain.messages import group_channel_id, messages_db_path
 
         for g in list_groups():
             members = [str(m) for m in (g.get("members") or [])]
             lm = _group_last_message(
                 group_channel_id(g.get("gid") or ""), members,
-                get_instance_state_db_path,
+                messages_db_path,
             ) or {}
             who = lm.get("sender_name") or ""
             convs.append({
@@ -1520,7 +1525,7 @@ async def get_conversations(request: web.Request) -> web.Response:
 
 def _group_last_message(chan: str, members: list[str], db_path_fn) -> dict | None:
     """群通道末条消息：读第一个有该通道账本的成员库（消息逐成员落全量，
-    任一成员库都是完整流）。"""
+    任一成员库都是完整流）。2026-12-08 账本归一：账本=messages.db。"""
     import sqlite3
 
     for iid in members:
@@ -1531,8 +1536,8 @@ def _group_last_message(chan: str, members: list[str], db_path_fn) -> dict | Non
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             try:
                 row = conn.execute(
-                    "SELECT text, created_at, sender_name FROM conversation_log "
-                    "WHERE conversation_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                    "SELECT text, ts, sender_name FROM messages "
+                    "WHERE chat_id=? ORDER BY ts DESC, id DESC LIMIT 1",
                     (chan,),
                 ).fetchone()
             finally:
@@ -1547,7 +1552,7 @@ def _group_last_message(chan: str, members: list[str], db_path_fn) -> dict | Non
 
 # ── 群聊通道 API（2026-11-06 zhp：群=通道，复刻单聊通道逻辑）──────────
 # 群目录账本=domain/app_groups（data/groups.json）；消息账本=各成员实例
-# state.db conversation_log（conversation_id=app:group:<gid>, chat_type=group）。
+# messages.db（chat_id=app:group:<gid>, chat_type=group；2026-12-08 归一）。
 # 人类群消息=逐成员走通道统一入口 submit_voice_channel_message（落账+唤醒
 # 一件管完，与单聊同构）；agent 回群走 express channel=app:group:<gid>。
 
@@ -1598,8 +1603,7 @@ async def get_group_messages(request: web.Request) -> web.Response:
     import sqlite3
 
     from domain.app_groups import get_group
-    from domain.lifecycle.conversation_log import group_channel_id
-    from infrastructure.config import get_instance_state_db_path
+    from domain.messages import group_channel_id, messages_db_path
 
     gid = request.match_info["gid"]
     group = get_group(gid)
@@ -1613,26 +1617,27 @@ async def get_group_messages(request: web.Request) -> web.Response:
     rows: list[dict] = []
     rows_member = ""
     for iid in [str(m) for m in (group.get("members") or [])]:
-        db = get_instance_state_db_path(iid)
+        db = messages_db_path(iid)
         if not db or not db.exists():
             continue
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             try:
-                # attachments_json：2026-11-10 起带附件列；format：007 切片A 起
-                # 带格式列（老库无列时 PRAGMA 回退——键省略=存量路径）
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_log)").fetchall()}
-                sel = ["direction", "text", "sender_name", "created_at"]
+                # 2026-12-08 账本归一：消息账本=messages.db messages 表；
+                # attachments_json/format 列随归一必在（PRAGMA 回退保留防旧库）
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                sel = ["direction", "text", "sender_name", "ts AS created_at"]
                 if "attachments_json" in cols:
                     sel.append("attachments_json")
                 if "format" in cols:
                     sel.append("format")
                 cur = conn.execute(
-                    f"SELECT {', '.join(sel)} FROM conversation_log "
-                    "WHERE conversation_id=? ORDER BY created_at DESC, id DESC LIMIT ?",
+                    f"SELECT {', '.join(sel)} FROM messages "
+                    "WHERE chat_id=? ORDER BY ts DESC, id DESC LIMIT ?",
                     (chan, limit),
                 )
-                rows = [dict(zip(sel, r)) for r in cur.fetchall()]
+                keys = ["direction", "text", "sender_name", "created_at"] + sel[4:]
+                rows = [dict(zip(keys, r)) for r in cur.fetchall()]
             finally:
                 conn.close()
             if rows:

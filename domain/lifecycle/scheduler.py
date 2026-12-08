@@ -301,16 +301,12 @@ def _patch_dangling_tool_calls(messages: list[dict]) -> list[dict]:
 
 def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
                        created_before: float = 0.0) -> list[dict]:
-    """读一条对话流的近期消息（单一来源：conversation_log 对话账本）。
+    """读一条对话流的近期消息（单一来源：messages.db 统一通道账本）。
 
-    数据源（2026-12-08 读口倒置，zhp「近期流水只有我说的、没有他说的话」
-    根修）：旧实现「优先 messages.db，空才查 conversation_log」在实库上
-    塌缩成只读 messages.db——它全库只有入站行（各通道出站只落
-    conversation_log：语音 out 2112 / 群 out 90 / 飞书私聊 out 132，
-    messages.db 全库 out=0），近期流水块与发送拦截加载双双变成只有对方
-    没有我。实测 conversation_log 对每个通道都是超集（入站计数持平、
-    出站独有），对话流水归一对话账本；messages.db 只剩账本缺席时的兜底
-    （保留 12-02 双库动机对无窗口账通道的残余价值）。
+    2026-12-08 账本归一（zhp 拍板）：conversation_log 并入 messages.db，
+    一张账本=签收+对话正文+渲染元数据。本读口的历史（12-02 双库缝合→
+    12-08 读口倒置→归一）到此收口：只有一个源，「优先谁/兜底谁」的问题
+    随单一来源消失。
 
     返回 dict 含 sender_name / text / created_at。
 
@@ -330,39 +326,29 @@ def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
 
     try:
         import sqlite3 as _sql
-        from infrastructure.config import get_instance_state_db_path
-        conn = _sql.connect(str(get_instance_state_db_path()))
+
+        from domain.messages import _ensure_schema, messages_db_path
+
+        _ensure_schema()  # 咽喉点：首触触发旧 conversation_log 存量回填
+        conn = _sql.connect(str(messages_db_path()))
         conn.row_factory = _sql.Row
         rows = conn.execute(
-            """SELECT platform, direction, sender_name, text, created_at FROM conversation_log
-               WHERE conversation_id = ? ORDER BY id DESC LIMIT ?""",
+            """SELECT platform, direction, sender_name, text, ts AS created_at
+               FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?""",
             (chat_id, limit * 3 if created_before else limit),
         ).fetchall()
         conn.close()
-        # 倒序取出 → 反转成时间正序；007 切片A（FR-018/019）：写入侧已改存
-        # 全文，模型回看的 2000 裁剪移到本读取侧——只对 voice/app 行截（飞书
-        # 等外部平台从未截过，保持不变），字数与旧行为持平。
-        msgs = _filter_before(
+        # 倒序取出 → 反转成时间正序；007 切片A（FR-018/019）：写入侧存全文，
+        # 模型回看的 2000 裁剪在本读取侧——只对 voice/app 行截（飞书等外部
+        # 平台从未截过），字数与旧行为持平。
+        return _filter_before(
             [{"sender_name": r["sender_name"],
               "text": (r["text"][:2000]
                        if (r["platform"] or "") in ("voice", "app") else r["text"]),
               "created_at": r["created_at"]} for r in reversed(rows)],
             created_before, limit)
-        if msgs:
-            return msgs
     except Exception:
-        logger.debug("stream msgs from conversation_log failed", exc_info=True)
-
-    # 兜底：对话账本无此通道 → 回退 messages.db（保留 12-02 双库动机对
-    # 无窗口账通道的覆盖；正常通道不会走到这里——见 docstring 读口倒置）
-    try:
-        from domain.conversations import list_chat_messages
-        msgs = list_chat_messages(chat_id, limit=limit * 3 if created_before else limit)
-        msgs = _filter_before(msgs, created_before, limit)
-        if msgs:
-            return msgs
-    except Exception:
-        logger.debug("stream msgs from messages.db failed", exc_info=True)
+        logger.debug("stream msgs from channel ledger failed", exc_info=True)
     return []
 
 
@@ -472,10 +458,13 @@ def _stream_display_name(chat_id: str) -> str:
         return "私聊"
     try:
         import sqlite3 as _sql
-        from infrastructure.config import get_instance_state_db_path
-        conn = _sql.connect(str(get_instance_state_db_path()))
+
+        from domain.messages import _ensure_schema, messages_db_path
+
+        _ensure_schema()
+        conn = _sql.connect(str(messages_db_path()))
         row = conn.execute(
-            "SELECT chat_type FROM conversation_log WHERE conversation_id = ? LIMIT 1",
+            "SELECT chat_type FROM messages WHERE chat_id = ? LIMIT 1",
             (chat_id,),
         ).fetchone()
         conn.close()

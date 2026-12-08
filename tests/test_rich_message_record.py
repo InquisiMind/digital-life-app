@@ -58,19 +58,25 @@ def test_format_column_created_and_default_text(one_instance):
 
 
 def test_legacy_row_keeps_empty_format(one_instance):
-    """存量行（改造前写入，无 format 值）读出 format==''——显示按纯文本的判据。"""
-    import domain.lifecycle.conversation_log as cl
+    """存量行（改造前写入，无 format 值）读出 format==''——显示按纯文本的判据。
+    2026-12-08 账本归一：存量=messages 表直插省略 format 列（迁移搬来的行的形态）。"""
     import infrastructure.config as ic
+    from domain.messages import _connect, _ensure_schema, messages_db_path
 
     token = ic.set_current_instance_id("i-a")
     try:
-        conn = cl._ensure_table()
-        conn.execute(
-            "INSERT INTO conversation_log (platform, conversation_id, chat_type, direction,"
-            " text, sender_name, created_at, meta_json, attachments_json)"
-            " VALUES ('voice','customer:zhp_voice','dm','out','旧消息','甲','2026-01-01T00:00:00','','[]')")
-        conn.commit()
-        conn.close()
+        _ensure_schema()
+        conn = _connect(messages_db_path())
+        try:
+            conn.execute(
+                "INSERT INTO messages (ts, direction, source, chat_id, platform_sender,"
+                " sender_name, sender_role, text, msg_ref, attachments_json, platform,"
+                " chat_type)"
+                " VALUES ('2026-01-01T00:00:00','out','legacy','customer:zhp_voice','',"
+                "'甲','self','旧消息','legacy-1','[]','voice','dm')")
+            conn.commit()
+        finally:
+            conn.close()
     finally:
         ic.reset_current_instance_id(token)
     rows = _read_rows()
@@ -79,17 +85,20 @@ def test_legacy_row_keeps_empty_format(one_instance):
 
 
 def test_format_column_migration_idempotent(one_instance):
-    """_ensure_table 重复调用不炸、列恰一（老库 ALTER 幂等）。"""
-    import domain.lifecycle.conversation_log as cl
+    """_ensure_schema 重复调用不炸、列恰一（老库 PRAGMA-guard ALTER 幂等）。"""
     import infrastructure.config as ic
+    from domain.messages import _connect, _ensure_schema, messages_db_path
 
     token = ic.set_current_instance_id("i-a")
     try:
-        cl._ensure_table()
-        cl._ensure_table()
-        conn = cl._ensure_table()
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(conversation_log)").fetchall()]
-        conn.close()
+        _ensure_schema()
+        _ensure_schema()
+        _ensure_schema()
+        conn = _connect(messages_db_path())
+        try:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+        finally:
+            conn.close()
     finally:
         ic.reset_current_instance_id(token)
     assert cols.count("format") == 1, f"format 列应恰一：{cols}"

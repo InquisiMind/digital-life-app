@@ -2,6 +2,7 @@
 
 此前 sense_conversation 只能翻最近（limit/offset），找旧沟通无从下手。
 read_conversation 增加 query（LIKE 子串）+ days（时间圈范围）。
+2026-12-08 账本归一：存储=messages.db，桩走 _INSTANCE_DATA_PATH_OVERRIDE。
 """
 import datetime as _dt
 
@@ -13,12 +14,11 @@ from domain.lifecycle.conversation_log import log_conversation, read_conversatio
 
 @pytest.fixture
 def temp_db(tmp_path, monkeypatch):
-    # patch 必须打在 conversation_log 模块的名字上（from-import 已绑定）——
-    # 打在 infrastructure.config 上不生效=写进真实实例库的事故（2026-11-11）
-    monkeypatch.setattr(
-        "domain.lifecycle.conversation_log.get_instance_state_db_path",
-        lambda iid=None: tmp_path / "state.db",
-    )
+    # 账本归一后存储在 messages.db：走 domain.messages 的测试钩子重定向
+    # 实例 data 目录（写进真实实例库的事故防线，2026-11-11 教训沿用）
+    import domain.messages as dm
+
+    monkeypatch.setattr(dm, "_INSTANCE_DATA_PATH_OVERRIDE", tmp_path)
     yield tmp_path
 
 
@@ -53,14 +53,15 @@ def test_query_scopes_across_conversations(temp_db):
 
 def test_days_window_bounds_results(temp_db, monkeypatch):
     _seed()
-    # 冻结时钟到 40 天前写入一条旧记录（写完立即恢复真时钟）
+    # 冻结时钟到 40 天前写入一条旧记录（写完立即恢复真时钟）——账本时间戳
+    # 走 clock.now_dt（messages._now_iso 内部），patch 点不变
     real_now_dt = clock.now_dt
     past = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=40)
-    monkeypatch.setattr("domain.lifecycle.conversation_log.clock.now_dt", lambda: past)
+    monkeypatch.setattr("domain.lifecycle.clock.now_dt", lambda: past)
     log_conversation(platform="voice", conversation_id="customer:zhp_voice",
                      chat_type="dm", direction="in",
                      text="一个月前聊过旧手机的调研", sender_name="李明")
-    monkeypatch.setattr("domain.lifecycle.conversation_log.clock.now_dt", real_now_dt)
+    monkeypatch.setattr("domain.lifecycle.clock.now_dt", real_now_dt)
     # days=30：40 天前的记录在窗外，近期记录在窗内
     hits = read_conversation(query="调研", days=30)
     assert hits and all("旧手机" not in h["text"] for h in hits)

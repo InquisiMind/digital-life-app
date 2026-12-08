@@ -1360,13 +1360,14 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                         err = None
                     logger.info("send_message: sent OK (segments=%d/%d)",
                                 seg_sent, seg_total)
-                    # Fan-out 到群消息聚合库 + fan-out 给其他实例事件。
-                    # ⚠️ 必须用 real_chat_type=='group'（与 conversation_log 写入同源），
+                    # Fan-out 给其他实例事件（账本归一 2026-12-08：本实例的账
+                    # 由下方统一一次写，publish_chat_message 的 record_outbound
+                    # 双写退役——这里只剩广播副作用）。
+                    # ⚠️ 必须用 real_chat_type=='group'（与下方账写入同源），
                     # 不能用 _is_group_send——后者在 oc_ 私聊被 rewrite 成 lark:group:oc_xxx
-                    # 时也是 True，会把私聊误广播给兄弟实例 + 写进群聚合库（隐私泄漏）。
+                    # 时也是 True，会把私聊误广播给兄弟实例（隐私泄漏）。
                     if real_chat_type == "group":
                         try:
-                            from domain.conversations import publish_chat_message
                             from infrastructure.config import get_app_instance_id, get_instance_display_name
                             sender_iid = get_app_instance_id() or ""
                             sender_display = get_instance_display_name() or "Zero"
@@ -1386,15 +1387,24 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                             # open_id，任一对应 kind=bot 联系人→本次不广播。
                             _mentioned_ids = _re.findall(_at_pat, send_text)
                             _skip_broadcast = bool(_mentioned_ids) and any_id_is_bot("feishu", _mentioned_ids)
-                            publish_chat_message(
-                                chat_id=target_chat,
-                                sender_id=sender_iid,
-                                sender_name=sender_display,
-                                text=plain_text,
-                                msg_id="",
-                                sender_kind="bot",
-                                broadcast=not _skip_broadcast,
-                            )
+                            if _skip_broadcast:
+                                logger.info(
+                                    "send_message: broadcast skipped (text @-mentioned a bot peer, chat=%s)",
+                                    target_chat[:16],
+                                )
+                            else:
+                                from domain.messages.broadcast import broadcast_outbound
+                                delivered = broadcast_outbound(
+                                    from_instance_id=sender_iid,
+                                    from_display_name=sender_display,
+                                    chat_id=target_chat,
+                                    text=plain_text,
+                                    msg_ref="",
+                                )
+                                logger.info(
+                                    "send_message: broadcast delivered to %d peer(s) (chat=%s)",
+                                    delivered, target_chat[:16],
+                                )
                         except Exception as exc:
                             # 升级到 warning 之前是 debug——历史上 fan_out 静默失败过
                             # （sibling 没收到消息、模型误以为已通知）。
@@ -1478,9 +1488,11 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
             if not out_sender:
                 out_sender = "我"  # 退化兜底
 
-            # conversation_log 只存可读文本（不含 <at user_id="ou_xxx"></at>)
-            # 用 contacts 反查 mentioned open_id → @<name>；未命中的 ou 用 "用户短码"
-            log_text = text[:300]
+            # 账本只存可读文本（不含 <at user_id="ou_xxx"></at>)：
+            # contacts 反查 mentioned open_id → @<name>；未命中的 ou 用 "用户短码"。
+            # 全文入库（2026-12-08 归一：本行是唯一账行，FR-019 全文契约；
+            # 读侧 sense_conversation 自带 [:300] 展示裁剪）
+            log_text = text
             try:
                 import re as _re_at_strip
                 from domain.contacts import lookup_name
