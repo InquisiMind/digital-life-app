@@ -42,11 +42,13 @@ class ForegroundPolicy:
     """切会话要让微信到前台一两秒。只有用户一段时间没碰键盘鼠标时才动；allowed 为 False 时完全不抢前台。"""
 
     allowed: bool = True
-    idle_keyboard_s: float = 1.5
-    """停键多久算「停手」。3 秒时人打字的句间停顿根本够不着门槛，要等一个真正长停顿；
-    1.5 秒在「不打断」和「时效」之间是实测合算的点（12-09 用户要求压缩全链路时效）。"""
+    idle_keyboard_s: float = 1.2
+    """停键多久算「停手」。3 秒时人打字的句间停顿根本够不着门槛；1.5 秒在你连续打字时
+    也会让发送干等十几秒（12-09 实测 21.9s 里 18s 是等空档），1.2 秒是你拍板的时效点。"""
     idle_mouse_s: float = 0.5
-    idle_wait_timeout_s: float = 60.0
+    idle_wait_timeout_s: float = 12.0
+    """等停手空档的上限。等不到就不抢前台、快速报「你正忙」，调用方可稍后重试
+    （12-09 你拍板：从 60 秒压到 12 秒，宁可快速失败也不让你干等）。"""
 
 
 @dataclass(frozen=True)
