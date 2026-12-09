@@ -43,12 +43,18 @@ class StandbySegmenter:
     段（呼吸/碰撞噪点）丢弃（b""）。播报期弃权由调用方把关（不喂帧）。
 
     absorb 返回：None=未收口；bytes=收口段（b""=噪点弃）。"""
-    QUIET_END_S = 1.2
+    QUIET_END_S = 0.8   # 静音收口（2026-12-09 zhp「反应慢」提速：1.2→0.8，
+    #                    词间停顿 0.3~0.6s 不劈句；env 可调免重部署）
     MIN_SEGMENT_BYTES = 3200   # 16k*2B=32KB/s，0.1s 以下不算话
 
     def __init__(self) -> None:
         self.buf = bytearray()
         self.last_speech: float | None = None   # None=无话中（0.0 是合法锚点）
+        try:
+            self.QUIET_END_S = float(
+                os.environ.get("DIGITAL_LIFE_STANDBY_QUIET_END") or 0.8)
+        except Exception:
+            pass
 
     def absorb(self, pcm: bytes, vad_speech: bool, now: float):
         if vad_speech:

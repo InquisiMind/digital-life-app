@@ -1304,6 +1304,30 @@ class WebVoiceSession:
         except Exception as exc:
             logger.info("standby local transcribe failed: %s", exc)
             return
+        # 段取证（2026-12-09 实弹：真声段转写出 'ま。'/'그。' 级乱码=近静音
+        # 幻觉签名，需验段内音频到底削没削）：字节数+RMS 恒记；空/超短文本
+        # 段落盘 wav（root/var/run/voice/standby_tap/）供直接听。
+        import array as _array
+        import math as _math
+        _a = _array.array("h")
+        _a.frombytes(pcm[: len(pcm) // 2 * 2])
+        _rms = _math.sqrt(sum(x * x for x in _a) / len(_a)) if len(_a) else 0
+        logger.info("standby segment: bytes=%d rms=%.0f text=%r",
+                    len(pcm), _rms, (text or "")[:20])
+        if not text or len(text.strip()) <= 2:
+            try:
+                import wave as _wave
+                _dir = os.path.join(os.getcwd(), "var", "run", "voice",
+                                    "standby_tap")
+                os.makedirs(_dir, exist_ok=True)
+                _f = os.path.join(_dir, time.strftime("%H%M%S") + ".wav")
+                with _wave.open(_f, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(pcm)
+            except Exception:
+                pass
         if not text:
             return
         logger.info("standby local heard: %r", text[:40])
@@ -1343,7 +1367,13 @@ class WebVoiceSession:
             if self._standby_local_active():
                 if self._stream_creating:
                     return True   # 开流中：帧照走 preroll，云流就绪即接管
-                self._standby_local_gate(pcm, bool(vad_speech))
+                # ns 判「剥离为空」的帧不进段（zhp 12-03「剥离为空不投递」
+                # 延到本地段器）：壳零音频帧+VAD 误跳会攒出 rms=0 幻觉段
+                # （17:05:12 实弹 'ま。'/'그。' 级乱码）。
+                self._standby_local_gate(
+                    pcm,
+                    bool(vad_speech) and getattr(self, "_ns_last_vad", None) is not False,
+                )
                 return False      # 值守期一律不开云流
             # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
             # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋
@@ -1501,6 +1531,7 @@ class WebVoiceSession:
         # AEC 把 TTS 回声与抢话一起衰减，GTCRN 对衰减残段剥成空——"剥离为空"
         # 在播报中不是幽灵证据，是双讲的常态；此时信原始 Silero。
         _ns_mode = (os.getenv("NS_GATE_MODE") or "shadow").strip().lower()
+        self._ns_last_vad = None   # 本帧 ns 判据（None=ns 未裁决；供值守段器滤幽灵）
         if (
             _ns_mode != "off"
             and self._ns_gate.available
@@ -1509,6 +1540,7 @@ class WebVoiceSession:
         ):
             _ns_vad = self._ns_gate.feed(pcm)
             if _ns_vad is not None:
+                self._ns_last_vad = _ns_vad
                 if vad_speech and not _ns_vad:
                     if _ns_mode == "enforce":
                         vad_speech = False   # 剥离为空：不开流、不刷新话音计时

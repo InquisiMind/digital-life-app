@@ -64,6 +64,25 @@ def test_standby_local_enabled_env(monkeypatch):
     assert standby.standby_local_enabled() is False
 
 
+def test_segmenter_quiet_end_env_override(monkeypatch):
+    """收口窗 env 可调（DIGITAL_LIFE_STANDBY_QUIET_END，缺省 0.8 提速）。"""
+    monkeypatch.delenv("DIGITAL_LIFE_STANDBY_QUIET_END", raising=False)
+    assert _seg().QUIET_END_S == 0.8
+    monkeypatch.setenv("DIGITAL_LIFE_STANDBY_QUIET_END", "1.2")
+    assert _seg().QUIET_END_S == 1.2
+
+
+def test_gate_ghost_frames_not_absorbed():
+    """ns 判「剥离为空」的帧不进段（壳零音频+VAD 误跳=rms=0 幻觉段）。"""
+    s = _session()
+    s._ns_last_vad = False
+    assert s._wake_gate_permits(b"\x01" * 3200, True) is False
+    assert len(s._standby_seg.buf) == 0             # 幽灵帧弃
+    s._ns_last_vad = None
+    assert s._wake_gate_permits(b"\x02" * 3200, True) is False
+    assert len(s._standby_seg.buf) == 3200          # 未裁决帧直通
+
+
 # ── 会话接线（__new__ 最小态） ────────────────────────────────────────────
 
 class _FakeASR:
@@ -93,6 +112,7 @@ def _session(fake_asr=None, silent=True):
     s._silent_buf = []
     s._in_silent = lambda: silent
     s._tts_echo_suspect = lambda: False   # 播报期弃权判据之一（生产读 TTS 标记态）
+    s._ns_last_vad = None                 # ns 判据缺省未裁决（幽灵滤直通）
     s._sentence_gate_lock = threading.Lock()   # 生产 _on_sentence 串行闸同型
     s.sentences = []          # 文本交接：_on_sentence 投递记录
     s._on_sentence = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
