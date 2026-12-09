@@ -754,11 +754,16 @@ class WeChatDriver:
             box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
             pasted = False
             try:
+                # 贴前先清框：上一轮残留（读回误判会再贴，名字会翻倍）不能带进来
+                self.backend.post_key(self.pid, "a", ("cmd",))
+                self.backend.post_key(self.pid, "delete")
+                self._sleep(0.15)
                 for paste_round in range(3):
                     self.backend.post_key(self.pid, "v", ("cmd",))
-                    self._sleep(0.4)
+                    self._sleep(0.45)
                     try:
-                        box_frame = self.perceiver.frames.capture_region(box_strip)
+                        # fresh=True：读回验证必须用单发直拍，常驻流的帧可能比按键还老
+                        box_frame = self.perceiver.frames.capture_region(box_strip, fresh=True)
                         box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
                     except Exception:  # noqa: BLE001 - 截不到就再贴一轮
                         self._sleep(0.3)

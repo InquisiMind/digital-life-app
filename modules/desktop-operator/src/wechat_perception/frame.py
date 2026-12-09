@@ -531,6 +531,7 @@ def _ensure_daemon(helper: Path, sock: Path) -> bool:
 
 def _capture_window_via_helper(
     spec: str, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
+    daemon: bool = True,
 ) -> tuple[np.ndarray, int, int]:
     """让截图助手截一个窗口（"窗口id"）或屏幕矩形（"rect:X,Y,W,H"），返回 (像素, 宽, 高)。
     助手是同一个可执行文件，同时跑两个会互踢，所以按次加锁。"""
@@ -540,7 +541,8 @@ def _capture_window_via_helper(
     # 常驻流快道：rect 一律先问 daemon，应答 NOP 或失手再落单发老路。只在真实
     # 运行走（helper 在缓存目录下——测试传的临时路径不进快道；没被环境关掉）。
     if (
-        spec.startswith("rect:")
+        daemon
+        and spec.startswith("rect:")
         and not os.environ.get("DESKOP_NO_DAEMON")
         and str(helper).startswith(str(helper_root()))
     ):
@@ -702,7 +704,7 @@ class FrameSource:
         self._last = frame
         return frame
 
-    def capture_region(self, bounds: Box) -> Frame:
+    def capture_region(self, bounds: Box, *, fresh: bool = False) -> Frame:
         """按屏幕矩形截一帧（全局逻辑点，图里合成该区域上所有在屏窗口）。优先截图助手。
 
         微信 4.2 的搜索下拉是独立悬浮窗：按窗口 id 截主窗看不见它，壳的窗口清单又
@@ -712,7 +714,10 @@ class FrameSource:
 
         区域帧走独立角色（"-region"）的助手二进制和锁：搜索切换一轮要用 3-6 张区域
         帧，和高频轮询的主路径分道走，replayd 按可执行路径配对就永远配不上——同名
-        并发一撞就是 30 秒互卡（2026-12-08 深夜实测：王雷切换一轮吃 8-10 秒卡顿）。"""
+        并发一撞就是 30 秒互卡（2026-12-08 深夜实测：王雷切换一轮吃 8-10 秒卡顿）。
+        fresh=True 走单发直拍不吃常驻流：常驻流的帧可以比刚发生的按键早零点几秒
+        （12-09 粘贴读回事故：读到贴之前的旧帧，验证判「没贴上」又贴一遍，名字翻倍）。
+        「做完一个动作立刻读回验证」的帧一律 fresh。"""
         l, t, r, b = bounds
         rgba = None
         image = None
@@ -722,7 +727,7 @@ class FrameSource:
                 self._mode = "helper"
                 rgba, _, _ = _capture_window_via_helper(
                     f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper,
-                    lock_path=str(helper_lock_path("region")))
+                    lock_path=str(helper_lock_path("region")), daemon=not fresh)
             elif self._capture == "helper":
                 raise FrameError(HELPER_UNAVAILABLE)
         if rgba is None:
