@@ -66,6 +66,15 @@ digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操
 
 ## 装和跑
 
+**先说 key：模块本身不需要配任何 key。** 识别用的是 macOS 系统自带的 Vision（本机、离线、零调用费），打字点击是系统接口，都不走云端。唯一涉及令牌的是：装进引擎时引擎**自动**签发一个模块令牌（`dlk_…`）并写进凭据文件，人不用管、也不该到处抄。智能体（比如小满）要动脑子的大模型 key 是**引擎侧**的模型配置（digital-life 的模型设置），跟这个模块无关——换模型、换厂商都不用动模块。
+
+**拿到包以后的四步**（压缩包解开是一个 `desktop-operator/` 目录）：
+
+1. **装**：当 digital-life 的模块用 `digital-life module install <目录>`（或模块中心「从目录安装」）；不当模块、只想独立跑就跳到下面"独立跑"。
+2. **给权限**：系统设置 → 隐私与安全性，给**辅助功能**（读界面、打字、点击都要）和**录屏**（读消息判左右要用）授权。授权是按"谁拉起的进程"算的：引擎托管时给引擎（Digital Life.app），终端跑就给终端。`deskop status` 最后几行会说权限齐不齐。
+3. **装命令行工具**：`xcode-select --install`。首次点击和首次截图会现场编译两个小助手（点几秒，一次性）。
+4. **试一把**：`./deskop status` 看现状；`./deskop send 文件传输助手 "你好"` 发一条。默认只放行了文件传输助手；要发给真人会话，`deskop allow 会话名` 放行。
+
 **当 digital-life 的模块**（推荐）：模块中心 → 事件与模块 → 添加模块 → 从目录安装 → 选 `desktop-operator` → 看清授权项 → 确认。或者命令行 `digital-life module install modules/desktop-operator`。装完之后：
 
 - MCP 服务 `deskop` 写进了引擎配置，12 个工具以 `mcp_deskop_` 开头注册进工具面，默认全部可见（见下面"给智能体的那一面"）。
@@ -180,17 +189,17 @@ deskop tools / config show|init|path
 {
   "send":     {"allowlist": ["文件传输助手"], "mode": "assist", "per_chat_min_interval_s": 3, "per_minute": 10, "per_hour": 60, "per_day": 200},
   "events":   {"allowlist": ["文件传输助手"], "poll_interval_s": 0.5, "debounce_s": 1.5},
-  "foreground": {"allowed": true, "idle_keyboard_s": 3, "idle_mouse_s": 0.5, "idle_wait_timeout_s": 60},
+  "foreground": {"allowed": true, "idle_keyboard_s": 1.2, "idle_mouse_s": 0.5, "idle_wait_timeout_s": 12},
   "privacy":  {"expose_names": false, "trace_text": false},
-  "apps":     {"allowlist": [], "menu": false},
-  "auto_release_s": 120
+  "apps":     {"allowlist": [], "menu": false}
 }
 ```
 
 - `send.mode`：`assist` 是名单内直接发、名单外要人放行；`deny` 是只读，谁都不能发。
 - `foreground.allowed` 设成 `false`：完全不抢前台，于是只能在已经开着的会话里发。
+- `foreground.idle_keyboard_s` / `idle_wait_timeout_s`：抢前台前等用户停手的门槛和上限（12-09 拍板 1.2s / 12s）。等不到不抢前台，快速报「你正忙」。
 - `apps.allowlist` 里写应用名或 bundle id；按菜单项另有一把锁 `apps.menu`，默认关着。
-- `auto_release_s`：我们切过去的会话，多少秒没人动就切回去；`0` 是不自动切回。
+- 发送成功 2 秒后自动把前台还原给原来的应用（不动微信内部会话）；切回会话只留给显式的 `deskop release`。
 - 改完配置要重启常驻服务才生效：`deskop stop-service`。引擎托管时它会由引擎重新拉起；待命的下一次调用再起。
 
 配置放在模块自己的状态目录，不放在引擎的模块数据目录：常驻服务有两种启动方式，两边必须读到同一份配置，所以 `module.yaml` 里 `config_schema` 留空。
