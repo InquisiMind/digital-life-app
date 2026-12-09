@@ -1305,10 +1305,12 @@ class WebVoiceSession:
         out = self._standby_seg.absorb(pcm, vad, time.time())
         if not out:
             return   # 未收口 / 噪点弃
-        threading.Thread(target=self._standby_local_judge, args=(out,),
+        win = self._standby_seg.last_voice_window
+        threading.Thread(target=self._standby_local_judge, args=(out, win),
                          name="standby-local-judge", daemon=True).start()
 
-    def _standby_local_judge(self, pcm: bytes) -> None:
+    def _standby_local_judge(self, pcm: bytes,
+                             voice_window: tuple | None = None) -> None:
         """段裁判：本地转写→唤醒判定→**文本交接**（2026-12-09 zhp 定）。
 
         命中→本地文本直接投递（走 _on_sentence 全链=声纹/回声闸/队列/
@@ -1347,7 +1349,14 @@ class WebVoiceSession:
                 pass
         if not text:
             return
-        logger.info("standby local heard: %r", text[:40])
+        if voice_window and voice_window[0]:
+            _vw = time.strftime("%H:%M:%S", time.localtime(voice_window[0]))
+            _vc = (time.strftime("%H:%M:%S", time.localtime(voice_window[1]))
+                   if voice_window[1] else "?")
+            logger.info("standby local heard (voice %s→%s): %r",
+                        _vw, _vc, text[:40])
+        else:
+            logger.info("standby local heard: %r", text[:40])
         try:
             from infrastructure.perception.voice_router import wake_hit_in_text
             kw = wake_hit_in_text(text, self._wake_keywords())

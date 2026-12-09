@@ -45,9 +45,16 @@ class StandbySegmenter:
     #                          转写出 'ま。'/'그。' 幻觉；真声实测 262~824；
     #                          env DIGITAL_LIFE_STANDBY_MIN_RMS 可调）
 
+    PREROLL_BYTES = 19200    # 0.6s 回看缓冲：开口首词（唤醒词恰在句首）被
+    #                        VAD 起振延迟截掉=重启后第一句小满丢失案（20:36
+    #                        实弹「重庆想买你在吗」疑丢句头「小满，」）
+
     def __init__(self) -> None:
         self.buf = bytearray()
         self.last_speech: float | None = None   # None=无话中（0.0 是合法锚点）
+        self.pre = bytearray()          # 开口回看环（恒滚存最近 0.6s）
+        self._open_at: float | None = None
+        self.last_voice_window: tuple | None = None  # (声音起点, 收口) 供日志
         try:
             self.QUIET_END_S = float(
                 os.environ.get("DIGITAL_LIFE_STANDBY_QUIET_END") or 0.8)
@@ -64,29 +71,44 @@ class StandbySegmenter:
             if (self.buf and self.last_speech is not None
                     and (now - self.last_speech > self.QUIET_END_S
                          or len(self.buf) >= self.MAX_SEGMENT_BYTES)):
-                out = self._close()
+                out = self._close(now)
                 self.buf.extend(pcm)
+                self._open_at = now
                 self.last_speech = now
                 return out or None
+            if not self.buf:                      # 开段：先垫回看缓冲
+                self._open_at = now - len(self.pre) / 32000.0
+                self.buf.extend(self.pre)
+                self.pre.clear()
             self.buf.extend(pcm)
             self.last_speech = now
             return None
         if (self.buf and self.last_speech is not None
                 and (now - self.last_speech > self.QUIET_END_S
                      or len(self.buf) >= self.MAX_SEGMENT_BYTES)):
-            return self._close() or None
+            return self._close(now) or None
         # 段开着且未到收口：非人声帧也续录。VAD 词中掉线会把尾字截走
         # （18:51 实弹段 0.64s/原声 1.32s 腰斩案），与云路 SPEAK_HOLD
         # 「人声后句尾静音全量放行」同构；计时锚不刷新（last_speech 仍
         # 归最后真声帧），收口窗到点照关。
         if self.buf:
             self.buf.extend(pcm)
+        else:
+            self._feed_preroll(pcm)               # 无段时滚存回看
         return None
 
-    def _close(self) -> bytes:
+    def _feed_preroll(self, pcm: bytes) -> None:
+        self.pre.extend(pcm)
+        if len(self.pre) > self.PREROLL_BYTES:
+            del self.pre[: len(self.pre) - self.PREROLL_BYTES]
+
+    def _close(self, now: float | None = None) -> bytes:
         out = bytes(self.buf)
         self.buf.clear()
         self.last_speech = None
+        self.last_voice_window = (self._open_at, now)
+        self._open_at = None
+        self.pre.clear()                          # 段尾已含，下段重新滚存
         if len(out) < self.MIN_SEGMENT_BYTES:
             return b""
         # 能量地板：低于地板=近静音/幽灵帧攒的段，喂转写只会出幻觉
@@ -108,6 +130,7 @@ class StandbySegmenter:
         """清段（投递后云流接管后续话，段残留无意义）。"""
         self.buf.clear()
         self.last_speech = None
+        self.pre.clear()
 
     def flush(self) -> bytes:
         """强制收口（会话停止/值守退出时调用）。"""

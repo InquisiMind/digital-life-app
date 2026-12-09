@@ -359,3 +359,30 @@ def test_wake_keywords_still_empty_alerts_once(monkeypatch):
     assert s._wake_keywords() == []
     assert s._wake_keywords() == []
     assert seen == ["standby_wake_words_empty"]   # 只告一次
+
+
+def test_segmenter_preroll_recovers_head():
+    """0.6s 回看缓冲：开口首词（唤醒词恰在句首）被 VAD 起振延迟截掉时，
+    段头由回看垫回（20:36 重启后首句「小满」丢失案）。"""
+    s = _seg()
+    s.absorb(b"\xaa" * 19200, False, 0.0)     # 安静期滚存 0.6s（句头「小满」）
+    assert s.absorb(b"\x01" * 3200, True, 0.7) is None   # VAD 起振才开段
+    assert s.buf[:19200] == b"\xaa" * 19200   # 句头被垫回
+    assert s.absorb(b"\x00" * 3200, False, 1.4) is None  # 0.7s<0.8 窗内续录
+    out = s.absorb(b"\x00" * 16, False, 1.6)             # 0.9s>0.8 收口
+    assert out == b"\xaa" * 19200 + b"\x01" * 3200 + b"\x00" * 3200
+    assert s.last_voice_window == (0.7 - 0.6, 1.6)   # 声音起点含回看
+    assert s.pre == bytearray()               # 不重复垫
+
+
+def test_segmenter_preroll_no_dup_after_close():
+    """收口清回看：下一段不会垫进上一段的尾巴。"""
+    s = _seg()
+    s.absorb(b"\xaa" * 3200, True, 0.0)
+    s.absorb(b"\x00" * 1600, False, 0.5)
+    out = s.absorb(b"\x00" * 1600, False, 0.9)   # 收口
+    assert out is not None
+    assert s.pre == bytearray()
+    s.absorb(b"\xbb" * 3200, False, 1.2)         # 静默滚存
+    s.absorb(b"\x01" * 3200, True, 1.5)          # 开段
+    assert s.buf[:3200] == b"\xbb" * 3200        # 只垫本段前的静默帧
