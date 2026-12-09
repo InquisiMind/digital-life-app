@@ -721,6 +721,7 @@ class WeChatDriver:
         self._ensure_front()
         why = "没试"
         overlay_open = False   # 浮层一旦开过，收场就得清（不清就带残留词留在人屏幕上）
+        box_ready = False      # 框里已核实有目标名：后续轮次不再动框，只重试读结果
         for attempt in range(3):
             self._ensure_front()   # 每轮重新确保前台
             self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 王雷轮），每轮重取几何
@@ -735,92 +736,98 @@ class WeChatDriver:
             l, t, r, b = self.perceiver.target.bounds
             w, h = r - l, b - t
             results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
-            ok, why = self._cv_click(point)
-            if not ok:
-                if overlay_open:
-                    self._search_dismiss()
-                return False, f"搜索框没点成：{why}"
-            activated = False
-            probe_cv = None
-            probe_frames = 0
-            probe_failed = 0
-            probe_started = self._clock()
-            for _ in range(8):
-                self._sleep(0.25 if probe_cv is None else 0.3)   # 下拉出现通常在半秒内，第一拍快探
-                _at = self._clock()
-                try:
-                    probe = self.perceiver.frames.capture_region(results_region)
-                except Exception:  # noqa: BLE001 - 截不到就再等一轮
-                    probe_failed += 1
-                    if self.tracer is not None:
-                        self.tracer.log("wechat.search-probe", ok=False, failed=probe_failed,
-                                        seconds=round(self._clock() - _at, 2))
-                    continue
-                probe_frames += 1
-                cv_probe = WechatCvBackend(probe, self.perceiver.ocr_engine)
-                probe_cv = cv_probe
-                texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
-                if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
-                    activated = True
-                    overlay_open = True
-                    break
-            if self.tracer is not None:
-                self.tracer.log("wechat.search-probe", ok=activated, frames=probe_frames, failed=probe_failed,
-                                seconds=round(self._clock() - probe_started, 2))
-            if not activated:
-                # 两类失败要分开说（12-09 实证：点击其实成功、是读回瞎了——截屏撞车/弹窗挡着），
-                # 一律说「浮层没出现」会把眼睛的病当成手的病
-                if probe_cv is None:
-                    why = "浮层开没开验证不了：这轮一张区域帧都没拍到（截屏一直失败）"
-                else:
-                    why = f"搜索浮层没出现：点了，等了 {self._clock() - probe_started:.1f} 秒拍了 {probe_frames} 帧，帧里没有浮层签名"
-                    self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
-                self._sleep(1.0)   # 不按 Esc（整条搜索路禁 Esc）：下一轮点搜索框会重置状态
-                continue
-            previous = self.backend.clipboard_read()
-            self.backend.clipboard_write(name)
-            # 粘贴读回（12-09 事故）：cmd+v 是异步投递，投完立刻还剪贴板，微信消费时
-            # 粘到的就是人家的旧剪贴板——浮层开了、框是空的。粘没粘进以浮层顶带里
-            # 出现目标名为准，没进就再贴，三轮不进记下原因；验证过了才还剪贴板。
-            pl, pt2, pr, pb = cv.screen.win_list
-            box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
-            pasted = True      # 缺省当贴上了：只有「读回成功且没见名字」才改判
-            readback_ok = False
-            try:
-                for paste_round in range(3):
-                    # 贴前清框，每一轮都清：上一轮残留不能带进来（再贴不清框，
-                    # 读回误判一次名字就翻一倍——19:20 王雷轮 王雷王雷王雷 实证）
-                    self.backend.post_key(self.pid, "a", ("cmd",))
-                    self._sleep(0.1)
-                    self.backend.post_key(self.pid, "delete")
-                    self._sleep(0.15)
-                    self.backend.post_key(self.pid, "v", ("cmd",))
-                    self._sleep(0.45)
+            if box_ready:
+                # 粘贴已核实：读结果失败只许重读，不许清框重贴——眼睛瞎时把做对的事
+                # 推倒重来，人看到的就是「输入→删除→重输」的神经病循环（19:40 FTZ 轮）
+                texts = [""]   # 空 baseline：结果区一有内容就算刷新
+            else:
+                ok, why = self._cv_click(point)
+                if not ok:
+                    if overlay_open:
+                        self._search_dismiss()
+                    return False, f"搜索框没点成：{why}"
+                activated = False
+                probe_cv = None
+                probe_frames = 0
+                probe_failed = 0
+                probe_started = self._clock()
+                for _ in range(8):
+                    self._sleep(0.25 if probe_cv is None else 0.3)   # 下拉出现通常在半秒内，第一拍快探
+                    _at = self._clock()
                     try:
-                        # fresh=True：读回验证必须用单发直拍，常驻流的帧可能比按键还老
-                        box_frame = self.perceiver.frames.capture_region(box_strip, fresh=True)
-                        box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
-                    except Exception:  # noqa: BLE001 - 验证不了就当贴上了，往下走
-                        readback_ok = False
-                        break
-                    readback_ok = True
-                    # 走到第二轮的唯一路径就是「读回成功且没见名字」：授权弹窗开着时
-                    # 系统挡一切截屏，把「验证不了」当「没贴上」就是三连贴的病根
-                    pasted = any(_paste_landed("".join((x.text or "").split()), name)
-                                 for x in box_cv.screen.ocr(box_strip))
-                    if pasted:
+                        probe = self.perceiver.frames.capture_region(results_region)
+                    except Exception:  # noqa: BLE001 - 截不到就再等一轮
+                        probe_failed += 1
+                        if self.tracer is not None:
+                            self.tracer.log("wechat.search-probe", ok=False, failed=probe_failed,
+                                            seconds=round(self._clock() - _at, 2))
+                        continue
+                    probe_frames += 1
+                    cv_probe = WechatCvBackend(probe, self.perceiver.ocr_engine)
+                    probe_cv = cv_probe
+                    texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
+                    if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
+                        activated = True
+                        overlay_open = True
                         break
                 if self.tracer is not None:
-                    self.tracer.log("wechat.paste", ok=pasted, rounds=paste_round + 1)
-            finally:
-                if previous:
-                    self.backend.clipboard_write(previous)   # 还人家剪贴板（要还也等粘实了再还）
-            if not pasted:
-                why = "名字没粘进搜索框（读回确认框里没有名字）"
-                if probe_cv is not None:
-                    self._dump_search_scene(name, probe_cv, how=f"nopaste-{attempt}")
-                self._sleep(1.0)
-                continue
+                    self.tracer.log("wechat.search-probe", ok=activated, frames=probe_frames, failed=probe_failed,
+                                    seconds=round(self._clock() - probe_started, 2))
+                if not activated:
+                    # 两类失败要分开说（12-09 实证：点击其实成功、是读回瞎了——截屏撞车/弹窗挡着），
+                    # 一律说「浮层没出现」会把眼睛的病当成手的病
+                    if probe_cv is None:
+                        why = "浮层开没开验证不了：这轮一张区域帧都没拍到（截屏一直失败）"
+                    else:
+                        why = f"搜索浮层没出现：点了，等了 {self._clock() - probe_started:.1f} 秒拍了 {probe_frames} 帧，帧里没有浮层签名"
+                        self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
+                    self._sleep(1.0)   # 不按 Esc（整条搜索路禁 Esc）：下一轮点搜索框会重置状态
+                    continue
+                previous = self.backend.clipboard_read()
+                self.backend.clipboard_write(name)
+                # 粘贴读回（12-09 事故）：cmd+v 是异步投递，投完立刻还剪贴板，微信消费时
+                # 粘到的就是人家的旧剪贴板——浮层开了、框是空的。粘没粘进以浮层顶带里
+                # 出现目标名为准，没进就再贴，三轮不进记下原因；验证过了才还剪贴板。
+                pl, pt2, pr, pb = cv.screen.win_list
+                box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
+                pasted = True      # 缺省当贴上了：只有「读回成功且没见名字」才改判
+                readback_ok = False
+                try:
+                    for paste_round in range(3):
+                        # 贴前清框，每一轮都清：上一轮残留不能带进来（再贴不清框，
+                        # 读回误判一次名字就翻一倍——19:20 王雷轮 王雷王雷王雷 实证）
+                        self.backend.post_key(self.pid, "a", ("cmd",))
+                        self._sleep(0.1)
+                        self.backend.post_key(self.pid, "delete")
+                        self._sleep(0.15)
+                        self.backend.post_key(self.pid, "v", ("cmd",))
+                        self._sleep(0.45)
+                        try:
+                            # fresh=True：读回验证必须用单发直拍，常驻流的帧可能比按键还老
+                            box_frame = self.perceiver.frames.capture_region(box_strip, fresh=True)
+                            box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
+                        except Exception:  # noqa: BLE001 - 验证不了就当贴上了，往下走
+                            readback_ok = False
+                            break
+                        readback_ok = True
+                        # 走到第二轮的唯一路径就是「读回成功且没见名字」：授权弹窗开着时
+                        # 系统挡一切截屏，把「验证不了」当「没贴上」就是三连贴的病根
+                        pasted = any(_paste_landed("".join((x.text or "").split()), name)
+                                     for x in box_cv.screen.ocr(box_strip))
+                        if pasted:
+                            break
+                    if self.tracer is not None:
+                        self.tracer.log("wechat.paste", ok=pasted, rounds=paste_round + 1)
+                finally:
+                    if previous:
+                        self.backend.clipboard_write(previous)   # 还人家剪贴板（要还也等粘实了再还）
+                if not pasted:
+                    why = "名字没粘进搜索框（读回确认框里没有名字）"
+                    if probe_cv is not None:
+                        self._dump_search_scene(name, probe_cv, how=f"nopaste-{attempt}")
+                    self._sleep(1.0)
+                    continue
+                box_ready = True   # 框里已核实是目标名：后续轮次只重读结果，不再动框
             # 下拉实时搜：轮询到结果刷新出来就走（首拍 0.5 秒、之后 0.3），不再干等 1.2 秒。
             # 「刷新了」的判据：识别文本和激活时（还是「最近在搜」的内容）不一样，或出现了目标名。
             # 兜底是轮完一遍用最后一帧——慢一点，但行为和原来的固定等待一样稳。
