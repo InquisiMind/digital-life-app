@@ -34,7 +34,7 @@ from wechat_perception.types import Box, Point
 from desktop_operator.click import INPUT_ROLES, centre
 from desktop_operator.config import ForegroundPolicy, SendPolicy
 from desktop_operator.errors import Busy, ChatBlocked, ChatChanged, OperatorError, SwitchFailed, VerificationFailed, WrongChat
-from desktop_operator.safety.policy import ChatPolicy, Quota, mask, same_chat
+from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask, same_chat
 from desktop_operator.safety.state import SendLog, StopToken, Tracer
 from desktop_operator.types import SendResult, SessionSnapshot
 
@@ -186,20 +186,30 @@ def _search_click_point(bounds: Box, win_list: Box, panel_fallback_pt: float) ->
 
 
 def _candidate_line_matches(read: str | None, name: str) -> bool:
-    """搜索候选行的认法（纯函数）。同长容错（CV 读回规则）之外再认整名包含：
-    「功能」「最近在搜」这类段落头会和紧随的名字被 OCR 连成一行（10:06 FTZ 轮实证
-    「功能+文件传输助手」连成一条 len=9 的块），同长比对永远认不出。整名包含多认下
-    的候选交给点后的标题后验兜底——点错的代价只是换下一个候选。"""
+    """搜索候选行的认法（纯函数）：严格同名——同长容错一个识别错字。
+
+    唯一例外是段落头连行（「功能」「最近在搜」和紧随的名字被 OCR 粘成一条，
+    10:06 FTZ 轮实证），前缀必须是已知分区头才算。12-09 定调（张三/张三丰）：
+    不再认「整名包含」——摸鱼人 不能靠包含关系吃进 摸鱼人张三三，别名救回来的
+    发送就是发错人的前奏。目标必须用微信里显示的全名。"""
     a = "".join((read or "").split())
     b = "".join(name.split())
     if not a or not b:
         return False
     if len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1:
         return True
-    return b in a
+    for header in _SEARCH_GLUE_HEADERS:
+        h = "".join(header.split())
+        if h and a.startswith(h) and a[len(h):] == b:
+            return True
+    return False
 
 
 _SECTION_HEADERS = ("最常使用", "联系人", "群聊", "最近使用", "聊天记录", "搜索聊天记录", "搜索网络结果", "最近在搜")
+# 严格同名匹配允许的前缀连行头。比 _SECTION_HEADERS 多一个「功能」：文件传输助手在
+# 搜索结果的「功能」区（10:06 FTZ 轮实证粘成「功能文件传输助手」），但「功能」不能进
+# _SECTION_HEADERS——那边的 any(h in text) 会把整行连行当成头跳掉，候选表反而丢行。
+_SEARCH_GLUE_HEADERS = _SECTION_HEADERS + ("功能",)
 """下拉框里见过的分区头。头的识别行不是候选（点了没用），也是分区边界。"""
 
 
@@ -773,6 +783,10 @@ class WeChatDriver:
                 self._sleep(0.4)
                 # alt=选中行的识别文本：调用名是简称时（摸鱼人→摸鱼人张三三）标题是全名，
                 # 只比原名长度门永远判假（12-09 摸鱼人轮实证）
+                if picked_text and not _candidate_line_matches(picked_text, name):
+                    # 严格同名（12-09 定调）：视觉模型选中的行不是全名同行的，按找不到收场，
+                    # 带上可见会话让调用方改参数，绝不「选个相近的」
+                    return False, self._no_exact_match_reason(name)
                 if self._wait_chat(name, timeout_s=2.0, alt=picked_text or None):
                     self._search_alt = picked_text or None
                     return True, "cv-search"
@@ -801,6 +815,10 @@ class WeChatDriver:
                         self.backend.post_key(self.pid, "delete")
                         why = "字粘进了聊天输入条（搜索框没点中），已清掉自己粘的"
                 self._dump_search_scene(name, cv_ov, how=f"noresult-{attempt}")
+                if attempt == 0 and why == "":
+                    # 严格同名（12-09 定调）：首轮就没有同名候选，重搜同词不会变出新的，
+                    # 直接带可见列表收场，让调用方改参数
+                    return False, self._no_exact_match_reason(name)
             opened = False
             for line in lines:
                 point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
@@ -818,6 +836,31 @@ class WeChatDriver:
             self._sleep(1.0)   # 下一轮重点搜索框会重选旧词，粘贴自动覆盖；不按 Esc
         return False, f"搜索三轮都没找到结果（最后一轮：{why}）"
 
+
+    def _no_exact_match_reason(self, name: str) -> str:
+        """搜索/列表里没有严格同名会话时的收场话术：带可见会话让调用方改参数重入。"""
+        rows: list = []
+        cv = self._cv()
+        if cv is not None:
+            try:
+                rows = cv.session_rows()
+            except Exception:
+                rows = []
+        shown: list[str] = []
+        for row in rows[:12]:
+            nm = (row.name or "").strip()
+            if not nm:
+                continue
+            shown.append(nm if self.policy.decide_read(nm) == ALLOW else mask(nm))
+        if self.tracer is not None:
+            self.tracer.log("wechat.no-exact-match", ok=False, want=name, rows=len(rows), shown=shown)
+        hint = "搜索结果里没有完全同名的会话：目标必须用微信里显示的全名（严格匹配，不用简称）。"
+        near = [t for t in shown if t.startswith(name[:2]) or name.startswith(t[:2])]
+        if near:
+            return hint + f"名字最接近的可见会话：{'、'.join(near[:3])}。要用它请改用这个全名重发。"
+        if shown:
+            return hint + f"当前可见的会话：{'、'.join(shown[:8])}。"
+        return hint + "会话列表此刻读不出来，请稍后重试。"
 
     def _dump_search_scene(self, name: str, cv: WechatCvBackend, how: str = "miss",
                            extra: dict | None = None) -> None:

@@ -233,14 +233,19 @@ def test_search_click_point_falls_back_to_fixed_panel() -> None:
 
 def test_candidate_line_matches_merged_section_headers() -> None:
     """候选行认法：段落头和名字被 OCR 连成一行（「功能文件传输助手」）也认得出
-    （回归 10:06 FTZ 轮：候选就在最顶上，同长比对三轮全空）。"""
+    （回归 10:06 FTZ 轮：候选就在最顶上，同长比对三轮全空）。
+    12-09 定调（张三/张三丰）：严格同名——整名包含不再算候选，摸鱼人
+    不能靠包含关系吃进 摸鱼人张三三；找不到就报错让调用方改参数。"""
     from desktop_operator.apps.wechat.driver import _candidate_line_matches
 
-    assert _candidate_line_matches("功能文件传输助手", "文件传输助手")   # 连行
+    assert _candidate_line_matches("功能文件传输助手", "文件传输助手")   # 段落头连行（唯一例外）
+    assert _candidate_line_matches("最近在搜文件传输助手", "文件传输助手")  # 另一个已知分区头连行
     assert _candidate_line_matches("文件传输助手", "文件传输助手")        # 干净行
     assert _candidate_line_matches("文仹传输助手", "文件传输助手")        # 同长错一字
-    assert _candidate_line_matches("文件传输助手京东购物", "文件传输助手")   # 整名包含也算候选（点错有标题后验兜底）
+    assert not _candidate_line_matches("文件传输助手京东购物", "文件传输助手")  # 名后缀杂质：不再吃进
+    assert not _candidate_line_matches("摸鱼人张三三", "摸鱼人")          # 别名扩展：正是要堵的张三/张三丰
     assert not _candidate_line_matches("欢迎大家", "文件传输助手")        # 不相干
+    assert not _candidate_line_matches("摸鱼人张三三摸鱼人", "摸鱼人")     # 头连行也不认：前缀不是已知分区头
     assert not _candidate_line_matches("", "文件传输助手") and not _candidate_line_matches("文件传输助手", "")
 
 
