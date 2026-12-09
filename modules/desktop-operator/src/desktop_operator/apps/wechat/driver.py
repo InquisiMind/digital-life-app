@@ -558,8 +558,10 @@ class WeChatDriver:
         self._search_alt = None
         if self._already_open(name):
             self._pinned = name
+            if self._prev_front is None:
+                self._prev_front = self.backend.front_pid()   # 发送链拿过前台，结束时按这个还
             self.last_operation = self._clock()
-            return SwitchRecord(switched=False, how="already")  # 本来就开着：用完不用切回，也没有前台动作
+            return SwitchRecord(switched=False, how="already")  # 本来就开着：不动会话
         if not self.foreground.allowed:
             raise SwitchFailed("切到别的会话需要微信到前台，而配置里不允许抢前台（foreground.allowed）")
         if self._pinned is None:
@@ -942,11 +944,17 @@ class WeChatDriver:
         if self._prev_front is not None and self._prev_front != self.pid:
             self.backend.give_back(self._prev_front)
 
-    def release(self) -> dict[str, Any]:
-        """把我们切过去的会话切回用户原来开着的那个。用户自己已经换过会话时不动他的。"""
+    def release(self, *, force: bool = False) -> dict[str, Any]:
+        """把我们切过去的会话切回用户原来开着的那个。用户自己已经换过会话时不动他的。
+
+        force：跳过「等用户停手」那道门。发送成功后 2 秒的切回用它——那是定好的规矩
+        （12-09：发完 2 秒切回），礼貌等待会让它静默落空。"""
         _, state = self._observe()
         current = state.chat_name
-        if self._pinned is None or not self._name_read_matches(current, self._pinned):
+        # 门和全程核验同口径（_target_matches+行选中态）：标题带截断（王雷读成王）
+        # 或读到杂字时，严格比对会把「就是我们切的」误判成「不是」，切回静默落空
+        if self._pinned is None or not (
+                self._target_matches(current, self._pinned, None) or self._row_selected(self._pinned)):
             self._forget()
             return {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
         if not self._switched_by_us:
@@ -957,9 +965,10 @@ class WeChatDriver:
             return {"restored": False, "reason": "切之前微信没有打开任何会话，就让现在这个开着"}
         if not self.foreground.allowed:
             return {"restored": False, "reason": "不允许抢前台，晚些再切回"}
-        waited = self.backend.wait_idle(timeout_s=10.0)
-        if waited is None:
-            return {"restored": False, "reason": "你正在用电脑，晚些再切回"}
+        if not force:
+            waited = self.backend.wait_idle(timeout_s=10.0)
+            if waited is None:
+                return {"restored": False, "reason": "你正在用电脑，晚些再切回"}
         if self.backend.activate(self.pid) is None:
             return {"restored": False, "reason": "没能把微信提到前台"}
         try:
@@ -1144,8 +1153,15 @@ class WeChatDriver:
         if self.tracer is not None:
             self.tracer.log("wechat.send", ok=result.state == SENT, seconds=result.seconds, state=result.state, chat=name, chars=len(text))
         if result.state == SENT:
-            self._sleep(2.0)   # 发完 2 秒切回用户原来的会话（12-09 定调：做完之后切回去）
-            self.release()
+            # 12-09 定调：切回=把微信切到后台（前台还给原来的应用），微信内部停在哪个会话不用动。
+            # 点回原会话得再抢一次前台，正是闪来闪去的根源。切会话只留给显式的 deskop release。
+            self._sleep(2.0)
+            if self._prev_front is not None and self._prev_front != self.pid:
+                self.backend.give_back(self._prev_front)
+                if self.tracer is not None:
+                    self.tracer.log("wechat.switch-back", ok=True, how="front-restored")
+            elif self.tracer is not None:
+                self.tracer.log("wechat.switch-back", ok=True, how="front-was-already-user-or-wechat")
         return result
 
     def _row_carries_message(self, name: str, text: str) -> bool:

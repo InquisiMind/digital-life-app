@@ -356,11 +356,23 @@ def _placeholderish(value: str) -> bool:
     return False
 
 
+def pick_title_lines(screen: CVScreen) -> list:
+    """标题带的识别行，按高度再筛一遍。
+
+    比例框的下沿（win_chat 高的 10%）伸进聊天区 40+pt：聊天顶上贴着大卡片时（视频卡、
+    图片），卡片上的白色字幕会整段被识别进来，「取最靠左的行」就拿到卡片文字的碎片——
+    12-09 王雷轮的「王」/杂字/空读全来自这里。标题行贴框顶（行心在框高上半段），
+    卡片字幕在下半段，按这个分。"""
+    tb = screen.profile.box("title", screen.win_chat)
+    top, bottom = tb[1], tb[3]
+    return [line for line in screen.ocr(tb)
+            if CVScreen.line_cy(line) < top + 0.5 * (bottom - top)]
+
+
 def input_state(screen: CVScreen) -> InputState:
-    title_box = screen.profile.box("title", screen.win_chat)
-    title_lines = screen.ocr(title_box)
+    picked = pick_title_lines(screen)
     # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
-    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
+    chat_name = min(picked, key=lambda line: line.box[0]).text if picked else None
 
     found = input_strip(screen)
     input_box = found[0] if found else screen.profile.box("input", screen.win_chat)
@@ -488,9 +500,9 @@ def _in_any(box: Box, boxes: list[Box]) -> bool:
 def layout(screen: CVScreen) -> Layout:
     rows = session_rows(screen)
     title_box = screen.profile.box("title", screen.win_chat)
-    title_lines = screen.ocr(title_box)
+    picked = pick_title_lines(screen)
     # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
-    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
+    chat_name = min(picked, key=lambda line: line.box[0]).text if picked else None
     return Layout(
         session_list=screen.profile.box("list", screen.win_list),
         session_rows=[row.frame for row in rows],

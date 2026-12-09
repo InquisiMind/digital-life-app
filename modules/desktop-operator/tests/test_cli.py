@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, World, fake_operator
+from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, World, fake_operator
 
 from desktop_operator import appops, cli
 from desktop_operator.config import Config
@@ -73,7 +73,7 @@ def test_send_and_the_answers(rig) -> None:
     # 步骤带墙钟时间戳和累计耗时（卡在哪一步账上直接看），顺序不变
     assert "步骤 open@" in out and "clear-input" in out and "verify" in out
     assert out.index("open@") < out.index("clear-input") < out.index("verify")
-    assert world.current == OTHER_CHAT  # 不常驻时发完就切回
+    assert world.current == FTS and world.front == OTHER_PID  # 切回=还前台，会话留在目标
     code, out, err = run("--agent", "send", OTHER_CHAT, "在吗")
     assert code == 1 and out == "" and err.strip().startswith("✗ needs_confirmation：")
     assert world.chats[OTHER_CHAT] == [("left", "在吗")]

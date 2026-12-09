@@ -430,29 +430,32 @@ def test_a_search_without_an_exact_match_does_not_click(tmp_path) -> None:
 
 
 def test_release_restores_the_chat_the_user_had_open(tmp_path) -> None:
+    """发送把会话留在目标上、2 秒后只还前台；显式 release 才把会话切回去。"""
     world = World(current=OTHER_CHAT)
     driver, _, _, _ = build(world, tmp_path)
     driver.send_text(FTS, "你好", keep_open=False)
-    assert world.current == OTHER_CHAT and world.front == OTHER_PID
-    assert driver.release() == {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
+    assert world.current == FTS and world.front == OTHER_PID   # 会话留在目标，前台已还
+    restored = driver.release()
+    assert restored["restored"] is True and world.current == OTHER_CHAT   # 显式切回仍可用
 
 
 def test_release_on_a_chat_that_was_already_open_does_nothing(tmp_path) -> None:
-    """会话本来就开着：发送后 2 秒的切回发现不是我们切的，不动、不碰前台。"""
+    """会话本来就开着：发送不动会话，2 秒后只把拿过的前台还回去。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
-    driver.send_text(FTS, "你好")  # 发完 2 秒自动 release
-    assert world.activations == 0 and world.current == FTS and driver.pinned_chat is None
-    assert driver.release() == {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
+    driver.send_text(FTS, "你好")
+    assert world.current == FTS and driver.pinned_chat == FTS
+    assert world.front == OTHER_PID   # 前台还给了原来的人
+    assert driver.release() == {"restored": False, "reason": "这个会话本来就开着，不是我们切过去的，不用切回"}
 
 
 def test_send_success_switches_back_after_two_seconds(tmp_path) -> None:
-    """12-09 定调：发送成功后 2 秒切回用户原来开着的会话（前台一并还）。"""
+    """12-09 定调：发送成功后 2 秒把微信切到后台（前台还给原应用）；微信会话不动。"""
     world = World(current=OTHER_CHAT, visible=[OTHER_CHAT, FTS])
     driver, _, _, clock = build(world, tmp_path)
     result = driver.send_text(FTS, "你好")
     assert result.state == "sent"
-    assert world.current == OTHER_CHAT and world.front == OTHER_PID   # 已切回
+    assert world.current == FTS and world.front == OTHER_PID   # 会话留在目标，前台已还
     assert clock.t - 1_000_000.0 >= 2.0   # sleep(2) 走的是注入时钟
 
 
