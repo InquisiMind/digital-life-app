@@ -173,3 +173,18 @@ def test_active_false_without_model(monkeypatch, tmp_path):
                         lambda: (_ for _ in ()).throw(RuntimeError("no model")))
     assert s._standby_local_active() is False
     assert s._standby_local_asr is False            # 探明不可用，防每帧重探
+
+
+def test_judge_budget_blocked_alerts_not_upgrades(monkeypatch):
+    """升级预检：日预算耗尽→告警中心留账+不升级（喊了不理必须告出）。"""
+    s = _session(fake_asr=_FakeASR("小满在吗"))
+    monkeypatch.setattr("infrastructure.perception.voice.stream.preroll_cap",
+                        lambda **k: 100000)
+    s._asr_budget_exceeded = lambda: True
+    alerts = []
+    import infrastructure.observability.alerts as al
+    monkeypatch.setattr(al, "report_alert",
+                        lambda kind, msg, instance_id=None: alerts.append(kind))
+    s._standby_local_judge(b"\x01" * 8000)
+    assert alerts == ["standby_upgrade_blocked"]
+    assert not s._preroll and s.gate_opened_calls == []

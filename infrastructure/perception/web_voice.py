@@ -1293,6 +1293,19 @@ class WebVoiceSession:
                        if k and str(k) in text), None)
         if not kw:
             return
+        # 升级预检（2026-12-09 zhp「拦了要告出来」）：日预算已耗尽时不空喊
+        # ——本地听见了、云流升不了级=喊了不理，必须告出（气泡已由
+        # _asr_budget_sleep_notice 发过一次，这里进告警中心留账）。
+        if self._asr_budget_exceeded():
+            logger.info("standby local: 唤醒命中 %s 但日预算耗尽，升级被挡", kw)
+            try:
+                from infrastructure.observability.alerts import report_alert
+                report_alert("standby_upgrade_blocked",
+                             "值守听到唤醒但 ASR 日预算耗尽，升级云流被挡"
+                             "（明天自动恢复或调 ASR_DAILY_BUDGET_MIN）")
+            except Exception:
+                pass
+            return
         logger.info("standby local: 唤醒命中 %s → preroll+升级云流", kw)
         cap = voice_stream.preroll_cap(lazy=True, stream_absent=True)
         proceed = False
