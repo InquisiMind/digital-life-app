@@ -747,9 +747,37 @@ class WeChatDriver:
                 continue
             previous = self.backend.clipboard_read()
             self.backend.clipboard_write(name)
-            self.backend.post_key(self.pid, "v", ("cmd",))
-            if previous:
-                self.backend.clipboard_write(previous)   # 还人家剪贴板（渲染不依赖剪贴板，先还）
+            # 粘贴读回（12-09 事故）：cmd+v 是异步投递，投完立刻还剪贴板，微信消费时
+            # 粘到的就是人家的旧剪贴板——浮层开了、框是空的。粘没粘进以浮层顶带里
+            # 出现目标名为准，没进就再贴，三轮不进记下原因；验证过了才还剪贴板。
+            pl, pt2, pr, pb = cv.screen.win_list
+            box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
+            pasted = False
+            try:
+                for paste_round in range(3):
+                    self.backend.post_key(self.pid, "v", ("cmd",))
+                    self._sleep(0.4)
+                    try:
+                        box_frame = self.perceiver.frames.capture_region(box_strip)
+                        box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
+                    except Exception:  # noqa: BLE001 - 截不到就再贴一轮
+                        self._sleep(0.3)
+                        continue
+                    pasted = any(self._read_is_ours("".join((x.text or "").split()), name)
+                                 for x in box_cv.screen.ocr(box_strip))
+                    if pasted:
+                        break
+                if self.tracer is not None:
+                    self.tracer.log("wechat.paste", ok=pasted, rounds=paste_round + 1)
+            finally:
+                if previous:
+                    self.backend.clipboard_write(previous)   # 还人家剪贴板（要还也等粘实了再还）
+            if not pasted:
+                why = "名字没粘进搜索框（粘贴读回三轮都不见名字）"
+                if probe_cv is not None:
+                    self._dump_search_scene(name, probe_cv, how=f"nopaste-{attempt}")
+                self._sleep(1.0)
+                continue
             # 下拉实时搜：轮询到结果刷新出来就走（首拍 0.5 秒、之后 0.3），不再干等 1.2 秒。
             # 「刷新了」的判据：识别文本和激活时（还是「最近在搜」的内容）不一样，或出现了目标名。
             # 兜底是轮完一遍用最后一帧——慢一点，但行为和原来的固定等待一样稳。
