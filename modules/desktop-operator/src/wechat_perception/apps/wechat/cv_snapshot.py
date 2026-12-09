@@ -45,7 +45,10 @@ DEFAULT_PROFILE = LayoutProfile(
         "pitch": 0.073,          # 一行会话的高度（占窗高）
         "name_min_x": 0.293,     # 名字列的最左界（面板比，117pt 基线；时间列在右边）
         "name_dy": 0.022,        # 名字行与行中心的纵向容差
-        "time_col": 0.73,        # 列表内时间列起点（占列表框宽；306pt 基线 → (306−50)/350）
+        "time_col": 0.55,        # 列表内时间列下界（占列表框宽）。曾经 0.73——12-09 变宽事故
+                                 # 实证：真实时间列在面板比 0.729，门槛 0.73 差半像素就把全列
+                                 # 锚点滤成 0 行。真判据是时间正则（is_time_anchor），这里只是
+                                 # 预滤，放宽松到 0.55，正则兜底。
         "badge_max_x": 0.293,    # 未读数字角标的最右界（面板比）。4.2.1 活体实测：数字角标
                                  # 圆心距面板左 106pt（比 0.265），名字列从 0.293 起——数字路尽力而为
         "badge_red_x0": 0.126,   # 红底探针的横带（面板比）：数字角标在头像右上（50–115pt），
@@ -60,41 +63,42 @@ DEFAULT_PROFILE = LayoutProfile(
 
 
 def detect_panel_split_pt(screen) -> float | None:
-    """标题栏白条找聊天面板的左缘（列表面板宽，单位 pt）。
+    """列表面板与聊天面板的边界（单位跟 win 一致）——按「边界」找，不按固定比例。
 
-    特征：标题条净空带（窗高 1.6%–2.8%）里，列表面板一侧是灰的（列表底/搜索框），
-    聊天面板一侧是白的。在 [0.30, 0.50] 窗宽里找"第一个既过白带 A 又过白带 B
-    （窗高 5.2%–6.2%，搜索框够不到那里）的连续白段"的起点。搜索框的白框在白带 B
-    够不着，被双带条件天然排除；深色模式/单面板窗/合成帧没有这对白条，返回 None，
-    调用方退回整窗参照。
-    """
+    两块面板底色不同：列表灰、聊天白，中间是一条真实的分界。取面板中部一条竖带
+    （躲开标题栏和底部工具栏，文字稀疏也不怕——用左右各 20 列的中位数差找阶梯沿，
+    单列文字噪点压不掉也无所谓），在 [0.12W, 0.55W] 里找「灰→白」最陡的上升沿。
+    宽度伸缩、面板挪动都跟着内容走。12-09 变宽事故：旧的白条特征在 2572px 窗上偏了
+    10pt，标题前四个字被切在框外，整条发送链跟着瘸。找不到阶差（单面板窗、异常帧）
+    返回 None，调用方退回整窗参照。"""
     try:
+        import numpy as np
+
         px = screen.pixels()[:, :, :3].astype(float)
     except Exception:
         return None
     h, w = px.shape[:2]
-    band_a = px[int(h * 0.016):int(h * 0.028)]
-    band_b = px[int(h * 0.052):int(h * 0.062)]
-    bright_a = band_a.mean(axis=(0, 2))
-    bright_b = band_b.mean(axis=(0, 2))
+    if w < 300 or h < 200:
+        return None
+    y0, y1 = int(h * 0.30), int(h * 0.62)   # 面板中部：躲开标题栏、搜索框和输入区
+    bright = px[y0:y1].mean(axis=(0, 2))
+    lo, hi = int(w * 0.12), int(w * 0.55)
+    pad = 20
+    best_x, best_jump = None, 4.0            # 底色阶差至少 4 个亮度级才算边界
+    for x in range(lo + pad, min(hi, w - pad)):
+        left = float(np.median(bright[x - pad:x]))
+        right = float(np.median(bright[x:x + pad]))
+        if right - left > best_jump:
+            best_jump, best_x = right - left, x
+    if best_x is None:
+        return None
     scale = screen.frame.scale_x
-    need = max(4, int(w * 0.003))
-    x0, x1 = int(w * 0.30), int(w * 0.50)
-    run = 0
-    for x in range(x0, min(x1, w)):
-        if bright_a[x] >= 243 and bright_b[x] >= 243:
-            run += 1
-            if run >= need:
-                left_pt = screen.win[0]
-                edge_pt = screen.frame.to_global(x - run + 1, 0)[0]
-                width_pt = screen.win[2] - screen.win[0]
-                panel_w = edge_pt - left_pt
-                if 0.30 * width_pt <= panel_w <= 0.75 * width_pt:
-                    return panel_w
-                return None
-        else:
-            run = 0
-    return None
+    edge_pt = screen.frame.to_global(best_x, 0)[0]
+    width_pt = screen.win[2] - screen.win[0]
+    panel_w = edge_pt - screen.win[0]
+    if not (0.20 * width_pt <= panel_w <= 0.60 * width_pt):
+        return None   # 边界跑出这个区间就不是「列表｜聊天」的分界
+    return panel_w
 
 
 def open_screen(frame, ocr, profile: LayoutProfile | None = None) -> CVScreen:
