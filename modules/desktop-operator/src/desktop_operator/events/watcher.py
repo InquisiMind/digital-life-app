@@ -175,16 +175,23 @@ class SessionWatcher:
 
     @staticmethod
     def _own_text_match(snippet: str, sent: str) -> bool:
-        """发件箱比对要扛两件事：CV 识别噪字；行预览/气泡被截断（行预览会被「XX：」
-        分词切掉头、OCR 会掉尾）。整段相等、互相包含、或足够像（≥12 字相似度 ≥0.8）。"""
+        """发件箱比对要扛四件事（12-09 真漏过三条）：CV 识别噪字；行预览被截断（尾部 …、
+        OCR 掉尾连省略号都没有）；自己消息的行预览不带「我：」，split_sender 会从正文里
+        的第一个冒号把它从中间剁开，剁出的碎尾巴对不上原文；短消息整段都进不了旧的
+        长字数门。所以：整段相等、去省略号后互相包含（≥8 字）、或前缀足够像（≥12 字 ≥0.8）。"""
         if snippet == sent:
             return True
-        if len(snippet) >= 10 and (sent.startswith(snippet) or sent.endswith(snippet) or snippet in sent or sent in snippet):
+        core = snippet.replace("…", "").replace("...", "").strip()
+        if not core:
+            return False
+        if len(core) >= 8 and (core in sent or sent in core):
             return True
-        if min(len(snippet), len(sent)) >= 12:
+        if len(core) >= 12:
             import difflib
 
-            return difflib.SequenceMatcher(None, snippet, sent).ratio() >= 0.8
+            if difflib.SequenceMatcher(None, core, sent[: len(core)]).ratio() >= 0.8:
+                return True
+            return difflib.SequenceMatcher(None, core, sent).ratio() >= 0.8
         return False
 
     # ---- 基线 ------------------------------------------------------------------------------
@@ -256,7 +263,9 @@ class SessionWatcher:
             if not self._allowed(name):
                 self.stats["ignored_chats"] += 1
                 continue
-            if self._is_own(name, snippet):
+            # 自己消息的行预览不一定带「我：」（FTZ 实测不带），split_sender 剁开的碎尾巴
+            # 对不上发件箱；整段原始预览也送进去比对一遍（12-09 seq123-125 三条全从这漏）
+            if self._is_own(name, snippet) or self._is_own(name, preview):
                 self.stats["self_filtered"] += 1
                 continue
             pending = self._pending.get(name)

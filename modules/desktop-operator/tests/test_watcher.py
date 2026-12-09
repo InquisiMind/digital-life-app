@@ -416,3 +416,58 @@ def test_right_bubbles_in_a_real_chat_never_wake(tmp_path) -> None:
     watcher.tick()
     clock.advance(2.0)
     assert watcher.tick() == [] and emitted == []
+
+
+def test_own_preview_without_my_prefix_passes_the_raw_text_to_the_outbox(tmp_path) -> None:
+    """FTZ 行预览不带「我：」，split_sender 会从正文冒号剁开；原始预览必须也进比对（12-09 seq123 实漏）。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "早")])
+    watcher.tick()
+    watcher.note_sent(FTS, "托管稳态：这轮看真实速度")
+    state["poll"] = Poll(rows=[row(FTS, 0, "托管稳态：这轮看真实速度", "12:05")])
+    watcher.tick()
+    state["poll"] = Poll(rows=[row(FTS, 1, "托管稳态：这轮看真实速度", "12:05")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == [] and watcher.stats["self_filtered"] >= 1
+
+
+def test_own_truncated_preview_with_ellipsis_still_matches(tmp_path) -> None:
+    """长消息的行预览带 … 截断；去省略号后互相包含要认得（12-09 seq124 实漏）。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "早")])
+    watcher.tick()
+    sent = "收到，速度测一下：我这条从被叫醒到发出去用了大约 20秒，主要是读会话、核状态的时间。"
+    watcher.note_sent(FTS, sent)
+    state["poll"] = Poll(rows=[row(FTS, 0, "收到，速度测一下：我这条从被叫醒到发出去用…", "12:05")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == [] and watcher.stats["self_filtered"] >= 1
+
+
+def test_own_preview_cut_without_ellipsis_still_matches_by_head(tmp_path) -> None:
+    """OCR 掉尾连省略号都没有（「清空.）：按前缀相似度认（12-09 seq125 实漏）。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "早")])
+    watcher.tick()
+    watcher.note_sent(FTS, "拆开看：工具内部一共 24.5秒，大头是「清空输入框」11.7秒——那会儿输入框本来是空的，还在慢慢清。")
+    state["poll"] = Poll(rows=[row(FTS, 0, "拆开看：工具内部一共 24.5秒，大头是「清空.", "12:05")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert emitted == [] and watcher.stats["self_filtered"] >= 1
+
+
+def test_a_real_reply_that_resembles_our_text_is_not_swallowed(tmp_path) -> None:
+    """别人的消息不许被发件箱误吞：内容不同就不要认成自己发的。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "早")])
+    watcher.tick()
+    watcher.note_sent(FTS, "帮我看看这个报错是怎么回事")
+    state["poll"] = Poll(rows=[row(FTS, 1, "张三: 收到了，我看看这个报错", "12:05")])
+    watcher.tick()
+    clock.advance(5.0)
+    watcher.tick()
+    assert len(emitted) == 1 and watcher.stats["self_filtered"] == 0
