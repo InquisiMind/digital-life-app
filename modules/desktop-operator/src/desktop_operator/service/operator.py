@@ -60,7 +60,9 @@ ACTIVE_AFTER_EVENTS_S = 120.0
 MAINTENANCE_S = 2.0
 """后台维护多久看一眼：我们切过去的会话到时间了没有、监控是不是被引擎拒收了。"""
 WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "release", "allow", "disallow"})
-UNLOCKED = frozenset({"events", "monitor_on", "monitor_off", "system_volume"})
+UNLOCKED = frozenset({"ping", "events", "monitor_on", "monitor_off", "system_volume"})
+# ping 免锁：它只是探活，掺进操作队列就会排在十几秒的发送后面，把 CLI 的「服务在不在」
+# 探测整个拖死（12-09 实测：CLI 反复报「另一个进程正占着」的真身）
 """不碰微信的操作不用占微信的锁（监听不会因此停摆）。"""
 """这几个不走大锁：events 长等，监控开关要停线程，都不能被一次正在进行的发送堵住。"""
 STANDBY_NOTE = "待命：不盯微信消息，只应付认读和操作。要监听：deskop monitor on，或者在引擎的模块中心打开开关。"
