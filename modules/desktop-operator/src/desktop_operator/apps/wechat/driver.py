@@ -1208,7 +1208,8 @@ class WeChatDriver:
             self.quota.acquire(name)
             self._type_like_human(element, text, target, alt=opened.resolved)
             mark("write")
-            self._sleep(0.2)
+            self._sleep(0.6)   # 打字触发的全窗重绘先落定：等太短标题带常读到半绘杂字，
+                               # 掉进行选中兜底再付一拍截图（19:30 王雷轮 readback 后又 +11s 实证）
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
             # 而此时 Return 还没按——报失败实际没发还算安全，但这条路径在 Return 之前）。
             # 强拍新帧重读三轮，任何一帧对上就继续。
@@ -1218,13 +1219,18 @@ class WeChatDriver:
                 mark("readback")
                 _round_at = self._clock()
                 state = self._observe(force=True)[1]
-                if self.tracer is not None:
-                    self.tracer.log("wechat.readback-round", attempt=attempt, seconds=round(self._clock() - _round_at, 2),
-                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""),
-                                    alt_len=len(opened.resolved or ""))
+                _read_at = self._clock()
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
                 chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
                     or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底
+                if self.tracer is not None:
+                    # 截屏耗时和判定耗时分开记（判定里若又拍了帧，verdict_seconds 会暴露）
+                    self.tracer.log("wechat.readback-round", attempt=attempt,
+                                    read_seconds=round(_read_at - _round_at, 2),
+                                    verdict_seconds=round(self._clock() - _read_at, 2),
+                                    value_ok=value_ok, chat_ok=chat_ok, chat=state.chat_name or "",
+                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""),
+                                    alt_len=len(opened.resolved or ""))
                 if value_ok and chat_ok:
                     break
                 self._sleep(0.4)
