@@ -377,6 +377,7 @@ def build_helper(*, runner=subprocess.run, selector=subprocess.run, role: str = 
                 "/usr/bin/cc", "-O2", "-fobjc-arc", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
                 "-framework", "Foundation", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
                 "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+                "-framework", "CoreMedia", "-framework", "CoreVideo",
                 "-o", str(staging), str(source),
             ]
         else:
@@ -442,6 +443,91 @@ _HELPER_ERRORS = {
 }
 
 
+# ---- 常驻流（daemon）快道：rect 一律先走它（12-09） ----
+# 单发助手每次都要重新建流，建流那一下怕并发（机器上有别的截屏客户端时整段卡死，
+# 16:48 实证 18.5s）；daemon 起一次流（每块在屏屏各一条，6fps），之后取帧是内存里
+# 裁一段，18-56ms，谁也抢不了。socket 按源码指纹放助手缓存目录；180 秒没人取帧它
+# 自己退出，下次用时再拉起。DESKOP_NO_DAEMON=1 可以强制单发（排障用）。
+
+
+def daemon_socket_path() -> Path:
+    digest = hashlib.sha256(helper_source().read_bytes()).hexdigest()[:12]
+    return helper_root() / f"capture-{digest}-daemon.sock"
+
+
+def _daemon_get(sock: Path, spec: str, *, timeout_s: float = 2.5) -> bytes | None:
+    """向 daemon 发一行请求，应答 WXCG 字节；应答 NOP 或任何失手都回 None（走单发）。"""
+    import socket as _socket
+
+    conn = None
+    try:
+        conn = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        conn.settimeout(timeout_s)
+        conn.connect(str(sock))
+        conn.sendall(spec.encode() + b"\n")
+        head = bytearray()
+        while len(head) < 4:
+            chunk = conn.recv(4 - len(head))
+            if not chunk:
+                return None
+            head.extend(chunk)
+        if bytes(head[:4]) == b"NOP\n":
+            return None
+        while len(head) < HELPER_HEADER.size:
+            chunk = conn.recv(HELPER_HEADER.size - len(head))
+            if not chunk:
+                return None
+            head.extend(chunk)
+        _, _, width, height, stride = HELPER_HEADER.unpack_from(bytes(head))
+        expected = stride * height
+        body = bytearray()
+        while len(body) < expected:
+            chunk = conn.recv(min(1 << 20, expected - len(body)))
+            if not chunk:
+                return None
+            body.extend(chunk)
+        return bytes(head) + bytes(body)
+    except OSError:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _daemon_alive(sock: Path) -> bool:
+    """探活：daemon 对任何非 rect 请求一律回 NOP，正好当心跳。"""
+    return _daemon_get(sock, "PING", timeout_s=1.0) == b"NOP\n"
+
+
+_DAEMON_SPAWN_GUARD = threading.Lock()
+
+
+def _ensure_daemon(helper: Path, sock: Path) -> bool:
+    """daemon 在就直用；不在就拉起（独立会话，壳退出它也不死，靠空闲自杀回收）。"""
+    if sock.exists() and _daemon_alive(sock):
+        return True
+    with _DAEMON_SPAWN_GUARD:
+        if sock.exists() and _daemon_alive(sock):
+            return True
+        try:
+            subprocess.Popen(
+                [str(helper), "daemon", str(sock)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            return False
+        deadline = time.monotonic() + 9.0   # 枚举 + 开流要数秒
+        while time.monotonic() < deadline:
+            if sock.exists() and _daemon_alive(sock):
+                return True
+            time.sleep(0.25)
+        return False
+
+
 def _capture_window_via_helper(
     spec: str, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
 ) -> tuple[np.ndarray, int, int]:
@@ -450,6 +536,14 @@ def _capture_window_via_helper(
     path = helper if helper is not None else ensure_helper()
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
+    # 常驻流快道：只在真实运行（helper 未显式指定、没被环境关掉）时走；rect 一律
+    # 先问 daemon，daemon 不在就拉起，应答 NOP 或失手再落单发老路
+    if helper is None and spec.startswith("rect:") and not os.environ.get("DESKOP_NO_DAEMON"):
+        sock = daemon_socket_path()
+        if _ensure_daemon(path, sock):
+            data = _daemon_get(sock, spec)
+            if data is not None:
+                return decode_helper_output(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     # 卡死就杀掉重发：16:28 sample 实证请求卡死在 replayd 代理的信号量上，重发一次
     # 通常立刻落地（0.3s）——所以超时设短、轮数设多，别陪一个死请求等满全程。
