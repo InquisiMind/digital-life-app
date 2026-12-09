@@ -204,16 +204,16 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
 def test_paste_landed_accepts_two_char_names() -> None:
     """粘贴读回判据：框里出现目标名就算粘上，不看长度。
 
-    回归 19:20 王雷轮：_read_is_ours 的 3 字下限把 2 字名永远判假，
-    再贴不清框，叠成 王雷王雷王雷（帧在案）。"""
+    回归 19:20 李四轮：_read_is_ours 的 3 字下限把 2 字名永远判假，
+    再贴不清框，叠成 李四李四李四（帧在案）。"""
     from desktop_operator.apps.wechat.driver import _paste_landed
 
-    assert _paste_landed("王雷", "王雷")
-    assert _paste_landed("搜索王雷", "王雷")       # 占位符连着读出来也算
-    assert _paste_landed("王雷王雷王雷", "王雷")   # 框里只会有我们粘的内容
-    assert not _paste_landed("", "王雷")
-    assert not _paste_landed("文件传输助手", "王雷")
-    assert not _paste_landed("王雷", "")
+    assert _paste_landed("李四", "李四")
+    assert _paste_landed("搜索李四", "李四")       # 占位符连着读出来也算
+    assert _paste_landed("李四李四李四", "李四")   # 框里只会有我们粘的内容
+    assert not _paste_landed("", "李四")
+    assert not _paste_landed("文件传输助手", "李四")
+    assert not _paste_landed("李四", "")
 
 
 def test_search_click_point_uses_panel_reference() -> None:
@@ -228,7 +228,7 @@ def test_search_click_point_uses_panel_reference() -> None:
 
 def test_search_click_point_falls_back_to_fixed_panel() -> None:
     """自检失败退整窗时按固定面板宽兜底：宽窗上不再被整窗比例算进聊天工具栏
-    （回归 20:4x 王雷轮：整窗硬算点在 (604,128)，浮层永远出不来）。"""
+    （回归 20:4x 李四轮：整窗硬算点在 (604,128)，浮层永远出不来）。"""
     from desktop_operator.apps.wechat.driver import _search_click_point
 
     bounds = (50.0, 100.0, 1224.0, 925.0)
@@ -239,8 +239,8 @@ def test_search_click_point_falls_back_to_fixed_panel() -> None:
 def test_candidate_line_matches_merged_section_headers() -> None:
     """候选行认法：段落头和名字被 OCR 连成一行（「功能文件传输助手」）也认得出
     （回归 10:06 FTZ 轮：候选就在最顶上，同长比对三轮全空）。
-    12-09 定调（张三/张三丰）：严格同名——整名包含不再算候选，摸鱼人
-    不能靠包含关系吃进 摸鱼人张三三；找不到就报错让调用方改参数。"""
+    12-09 定调（张三/张三丰）：严格同名——整名包含不再算候选，联系人
+    不能靠包含关系吃进 联系人张三三；找不到就报错让调用方改参数。"""
     from desktop_operator.apps.wechat.driver import _candidate_line_matches
 
     assert _candidate_line_matches("功能文件传输助手", "文件传输助手")   # 段落头连行（唯一例外）
@@ -248,9 +248,9 @@ def test_candidate_line_matches_merged_section_headers() -> None:
     assert _candidate_line_matches("文件传输助手", "文件传输助手")        # 干净行
     assert _candidate_line_matches("文仹传输助手", "文件传输助手")        # 同长错一字
     assert not _candidate_line_matches("文件传输助手京东购物", "文件传输助手")  # 名后缀杂质：不再吃进
-    assert not _candidate_line_matches("摸鱼人张三三", "摸鱼人")          # 别名扩展：正是要堵的张三/张三丰
+    assert not _candidate_line_matches("联系人张三三", "联系人")          # 别名扩展：正是要堵的张三/张三丰
     assert not _candidate_line_matches("欢迎大家", "文件传输助手")        # 不相干
-    assert not _candidate_line_matches("摸鱼人张三三摸鱼人", "摸鱼人")     # 头连行也不认：前缀不是已知分区头
+    assert not _candidate_line_matches("联系人张三三联系人", "联系人")     # 头连行也不认：前缀不是已知分区头
     assert not _candidate_line_matches("", "文件传输助手") and not _candidate_line_matches("文件传输助手", "")
 
 
@@ -264,12 +264,12 @@ def test_candidate_elements_numbered_top_down_with_sections() -> None:
         def __init__(self, text, box):
             self.text, self.box = text, box
 
-    # 12-09 王雷轮的真实分区结构：最常使用 → 聊天记录 → 搜索网络结果
+    # 12-09 李四轮的真实分区结构：最常使用 → 聊天记录 → 搜索网络结果
     lines = [
         Line("文件传输助手京东购物", (136.0, 416.0, 253.0, 430.0)),   # 网页建议区（乱序给，验证按 y 排）
-        Line("王雷 我是王雷 10/25", (134.0, 254.0, 260.0, 268.0)),    # 聊天记录区：如实入表，选不选归模型
+        Line("李四 我是李四 10/25", (134.0, 254.0, 260.0, 268.0)),    # 聊天记录区：如实入表，选不选归模型
         Line("最常使用", (134.0, 100.0, 190.0, 114.0)),               # 分区头：不入表
-        Line("王雷", (134.0, 154.0, 162.0, 168.0)),                   # 联系人区
+        Line("李四", (134.0, 154.0, 162.0, 168.0)),                   # 联系人区
         Line("聊天记录", (134.0, 200.0, 196.0, 214.0)),               # 分区头：不入表
         Line("搜索网络结果", (134.0, 400.0, 210.0, 414.0)),           # 分区头：不入表
         Line("功", (134.0, 350.0, 139.0, 364.0)),                     # 5pt 宽：杂点不入表
@@ -277,7 +277,7 @@ def test_candidate_elements_numbered_top_down_with_sections() -> None:
     table = _candidate_elements(lines)
     assert [eid for eid, _line, _section in table] == ["e1", "e2", "e3"]
     assert [section for _eid, _line, section in table] == ["联系人区", "聊天记录区", "网页建议区"]
-    assert table[0][1].text == "王雷"
+    assert table[0][1].text == "李四"
 
     # 没有「聊天记录」头时（OCR 漏了标题）：网络结果以上按联系人区如实标，
     # 分区语义靠教给模型的常识兜底，不在代码里猜
@@ -294,7 +294,7 @@ def test_typing_guard_passes_when_the_chat_is_still_the_target(tmp_path) -> None
     """守门：会话没变就放行（急停和读层都不触发多余动作）。
 
     像素 diff 快路已随盲打改造删除（band_ref 白付一次整窗截图，最坏 18.5s，
-    33.33s 摸鱼人轮实证）；守门只剩 OCR 路，留给树写路。"""
+    33.33s 联系人轮实证）；守门只剩 OCR 路，留给树写路。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
     driver._typing_guard(FTS, "你好")()
@@ -500,48 +500,48 @@ def test_sessions_snapshot_counts_unread(tmp_path) -> None:
 
 
 def test_wait_chat_accepts_the_picked_full_name(tmp_path) -> None:
-    """简称搜索点中的是全名行：核验认原名或选中行识别文本任一（12-09 摸鱼人→摸鱼人张三三实证，
+    """简称搜索点中的是全名行：核验认原名或选中行识别文本任一（12-09 联系人→联系人张三三实证，
     长度门 6 字 vs 3 字永远判假，白烧三轮重搜）。"""
-    world = World(current="摸鱼人张三三", visible=[FTS])
+    world = World(current="联系人张三三", visible=[FTS])
     driver, _, _, _ = build(world, tmp_path)
-    assert driver._wait_chat("摸鱼人", timeout_s=1.0, alt="摸鱼人张三三")
-    assert not driver._wait_chat("摸鱼人", timeout_s=0.2)
+    assert driver._wait_chat("联系人", timeout_s=1.0, alt="联系人张三三")
+    assert not driver._wait_chat("联系人", timeout_s=0.2)
 
 
 def test_wait_chat_accepts_truncated_prefix_read(tmp_path) -> None:
-    """标题带 OCR 截断（大视频卡让「王雷」只读出「王」）：alt 认读回是全名的非空前缀。
+    """标题带 OCR 截断（大视频卡让「李四」只读出「李」）：alt 认读回是全名的非空前缀。
     邻名不误放：别的会话读全名，不是目标的前缀。"""
-    world = World(current="王雷")
+    world = World(current="李四")
     driver, _, _, _ = build(world, tmp_path)
-    assert driver._wait_chat("王雷", timeout_s=1.0, alt="王雷")      # 精确
-    world.current = "王"
-    assert driver._wait_chat("王雷", timeout_s=1.0, alt="王雷")      # 截断读
-    world.current = "王雷霄"
-    assert not driver._wait_chat("王雷", timeout_s=0.3, alt="王雷")  # 邻名全名，不认
+    assert driver._wait_chat("李四", timeout_s=1.0, alt="李四")      # 精确
+    world.current = "李"
+    assert driver._wait_chat("李四", timeout_s=1.0, alt="李四")      # 截断读
+    world.current = "李四霄"
+    assert not driver._wait_chat("李四", timeout_s=0.3, alt="李四")  # 邻名全名，不认
 
 
 def test_already_open_accepts_prefix_title_when_unique(tmp_path) -> None:
-    """标题带截断（王雷读出「王」）+ 可见列表里没有别人也叫「王」：认「已开着」，不进搜索。"""
+    """标题带截断（李四读出「李」）+ 可见列表里没有别人也叫「李」：认「已开着」，不进搜索。"""
     from types import SimpleNamespace
-    world = World(current="王雷", visible=["王雷", FTS])
-    world.current = "王"
+    world = World(current="李四", visible=["李四", FTS])
+    world.current = "李"
     driver, _, _, _ = build(world, tmp_path)
-    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="王雷"), SimpleNamespace(name=FTS)])
-    record = driver.open_chat("王雷")
+    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="李四"), SimpleNamespace(name=FTS)])
+    record = driver.open_chat("李四")
     assert record.switched is False and record.how == "already"
     assert len(world.clicks) == 0
 
 
 def test_already_open_rejects_ambiguous_prefix(tmp_path) -> None:
-    """「王」也可能是别人（王五）：前缀归属有歧义就别赌，走点击/搜索把人切过去。"""
+    """「李」也可能是别人（李五）：前缀归属有歧义就别赌，走点击/搜索把人切过去。"""
     from types import SimpleNamespace
-    world = World(current="王雷", visible=["王雷", FTS])
-    world.current = "王"
+    world = World(current="李四", visible=["李四", FTS])
+    world.current = "李"
     driver, _, _, _ = build(world, tmp_path)
-    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="王五"), SimpleNamespace(name="王雷")])
-    record = driver.open_chat("王雷")
+    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="李五"), SimpleNamespace(name="李四")])
+    record = driver.open_chat("李四")
     assert record.switched is True and record.how == "row"
-    assert world.current == "王雷" and len(world.clicks) == 1
+    assert world.current == "李四" and len(world.clicks) == 1
 
 
 def test_already_open_full_mismatch_fails_fast(tmp_path) -> None:

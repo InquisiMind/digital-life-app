@@ -138,7 +138,7 @@ class SwitchRecord:
     how: str = ""
     seconds: float = 0.0
     resolved: str = ""
-    """搜索结果行的识别文本（联系人全名）。调用名是简称时（摸鱼人→摸鱼人张三三），
+    """搜索结果行的识别文本（联系人全名）。调用名是简称时（联系人→联系人张三三），
     后续所有标题核验认原名或这个名字都行——不然长度门永远判假。"""
 
 
@@ -160,8 +160,8 @@ def _paste_landed(text: str | None, name: str) -> bool:
 
     框里只会有我们粘的内容，不会有人家的话，所以包含即算、不看长度。不能借
     _read_is_ours——它的 3 字下限是给「打歪进聊天输入条的认领」设计的（2 字读数
-    在别人输入框里多半是杂音），借到粘贴读回就把 2 字名（王雷）永远判假，
-    再贴又不清框，叠成 王雷王雷王雷（19:20 王雷轮实证，帧在案）。"""
+    在别人输入框里多半是杂音），借到粘贴读回就把 2 字名（李四）永远判假，
+    再贴又不清框，叠成 李四李四李四（19:20 李四轮实证，帧在案）。"""
     a = "".join((text or "").split())
     b = "".join((name or "").split())
     return bool(a) and bool(b) and b in a
@@ -172,7 +172,7 @@ def _candidate_line_matches(read: str | None, name: str) -> bool:
 
     唯一例外是段落头连行（「功能」「最近在搜」和紧随的名字被 OCR 粘成一条，
     10:06 FTZ 轮实证），前缀必须是已知分区头才算。12-09 定调（张三/张三丰）：
-    不再认「整名包含」——摸鱼人 不能靠包含关系吃进 摸鱼人张三三，别名救回来的
+    不再认「整名包含」——联系人 不能靠包含关系吃进 联系人张三三，别名救回来的
     发送就是发错人的前奏。目标必须用微信里显示的全名。"""
     a = "".join((read or "").split())
     b = "".join(name.split())
@@ -199,7 +199,7 @@ def _candidate_elements(lines: list) -> list[tuple[str, Any, str]]:
     """下拉框的元素表（纯函数）：识别行自上而下编成 e1..eN，按分区如实标段。模型选条
     只许引用 id，点击的框由这张表给出——模型做判断、不做定位（12-09 用户定的协议）。
 
-    分区语义不裁剪在代码里（12-09 王雷轮用户定调：这类常识是教给模型的——「聊天记录」
+    分区语义不裁剪在代码里（12-09 李四轮用户定调：这类常识是教给模型的——「聊天记录」
     分区下是搜记录命中、点了不开会话，讲给模型听，让它自己判断），这里只标段：
       联系人区（最常使用/联系人/群聊/最近使用）= 能点开会的；
       聊天记录区、网页建议区 = 如实入表、标明段名，选不选由模型按学到的常识判断。
@@ -684,7 +684,7 @@ class WeChatDriver:
     def _search_dismiss(self) -> None:
         """搜索路收场清残留：点回搜索框清掉我们的查询词，再点聊天区标题空白收掉浮层。
         全程不按 Esc（禁手）。收场不清，浮层就带着残留查询词留在人屏幕上
-        （19:20 王雷轮实证：王雷王雷王雷 摆在框里）。尽力而为，清不掉就算了。"""
+        （19:20 李四轮实证：李四李四李四 摆在框里）。尽力而为，清不掉就算了。"""
         try:
             cv = self._cv(force=True)
             if cv is None:
@@ -717,14 +717,14 @@ class WeChatDriver:
         查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
         开的是「搜一搜」全网面板，不是会话。⑦搜索框点位必须按列表面板参照算：比例档
         左侧区域是按面板宽标定的，面板宽固定、不随窗口伸缩；拿整窗比例硬算，宽窗上
-        搜索框被算进聊天工具栏（20:4x 王雷轮实证点在 (604,128)），浮层永远出不来。"""
+        搜索框被算进聊天工具栏（20:4x 李四轮实证点在 (604,128)），浮层永远出不来。"""
         self._ensure_front()
         why = "没试"
         overlay_open = False   # 浮层一旦开过，收场就得清（不清就带残留词留在人屏幕上）
         box_ready = False      # 框里已核实有目标名：后续轮次不再动框，只重试读结果
         for attempt in range(3):
             self._ensure_front()   # 每轮重新确保前台
-            self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 王雷轮），每轮重取几何
+            self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 李四轮），每轮重取几何
             cv = self._cv(force=True)   # 面板参照要新帧：自检在开帧时做，旧帧的 win_list 可能是挪动前的
             if cv is None:
                 if overlay_open:
@@ -828,7 +828,7 @@ class WeChatDriver:
             lines = [x for x in all_lines
                      if _candidate_line_matches(x.text or "", name)
                      and (x.box[2] - x.box[0]) >= 16   # 只挡单字符杂点：两字名实测 ~28pt，
-                                                       # 40 会把短名全杀掉（20:57 王雷轮实证）
+                                                       # 40 会把短名全杀掉（20:57 李四轮实证）
                      and (web_top is None or x.box[1] < web_top)]
             lines.sort(key=lambda x: ("".join((x.text or "").split()) != compact, x.box[1]))
             if not lines:
@@ -965,8 +965,8 @@ class WeChatDriver:
     def _already_open(self, name: str) -> bool:
         """右侧标题带判定「已经开着」。
 
-        标题带 OCR 会把名字截断（王雷的大视频卡让标题只读出「王」）或暂时读空，单帧
-        严格比对会把「开着」判成「没开」，白白走一遍几十秒的搜索（12-09 read 王雷实证：
+        标题带 OCR 会把名字截断（李四的大视频卡让标题只读出「王」）或暂时读空，单帧
+        严格比对会把「开着」判成「没开」，白白走一遍几十秒的搜索（12-09 read 李四实证：
         已开着却搜索 47 秒后失败）。所以：强拍重读三轮扛重绘；读到目标名的非空前缀时，
         交叉查会话列表——可见行里没有别的行也叫这个前缀（排除「王」是另一位联系人的
         重名歧义），才认「已开着」；有歧义或看不见列表就不赌，走搜索（那条路自己会带
@@ -991,7 +991,7 @@ class WeChatDriver:
     def _prefix_owner_is_only_target(self, read: str, name: str) -> bool:
         """这个前缀读法是不是只可能属于目标：可见会话行里没有别的行也以它开头。
         列表看不见时不赌（返回否，走搜索）。被选中的行始终可见（微信钉住选区），
-        所以「真开的是王五、列表里只有王雷」这种误判场景不会出现。"""
+        所以「真开的是王五、列表里只有李四」这种误判场景不会出现。"""
         cv = self._cv()
         if cv is None:
             return False
@@ -1016,14 +1016,14 @@ class WeChatDriver:
         return False
 
     def _wait_chat(self, name: str, *, timeout_s: float, alt: str | None = None) -> bool:
-        """标题核验。alt=本次操作点中的联系人行识别文本：调用名是简称时（摸鱼人→
-        摸鱼人张三三）标题读回的全名跟原名长度对不上，认原名或 alt 任一即过。
-        alt 还认「读回是 alt 的非空前缀」：标题带 OCR 会把名字截断（12-09 王雷轮实证——
+        """标题核验。alt=本次操作点中的联系人行识别文本：调用名是简称时（联系人→
+        联系人张三三）标题读回的全名跟原名长度对不上，认原名或 alt 任一即过。
+        alt 还认「读回是 alt 的非空前缀」：标题带 OCR 会把名字截断（12-09 李四轮实证——
         聊天里的大视频卡让标题只读出「王」一个字，长度门 1 vs 2 判假，会话其实早开成了）。
         邻名不会被误放：别的会话读出来的是它的全名，不是我们目标的前缀。"""
         start = self._clock()
         first = True
-        grace = False   # 空读宽限只用一次：标题带重绘（12-09 王雷轮实证，点击后空读能持续 1.5 秒以上）
+        grace = False   # 空读宽限只用一次：标题带重绘（12-09 李四轮实证，点击后空读能持续 1.5 秒以上）
         while True:
             # 头一读必须强拍：调用方刚点完，缓存里可能还是点击前的画面，拿旧帧核验等于没核
             read = self._observe(force=first)[1].chat_name
@@ -1076,7 +1076,7 @@ class WeChatDriver:
         （12-09：发完 2 秒切回），礼貌等待会让它静默落空。"""
         _, state = self._observe()
         current = state.chat_name
-        # 门和全程核验同口径（_target_matches+行选中态）：标题带截断（王雷读成王）
+        # 门和全程核验同口径（_target_matches+行选中态）：标题带截断（李四读成王）
         # 或读到杂字时，严格比对会把「就是我们切的」误判成「不是」，切回静默落空
         if self._pinned is None or not (
                 self._target_matches(current, self._pinned, None) or self._row_selected(self._pinned)):
@@ -1187,7 +1187,7 @@ class WeChatDriver:
             self._type_like_human(element, text, target, alt=opened.resolved)
             mark("write")
             self._sleep(0.6)   # 打字触发的全窗重绘先落定：等太短标题带常读到半绘杂字，
-                               # 掉进行选中兜底再付一拍截图（19:30 王雷轮 readback 后又 +11s 实证）
+                               # 掉进行选中兜底再付一拍截图（19:30 李四轮 readback 后又 +11s 实证）
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
             # 而此时 Return 还没按——报失败实际没发还算安全，但这条路径在 Return 之前）。
             # 强拍新帧重读三轮，任何一帧对上就继续。
