@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -443,9 +444,11 @@ _HELPER_ERRORS = {
 }
 
 
-# 常驻流（daemon）快道已删：macOS 26 的「绕过系统无痕浏览窗口选择器」授权对每次
-# daemon 拉起都重新征询（12-09 实证连弹三次），弹窗期间系统挡住一切截屏，连锁造成
-# 三连贴事故。速度优化走"少拍帧"（合并读回、复用区域帧），不动截屏机制。
+# 常驻流（SCStream daemon）快道已删：macOS 26 的「绕过系统无痕浏览窗口选择器」
+# 授权对每次 daemon 拉起都重新征询（12-09 实证连弹三次），弹窗期间系统挡住一切
+# 截屏，连锁造成三连贴事故。常驻的是下面这个"单帧"进程：用的是和单发版完全一样
+# 的一次性截图接口（同权限模型、不多弹窗），只是进程不退——根治 12-09 深夜定案的
+# 「单发截图进程死后 replayd 会话残留 ~10 秒、下一次同路径截图陪僵尸等」的自碰撞。
 
 
 def _capture_window_via_helper(
@@ -496,6 +499,158 @@ def _capture_window_via_helper(
         detail = proc.stderr.decode("utf-8", "replace").strip()
         raise FrameError(f"{message}：{detail}" if proc.returncode not in _HELPER_ERRORS and detail else message)
     return decode_helper_output(proc.stdout)
+
+
+RESIDENT_DISABLE_ENV = "DESKOP_RESIDENT_CAPTURE"
+"""常驻截图进程的总开关。设 0 关掉（诊断/测试用），不设就是开着。"""
+
+RESIDENT_TIMEOUT_S = 6.0
+"""常驻进程单次回包的上限：正常 9-53ms，给 SC 慢路（三轮预算 ~4.2s）留余量。
+超了就当这个进程坏了，杀掉重拉一次。"""
+
+
+def resident_source() -> Path:
+    return Path(__file__).with_name("native") / "capture_resident.m"
+
+
+def resident_path() -> Path:
+    """常驻进程的可执行路径。名字带源码指纹：源码一改就是另一个文件，旧进程不影响新代码。"""
+    digest = hashlib.sha256(resident_source().read_bytes()).hexdigest()[:12]
+    return helper_root() / f"capture-resident-{digest}"
+
+
+def build_resident(*, runner=subprocess.run, selector=subprocess.run) -> Path | None:
+    """编译常驻截图进程，返回可执行文件路径。编不了返回 None，不抛。
+
+    编译参数与单发助手一致；不做旧指纹清理——单发助手和常驻进程是并存的两个
+    二进制，互不删。"""
+    try:
+        source = resident_source()
+        if not source.is_file() or source.suffix != ".m":
+            return None
+        if selector(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
+            return None
+        target = resident_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        command = [
+            "/usr/bin/cc", "-O2", "-fobjc-arc", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
+            "-framework", "Foundation", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
+            "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+            "-framework", "CoreMedia", "-framework", "CoreVideo",
+            "-o", str(staging), str(source),
+        ]
+        proc = runner(command, capture_output=True, timeout=120)
+        if proc.returncode != 0 or not staging.is_file():
+            staging.unlink(missing_ok=True)
+            logger.warning("常驻截图进程编译失败（返回 %s）：%s", proc.returncode, proc.stderr.decode("utf-8", "replace")[-400:])
+            return None
+        os.chmod(staging, 0o755)
+        os.replace(staging, target)
+        return target
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("常驻截图进程没编成：%s", exc)
+        return None
+
+
+class _ResidentRestart(Exception):
+    """传输层坏了（超时/断流/头不认识）：杀掉常驻进程重拉一次再试；
+    再坏就抛 FrameError，让调用方落回单发助手路。"""
+
+
+class _ResidentCapture:
+    """常驻截图进程的客户端：第一次用时拉起，之后每张帧走 stdin 请求。
+
+    失败语义：传输层坏（_ResidentRestart）杀掉重拉一次，两轮都坏才放弃；
+    请求本身没截到（WXER 回包）直接 FrameError——单发路截同一个东西也会以
+    同样的方式失败，不值得再花一次尝试。进程孤儿自灭：父进程死了 stdin 就关，
+    助手 fgets 到 NULL 自己退出。"""
+
+    def __init__(self, *, timeout_s: float = RESIDENT_TIMEOUT_S) -> None:
+        self._timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def capture(self, spec: str) -> tuple[np.ndarray, int, int]:
+        if os.environ.get(RESIDENT_DISABLE_ENV) == "0":
+            raise FrameError("常驻截图进程被关闭（DESKOP_RESIDENT_CAPTURE=0）")
+        last: Exception | None = None
+        with self._lock:
+            for _ in range(2):
+                proc = self._ensure()
+                if proc is None:
+                    raise FrameError("常驻截图进程不可用（编译不了）")
+                try:
+                    return self._roundtrip(proc, spec)
+                except _ResidentRestart as exc:
+                    last = exc
+                    self._kill()
+            raise FrameError(f"常驻截图进程连续两轮没成：{last}") from last
+
+    def _ensure(self) -> subprocess.Popen | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        path = resident_path()
+        if not os.access(path, os.X_OK) and build_resident() is None:
+            return None
+        self._proc = subprocess.Popen(
+            [str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return self._proc
+
+    def _kill(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _roundtrip(self, proc: subprocess.Popen, spec: str) -> tuple[np.ndarray, int, int]:
+        stdin, stdout = proc.stdin, proc.stdout
+        if stdin is None or stdout is None:
+            raise _ResidentRestart("管道没接上")
+        deadline = time.monotonic() + self._timeout_s
+        try:
+            stdin.write(f"{spec}\n".encode())
+            stdin.flush()
+        except (OSError, ValueError):
+            raise _ResidentRestart("请求写不进去") from None
+        header = self._read_exact(stdout.fileno(), HELPER_HEADER.size, deadline)
+        magic = header[:4]
+        if magic == b"WXER":
+            raise FrameError("常驻截图进程没截到：窗口可能已最小化或矩形不在屏上")
+        if magic != b"WXCG":
+            raise _ResidentRestart(f"返回的头不认识（{magic!r}）")
+        _, version, width, height, stride = HELPER_HEADER.unpack_from(header)
+        if version != 1 or width < 2 or height < 2 or stride < width * 4 or stride % 4:
+            raise FrameError("常驻截图进程返回的尺寸无效")
+        body = self._read_exact(stdout.fileno(), stride * height, deadline)
+        rows = np.frombuffer(body, dtype=np.uint8).reshape((height, stride // 4, 4))
+        return np.ascontiguousarray(rows[:, :width]), width, height
+
+    def _read_exact(self, fd: int, n: int, deadline: float) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                raise _ResidentRestart(f"{self._timeout_s:.0f} 秒没等到回包")
+            ready, _, _ = select.select([fd], [], [], remain)
+            if not ready:
+                raise _ResidentRestart(f"{self._timeout_s:.0f} 秒没等到回包")
+            chunk = os.read(fd, n - len(buf))
+            if not chunk:
+                raise _ResidentRestart("进程把输出关了")
+            buf += chunk
+        return bytes(buf)
+
+
+_RESIDENT = _ResidentCapture()
+"""模块级单例：整个进程共用一个常驻截图进程，会话不散场。"""
 
 
 def _cg_image_size(image) -> tuple[int, int]:
@@ -558,12 +713,24 @@ class FrameSource:
 
     def describe(self) -> dict[str, object]:
         """给外部看的样子：配的是哪种、实际走哪条、助手编出来没有。"""
+        try:
+            resident_built = os.access(resident_path(), os.X_OK)
+        except OSError:
+            resident_built = False
         return {"capture": self._capture, "mode": self.mode, "helper": str(helper_path()),
-                "helper_built": helper_available()}
+                "helper_built": helper_available(), "resident_built": resident_built}
 
     def _grab(self, window_id: int) -> tuple[np.ndarray | None, object | None]:
         """截一张，返回 (像素, CGImage)，二者必有其一。auto 下编不出助手就退回本进程直接截，之后不再试。"""
         if self._capture != "in-process" and self._mode != "in-process":
+            # 常驻进程优先：一个会话不散场，单发版"陪自己上一发僵尸"的自碰撞不存在
+            # （2026-12-09 定案）。它坏了/没编出来就原样落回单发助手，权限模型一样。
+            try:
+                rgba, _, _ = _RESIDENT.capture(f"win:{int(window_id)}")
+                self._mode = "helper"
+                return rgba, None
+            except FrameError:
+                pass
             helper = ensure_helper()
             if helper is not None:
                 self._mode = "helper"
@@ -620,19 +787,27 @@ class FrameSource:
         区域帧走独立角色（"-region"）的助手二进制和锁：搜索切换一轮要用 3-6 张区域
         帧，和高频轮询的主路径分道走，replayd 按可执行路径配对就永远配不上——同名
         并发一撞就是 30 秒互卡（2026-12-08 深夜实测：王雷切换一轮吃 8-10 秒卡顿）。
-        常驻流快道已删；fresh 参数保留（动作后的核验将来仍要强拍新帧的语义锚点）。"""
+        区域帧同样优先走常驻进程（12-09：它连角色都不用分——一个会话永不散场就
+        永不配对）；fresh 参数保留（动作后的核验将来仍要强拍新帧的语义锚点）。"""
         l, t, r, b = bounds
         rgba = None
         image = None
         if self._capture != "in-process" and self._mode != "in-process":
-            helper = ensure_helper(role="region")
-            if helper is not None:
+            # 常驻进程优先（理由同 _grab）；坏了原样落回单发区域助手。
+            try:
+                rgba, _, _ = _RESIDENT.capture(f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}")
                 self._mode = "helper"
-                rgba, _, _ = _capture_window_via_helper(
-                    f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper,
-                    lock_path=str(helper_lock_path("region")))
-            elif self._capture == "helper":
-                raise FrameError(HELPER_UNAVAILABLE)
+            except FrameError:
+                rgba = None
+            if rgba is None:
+                helper = ensure_helper(role="region")
+                if helper is not None:
+                    self._mode = "helper"
+                    rgba, _, _ = _capture_window_via_helper(
+                        f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper,
+                        lock_path=str(helper_lock_path("region")))
+                elif self._capture == "helper":
+                    raise FrameError(HELPER_UNAVAILABLE)
         if rgba is None:
             self._mode = "in-process"
             image = _capture_region_inprocess(bounds)

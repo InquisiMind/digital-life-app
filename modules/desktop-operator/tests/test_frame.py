@@ -325,7 +325,8 @@ def test_frame_source_picks_how_to_capture(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(frame, "_capture_window", lambda window_id: (_ for _ in ()).throw(AssertionError("常驻的进程不该在本进程里截图")))
     strict = frame.FrameSource(capture="helper")
     assert strict.mode == "helper" and strict.describe() == {
-        "capture": "helper", "mode": "helper", "helper": str(frame.helper_path()), "helper_built": frame.helper_available()}
+        "capture": "helper", "mode": "helper", "helper": str(frame.helper_path()), "helper_built": frame.helper_available(),
+        "resident_built": False}  # 测试环境没编常驻进程（conftest 也把它关了）
     grabbed = strict.capture(target)
     assert asked == [(str(target.window_id), helper)]
     assert grabbed.how == "helper" and grabbed.rgba is not None and grabbed.cg_image is None
