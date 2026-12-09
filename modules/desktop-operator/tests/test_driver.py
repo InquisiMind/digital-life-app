@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 
 import pytest
-from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, FakeBackend, FakeWrites, World, make_perceiver
+from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, WX_PID, FakeBackend, FakeWrites, World, make_perceiver
 
 from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
@@ -416,7 +416,8 @@ def test_open_chat_by_clicking_its_row(tmp_path) -> None:
     driver, _, _, _ = build(world, tmp_path)
     record = driver.open_chat(FTS)
     assert record.switched is True and record.how == "row"
-    assert world.current == FTS and world.front == OTHER_PID and len(world.clicks) == 1
+    # 自动切走已删（12-09 定调）：点完前台留在微信，切回只由人显式触发
+    assert world.current == FTS and world.front == WX_PID and len(world.clicks) == 1
     assert driver.open_chat(FTS).switched is False and len(world.clicks) == 1
 
 
@@ -425,7 +426,7 @@ def test_a_search_without_an_exact_match_does_not_click(tmp_path) -> None:
     driver, _, _, _ = build(world, tmp_path)
     with pytest.raises(SwitchFailed):
         driver.open_chat(FTS)
-    assert len(world.clicks) == 1 and world.current == OTHER_CHAT and world.search == "" and world.front == OTHER_PID
+    assert len(world.clicks) == 1 and world.current == OTHER_CHAT and world.search == "" and world.front == WX_PID
 
 
 def test_release_restores_the_chat_the_user_had_open(tmp_path) -> None:
@@ -437,13 +438,22 @@ def test_release_restores_the_chat_the_user_had_open(tmp_path) -> None:
 
 
 def test_release_on_a_chat_that_was_already_open_does_nothing(tmp_path) -> None:
-    """会话本来就开着：不是我们切的，不切回，也不碰前台。"""
+    """会话本来就开着：发送后 2 秒的切回发现不是我们切的，不动、不碰前台。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
-    driver.send_text(FTS, "你好")  # 默认让会话开着
-    assert driver.pinned_chat == FTS
-    assert driver.release() == {"restored": False, "reason": "这个会话本来就开着，不是我们切过去的，不用切回"}
+    driver.send_text(FTS, "你好")  # 发完 2 秒自动 release
     assert world.activations == 0 and world.current == FTS and driver.pinned_chat is None
+    assert driver.release() == {"restored": False, "reason": "当前打开的不是我们切的会话，不动"}
+
+
+def test_send_success_switches_back_after_two_seconds(tmp_path) -> None:
+    """12-09 定调：发送成功后 2 秒切回用户原来开着的会话（前台一并还）。"""
+    world = World(current=OTHER_CHAT, visible=[OTHER_CHAT, FTS])
+    driver, _, _, clock = build(world, tmp_path)
+    result = driver.send_text(FTS, "你好")
+    assert result.state == "sent"
+    assert world.current == OTHER_CHAT and world.front == OTHER_PID   # 已切回
+    assert clock.t - 1_000_000.0 >= 2.0   # sleep(2) 走的是注入时钟
 
 
 def test_send_never_captures(tmp_path) -> None:
@@ -470,7 +480,7 @@ def test_read_tail_and_its_allowlist(tmp_path) -> None:
     tail = driver.read_tail(FTS, keep_open=False)
     assert [m["text"] for m in tail["messages"]] == ["早", "晚"] and tail["switched"] is True
     assert tail["framed"] is False and all(m["role"] is None for m in tail["messages"])  # 截不到图：如实说没截到，左右不编
-    assert world.current == OTHER_CHAT
+    assert world.current == FTS   # 读不自动切回（12-09 删光；切回只在发送成功后 2 秒或显式 release）
     with pytest.raises(NeedsConfirmation):
         driver.read_tail(HIDDEN_CHAT)
     strict, _, _, _ = build(World(current=OTHER_CHAT), tmp_path, send=SendPolicy(mode="deny"))

@@ -95,7 +95,7 @@ class SendLog:
 
     def record(self, *, chat: str, state: str, client_msg_id: str = "", text: str = "", seconds: float = 0.0,
                reason: str = "", mode: str = "", now: float | None = None,
-               steps: list[dict] | None = None) -> dict[str, Any]:
+               steps: list[dict] | None = None, detail: dict | None = None) -> dict[str, Any]:
         entry = {
             "ts": self._clock() if now is None else now,
             "chat": mask(chat),
@@ -110,6 +110,8 @@ class SendLog:
         }
         if steps:
             entry["steps"] = steps   # 每步的墙钟时间戳和累计耗时：卡在哪一步账上直接看
+        if detail:
+            entry["detail"] = detail
         self._log.append(entry)
         if client_msg_id:
             self._by_id[client_msg_id] = entry

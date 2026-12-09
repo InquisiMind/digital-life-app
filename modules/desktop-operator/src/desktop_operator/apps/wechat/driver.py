@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import random
+import os
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -549,7 +550,10 @@ class WeChatDriver:
     # ---- 切换 ------------------------------------------------------------------------------
 
     def open_chat(self, name: str) -> SwitchRecord:
-        """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下，再把前台还回去。"""
+        """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下。
+
+        不自动归还前台：点完切走再抢回来来回闪（12-09 用户实证并定调——所有自动切走
+        全部删除，切回只由人显式 deskop release / MCP wechat_release 触发）。"""
         self.stop.check()
         self._search_alt = None
         if self._already_open(name):
@@ -567,40 +571,37 @@ class WeChatDriver:
         if self.backend.activate(self.pid) is None:
             raise SwitchFailed("没能把微信提到前台")
         start = self._clock()
-        try:
-            self._sleep(0.25)
-            if self._cv_mode:
-                found = self._cv_row(name)
-                if found is not None:
-                    row_box, row_name = found
-                    self._search_alt = row_name   # 行文本当别名：标题带截断时核验认它
-                    if self._row_selected(name):
-                        ok, how = True, "cv-row-selected"   # 已选中：再点会把右侧收起（12-09 实证），不点
-                    else:
-                        ok, why = self._cv_click(centre(row_box))
-                        how = "cv-row"
+        self._sleep(0.25)
+        if self._cv_mode:
+            found = self._cv_row(name)
+            if found is not None:
+                row_box, row_name = found
+                self._search_alt = row_name   # 行文本当别名：标题带截断时核验认它
+                if self._row_selected(name):
+                    ok, how = True, "cv-row-selected"   # 已选中：再点会把右侧收起（12-09 实证），不点
                 else:
-                    ok, why = self._open_by_search_cv(name)
-                    how = "cv-search"
+                    ok, why = self._cv_click(centre(row_box))
+                    how = "cv-row"
             else:
-                idx, _ = self._observe()
-                row = self._row(idx, name)
-                if row is not None:
-                    ok, why = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
-                    how = "row"
-                else:
-                    ok, why = self._open_by_search(idx, name)
-                    how = "search"
-            if not ok:
-                raise SwitchFailed(f"没有点成：{why}")
-            if not self._wait_chat(name, timeout_s=1.5, alt=self._search_alt or name):
-                missed = self._observe(force=True)[1].chat_name
-                self._debug_shot("open-fail")
-                if self.tracer is not None:   # 传原文：Tracer 自己掩码（自己先掩会套两层）
-                    self.tracer.log("wechat.open-fail", how=how, name=name, alt=self._search_alt or "", read=missed or "")
-                raise SwitchFailed(f"点了，但标题栏不是这个会话（读回：{mask(missed or '空')}）")
-        finally:
-            self._give_back()
+                ok, why = self._open_by_search_cv(name)
+                how = "cv-search"
+        else:
+            idx, _ = self._observe()
+            row = self._row(idx, name)
+            if row is not None:
+                ok, why = self.backend.click(centre(self.perceiver.ax.frame(row)), expect_pid=self.pid)
+                how = "row"
+            else:
+                ok, why = self._open_by_search(idx, name)
+                how = "search"
+        if not ok:
+            raise SwitchFailed(f"没有点成：{why}")
+        if not self._wait_chat(name, timeout_s=1.5, alt=self._search_alt or name):
+            missed = self._observe(force=True)[1].chat_name
+            self._debug_shot("open-fail")
+            if self.tracer is not None:   # 传原文：Tracer 自己掩码（自己先掩会套两层）
+                self.tracer.log("wechat.open-fail", how=how, name=name, alt=self._search_alt or "", read=missed or "")
+            raise SwitchFailed(f"点了，但标题栏不是这个会话（读回：{mask(missed or '空')}）")
         self._pinned = self._search_alt or name   # 记全名：release/恢复时的标题比对才对得上
         self._switched_by_us = True
         self.last_operation = self._clock()
@@ -1025,7 +1026,8 @@ class WeChatDriver:
         mark("open")
         try:
             idx, state = self._observe()
-            if not self._target_matches(state.chat_name, target, opened.resolved):
+            if not self._target_matches(state.chat_name, target, opened.resolved) \
+                    and not self._row_selected(name):
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
@@ -1060,7 +1062,8 @@ class WeChatDriver:
                 mark("readback")
                 state = self._observe(force=True)[1]
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
-                chat_ok = self._target_matches(state.chat_name, target, opened.resolved)
+                chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
+                    or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底
                 if value_ok and chat_ok:
                     break
                 self._sleep(0.4)
@@ -1121,15 +1124,17 @@ class WeChatDriver:
                                 seconds=self._clock() - start, reason=reason, steps=steps,
                                 detail={"step_seconds": dict(marks), "steps": timeline, "resolved": target})
         except OperatorError as exc:
+            detail = {"steps": timeline}
+            if getattr(exc, "detail", None):
+                detail["error"] = exc.detail   # 失败时的实际读回（value_read/chat_read 等）进账本
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
-                                 seconds=self._clock() - start, reason=exc.code, mode="silent", steps=timeline)
+                                 seconds=self._clock() - start, reason=exc.code, mode="silent", steps=timeline,
+                                 detail=detail)
             if "write" in steps:
                 try:
                     self._clear_ours(text)   # 打出去一半炸了的字残留在别人输入框里，最误事
                 except OperatorError:
                     pass
-            if not keep_open:
-                self.release()
             if self.tracer is not None:
                 self.tracer.log("wechat.send", ok=False, seconds=self._clock() - start, code=exc.code, chat=name, chars=len(text))
             raise
@@ -1138,7 +1143,8 @@ class WeChatDriver:
         self.last_operation = self._clock()
         if self.tracer is not None:
             self.tracer.log("wechat.send", ok=result.state == SENT, seconds=result.seconds, state=result.state, chat=name, chars=len(text))
-        if not keep_open:
+        if result.state == SENT:
+            self._sleep(2.0)   # 发完 2 秒切回用户原来的会话（12-09 定调：做完之后切回去）
             self.release()
         return result
 
@@ -1410,21 +1416,17 @@ class WeChatDriver:
         """
         self.policy.check_read(name)
         record = self.open_chat(name)
-        try:
-            if self._chat_blocked():
-                raise ChatBlocked("微信内嵌面板（视频号/小程序）盖住聊天区，读到的消息会混入面板内容，请先关掉它")
-            result = self.perceiver.read_chat(limit=limit, pixels=pixels)
-            if not result.ok or result.data is None:
-                raise OperatorError(result.error or "没读到消息", code="read_failed")
-            messages = [
-                {"role": m.role, "kind": getattr(m, "kind", "text"), "text": m.text or "", "clipped": bool(getattr(m, "clipped", False)),
-                 "role_source": "pixels" if m.role_source == "pixel" else m.role_source}
-                for m in result.data.messages
-            ]
-            return {"chat": name, "messages": messages, "switched": record.switched, "how": record.how,
-                    "framed": "pixel:bubble_side" in result.fallbacks}
-        finally:
-            if not keep_open:
-                self.release()
-            self.last_operation = self._clock()
+        if self._chat_blocked():
+            raise ChatBlocked("微信内嵌面板（视频号/小程序）盖住聊天区，读到的消息会混入面板内容，请先关掉它")
+        result = self.perceiver.read_chat(limit=limit, pixels=pixels)
+        if not result.ok or result.data is None:
+            raise OperatorError(result.error or "没读到消息", code="read_failed")
+        messages = [
+            {"role": m.role, "kind": getattr(m, "kind", "text"), "text": m.text or "", "clipped": bool(getattr(m, "clipped", False)),
+             "role_source": "pixels" if m.role_source == "pixel" else m.role_source}
+            for m in result.data.messages
+        ]
+        self.last_operation = self._clock()
+        return {"chat": name, "messages": messages, "switched": record.switched, "how": record.how,
+                "framed": "pixel:bubble_side" in result.fallbacks}
 

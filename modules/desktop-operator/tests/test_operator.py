@@ -276,39 +276,6 @@ def test_events_collected_while_nobody_watch_are_still_readable(tmp_path) -> Non
 # ---- 自动切回 ------------------------------------------------------------------------------
 
 
-def test_auto_release_switches_back_after_a_quiet_period(tmp_path) -> None:
-    world = World(current=OTHER_CHAT)
-    operator, _, clock, _ = make(tmp_path, world, auto_release_s=60)
-    send(operator, FTS)
-    assert world.current == FTS and operator.dispatch("status", caller=AGENT)["result"]["chat"]["pinned"] == FTS
-    clock.advance(30)
-    operator._auto_release()
-    assert world.current == FTS
-    clock.advance(31)
-    operator._auto_release()
-    assert world.current == OTHER_CHAT and world.front == OTHER_PID
-    assert operator.dispatch("status", caller=AGENT)["result"]["chat"]["pinned"] is None
-    assert any(r["action"] == "auto_release" and r["ok"] for r in operator.tracer._log.read())
-
-
-def test_auto_release_waits_for_the_person_to_stop_using_the_computer_and_can_be_off(tmp_path) -> None:
-    world = World(current=OTHER_CHAT)
-    operator, _, clock, _ = make(tmp_path, world, auto_release_s=60, read_idle=lambda: (0.4, 99.0))
-    send(operator, FTS)
-    clock.advance(100)
-    operator._auto_release()
-    assert world.current == FTS  # 键盘还在动：不碰
-    operator._read_idle = lambda: (99.0, 99.0)
-    operator._auto_release()
-    assert world.current == OTHER_CHAT
-    off, world2, clock2, _ = make(tmp_path / "off", World(current=OTHER_CHAT), auto_release_s=0)
-    send(off, FTS)
-    clock2.advance(1000)
-    off._auto_release()
-    assert world2.current == FTS
-
-
-# ---- 微信不在、读不到 ------------------------------------------------------------------------
 
 
 def test_a_locked_screen_is_named_as_the_reason(tmp_path) -> None:

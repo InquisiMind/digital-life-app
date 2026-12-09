@@ -26,7 +26,6 @@ from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, ORIGIN
 from desktop_operator.events.inbox import Inbox
 from desktop_operator.events.pusher import EventPusher
 from desktop_operator.events.watcher import Poll, SessionWatcher
-from desktop_operator.idle import is_idle
 from desktop_operator.safety.policy import ALLOW, AppPolicy, ChatPolicy, Quota, mask, text_hash
 from desktop_operator.safety.state import ExclusiveLock, SendLog, StopToken, Tracer
 
@@ -53,7 +52,6 @@ HUMAN = "human"
 AGENT = "agent"
 """智能体（经 MCP）。只能在名单里动，名单外一律返回"要人放行"，confirm 参数对它不起作用。"""
 
-AUTO_RELEASE_RETRY_S = 30.0
 PROBE_BACKOFF_S = 5.0
 QUIET_POLL_S = 2.0
 """没人在等事件时，监听放慢到两秒一次（一次读 10~20 毫秒；半秒一次白占三四个百分点的处理器）。"""
@@ -88,7 +86,7 @@ TOOLS: dict[str, Tool] = {
                          "unknown 做了动作但核实不了，先 read_chat 看一眼，不要直接重发。"
                          "同一个 client_msg_id 只发一次。切换会话要等用户停手，微信会到前台一两秒。",
                          {"chat": "会话名", "text": "消息全文", "client_msg_id": "调用方生成的去重编号",
-                          "keep_open": "发完是否让这个会话开着（默认 true；之后由 auto_release 切回）", "confirm": "只有人（命令行）带它才有用"}),
+                          "keep_open": "兼容保留，已不起作用", "confirm": "只有人（命令行）带它才有用"}),
     "events": Tool("取入站事件：kind=preview 是某个会话来了新消息（带发送者和开头一段），kind=message 是当前打开的会话里的新消息（带全文）。"
                    "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
                    {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
@@ -154,7 +152,6 @@ class Operator:
         self._next_probe = 0.0
         self._op = threading.RLock()
         self._started = clock()
-        self._release_tried = 0.0
         self._events_until = monotonic() + ACTIVE_AFTER_EVENTS_S
         self._load_grants()
         stamps, last = self.send_log.stamps()
@@ -284,7 +281,7 @@ class Operator:
             "apps": {"allowlist": list(conf.apps.allowlist), "menu": conf.apps.menu, "granted": sorted(self.app_policy.granted)},
             "quota": {"used": self.quota.snapshot(), "per_minute": conf.send.per_minute, "per_hour": conf.send.per_hour,
                       "per_day": conf.send.per_day, "per_chat_min_interval_s": conf.send.per_chat_min_interval_s},
-            "auto_release_s": conf.auto_release_s,
+            "auto_release_s": 0,
             "foreground": {"allowed": conf.foreground.allowed, "idle_keyboard_s": conf.foreground.idle_keyboard_s,
                            **{k: facts.get(k) for k in ("user_idle", "front_app", "screen_locked", "ax_trusted", "capture_allowed") if k in facts}},
             "events": {"latest_seq": self.inbox.latest_seq, "poll_interval_s": round(self._poll_interval(), 2),
@@ -524,27 +521,6 @@ class Operator:
         fast = self.config.events.poll_interval_s
         return fast if self._monotonic() < self._events_until else max(fast, QUIET_POLL_S)
 
-    def _auto_release(self) -> None:
-        """我们切过去的会话，用户多少秒没再让我们动它，就找个他停手的空档切回去。
-
-        后台维护循环调它，和监听开不开无关：待命的时候不盯消息，但我们切过去的会话照样要切回去。
-        """
-        limit = self.config.auto_release_s
-        driver = self._driver
-        if limit <= 0 or driver is None or driver.pinned_chat is None:
-            return
-        now = self._monotonic()
-        if now - driver.last_operation < limit or now - self._release_tried < AUTO_RELEASE_RETRY_S:
-            return
-        if not is_idle(*self._read_idle(), self.config.foreground):
-            return  # 用户正在用电脑：不碰
-        self._release_tried = now
-        try:
-            outcome = driver.release()
-        except OperatorError as exc:
-            outcome = {"restored": False, "reason": str(exc)}
-        self.tracer.log("auto_release", ok=bool(outcome.get("restored")), how=outcome.get("reason", ""))
-
     def _may_see(self, chat: str | None) -> bool:
         return bool(chat) and (self.config.privacy.expose_names or self.policy.decide_read(chat) == ALLOW)
 
@@ -706,11 +682,12 @@ class Operator:
                 "note": self._monitor_note}
 
     def _maintenance_loop(self) -> None:
-        """慢循环，常驻期间一直在，和监听开不开无关：我们切过去的会话到时间了切回去；监控被引擎拒收后收干净。"""
+        """慢循环，常驻期间一直在：监控被引擎拒收后收干净。
+
+        自动切回已删（12-09 用户定调）：切回只发生在发送成功后 2 秒（发送链自己做），
+        或人显式 deskop release。"""
         while not self._keep.wait(MAINTENANCE_S):
             try:
-                with self._op:
-                    self._auto_release()
                 pusher = self._pusher
                 if pusher is not None and pusher.rejected and not self._watching:
                     with self._monitor_lock:
