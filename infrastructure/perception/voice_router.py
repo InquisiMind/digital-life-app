@@ -90,6 +90,25 @@ def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+_pinyin_warned = False
+
+
+def _warn_pinyin_once(exc: Exception) -> None:
+    """同音网降级必须可见（zhp「拦了要告出来」）：一次性 warning + 告警中心。"""
+    global _pinyin_warned
+    if _pinyin_warned:
+        return
+    _pinyin_warned = True
+    logger.warning("wake homophone net off: pypinyin unavailable (%s) "
+                   "— 唤醒判定退化为字面匹配", exc)
+    try:
+        from infrastructure.observability.alerts import report_alert
+        report_alert("wake_homophone_off",
+                     f"pypinyin 不可用，唤醒同音网已退化（{exc}）")
+    except Exception:
+        pass
+
+
 def wake_hit_in_text(text: str, keywords) -> str | None:
     """唤醒判定（转写后，zhp 2026-12-09 两层模型定调）：热词表管转写偏置
     （让 ASR 尽量写出「小满」），本函数管转写之后——哪怕写成同音词
@@ -108,7 +127,8 @@ def wake_hit_in_text(text: str, keywords) -> str | None:
             return kw
     try:
         from pypinyin import lazy_pinyin
-    except Exception:
+    except Exception as exc:
+        _warn_pinyin_once(exc)
         return None
     if not _has_cjk(text):
         return None
