@@ -182,7 +182,7 @@ def test_the_resident_service_is_wired_to_capture_through_the_helper(tmp_path, m
     built: list = []
 
     class FakePerceiver:
-        def __init__(self, *, target, capture) -> None:
+        def __init__(self, *, target, capture, vlm=None) -> None:
             seen.update(target=target, capture=capture)
 
     class FakeHost(host.Host):

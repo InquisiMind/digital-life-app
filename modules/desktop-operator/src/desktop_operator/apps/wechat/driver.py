@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from collections.abc import Callable, Iterable
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
@@ -176,6 +179,34 @@ def _search_click_point(bounds: Box, win_list: Box, panel_fallback_pt: float) ->
     if pr - pl > win_w - 1.0:   # 自检没过、退了整窗：收在固定面板宽当参照
         pr = pl + min(win_w, max(0.42 * win_w, panel_fallback_pt))
     return box_center(DEFAULT_PROFILE.box("search", (pl, pt, pr, pb)))
+
+
+def _candidate_line_matches(read: str | None, name: str) -> bool:
+    """搜索候选行的认法（纯函数）。同长容错（CV 读回规则）之外再认整名包含：
+    「功能」「最近在搜」这类段落头会和紧随的名字被 OCR 连成一行（10:06 FTZ 轮实证
+    「功能+文件传输助手」连成一条 len=9 的块），同长比对永远认不出。整名包含多认下
+    的候选交给点后的标题后验兜底——点错的代价只是换下一个候选。"""
+    a = "".join((read or "").split())
+    b = "".join(name.split())
+    if not a or not b:
+        return False
+    if len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1:
+        return True
+    return b in a
+
+
+def _candidate_elements(lines: list) -> list[tuple[str, Any, str]]:
+    """下拉框的元素表（纯函数）：识别行自上而下编成 e1..eN，附分区名。模型选条只许
+    引用 id，点击的框由这张表给出——模型做判断、不做定位（12-09 用户定的协议）。"""
+    web_top = next((x.box[1] for x in lines
+                    if "搜索网络结果" in "".join((x.text or "").split())), None)
+    out: list[tuple[str, Any, str]] = []
+    for x in sorted(lines, key=lambda x: (x.box[1], x.box[0])):
+        if (x.box[2] - x.box[0]) < 16:   # 单字符杂点不入表
+            continue
+        section = "网页建议" if web_top is not None and x.box[1] > web_top else "会话区"
+        out.append((f"e{len(out) + 1}", x, section))
+    return out
 
 
 class WeChatDriver:
@@ -551,8 +582,7 @@ class WeChatDriver:
                 why = "搜索浮层没出现（等了 3 秒）"
                 if probe_cv is not None:
                     self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
-                self.backend.post_key(self.pid, "escape")
-                self._sleep(1.0)
+                self._sleep(1.0)   # 不按 Esc（整条搜索路禁 Esc）：下一轮点搜索框会重置状态
                 continue
             previous = self.backend.clipboard_read()
             self.backend.clipboard_write(name)
@@ -564,15 +594,52 @@ class WeChatDriver:
                 region_frame = self.perceiver.frames.capture_region(results_region)
             except Exception:  # noqa: BLE001 - 截不到就当这轮没结果
                 why = "下拉结果区截不到"
-                self.backend.post_key(self.pid, "escape")
                 self._sleep(1.0)
                 continue
             cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
+            vlm = self.perceiver.vlm
+            all_lines = list(cv_ov.screen.ocr(results_region))
+            table = _candidate_elements(all_lines)
+            # 「搜索网络结果」分界以下是网页搜索建议（点了开搜一搜不是开会话）
+            web_top = next((x.box[1] for x in all_lines
+                            if "搜索网络结果" in "".join((x.text or "").split())), None)
+            if vlm is not None:
+                # 元素表协议：感知层出表（id/分区/识别文本），模型只回答选哪个 id；
+                # 坐标永远由这张表给出，模型做判断不做定位；每轮把模型原话和选中元素落盘对账
+                table_data = [{"id": eid, "section": section, "text": (line.text or "").strip()}
+                              for eid, line, section in table]
+                picked = vlm.pick_chat_entry(region_frame, results_region, name, table_data)
+                element_id = str(picked.data.get("element") or "")
+                raw = str(picked.data.get("raw") or "")
+                self._dump_search_scene(name, cv_ov, how=f"vlmpick-{attempt}",
+                                        extra={"model_raw": raw[:300], "picked": element_id,
+                                               "elements": [i["id"] + " " + i["section"] for i in table_data]})
+                point = None
+                for eid, line, _section in table:
+                    if eid == element_id:
+                        point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
+                        break
+                if point is None:
+                    why = f"视觉模型没选出来（回答：{raw[:60] or picked.error}）"
+                    self._sleep(1.0)
+                    continue
+                ok, why = self._cv_click(point)
+                if not ok:
+                    self._sleep(1.0)
+                    continue
+                self._sleep(0.4)
+                if self._wait_chat(name, timeout_s=2.0):
+                    return True, "cv-search"
+                why = f"点了模型选的 {element_id} 没开出目标会话"
+                self._sleep(1.0)   # 下一轮重点搜索框、重新粘贴；全程不按 Esc——
+                continue           # Esc 会把点开的会话连同搜索状态一起撤掉（12-09 用户手测实证）
+            # 没配视觉模型时的规则兜底
             compact = "".join(name.split())
-            lines = [x for x in cv_ov.screen.ocr(results_region)
-                     if self._name_read_matches(x.text or "", name)
-                     and (x.box[2] - x.box[0]) >= 16]   # 只挡单字符杂点：两字名实测 ~28pt，
-                                                        # 40 会把短名全杀掉（20:57 王雷轮实证）
+            lines = [x for x in all_lines
+                     if _candidate_line_matches(x.text or "", name)
+                     and (x.box[2] - x.box[0]) >= 16   # 只挡单字符杂点：两字名实测 ~28pt，
+                                                       # 40 会把短名全杀掉（20:57 王雷轮实证）
+                     and (web_top is None or x.box[1] < web_top)]
             lines.sort(key=lambda x: ("".join((x.text or "").split()) != compact, x.box[1]))
             if not lines:
                 # 一个候选都没有：查字粘歪没有（点击没落时会进聊天输入条），并落盘现场
@@ -591,22 +658,22 @@ class WeChatDriver:
                 ok, why = self._cv_click(point)
                 if not ok:
                     continue
-                self._sleep(0.3)
-                self.backend.post_key(self.pid, "escape")
-                if self._wait_chat(name, timeout_s=1.5):
+                self._sleep(0.4)
+                if self._wait_chat(name, timeout_s=2.0):
                     opened = True
                     break
-                # 没开成目标会话（点了名片/功能条目）：Esc 已收起，试下一条候选
+                # 没开成目标会话就试下一条；全程不按 Esc（同上，Esc 会把点开的会话一起撤掉）
             if opened:
                 return True, "cv-search"
-            self.backend.post_key(self.pid, "escape")
-            self._sleep(1.0)   # 等列表恢复原样，再试一轮
+            self._sleep(1.0)   # 下一轮重点搜索框会重选旧词，粘贴自动覆盖；不按 Esc
         return False, f"搜索三轮都没找到结果（最后一轮：{why}）"
 
 
-    def _dump_search_scene(self, name: str, cv: WechatCvBackend, how: str = "miss") -> None:
-        """人专用排障：搜索现场的截图落盘到 /tmp（整窗半尺寸截图 + 全窗识别行框，文字只留长度）。
+    def _dump_search_scene(self, name: str, cv: WechatCvBackend, how: str = "miss",
+                           extra: dict | None = None) -> None:
+        """人专用排障：搜索现场的截图落盘到临时目录（整窗半尺寸截图 + 全窗识别行框，文字只留长度）。
 
+        extra 有内容时一并落 extra.json——模型选点的原话和选中元素记在这里，可对账。
         不用 PIL：壳的打包运行时没有它（repo venv 才有），PNG 用 zlib 手工编码。"""
         try:
             import tempfile
@@ -632,6 +699,9 @@ class WeChatDriver:
                      for x in cv.screen.ocr(cv.screen.win)]
             (out / "lines.json").write_text(_json.dumps({"target_len": len(name), "lines": lines},
                                                         ensure_ascii=False, indent=1), encoding="utf-8")
+            if extra:
+                (out / "extra.json").write_text(_json.dumps(extra, ensure_ascii=False, indent=1),
+                                                encoding="utf-8")
         except Exception:  # noqa: BLE001 - 排障落盘失败不影响主流程
             pass
 
@@ -702,12 +772,18 @@ class WeChatDriver:
         """往 name 发一条文字。返回三态：发出并核实了 / 确定没发出去 / 做了动作但核实不了。"""
         start = self._clock()
         steps: list[str] = []
-        # 每步耗时记进 detail（step_seconds）：「为啥这么慢」从此有账可查，不用猜
+        # 每步耗时记进 detail（step_seconds）：「为啥这么慢」从此有账可查，不用猜；
+        # 每步落一条带墙钟时间戳的日志（卡在哪一步、卡了多久，账上直接看）
         marks: dict[str, float] = {}
+        wall: dict[str, str] = {}
+        timeline: list[dict[str, Any]] = []
 
         def mark(step: str) -> None:
             steps.append(step)
             marks[step] = round(self._clock() - start, 2)
+            wall[step] = time.strftime("%H:%M:%S")
+            timeline.append({"step": step, "at": wall[step], "elapsed_s": marks[step]})
+            logger.info("send 步骤 %s 于 %s（+%.1fs）目标=%s", step, wall[step], marks[step], mask(name))
         self.stop.check()
         self.policy.check_send(name)
         if not (text or "").strip():
@@ -805,10 +881,10 @@ class WeChatDriver:
             mark("verify")
             result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
                                 seconds=self._clock() - start, reason=reason, steps=steps,
-                                detail={"step_seconds": dict(marks)})
+                                detail={"step_seconds": dict(marks), "steps": timeline})
         except OperatorError as exc:
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
-                                 seconds=self._clock() - start, reason=exc.code, mode="silent")
+                                 seconds=self._clock() - start, reason=exc.code, mode="silent", steps=timeline)
             if "write" in steps:
                 try:
                     self._clear_ours(text)   # 打出去一半炸了的字残留在别人输入框里，最误事
@@ -820,7 +896,7 @@ class WeChatDriver:
                 self.tracer.log("wechat.send", ok=False, seconds=self._clock() - start, code=exc.code, chat=name, chars=len(text))
             raise
         self.send_log.record(chat=name, state=result.state, client_msg_id=client_msg_id or "", text=text,
-                             seconds=result.seconds, reason=reason, mode=result.mode)
+                             seconds=result.seconds, reason=reason, mode=result.mode, steps=timeline)
         self.last_operation = self._clock()
         if self.tracer is not None:
             self.tracer.log("wechat.send", ok=result.state == SENT, seconds=result.seconds, state=result.state, chat=name, chars=len(text))

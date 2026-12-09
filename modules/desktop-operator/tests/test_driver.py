@@ -228,6 +228,41 @@ def test_search_click_point_falls_back_to_fixed_panel() -> None:
     assert 150.0 <= x <= 360.0 and 110.0 <= y <= 145.0  # 落点回到搜索框横带
 
 
+def test_candidate_line_matches_merged_section_headers() -> None:
+    """候选行认法：段落头和名字被 OCR 连成一行（「功能文件传输助手」）也认得出
+    （回归 10:06 FTZ 轮：候选就在最顶上，同长比对三轮全空）。"""
+    from desktop_operator.apps.wechat.driver import _candidate_line_matches
+
+    assert _candidate_line_matches("功能文件传输助手", "文件传输助手")   # 连行
+    assert _candidate_line_matches("文件传输助手", "文件传输助手")        # 干净行
+    assert _candidate_line_matches("文仹传输助手", "文件传输助手")        # 同长错一字
+    assert _candidate_line_matches("文件传输助手京东购物", "文件传输助手")   # 整名包含也算候选（点错有标题后验兜底）
+    assert not _candidate_line_matches("欢迎大家", "文件传输助手")        # 不相干
+    assert not _candidate_line_matches("", "文件传输助手") and not _candidate_line_matches("文件传输助手", "")
+
+
+def test_candidate_elements_numbered_top_down_with_sections() -> None:
+    """元素表协议的表：自上而下编 e1..eN，「搜索网络结果」以下标成网页建议，
+    单字符杂点不入表——模型选条只许引用 id，框由这张表给出。"""
+    from desktop_operator.apps.wechat.driver import _candidate_elements
+
+    class Line:
+        def __init__(self, text, box):
+            self.text, self.box = text, box
+
+    lines = [
+        Line("文件传输助手京东购物", (136.0, 316.0, 253.0, 330.0)),   # 网页建议（乱序给，验证按 y 排）
+        Line("文件传输助手", (134.0, 154.0, 200.0, 168.0)),
+        Line("搜索网络结果", (134.0, 300.0, 210.0, 314.0)),
+        Line("功", (134.0, 250.0, 139.0, 264.0)),                     # 5pt 宽：杂点不入表
+    ]
+    table = _candidate_elements(lines)
+    assert [eid for eid, _line, _section in table] == ["e1", "e2", "e3"]
+    # 分界行自己不大于 web_top，标会话区（它是分隔线文本，模型不会选它当会话）
+    assert [section for _eid, _line, section in table] == ["会话区", "会话区", "网页建议"]
+    assert table[0][1].text == "文件传输助手"
+
+
 def test_typing_guard_fast_path_skips_the_ocr(tmp_path) -> None:
     """像素说「没变」的段间守门直接放行，不跑整窗识别——打字「看着卡住」的主要来源。"""
     import numpy as np

@@ -64,6 +64,18 @@ class PrivacyPolicy:
 
 
 @dataclass(frozen=True)
+class VisionPolicy:
+    """视觉模型（OpenAI 兼容的 chat/completions + 图片输入）。搜索下拉里"选哪条是
+    目标会话"这类看图判断交给它；三项任一缺省 = 不用视觉模型，走 OCR 规则兜底。"""
+
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    options_json: str = ""
+    """随请求附带的额外字段（JSON 文本）。智谱的思考模型要给 {"thinking": {"type": "disabled"}}，不然思考吃光输出。"""
+
+
+@dataclass(frozen=True)
 class Config:
     home: Path = field(default_factory=lambda: default_home())
     send: SendPolicy = field(default_factory=SendPolicy)
@@ -71,6 +83,7 @@ class Config:
     foreground: ForegroundPolicy = field(default_factory=ForegroundPolicy)
     privacy: PrivacyPolicy = field(default_factory=PrivacyPolicy)
     apps: AppsPolicy = field(default_factory=AppsPolicy)
+    vlm: VisionPolicy = field(default_factory=VisionPolicy)
     auto_release_s: float = 120.0
     """切到别的会话后，多少秒没再操作就切回用户原来开着的那个（要等用户停手）。0 表示不自动切回，只认显式的 release。"""
 
@@ -147,6 +160,7 @@ class Config:
             foreground=merge(self.foreground, data.get("foreground")),
             privacy=merge(self.privacy, data.get("privacy")),
             apps=merge(self.apps, data.get("apps")),
+            vlm=merge(self.vlm, data.get("vlm")),
             **({"auto_release_s": float(data["auto_release_s"])} if "auto_release_s" in data else {}),
         )
 

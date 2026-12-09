@@ -33,6 +33,13 @@ GROUND_PROMPT = (
     '{{"point": [x, y] 或 null, "box": [left, top, right, bottom] 或 null}}\n'
     "找不到时 point 和 box 都给 null。"
 )
+SEARCH_ENTRY_PROMPT = (
+    "这是微信电脑版的搜索下拉截图。下面是截图里可点条目的元素表（自上而下，格式：id [分区] 识别文本）：\n"
+    "{table}\n"
+    "任务：选出点击后能打开与「{name}」的会话的那一条（联系人、群聊、官方账号或功能入口）。\n"
+    "分区是「网页建议」的条目是网页搜索建议，不是会话入口，不要选。\n"
+    "只输出一行，格式：ELEMENT: e编号（例如 ELEMENT: e2）。表里没有合适的就输出 NONE。"
+)
 ASK_SUFFIX = "\n只返回数字1或0。"
 
 
@@ -175,6 +182,31 @@ class VLMProvider:
         started = time.perf_counter()
         image_base64, sent_w, sent_h = frame.crop_png_base64(box)
         raw = self.complete(image_base64=image_base64, prompt=GROUND_PROMPT.format(target=target))
+        return self._assemble_ground(frame, box, raw, started, sent_w, sent_h, f"视觉模型没有在图里找到「{target}」")
+
+    def pick_chat_entry(self, frame: Frame, box: Box, name: str, table: list[dict]) -> Result:
+        """元素表协议：模型只回答元素编号（ELEMENT: eN），坐标由调用方的元素表给出，
+        模型做判断不做定位（12-09 用户定的协议）。table 是 [{id, section, text}]。"""
+        started = time.perf_counter()
+        image_base64, sent_w, sent_h = frame.crop_png_base64(box)
+        listing = "\n".join(f"{item['id']} [{item['section']}] {item['text']}" for item in table)
+        raw = self.complete(image_base64=image_base64, prompt=SEARCH_ENTRY_PROMPT.format(table=listing, name=name))
+        match = re.search(r"ELEMENT:\s*(e\d+)", raw, re.IGNORECASE) or re.search(r"\b(e\d+)\b", raw)
+        element = match.group(1) if match else ""
+        return Result(
+            ok=bool(element),
+            data={"element": element, "raw": raw[:300]},
+            source="vlm",
+            confidence=0.6 if element else 0.0,
+            frame_id=frame.frame_id,
+            elapsed_ms=int((time.perf_counter() - started) * 1000),
+            error="" if element else "视觉模型没按格式给出元素编号",
+            detail={"sent_size": [sent_w, sent_h], "raw": raw[:200]},
+        )
+
+    def _assemble_ground(
+        self, frame: Frame, box: Box, raw: str, started: float, sent_w: int, sent_h: int, miss: str
+    ) -> Result[Ground]:
         point, rect = parse_ground(raw)
         ground = Ground()
         if point is not None:
@@ -193,7 +225,7 @@ class VLMProvider:
             confidence=0.6 if found else 0.0,
             frame_id=frame.frame_id,
             elapsed_ms=int((time.perf_counter() - started) * 1000),
-            error="" if found else f"视觉模型没有在图里找到「{target}」",
+            error="" if found else miss,
             detail={"sent_size": [sent_w, sent_h], "raw": raw[:200]},
         )
 

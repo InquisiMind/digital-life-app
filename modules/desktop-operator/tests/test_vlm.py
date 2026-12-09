@@ -191,6 +191,37 @@ def test_ground_maps_normalized_coordinates_back_into_the_box(monkeypatch) -> No
     assert result.detail["sent_size"] == [100, 50]
 
 
+def test_pick_chat_entry_answers_element_id(monkeypatch) -> None:
+    """元素表协议：模型只回答元素编号；表和分区进提示词，坐标不由模型给。"""
+    seen: list[str] = []
+    provider = VLMProvider(VLMConfig("https://example.test/v1", "k", "m"))
+    table = [
+        {"id": "e1", "section": "会话区", "text": "功能"},
+        {"id": "e2", "section": "会话区", "text": "文件传输助手"},
+        {"id": "e3", "section": "网页建议", "text": "文件传输助手京东购物"},
+    ]
+
+    def complete(*, image_base64, prompt):
+        seen.append(prompt)
+        return "ELEMENT: e2"
+
+    monkeypatch.setattr(provider, "complete", complete)
+    result = provider.pick_chat_entry(a_frame(), (100, 200, 130, 220), "文件传输助手", table)
+    assert result.ok and result.data["element"] == "e2" and result.data["raw"] == "ELEMENT: e2"
+    assert "e1 [会话区] 功能" in seen[0] and "e3 [网页建议]" in seen[0]
+    assert "「文件传输助手」" in seen[0] and "网页搜索建议" in seen[0] and "ELEMENT:" in seen[0]
+
+    none_case = VLMProvider(VLMConfig("https://example.test/v1", "k", "m"))
+    monkeypatch.setattr(none_case, "complete", lambda *, image_base64, prompt: "NONE")
+    miss = none_case.pick_chat_entry(a_frame(), (100, 200, 130, 220), "文件传输助手", table)
+    assert not miss.ok and miss.data["element"] == ""
+
+    loose = VLMProvider(VLMConfig("https://example.test/v1", "k", "m"))
+    monkeypatch.setattr(loose, "complete", lambda *, image_base64, prompt: "我觉得应该选 e3 那一条")
+    sloppy = loose.pick_chat_entry(a_frame(), (100, 200, 130, 220), "文件传输助手", table)
+    assert sloppy.ok and sloppy.data["element"] == "e3"   # 没守格式也给兜出来，原话留账
+
+
 def test_ground_reports_when_nothing_was_found(monkeypatch) -> None:
     provider = fake_provider(monkeypatch, '{"point": null, "box": null}')
     result = provider.ground(a_frame(), (100, 200, 130, 220), "聊天按钮")

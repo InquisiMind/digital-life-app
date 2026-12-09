@@ -501,7 +501,12 @@ def _read(r: dict) -> str:
 
 def _send(r: dict) -> str:
     head = {"sent": "✓ 已发出并核实", "failed": "✗ 没发出去", "unknown": "? 结果不明"}.get(r["state"], r["state"])
-    text = f"{head}：{r['chat']}，{r['chars']} 字，{r['seconds']} 秒，步骤 {' → '.join(r['steps'])}"
+    timeline = r.get("steps") or []
+    if timeline and isinstance(timeline[0], dict):
+        step_text = " → ".join(f"{s['step']}@{s['at']}(+{s['elapsed_s']}s)" for s in timeline)
+    else:
+        step_text = " → ".join(r["steps"])
+    text = f"{head}：{r['chat']}，{r['chars']} 字，{r['seconds']} 秒，步骤 {step_text}"
     if r.get("replayed"):
         text += f"（{r['reason']}）"
     elif r.get("reason"):
@@ -653,7 +658,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_UNAVAILABLE
     operator = None
     try:
-        if not args.standalone and ipc.is_running(config.socket_path):
+        # 客户端/本地分岔前多探几轮：服务忙时（感知轮询占着事件循环）一次握手常探不中，
+        # 探不中就抢锁会报「另一个进程正占着」，把明明活着的服务晾在一边
+        if not args.standalone and ipc.is_running(config.socket_path, retries=4, retry_gap_s=1.0):
             channel: Remote | Local = Remote(config.socket_path)
         else:
             operator = make_operator(config)

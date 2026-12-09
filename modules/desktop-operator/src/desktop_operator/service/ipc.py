@@ -11,6 +11,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -149,12 +150,19 @@ def call(path: Path, method: str, params: dict[str, Any] | None = None, *, calle
     return response
 
 
-def is_running(path: Path, *, timeout_s: float = 1.5) -> bool:
-    try:
-        response = call(path, "ping", caller=HUMAN, timeout_s=timeout_s)
-    except (OSError, ConnectionError, ValueError):
-        return False
-    return bool(response.get("ok"))
+def is_running(path: Path, *, timeout_s: float = 1.5, retries: int = 0, retry_gap_s: float = 1.0) -> bool:
+    """探活。服务端的感知轮询会把事件循环占住几秒（截图+识别都在主线程），刚重启或
+    忙时一次握手常常探不中——多试几轮再下结论，别让客户端一忙就掉进本地抢锁的路。"""
+    for attempt in range(retries + 1):
+        try:
+            response = call(path, "ping", caller=HUMAN, timeout_s=timeout_s)
+        except (OSError, ConnectionError, ValueError):
+            response = None
+        if response is not None and response.get("ok"):
+            return True
+        if attempt < retries:
+            time.sleep(retry_gap_s)
+    return False
 
 
 __all__ = ["AGENT", "DEFAULT_TIMEOUT_S", "HUMAN", "Server", "call", "is_running"]
