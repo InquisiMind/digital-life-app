@@ -944,6 +944,15 @@ class WeChatDriver:
         if self._prev_front is not None and self._prev_front != self.pid:
             self.backend.give_back(self._prev_front)
 
+    def _restore_front(self) -> None:
+        """把发送期间拿走的前台还给原来的应用（12-09 定调：切回=切后台，不动微信会话）。"""
+        if self._prev_front is not None and self._prev_front != self.pid:
+            self.backend.give_back(self._prev_front)
+            if self.tracer is not None:
+                self.tracer.log("wechat.switch-back", ok=True, how="front-restored")
+        elif self.tracer is not None:
+            self.tracer.log("wechat.switch-back", ok=True, how="front-was-already-user-or-wechat")
+
     def release(self, *, force: bool = False) -> dict[str, Any]:
         """把我们切过去的会话切回用户原来开着的那个。用户自己已经换过会话时不动他的。
 
@@ -1144,6 +1153,7 @@ class WeChatDriver:
                     self._clear_ours(text)   # 打出去一半炸了的字残留在别人输入框里，最误事
                 except OperatorError:
                     pass
+            self._restore_front()   # 失败的发送也不许把前台留在微信（14:21 残留实证）
             if self.tracer is not None:
                 self.tracer.log("wechat.send", ok=False, seconds=self._clock() - start, code=exc.code, chat=name, chars=len(text))
             raise
@@ -1156,12 +1166,7 @@ class WeChatDriver:
             # 12-09 定调：切回=把微信切到后台（前台还给原来的应用），微信内部停在哪个会话不用动。
             # 点回原会话得再抢一次前台，正是闪来闪去的根源。切会话只留给显式的 deskop release。
             self._sleep(2.0)
-            if self._prev_front is not None and self._prev_front != self.pid:
-                self.backend.give_back(self._prev_front)
-                if self.tracer is not None:
-                    self.tracer.log("wechat.switch-back", ok=True, how="front-restored")
-            elif self.tracer is not None:
-                self.tracer.log("wechat.switch-back", ok=True, how="front-was-already-user-or-wechat")
+            self._restore_front()
         return result
 
     def _row_carries_message(self, name: str, text: str) -> bool:

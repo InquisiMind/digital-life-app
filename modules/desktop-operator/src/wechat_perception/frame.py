@@ -437,13 +437,22 @@ def _capture_window_via_helper(
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
-        try:
-            proc = runner([str(path), spec], capture_output=True, timeout=HELPER_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            raise FrameError(f"截图助手 {HELPER_TIMEOUT_S:.0f} 秒内没有返回") from None
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise FrameError(f"截图助手跑不起来：{exc}") from None
+    # 偶发超时重试一次：系统截图服务有别的会话在排队时（用户自己的录屏/截图工具），
+    # 助手会整段卡满超时——14:21 FTZ 轮实证（三轮读回各 12.4s，字打好却没发出去）。
+    # 同一帧重试通常立刻就好，别让一记抖动把整条发送判死。
+    last_timeout: Exception | None = None
+    for _ in range(2):
+        with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
+            try:
+                proc = runner([str(path), spec], capture_output=True, timeout=HELPER_TIMEOUT_S)
+                last_timeout = None
+                break
+            except subprocess.TimeoutExpired as exc:
+                last_timeout = exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise FrameError(f"截图助手跑不起来：{exc}") from None
+    if last_timeout is not None:
+        raise FrameError(f"截图助手 {HELPER_TIMEOUT_S:.0f} 秒内没有返回") from last_timeout
     if proc.returncode != 0:
         message = _HELPER_ERRORS.get(proc.returncode, f"截图助手异常退出（返回 {proc.returncode}）")
         detail = proc.stderr.decode("utf-8", "replace").strip()
