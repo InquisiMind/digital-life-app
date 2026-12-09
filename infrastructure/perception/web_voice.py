@@ -1279,8 +1279,12 @@ class WebVoiceSession:
 
     def _standby_local_gate(self, pcm: bytes, vad: bool) -> None:
         """值守本地段的帧级处理：攒段/收口（收口段交异步裁判）。"""
-        if getattr(self, "floor_active", False):
-            return   # 播报期弃权：小满自己的 TTS 不进段（自食防线）
+        # 播报期弃权：TTS 在响（或刚停的回声嫌疑尾窗）不进段——防自食。
+        # 判据与 ns 门同款（is_tts_active）。不能用 floor_active：那是
+        # 「判定门模式在位」的全程态（floor 会话恒 True），不是播报态——
+        # 曾把值守段整场弃光=零收口零裁判（2026-12-09 15:04 实弹三句聋）。
+        if is_tts_active(self.instance_id) or self._tts_echo_suspect():
+            return
         out = self._standby_seg.absorb(pcm, vad, time.time())
         if not out:
             return   # 未收口 / 噪点弃

@@ -92,6 +92,7 @@ def _session(fake_asr=None, silent=True):
     s._silent_keywords = ["小满"]
     s._silent_buf = []
     s._in_silent = lambda: silent
+    s._tts_echo_suspect = lambda: False   # 播报期弃权判据之一（生产读 TTS 标记态）
     s._sentence_gate_lock = threading.Lock()   # 生产 _on_sentence 串行闸同型
     s.sentences = []          # 文本交接：_on_sentence 投递记录
     s._on_sentence = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
@@ -109,12 +110,27 @@ def test_gate_silent_absorbs_and_never_permits_cloud():
 
 
 def test_gate_playback_abstains(monkeypatch):
-    from infrastructure.perception.web_voice import WebVoiceSession
-    monkeypatch.setattr(WebVoiceSession, "floor_active",
-                        property(lambda self: True))
+    """播报期弃权：TTS 在响不进段（判据=is_tts_active/ns 门同款）。"""
+    import infrastructure.perception.web_voice as wv
+    monkeypatch.setattr(wv, "is_tts_active", lambda iid: True)
     s = _session()
+    s._tts_echo_suspect = lambda: False
     assert s._wake_gate_permits(b"\x01" * 3200, True) is False
     assert len(s._standby_seg.buf) == 0             # 播报期不进段
+
+
+def test_gate_floor_mode_still_absorbs(monkeypatch):
+    """floor 判定门模式在位（全程态）≠播报中：值守段照常攒。
+    （曾误用 floor_active 当播报态=整场弃光，12-09 15:04 实弹三句聋。）"""
+    from infrastructure.perception.web_voice import WebVoiceSession
+    import infrastructure.perception.web_voice as wv
+    monkeypatch.setattr(WebVoiceSession, "floor_active",
+                        property(lambda self: True))
+    monkeypatch.setattr(wv, "is_tts_active", lambda iid: False)
+    s = _session()
+    s._tts_echo_suspect = lambda: False
+    assert s._wake_gate_permits(b"\x01" * 3200, True) is False
+    assert len(s._standby_seg.buf) == 3200          # floor 模式照样进段
 
 
 def test_gate_creating_returns_true_without_absorb():
