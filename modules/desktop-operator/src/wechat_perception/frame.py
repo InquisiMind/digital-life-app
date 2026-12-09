@@ -336,7 +336,7 @@ def helper_root() -> Path:
 
 
 def helper_source() -> Path:
-    return Path(__file__).with_name("native") / "capture.c"
+    return Path(__file__).with_name("native") / "capture.m"
 
 
 def helper_path(source: Path | None = None, *, role: str = "") -> Path:
@@ -371,10 +371,19 @@ def build_helper(*, runner=subprocess.run, selector=subprocess.run, role: str = 
         target = helper_path(source, role=role)
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        command = [
-            "/usr/bin/cc", "-O2", "-std=c11", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
-            "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", str(staging), str(source),
-        ]
+        if source.suffix == ".m":
+            # ObjC：矩形快道走 ScreenCaptureKit（12-09），其余框架同前
+            command = [
+                "/usr/bin/cc", "-O2", "-fobjc-arc", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
+                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
+                "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+                "-o", str(staging), str(source),
+            ]
+        else:
+            command = [
+                "/usr/bin/cc", "-O2", "-std=c11", "-mmacosx-version-min=14.0", "-Wno-deprecated-declarations",
+                "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", str(staging), str(source),
+            ]
         proc = runner(command, capture_output=True, timeout=120)
         if proc.returncode != 0 or not staging.is_file():
             staging.unlink(missing_ok=True)

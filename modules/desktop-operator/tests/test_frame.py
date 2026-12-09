@@ -248,7 +248,7 @@ def test_helper_failures_are_named(tmp_path) -> None:
 def test_helper_is_built_only_when_the_command_line_tools_exist(tmp_path, monkeypatch) -> None:
     from wechat_perception import frame
 
-    source = tmp_path / "native" / "capture.c"
+    source = tmp_path / "native" / "capture.m"
     source.parent.mkdir()
     source.write_text("int main(void) { return 0; }", encoding="utf-8")
     monkeypatch.setenv(frame.HELPER_DIR_ENV, str(tmp_path / "cache"))
@@ -273,10 +273,13 @@ def test_helper_is_built_only_when_the_command_line_tools_exist(tmp_path, monkey
     assert target is not None and target.parent == tmp_path / "cache" and target.name.startswith("capture-")
     assert frame.helper_available() and frame.ensure_helper() == target and len(compiled) == 1  # 编过一次就不再编
     command = compiled[0]
-    assert command[:2] == ["/usr/bin/cc", "-O2"] and "-mmacosx-version-min=14.0" in command
+    assert command[:2] == ["/usr/bin/cc", "-O2"] and "-mmacosx-version-min=14.0" in command and "-fobjc-arc" in command
     at = command.index("-framework")
-    assert command[at:] == ["-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", command[at + 5], str(source)]
-    assert command[at + 5] != str(target) and command[at + 5].endswith(".tmp")  # 先编成半成品，成了才改名，别的进程不会读到半个
+    assert command[at:] == [
+        "-framework", "Foundation", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
+        "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", command[at + 11], str(source)]
+    staging_at = command.index("-o") + 1
+    assert command[staging_at] != str(target) and command[staging_at].endswith(".tmp")  # 先编成半成品，成了才改名，别的进程不会读到半个
     assert not list((tmp_path / "cache").glob(".*.tmp"))
     (tmp_path / "cache" / "capture-old00000000").write_bytes(b"x")
     source.write_text("int main(void) { return 1; }", encoding="utf-8")
@@ -287,7 +290,7 @@ def test_helper_is_built_only_when_the_command_line_tools_exist(tmp_path, monkey
 def test_helper_build_failure_is_reported_not_raised(tmp_path, monkeypatch) -> None:
     from wechat_perception import frame
 
-    source = tmp_path / "native" / "capture.c"
+    source = tmp_path / "native" / "capture.m"
     source.parent.mkdir()
     source.write_text("broken", encoding="utf-8")
     monkeypatch.setenv(frame.HELPER_DIR_ENV, str(tmp_path / "cache"))
