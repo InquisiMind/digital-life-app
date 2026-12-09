@@ -267,8 +267,10 @@ static int run_daemon(const char *path) {
         /* 1) 枚举在屏显示器，每块屏各起一条流。枚举/开流怕并发（建流都要过窗口服务
          * 器），一次不行歇 1 秒再来——这条只在进程开头走一次，值得等。 */
         __block SCShareableContent *content = nil;
-        for (int round = 0; round < 8 && content == nil; round++) {
-            if (round) [NSThread sleepForTimeInterval:1.0];
+        /* 最多 3 轮：每一轮枚举都可能触发一次系统征询弹窗，重试就是弹窗轰炸
+         * （12-09 实证：8 轮重试让授权弹窗连着弹）。3 轮不成放弃，下次用再拉起。 */
+        for (int round = 0; round < 3 && content == nil; round++) {
+            if (round) [NSThread sleepForTimeInterval:2.0];
             dispatch_semaphore_t got = dispatch_semaphore_create(0);
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
                                                          completionHandler:^(SCShareableContent *c, NSError *error) {
@@ -317,20 +319,11 @@ static int run_daemon(const char *path) {
                 dispatch_semaphore_signal(started);
             }];
             if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || start_err != nil) {
-                fprintf(stderr, "daemon: 屏 %u 流没起来 %s\n", display.displayID,
+                /* 开流失败不重试：每次开流都可能弹系统征询，重试就是弹窗轰炸。
+                 * 这块屏缺席只影响落在它上面的 rect（回 NOP 走单发），主屏通常一把过。 */
+                fprintf(stderr, "daemon: 屏 %u 流没起来 %s，本屏缺席\n", display.displayID,
                         start_err.localizedDescription.UTF8String ?: "超时");
-                [NSThread sleepForTimeInterval:1.0];
-                /* 开流失败重试一次（建流怕并发，撞上就让路再试） */
-                start_err = nil;
-                dispatch_semaphore_t again = dispatch_semaphore_create(0);
-                [stream startCaptureWithCompletionHandler:^(NSError *error) {
-                    start_err = error;
-                    dispatch_semaphore_signal(again);
-                }];
-                if (dispatch_semaphore_wait(again, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || start_err != nil) {
-                    fprintf(stderr, "daemon: 屏 %u 重开也没起来\n", display.displayID);
-                    continue;
-                }
+                continue;
             }
             [streams addObject:stream];
             [stores addObject:store];
