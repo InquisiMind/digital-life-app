@@ -495,3 +495,72 @@ def test_wait_chat_accepts_the_picked_full_name(tmp_path) -> None:
     driver, _, _, _ = build(world, tmp_path)
     assert driver._wait_chat("摸鱼人", timeout_s=1.0, alt="摸鱼人张三三")
     assert not driver._wait_chat("摸鱼人", timeout_s=0.2)
+
+
+def test_wait_chat_accepts_truncated_prefix_read(tmp_path) -> None:
+    """标题带 OCR 截断（大视频卡让「王雷」只读出「王」）：alt 认读回是全名的非空前缀。
+    邻名不误放：别的会话读全名，不是目标的前缀。"""
+    world = World(current="王雷")
+    driver, _, _, _ = build(world, tmp_path)
+    assert driver._wait_chat("王雷", timeout_s=1.0, alt="王雷")      # 精确
+    world.current = "王"
+    assert driver._wait_chat("王雷", timeout_s=1.0, alt="王雷")      # 截断读
+    world.current = "王雷霄"
+    assert not driver._wait_chat("王雷", timeout_s=0.3, alt="王雷")  # 邻名全名，不认
+
+
+def test_already_open_accepts_prefix_title_when_unique(tmp_path) -> None:
+    """标题带截断（王雷读出「王」）+ 可见列表里没有别人也叫「王」：认「已开着」，不进搜索。"""
+    from types import SimpleNamespace
+    world = World(current="王雷", visible=["王雷", FTS])
+    world.current = "王"
+    driver, _, _, _ = build(world, tmp_path)
+    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="王雷"), SimpleNamespace(name=FTS)])
+    record = driver.open_chat("王雷")
+    assert record.switched is False and record.how == "already"
+    assert len(world.clicks) == 0
+
+
+def test_already_open_rejects_ambiguous_prefix(tmp_path) -> None:
+    """「王」也可能是别人（王五）：前缀归属有歧义就别赌，走点击/搜索把人切过去。"""
+    from types import SimpleNamespace
+    world = World(current="王雷", visible=["王雷", FTS])
+    world.current = "王"
+    driver, _, _, _ = build(world, tmp_path)
+    driver._cv = lambda: SimpleNamespace(session_rows=lambda: [SimpleNamespace(name="王五"), SimpleNamespace(name="王雷")])
+    record = driver.open_chat("王雷")
+    assert record.switched is True and record.how == "row"
+    assert world.current == "王雷" and len(world.clicks) == 1
+
+
+def test_already_open_full_mismatch_fails_fast(tmp_path) -> None:
+    """读到的是别的完整名字：不是没读全，是真没开——不重读不空等，直接走切换。"""
+    world = World(current=OTHER_CHAT, visible=[OTHER_CHAT, FTS])
+    driver, _, _, _ = build(world, tmp_path)
+    record = driver.open_chat(FTS)
+    assert record.switched is True and record.how == "row"
+
+
+def test_already_open_trusts_selection_when_title_is_unreadable(tmp_path) -> None:
+    """标题带读不出（空）时，行选中态是权威判据：选中=开着，不点不搜。"""
+    from types import SimpleNamespace
+
+    world = World(current="", collapsed=True)   # 树不给会话名，走 CV 档
+    driver, _, _, _ = build(world, tmp_path)
+    stub = SimpleNamespace(input_state=lambda: SimpleNamespace(chat_name=None))
+    driver._cv = lambda *a, **k: stub           # _observe 每次按这个重算 _cv_mode
+    driver._row_selected = lambda name: name == FTS
+    record = driver.open_chat(FTS)
+    assert record.how == "already" and len(world.clicks) == 0
+
+
+def test_wait_chat_accepts_selected_row_when_title_lags(tmp_path) -> None:
+    """点击后标题 OCR 还读不出，但目标行已经是选中态：算开成了。"""
+    from types import SimpleNamespace
+
+    world = World(current="", collapsed=True)
+    driver, _, _, _ = build(world, tmp_path)
+    stub = SimpleNamespace(input_state=lambda: SimpleNamespace(chat_name=None))
+    driver._cv = lambda *a, **k: stub
+    driver._row_selected = lambda name: name == FTS
+    assert driver._wait_chat(FTS, timeout_s=0.5)

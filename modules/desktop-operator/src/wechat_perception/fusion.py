@@ -159,26 +159,6 @@ class Perceiver:
             return None
         return WechatCvBackend(frame, self.ocr_engine)
 
-    def snapshot_input_any(self) -> tuple[InputState, str]:
-        """当前输入状态，树读得出用树，读不出掉 CV。来源一并返回（"ax"/"cv"）。"""
-        idx = self.ax.index()
-        state = snapshot.read_input_state(self.ax, idx)
-        if state.chat_name is not None or state.value is not None:
-            return state, "ax"
-        cv = self.cv_backend()
-        if cv is None:
-            return state, "ax"
-        return cv.input_state(), "cv"
-
-    def snapshot_rows_any(self) -> list[SessionRow]:
-        """会话行，树读得出用树，读不出掉 CV。"""
-        idx = self.ax.index()
-        rows = snapshot.read_session_rows(self.ax, idx)
-        if rows:
-            return rows
-        cv = self.cv_backend()
-        return cv.session_rows() if cv is not None else []
-
     # ---- 五个接口 -----------------------------------------------------------------------
 
     def layout(self) -> Result[Layout]:

@@ -148,12 +148,6 @@ def test_session_rows_names_dot_and_filled_anchor() -> None:
     assert rows[0].preview == "预览0"
 
 
-def test_selected_row_is_the_darker_one() -> None:
-    img, world = list_scene()
-    screen = make_screen(img, world)
-    assert cv_snapshot.selected_row(screen, cv_snapshot.session_rows(screen)) == "联系人5"
-
-
 def test_input_state_reads_title_draft_and_send() -> None:
     img, world = chat_scene()
     state = cv_snapshot.input_state(make_screen(img, world))
@@ -171,18 +165,6 @@ def test_messages_split_by_bubble_color_and_carry_time() -> None:
     assert messages[0].is_time_marker is False and messages[2].is_time_marker is True
     assert messages[0].role_source == "pixel" and messages[0].role_confidence == pytest.approx(0.95)
     assert messages[0].time_text is None and messages[3].time_text == "12:30"
-
-
-def test_element_table_and_html_view_agree() -> None:
-    img, world = chat_scene()
-    screen = make_screen(img, world)
-    elements = cv_snapshot.element_table(screen)
-    ids = [element.id for element in elements]
-    assert "title" in ids and "input" in ids and "send" in ids
-    assert ids[0] == "title"  # 没画会话行，标题在最前（自上而下：行、标题、消息、输入、发送）
-    html = cv_snapshot.html_view(screen)
-    assert '<msg id="m1" side="right">' in html
-    assert '<input id="input">' in html and "<send-button" in html
 
 
 # ---- 融合层的兜底 -------------------------------------------------------------------
@@ -306,3 +288,23 @@ def test_ocr_same_frame_same_box_runs_once() -> None:
     assert first == second and first[0].text == "标题"
     assert screen.ocr((0.0, 0.0, 400.0, 61.0))  # 区域不同要重跑
     assert len(calls) == 2
+
+
+def test_row_selected_needs_the_emerald_band() -> None:
+    """选中行的底绿是 4.2 实测的墨绿 RGB(24,172,113)：占行右侧带三成以上算选中。
+    未选中（灰白）不算；气泡那种浅绿 (#95EC69) 也不算——R 太高过不了门。"""
+    SELECTION = (24, 172, 113)
+    row = (110.0, Y0 - 29.0, W, Y0 + 29.0)
+    img = canvas(W, H, LIST_BG)
+    rect(img, (485, 0, W, 55), WHITE)
+    rect(img, row, SELECTION)
+    assert cv_snapshot.row_selected(make_screen(img, []), row) is True
+
+    img = canvas(W, H, LIST_BG)
+    rect(img, (485, 0, W, 55), WHITE)
+    assert cv_snapshot.row_selected(make_screen(img, []), row) is False
+
+    img = canvas(W, H, LIST_BG)
+    rect(img, (485, 0, W, 55), WHITE)
+    rect(img, row, GREEN)
+    assert cv_snapshot.row_selected(make_screen(img, []), row) is False

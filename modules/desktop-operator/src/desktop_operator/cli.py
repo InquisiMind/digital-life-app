@@ -411,10 +411,6 @@ def _dur(seconds: float) -> str:
     return f"{seconds / 3600:.1f} 小时"
 
 
-def _yn(value: Any) -> str:
-    return {True: "是", False: "否", None: "不知道"}.get(value, str(value))
-
-
 def _status(r: dict) -> str:
     wechat, chat, quota, events, front = r["wechat"], r["chat"], r["quota"], r["events"], r["foreground"]
     granted = r["granted"] or ["（无）"]

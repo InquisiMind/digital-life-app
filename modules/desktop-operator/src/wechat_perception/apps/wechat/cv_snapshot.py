@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from wechat_perception.cv_provider import CVScreen, Element, LayoutProfile, render_html
+from wechat_perception.cv_provider import CVScreen, LayoutProfile
 from wechat_perception.ocr_provider import OcrLine
 from wechat_perception.types import INDETERMINATE, READY, Box, Layout
 from wechat_perception.apps.wechat.snapshot import ChatMessage, InputState, SessionRow, is_time_text
@@ -125,6 +125,25 @@ def is_green(rgb):
 def is_white(rgb):
     """收到的气泡那种近白。"""
     return rgb.min(axis=-1) > 248
+
+
+def is_row_selection_green(rgb):
+    """会话行选中态的底绿（4.2 实测 ≈ RGB(24,172,113) 一带）：G 明显压过 R，B 居中。
+    和气泡的浅绿 (#95EC69) 不是一回事——那个 R 高，过不了 r<110 这道门。"""
+    r = rgb[..., 0]
+    g = rgb[..., 1]
+    b = rgb[..., 2]
+    return (g > 130) & (g < 230) & (r < 110) & (b > 60) & (b < 200) & ((g - r) > 60)
+
+
+def row_selected(screen: CVScreen, row_box: Box) -> bool:
+    """会话行是不是选中态。行右侧 60%（避开头像）取带，绿底占比过三成算选中。
+    选中=右侧正开着这个会话；对已选中的行再点一次，微信会把右侧收起（12-09 用户实证）。"""
+    x0, y0, x1, y1 = row_box
+    w, h = x1 - x0, y1 - y0
+    probe = (x0 + 0.40 * w, y0 + 0.15 * h, x1 - 0.04 * w, y1 - 0.15 * h)
+    total = max(1.0, (probe[2] - probe[0]) * (probe[3] - probe[1]))
+    return screen.count_where(probe, is_row_selection_green) / total > 0.30
 
 
 def is_red(rgb):
@@ -253,20 +272,6 @@ def _unread_dot(screen: CVScreen, row_box: Box) -> bool:
                   left + screen.profile.num("badge_red_x1", 0.145) * width,
                   cy - screen.profile.num("badge_red_dy1", 0.005) * height)
     return screen.count_where(probe, is_red) >= 6
-
-
-def selected_row(screen: CVScreen, rows: list[SessionRow]) -> str | None:
-    """选中行比背景暗。行内右侧取平均亮度，唯一显著更暗的那行就是选中的。"""
-    if not rows:
-        return None
-    means = []
-    for row in rows:
-        f = row.frame
-        x0 = f[0] + screen.profile.num("sel_x", 0.60) * (f[2] - f[0])
-        means.append(screen.region_mean((x0, f[1], f[2], f[3])))
-    bg = sorted(means)[len(means) // 2]
-    dark = [i for i, m in enumerate(means) if m < bg - 6]
-    return rows[dark[0]].name if len(dark) == 1 else None
 
 
 # ---- 聊天区 -------------------------------------------------------------------------
@@ -497,51 +502,6 @@ def layout(screen: CVScreen) -> Layout:
     )
 
 
-# ---- 元素表与 HTML 视图 -------------------------------------------------------------
-
-def element_table(screen: CVScreen) -> list[Element]:
-    """元素表：会话行、消息、输入框、发送键，各有 id。模型只认 id，不认坐标。"""
-    elements: list[Element] = []
-    rows = session_rows(screen)
-    selected = selected_row(screen, rows)
-    for i, row in enumerate(rows, 1):
-        attrs = [("preview", row.preview)] if row.preview else []
-        if row.time_text:
-            attrs.append(("time", row.time_text))
-        if "unread-dot" in row.flags:
-            attrs.append(("unread-dot", "1"))
-        if row.name == selected:
-            attrs.append(("selected", "1"))
-        elements.append(Element(id=f"s{i}", kind="row", bbox=row.frame, text=row.name,
-                                attrs=tuple(attrs)))
-
-    title_box = screen.profile.box("title", screen.win_chat)
-    title_lines = screen.ocr(title_box)
-    # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
-    chat_name = min(title_lines, key=lambda line: line.box[0]).text if title_lines else None
-    if chat_name:
-        elements.append(Element(id="title", kind="chat-title", bbox=title_box, text=chat_name))
-
-    state = input_state(screen)
-    for i, message in enumerate(messages(screen, chat_name), 1):
-        if message.is_time_marker:
-            elements.append(Element(id=f"m{i}", kind="time", bbox=message.bbox, text=message.text or ""))
-            continue
-        elements.append(Element(id=f"m{i}", kind="msg", bbox=message.bbox, text=message.text or "",
-                                attrs=(("side", message.role or "?"),)))
-    if state.value:
-        elements.append(Element(id="input", kind="input", bbox=screen.profile.box("input", screen.win_chat),
-                                text=state.value))
-    if state.send_enabled:
-        elements.append(Element(id="send", kind="send-button",
-                                bbox=screen.profile.box("send", screen.win_chat)))
-    return elements
-
-
-def html_view(screen: CVScreen) -> str:
-    return render_html(element_table(screen), root="wechat-window")
-
-
 class WechatCvBackend:
     """感知层（fusion/driver）的 CV 兜底入口：一帧截图，按需出微信语义的各类状态。
 
@@ -563,12 +523,6 @@ class WechatCvBackend:
 
     def layout(self) -> Layout:
         return layout(self.screen)
-
-    def element_table(self) -> list[Element]:
-        return element_table(self.screen)
-
-    def html_view(self) -> str:
-        return html_view(self.screen)
 
     def ocr_lines(self, region: str | None = None, box: tuple[float, float, float, float] | None = None) -> dict:
         """诊断用（只读）：一个布局区域的原始识别行，排 CV 版式用的，不进事件。

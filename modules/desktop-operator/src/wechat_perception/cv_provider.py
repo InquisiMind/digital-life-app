@@ -90,23 +90,6 @@ def fraction_box(box: tuple[float, float, float, float], win: Box) -> Box:
     return (left + x * width, top + y * height, left + (x + w) * width, top + (y + h) * height)
 
 
-@dataclass(frozen=True)
-class Element:
-    """元素表里的一项：一个 id、一个种类、一个全局框、一段文字和几个附加属性。"""
-
-    id: str
-    kind: str
-    bbox: Box
-    text: str = ""
-    attrs: tuple[tuple[str, str], ...] = ()
-
-    def html(self) -> str:
-        attrs = " ".join(f'{k}="{v}"' for k, v in self.attrs)
-        body = f" {attrs}" if attrs else ""
-        if self.text:
-            return f'<{self.kind} id="{self.id}"{body}>{self.text}</{self.kind}>'
-        return f'<{self.kind} id="{self.id}"{body}/>'
-
 
 class CVScreen:
     """对着已截好的一帧做应用无关的解析。帧由调用方提供，本类不截图。"""
@@ -242,12 +225,3 @@ class CVScreen:
     @staticmethod
     def line_cx(line: OcrLine) -> float:
         return (line.box[0] + line.box[2]) / 2
-
-
-def render_html(elements: list[Element], *, root: str = "app-window") -> str:
-    """把元素表渲染成 HTML 样子的视图：模型读这个、以 id 下指令。"""
-    out = [f"<{root}>"]
-    for element in elements:
-        out.append("  " + element.html())
-    out.append(f"</{root}>")
-    return "\n".join(out)

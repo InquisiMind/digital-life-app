@@ -25,7 +25,7 @@ from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
 from wechat_perception.apps.wechat.snapshot import InputState
 from wechat_perception.ax_provider import AXIndex
-from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend, chat_blocked, input_strip, is_green
+from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend, chat_blocked, input_strip, is_green, row_selected
 from wechat_perception.fusion import Perceiver
 from wechat_perception.geometry import box_center
 from wechat_perception.types import Box, Point
@@ -261,6 +261,7 @@ class WeChatDriver:
         self._pinned: str | None = None
         self._switched_by_us = False
         self._frame_ttl_ms = 1500
+        self._last_title_read = ""
         """读状态的帧复用时限：一次发送里连续读（观察→输入条→标题带参照）共用一帧。
         动作（点击/按键）之后的核验一律 force 强拍新帧，不吃这个缓存。"""
         self._wake_tried = False
@@ -317,14 +318,22 @@ class WeChatDriver:
             return None
         return WechatCvBackend(frame, self.perceiver.ocr_engine)
 
-    def _cv_row(self, name: str) -> Box | None:
-        """CV 档下名字对得上的可见会话行（全局框）。"""
+    def _cv_row(self, name: str) -> tuple[Box, str] | None:
+        """CV 档下名字对得上的可见会话行：全局框 + 行上的识别文本（列表行是全名，
+        标题带才截断——点这行走 cv-row 时它就是核验用的别名）。"""
         cv = self._cv()
         if cv is None:
             return None
+        seen = []
         for row in cv.session_rows():
-            if self._name_read_matches(row.name, name):
-                return row.frame
+            hit = self._name_read_matches(row.name, name)
+            seen.append({"row": mask(row.name or ""), "hit": hit})
+            if hit:
+                if self.tracer is not None:
+                    self.tracer.log("cv-row-pick", want=name, picked=row.name or "", candidates=seen)
+                return row.frame, row.name
+        if self.tracer is not None:
+            self.tracer.log("cv-row-pick", want=name, picked=None, candidates=seen)
         return None
 
     def _cv_input_point(self) -> Point:
@@ -351,6 +360,13 @@ class WeChatDriver:
             return False
         a, b = read.replace(" ", ""), name.replace(" ", "")
         return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1
+
+    def _target_matches(self, read: str | None, target: str, alt: str | None) -> bool:
+        """发送全程统一的「当前打开的是不是目标」判定：原名同长容错之外，
+        还认 alt（搜索点中行的全名）本身与「读回是 alt 的非空前缀」（标题带截断）。"""
+        if self._name_read_matches(read, target):
+            return True
+        return bool(alt and read and (self._name_read_matches(read, alt) or alt.startswith(read)))
 
     def _chat_blocked(self) -> bool:
         """内嵌面板盖住聊天侧右半时 True：草稿读数会把面板文字当草稿、点发送会点到面板、
@@ -536,15 +552,14 @@ class WeChatDriver:
         """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下，再把前台还回去。"""
         self.stop.check()
         self._search_alt = None
-        _, state = self._observe()
-        if self._name_read_matches(state.chat_name, name):
+        if self._already_open(name):
             self._pinned = name
             self.last_operation = self._clock()
             return SwitchRecord(switched=False, how="already")  # 本来就开着：用完不用切回，也没有前台动作
         if not self.foreground.allowed:
             raise SwitchFailed("切到别的会话需要微信到前台，而配置里不允许抢前台（foreground.allowed）")
         if self._pinned is None:
-            self._prev_chat = state.chat_name
+            self._prev_chat = self._last_title_read   # _already_open 刚读过：复用，不再多拍一帧
             self._prev_front = self.backend.front_pid()
         waited = self.backend.wait_idle(timeout_s=self.foreground.idle_wait_timeout_s)
         if waited is None:
@@ -555,10 +570,15 @@ class WeChatDriver:
         try:
             self._sleep(0.25)
             if self._cv_mode:
-                row_box = self._cv_row(name)
-                if row_box is not None:
-                    ok, why = self._cv_click(centre(row_box))
-                    how = "cv-row"
+                found = self._cv_row(name)
+                if found is not None:
+                    row_box, row_name = found
+                    self._search_alt = row_name   # 行文本当别名：标题带截断时核验认它
+                    if self._row_selected(name):
+                        ok, how = True, "cv-row-selected"   # 已选中：再点会把右侧收起（12-09 实证），不点
+                    else:
+                        ok, why = self._cv_click(centre(row_box))
+                        how = "cv-row"
                 else:
                     ok, why = self._open_by_search_cv(name)
                     how = "cv-search"
@@ -573,8 +593,12 @@ class WeChatDriver:
                     how = "search"
             if not ok:
                 raise SwitchFailed(f"没有点成：{why}")
-            if not self._wait_chat(name, timeout_s=1.5, alt=self._search_alt):
-                raise SwitchFailed("点了，但标题栏不是这个会话")
+            if not self._wait_chat(name, timeout_s=1.5, alt=self._search_alt or name):
+                missed = self._observe(force=True)[1].chat_name
+                self._debug_shot("open-fail")
+                if self.tracer is not None:   # 传原文：Tracer 自己掩码（自己先掩会套两层）
+                    self.tracer.log("wechat.open-fail", how=how, name=name, alt=self._search_alt or "", read=missed or "")
+                raise SwitchFailed(f"点了，但标题栏不是这个会话（读回：{mask(missed or '空')}）")
         finally:
             self._give_back()
         self._pinned = self._search_alt or name   # 记全名：release/恢复时的标题比对才对得上
@@ -821,20 +845,97 @@ class WeChatDriver:
         except Exception:  # noqa: BLE001 - 排障落盘失败不影响主流程
             pass
 
+    def _already_open(self, name: str) -> bool:
+        """右侧标题带判定「已经开着」。
+
+        标题带 OCR 会把名字截断（王雷的大视频卡让标题只读出「王」）或暂时读空，单帧
+        严格比对会把「开着」判成「没开」，白白走一遍几十秒的搜索（12-09 read 王雷实证：
+        已开着却搜索 47 秒后失败）。所以：强拍重读三轮扛重绘；读到目标名的非空前缀时，
+        交叉查会话列表——可见行里没有别的行也叫这个前缀（排除「王」是另一位联系人的
+        重名歧义），才认「已开着」；有歧义或看不见列表就不赌，走搜索（那条路自己会带
+        全名别名核验）。"""
+        self._last_title_read = ""
+        for _ in range(3):
+            read = self._observe(force=not self._last_title_read)[1].chat_name or ""
+            self._last_title_read = read
+            if self._target_matches(read, name, None):
+                return True
+            if self._cv_mode and self._row_selected(name):
+                return True   # 行选中=右侧正开着它；标题 OCR 读不出也不影响这个判断
+            if read and name.startswith(read) and self._prefix_owner_is_only_target(read, name):
+                return True
+            if read and not name.startswith(read):
+                return False   # 读到的是别的完整名字：不是没读全，是真没开——切换路径不多等
+            self._sleep(0.25)  # 空读/截断读才值得再等标题带重绘
+        return False
+
+    def _prefix_owner_is_only_target(self, read: str, name: str) -> bool:
+        """这个前缀读法是不是只可能属于目标：可见会话行里没有别的行也以它开头。
+        列表看不见时不赌（返回否，走搜索）。被选中的行始终可见（微信钉住选区），
+        所以「真开的是王五、列表里只有王雷」这种误判场景不会出现。"""
+        cv = self._cv()
+        if cv is None:
+            return False
+        for row in cv.session_rows():
+            row_name = (row.name or "").strip()
+            if not row_name or self._name_read_matches(row_name, name):
+                continue   # 空行、目标自己的行都不算别的归属
+            if row_name.startswith(read):
+                return False
+        return True
+
+    def _row_selected(self, name: str) -> bool:
+        """CV 档下目标行是不是选中态（绿底）。用缓存帧，不额外截图。"""
+        if not self._cv_mode:
+            return False
+        cv = self._cv()
+        if cv is None:
+            return False
+        for row in cv.session_rows():
+            if self._name_read_matches(row.name, name):
+                return row_selected(cv.screen, row.frame)
+        return False
+
     def _wait_chat(self, name: str, *, timeout_s: float, alt: str | None = None) -> bool:
         """标题核验。alt=本次操作点中的联系人行识别文本：调用名是简称时（摸鱼人→
-        摸鱼人张三三）标题读回的全名跟原名长度对不上，认原名或 alt 任一即过。"""
+        摸鱼人张三三）标题读回的全名跟原名长度对不上，认原名或 alt 任一即过。
+        alt 还认「读回是 alt 的非空前缀」：标题带 OCR 会把名字截断（12-09 王雷轮实证——
+        聊天里的大视频卡让标题只读出「王」一个字，长度门 1 vs 2 判假，会话其实早开成了）。
+        邻名不会被误放：别的会话读出来的是它的全名，不是我们目标的前缀。"""
         start = self._clock()
         first = True
+        grace = False   # 空读宽限只用一次：标题带重绘（12-09 王雷轮实证，点击后空读能持续 1.5 秒以上）
         while True:
             # 头一读必须强拍：调用方刚点完，缓存里可能还是点击前的画面，拿旧帧核验等于没核
             read = self._observe(force=first)[1].chat_name
-            if self._name_read_matches(read, name) or (alt and self._name_read_matches(read, alt)):
+            if self._target_matches(read, name, alt):
                 return True
+            if self._cv_mode and self._row_selected(name):
+                return True   # 行选中=开成了（标题 OCR 滞后/读不出都不算失败）
             first = False
-            if self._clock() - start >= timeout_s:
+            deadline = timeout_s + (1.5 if (not read and not grace) else 0.0)
+            if not read:
+                grace = True
+            if self._clock() - start >= deadline:
                 return False
             self._sleep(0.1)
+
+    def _debug_shot(self, label: str) -> None:
+        """设了 DESKOP_DEBUG_DIR 就把当前帧存成 PNG：人可以自己看每一步微信长什么样。"""
+        root = os.environ.get("DESKOP_DEBUG_DIR")
+        if not root:
+            return
+        try:
+            frame = self.perceiver.frame(force=True, max_age_ms=0)
+            from PIL import Image
+
+            img = Image.fromarray(frame.pixels()[:, :, :3].astype("uint8"))
+            path = Path(root) / f"{time.strftime('%H%M%S')}-{label}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(path)
+            logger.info("调试截图 %s", path)
+        except Exception:  # noqa: BLE001 - 调试截图永远不影响主流程
+            pass
 
     def _give_back(self) -> None:
         if self._prev_front is not None and self._prev_front != self.pid:
@@ -863,7 +964,8 @@ class WeChatDriver:
         try:
             self._sleep(0.25)
             if self._cv_mode:
-                row_box = self._cv_row(self._prev_chat)
+                found = self._cv_row(self._prev_chat)
+                row_box = found[0] if found else None
                 ok = False
                 if row_box is not None:
                     ok, _ = self._cv_click(centre(row_box))
@@ -923,7 +1025,7 @@ class WeChatDriver:
         mark("open")
         try:
             idx, state = self._observe()
-            if not self._name_read_matches(state.chat_name, target):
+            if not self._target_matches(state.chat_name, target, opened.resolved):
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
@@ -946,23 +1048,28 @@ class WeChatDriver:
             # 段间守门的快路参照：确认会话没错后取一次标题带像素（复用刚拍的缓存帧，
             # 不额外截图）。之后每段守门先比像素，说不准才跑 OCR。
             band_ref = self._title_band_pixels(self._cv()) if self._cv_mode else None
-            self._type_like_human(element, text, target, band_ref=band_ref)
+            self._type_like_human(element, text, target, band_ref=band_ref, alt=opened.resolved)
             mark("write")
             self._sleep(0.2)
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
             # 而此时 Return 还没按——报失败实际没发还算安全，但这条路径在 Return 之前）。
             # 强拍新帧重读三轮，任何一帧对上就继续。
             value_ok = False
+            chat_ok = False
             for _ in range(3):
                 mark("readback")
                 state = self._observe(force=True)[1]
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
-                if value_ok and self._name_read_matches(state.chat_name, target):
+                chat_ok = self._target_matches(state.chat_name, target, opened.resolved)
+                if value_ok and chat_ok:
                     break
                 self._sleep(0.4)
-            if not value_ok or not self._name_read_matches(state.chat_name, target):
+            if not value_ok or not chat_ok:
+                self._debug_shot("verify-fail")
                 self._clear_input(expected=text)
-                raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
+                raise VerificationFailed("写入后读回的不一致", state=FAILED,
+                                         detail={"chat": mask(name), "value_read": mask(state.value or ""),
+                                                 "chat_read": mask(state.chat_name or "")})
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
             mark("press-return")
             self.backend.post_key(self.pid, "return")
@@ -982,12 +1089,14 @@ class WeChatDriver:
                 self._sleep(0.4)
                 # Return 会触发全窗重绘，每一读都强拍新帧：缓存里是按键前的画面，核不了「发到哪了」
                 mark("title-check")
-                chat_ok = self._name_read_matches(self._observe(force=True)[1].chat_name, target)
+                chat_ok = self._target_matches(self._observe(force=True)[1].chat_name, target, opened.resolved) \
+                    or self._row_selected(name)   # 标题读不出时，行选中态兜底
                 for _ in range(2):          # 单帧识别会撞上标题带的瞬时杂行（飘着的时间签等），重读两轮
                     if chat_ok:
                         break
                     self._sleep(0.5)
-                    chat_ok = self._name_read_matches(self._observe(force=True)[1].chat_name, target)
+                    chat_ok = self._target_matches(self._observe(force=True)[1].chat_name, target, opened.resolved) \
+                        or self._row_selected(name)
                 if not chat_ok:
                     state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
                 else:
@@ -1155,7 +1264,8 @@ class WeChatDriver:
                 "had_draft": before,
                 **({"note": "内嵌面板盖着聊天区，清没清干净读不可信；输入框点击已落在可见段左侧"} if blocked else {})}
 
-    def _type_like_human(self, element: Any, text: str, chat: str, band_ref: np.ndarray | None = None) -> None:
+    def _type_like_human(self, element: Any, text: str, chat: str, band_ref: np.ndarray | None = None,
+                         alt: str | None = None) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
 
         首选真按键（定向投给微信进程）；读回对不上就改成分段写值，一次发送里自愈。
@@ -1170,7 +1280,7 @@ class WeChatDriver:
             # 识别，噪声会误触自愈。这里分段真按键 + 段间守门（急停、切会话都拦得住），
             # 整段核验交给 send 里最后那次读回比对。
             for kind, payload in plan(text, rng=self._rng_factory()):
-                self._typing_guard(chat, text, band_ref=band_ref)()
+                self._typing_guard(chat, text, band_ref=band_ref, alt=alt)()
                 if kind == "type":
                     self.backend.post_text(self.pid, str(payload))
                 else:
@@ -1182,7 +1292,7 @@ class WeChatDriver:
             read_value=lambda: self.writes.read_value(element),
             type_chunk=lambda chunk: self.backend.post_text(self.pid, chunk),
             delete_chars=lambda n: self._post_delete_keys(n),
-            sleep=self._sleep, check=self._typing_guard(chat, text), rng=self._rng_factory(),
+            sleep=self._sleep, check=self._typing_guard(chat, text, alt=alt), rng=self._rng_factory(),
         )
         typist.type_text(text)
 
@@ -1239,7 +1349,7 @@ class WeChatDriver:
         diff = title_band_diff(band, ref)
         return None if diff is None else diff <= 2.0
 
-    def _typing_guard(self, chat: str, text: str, band_ref: np.ndarray | None = None):
+    def _typing_guard(self, chat: str, text: str, band_ref: np.ndarray | None = None, alt: str | None = None):
         """打字每段之间守门：先看急停，再看当前会话还是不是目标。
 
         被切走时按发送键是绝对禁止的——键盘投给进程，落到哪全看当时焦点。
@@ -1264,14 +1374,14 @@ class WeChatDriver:
             if verdict is False and band_ref is not None and self._title_band_unchanged(band_ref) is True:
                 return
             current = self._observe()[1].chat_name
-            if self._name_read_matches(current, chat):
+            if self._target_matches(current, chat, alt):
                 return
             # 打字触发全窗重绘，缓存帧/半绘帧的标题 OCR 会是空的：强拍新帧重读三轮，
             # 任何一帧对上都继续；三轮全不对才认「被切走」。
             for _ in range(3):
                 self._sleep(0.4)
                 current = self._observe(force=True)[1].chat_name
-                if self._name_read_matches(current, chat):
+                if self._target_matches(current, chat, alt):
                     return
             self._clear_ours(text)
             if current:

@@ -85,6 +85,32 @@ def post_click(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> 
     _post_click_inprocess(point, sleep=sleep)
 
 
+def post_scroll(point: Point, clicks: int, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """在屏幕坐标 point 处滚轮滚动：正数向下、负数向上，一格 ≈ 3 行。
+
+    滚轮事件落在光标下的窗口上，不需要抢前台——列表滚动是读操作。
+    血统照 post_click 的实证办：真移光标 + 显式 HID 事件源。"""
+    import Quartz
+
+    try:
+        source = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    except Exception:
+        source = None
+    try:
+        Quartz.CGDisplayMoveCursorToPoint(Quartz.CGMainDisplayID(), point)
+    except Exception:
+        pass
+    sleep(0.08)
+    move = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventMouseMoved, point, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    sleep(0.08)
+    step = 3 if clicks > 0 else -3
+    for _ in range(abs(int(clicks))):
+        wheel = Quartz.CGEventCreateScrollWheelEvent(source, Quartz.kCGScrollEventUnitLine, 1, step)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, wheel)
+        sleep(0.05)
+
+
 def _post_click_inprocess(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
     """本进程直发：真移光标 + 显式 HID 事件源。终端血统的进程用这条路是通的。"""
     import Quartz
@@ -166,4 +192,4 @@ def centre(box: tuple[float, float, float, float]) -> Point:
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
 
-__all__ = ["INPUT_ROLES", "Clicker", "centre", "guard", "hit_test", "post_click", "system_clicker"]
+__all__ = ["INPUT_ROLES", "Clicker", "centre", "guard", "hit_test", "post_click", "post_scroll", "system_clicker"]

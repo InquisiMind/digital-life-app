@@ -60,12 +60,6 @@ class WrongChat(OperatorError):
     code = "wrong_chat"
 
 
-class DraftConflict(OperatorError):
-    """输入框里有用户自己的草稿，不覆盖。"""
-
-    code = "draft_conflict"
-
-
 class ChatBlocked(OperatorError):
     """微信内嵌面板（视频号/小程序半屏，非 OS 窗）盖住聊天侧右半，发送与核验都不可信。"""
 
