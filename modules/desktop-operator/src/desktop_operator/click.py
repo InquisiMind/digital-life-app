@@ -168,7 +168,8 @@ def _ensure_click_helper():
         staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         proc = subprocess.run(
             ["/usr/bin/cc", "-O2", "-std=c11", "-mmacosx-version-min=14.0",
-             "-framework", "CoreGraphics", "-o", str(staging), str(source)],
+             "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+             "-o", str(staging), str(source)],
             capture_output=True, timeout=120)
         if proc.returncode != 0 or not staging.exists():
             staging.unlink(missing_ok=True)

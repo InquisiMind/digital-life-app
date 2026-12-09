@@ -1303,15 +1303,19 @@ class WeChatDriver:
         from desktop_operator.human_typing import Typist, plan
 
         if self._cv_mode:
-            # CV 档盲打：没有可写的输入框元素，set_value 自愈不可用；逐段读回靠本机
-            # 识别，噪声会误触自愈。这里分段真按键 + 段间守门（急停、切会话都拦得住），
-            # 整段核验交给 send 里最后那次读回比对。
-            for kind, payload in plan(text, rng=self._rng_factory()):
-                self._typing_guard(chat, text, band_ref=band_ref, alt=alt)()
+            # 盲打（12-09 用户定调）：会话确认只放在打字前（开门/写目标两道门）和
+            # 按发送键前（send 的读回门），打的过程不截图守门——守门是打字「看着卡住」
+            # 的主要来源（每段一拍 0.2s+）。键盘定向投给微信进程（CGEventPostToPid），
+            # 中途切到别的应用收不到；万一用户在微信内部点了别的会话，残留由失败路径
+            # 的清理兜住。急停仍然每段都看：纯内存判断，零开销。
+            rng = self._rng_factory()
+            for kind, payload in plan(text, rng=rng):
+                self.stop.check()
                 if kind == "type":
                     self.backend.post_text(self.pid, str(payload))
                 else:
                     self._post_delete_keys(int(payload))
+                self._sleep(rng.uniform(0.02, 0.06))   # 段间小换气
             return
 
         typist = Typist(

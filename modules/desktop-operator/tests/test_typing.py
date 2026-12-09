@@ -34,7 +34,7 @@ def test_the_plan_is_reproducible_and_backtracks_sometimes() -> None:
     a = plan(text, rng=random.Random(7))
     assert a == plan(text, rng=random.Random(7))
     assert any(kind == "delete" for kind, _ in a)  # 种子 7 确实会退回
-    assert all(0 < len(str(p)) <= 3 for k, p in a if k == "type")  # 一次只落一到三个字
+    assert all(0 < len(str(p)) <= 4 for k, p in a if k == "type")  # 一次只落两到四个字
     assert all(1 <= int(p) <= 3 for k, p in a if k == "delete")
 
 

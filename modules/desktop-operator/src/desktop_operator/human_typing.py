@@ -29,7 +29,7 @@ def plan(text: str, *, rng: random.Random, backtrack_p: float = 0.12, max_back: 
     steps: list[tuple[str, object]] = []
     i = 0
     while i < len(text):
-        size = rng.randint(1, 3)
+        size = rng.randint(2, 4)   # 盲打后每段开销只剩按键本身，段大一点打得更顺
         chunk = text[i:i + size]
         steps.append(("type", chunk))
         i += len(chunk)
