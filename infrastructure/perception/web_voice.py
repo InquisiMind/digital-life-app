@@ -1259,7 +1259,7 @@ class WebVoiceSession:
                 try:
                     from infrastructure.perception.local_speech import LocalHotwordASR
                     _hw = LocalHotwordASR(
-                        wake_words=list(self._silent_keywords or []))
+                        wake_words=self._wake_keywords())
                     if _hw.available():
                         asr = _hw
                 except Exception as _exc:
@@ -1350,9 +1350,9 @@ class WebVoiceSession:
         logger.info("standby local heard: %r", text[:40])
         try:
             from infrastructure.perception.voice_router import wake_hit_in_text
-            kw = wake_hit_in_text(text, self._silent_keywords)
+            kw = wake_hit_in_text(text, self._wake_keywords())
         except Exception:
-            kw = next((k for k in self._silent_keywords
+            kw = next((k for k in self._wake_keywords()
                        if k and str(k) in text), None)
         if not kw:
             if self._in_silent():
@@ -4194,15 +4194,45 @@ class WebVoiceSession:
                                playback_stopped_at=pend_cut,
                                from_silent_flush=True)
 
+    def _wake_keywords(self) -> list[str]:
+        """唤醒词（自愈版）：出生快照可能为空——重启窗恰是实例 app.yaml 被
+        壳同步重写的高发时刻（display_name 短暂缺失→_agent_names 空→
+        整个会话唤不醒，20:29 实弹终身聋且零告警）。空则现场重读实例
+        配置回填；仍空则一次性告警（拦了要告出来）。"""
+        if self._silent_keywords:
+            return self._silent_keywords
+        from infrastructure.perception.audio_sense.standby import (
+            resolve_wake_words,
+        )
+        healed = resolve_wake_words(self.instance_id)
+        if healed:
+            self._silent_keywords = healed
+            logger.info("wake words healed: %s（出生快照为空，现场重读）",
+                        healed)
+            return healed
+        if not getattr(self, "_wake_empty_alerted", False):
+            self._wake_empty_alerted = True
+            logger.warning("wake words EMPTY: 实例配置读不到唤醒词/名字"
+                           "——静默期唤醒判定失效")
+            try:
+                _report_alert("standby_wake_words_empty",
+                              "唤醒词表为空：读不到实例 display_name/"
+                              "wake_words——静默期喊破喉咙也不会醒"
+                              "（重建会话自愈）",
+                              self.instance_id)
+            except Exception:
+                pass
+        return []
+
     def _silent_keyword_hit(self, text: str) -> str | None:
         """句级关键词哨兵：返回命中的关键词（无则 None）。"""
         if not self._in_silent() or not text:
             return None
         try:
             from infrastructure.perception.voice_router import wake_hit_in_text
-            return wake_hit_in_text(text, self._silent_keywords)
+            return wake_hit_in_text(text, self._wake_keywords())
         except Exception:
-            for kw in self._silent_keywords:
+            for kw in self._wake_keywords():
                 if kw and kw in text:
                     return kw
             return None

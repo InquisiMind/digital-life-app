@@ -331,3 +331,31 @@ def test_segmenter_max_length_force_close():
             break
     assert out is not None                    # 顶到上限收口了
     assert len(out) >= s.MAX_SEGMENT_BYTES
+
+
+def test_wake_keywords_self_heal(monkeypatch):
+    """出生快照空（重启窗读残配置→display_name 缺失）不自闭：判定时现场
+    重读实例配置回填（20:29 实弹会话终身聋案）。"""
+    import infrastructure.perception.web_voice as wv
+    import infrastructure.perception.audio_sense.standby as sb
+    monkeypatch.setattr(sb, "resolve_wake_words", lambda iid: ["小满"])
+    s = _session()
+    s._silent_keywords = []               # 出生快照空
+    assert s._wake_keywords() == ["小满"]  # 现场重读
+    assert s._silent_keywords == ["小满"]  # 回填会话
+    assert s._silent_keyword_hit("喂小满在吗") == "小满"   # 判定真命中
+
+
+def test_wake_keywords_still_empty_alerts_once(monkeypatch):
+    """重读仍空：一次性告警（拦了要告出来），不刷屏。"""
+    import infrastructure.perception.web_voice as wv
+    import infrastructure.perception.audio_sense.standby as sb
+    monkeypatch.setattr(sb, "resolve_wake_words", lambda iid: [])
+    seen = []
+    monkeypatch.setattr(wv, "_report_alert",
+                        lambda kind, msg, iid: seen.append(kind))
+    s = _session()
+    s._silent_keywords = []
+    assert s._wake_keywords() == []
+    assert s._wake_keywords() == []
+    assert seen == ["standby_wake_words_empty"]   # 只告一次
