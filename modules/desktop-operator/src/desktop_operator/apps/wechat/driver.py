@@ -70,15 +70,6 @@ class Backend(Protocol):
     def clipboard_read(self) -> str: ...
 
 
-class Writes(Protocol):
-    """无障碍树的写操作，和一次按标题找元素。"""
-
-    def set_value(self, element: Any, text: str) -> None: ...
-    def set_focused(self, element: Any, focused: bool = True) -> None: ...
-    def read_value(self, element: Any) -> str: ...
-    def find_titled(self, title: str) -> list[tuple[str, Any]]: ...
-
-
 class MacBackend:
     """真机上的后端。"""
 
@@ -132,30 +123,11 @@ class MacBackend:
 
 
 class MacWrites:
-    """真机上的无障碍写操作。"""
+    """（已废弃）无障碍写操作。界面树被微信 4.2 收起后这条写路整体下线，保留空壳只为
+    老 host 装配参数兼容，下一刀连壳一起删。"""
 
     def __init__(self, pid: int) -> None:
         self.pid = pid
-
-    def set_value(self, element: Any, text: str) -> None:
-        from desktop_operator import axact
-
-        axact.set_value(element, text)
-
-    def set_focused(self, element: Any, focused: bool = True) -> None:
-        from desktop_operator import axact
-
-        axact.set_focused(element, focused)
-
-    def read_value(self, element: Any) -> str:
-        from desktop_operator import axact
-
-        return axact.text_attr(element, "AXValue") or ""
-
-    def find_titled(self, title: str) -> list[tuple[str, Any]]:
-        from desktop_operator import axact
-
-        return [(axact.text_attr(el, "AXIdentifier"), el) for el in axact.find_titled(axact.app_element(self.pid), title)]
 
 
 @dataclass
@@ -358,14 +330,20 @@ class WeChatDriver:
 
     def _cv_input_point(self) -> Point:
         """CV 档下输入框的放焦点位置：特征找输入条（底部大白带），点可见段的左 1/4——
-        内嵌面板从右侧盖进来时，可见段以左是安全的。找不到退回比例档中心。"""
+        内嵌面板从右侧盖进来时，可见段以左是安全的。特征没找到锚到聊天面板几何，
+        绝不信整窗比例：面板边界修正后（638pt 起）整窗比例的点会落进列表面板，
+        cmd+A 选中的是列表、清框清了个寂寞（12-09 verification_failed 61=26+35 实证）。"""
         cv = self._cv()
         if cv is not None:
             found = input_strip(cv.screen)
             if found:
                 box = found[0]
                 return (box[0] + 0.25 * (box[2] - box[0]), (box[1] + box[3]) / 2)
-        return box_center(DEFAULT_PROFILE.box("input", self.perceiver.target.bounds))
+            wc = cv.screen.win_chat
+            win = cv.screen.win
+            return (wc[0] + 0.25 * (wc[2] - wc[0]), win[1] + 0.885 * (win[3] - win[1]))
+        bounds = self.perceiver.target.bounds
+        return (bounds[0] + 0.55 * (bounds[2] - bounds[0]), bounds[1] + 0.885 * (bounds[3] - bounds[1]))
 
     def _name_read_matches(self, read: str | None, name: str) -> bool:
         """CV 档读回的会话名带识别噪声（错一个字是常态），状态比对要容错。
@@ -734,21 +712,37 @@ class WeChatDriver:
                 return False, f"搜索框没点成：{why}"
             activated = False
             probe_cv = None
+            probe_frames = 0
+            probe_failed = 0
+            probe_started = self._clock()
             for _ in range(8):
                 self._sleep(0.25 if probe_cv is None else 0.3)   # 下拉出现通常在半秒内，第一拍快探
+                _at = self._clock()
                 try:
                     probe = self.perceiver.frames.capture_region(results_region)
                 except Exception:  # noqa: BLE001 - 截不到就再等一轮
+                    probe_failed += 1
+                    if self.tracer is not None:
+                        self.tracer.log("wechat.search-probe", ok=False, failed=probe_failed,
+                                        seconds=round(self._clock() - _at, 2))
                     continue
+                probe_frames += 1
                 cv_probe = WechatCvBackend(probe, self.perceiver.ocr_engine)
                 probe_cv = cv_probe
                 texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
                 if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
                     activated = True
                     break
+            if self.tracer is not None:
+                self.tracer.log("wechat.search-probe", ok=activated, frames=probe_frames, failed=probe_failed,
+                                seconds=round(self._clock() - probe_started, 2))
             if not activated:
-                why = "搜索浮层没出现（等了 3 秒）"
-                if probe_cv is not None:
+                # 两类失败要分开说（12-09 实证：点击其实成功、是读回瞎了——截屏撞车/弹窗挡着），
+                # 一律说「浮层没出现」会把眼睛的病当成手的病
+                if probe_cv is None:
+                    why = "浮层开没开验证不了：这轮一张区域帧都没拍到（截屏一直失败）"
+                else:
+                    why = f"搜索浮层没出现：点了，等了 {self._clock() - probe_started:.1f} 秒拍了 {probe_frames} 帧，帧里没有浮层签名"
                     self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
                 self._sleep(1.0)   # 不按 Esc（整条搜索路禁 Esc）：下一轮点搜索框会重置状态
                 continue
@@ -819,55 +813,10 @@ class WeChatDriver:
                 self._sleep(1.0)
                 continue
             region_frame = cv_ov.screen.frame
-            vlm = self.perceiver.vlm
             all_lines = list(cv_ov.screen.ocr(results_region))
-            table = _candidate_elements(all_lines)
             # 「搜索网络结果」分界以下是网页搜索建议（点了开搜一搜不是开会话）
             web_top = next((x.box[1] for x in all_lines
                             if "搜索网络结果" in "".join((x.text or "").split())), None)
-            if vlm is not None:
-                # 元素表协议：感知层出表（id/分区/识别文本），模型只回答选哪个 id；
-                # 坐标永远由这张表给出，模型做判断不做定位；每轮把模型原话和选中元素落盘对账
-                table_data = [{"id": eid, "section": section, "text": (line.text or "").strip()}
-                              for eid, line, section in table]
-                picked = vlm.pick_chat_entry(region_frame, results_region, name, table_data)
-                element_id = str(picked.data.get("element") or "")
-                raw = str(picked.data.get("raw") or "")
-                self._dump_search_scene(name, cv_ov, how=f"vlmpick-{attempt}",
-                                        extra={"model_raw": raw[:300], "picked": element_id,
-                                               "elements": [f'{i["id"]} [{i["section"]}] {i["text"]}' for i in table_data]})
-                point = None
-                picked_text = ""
-                for eid, line, _section in table:
-                    if eid == element_id:
-                        point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
-                        picked_text = (line.text or "").strip()
-                        break
-                if point is None:
-                    why = f"视觉模型没选出来（回答：{raw[:60] or picked.error}）"
-                    self._sleep(1.0)
-                    continue
-                ok, why = self._cv_click(point)
-                if not ok:
-                    self._sleep(1.0)
-                    continue
-                self._sleep(0.4)
-                # alt=选中行的识别文本：调用名是简称时（摸鱼人→摸鱼人张三三）标题是全名，
-                # 只比原名长度门永远判假（12-09 摸鱼人轮实证）
-                if picked_text and not _candidate_line_matches(picked_text, name):
-                    # 严格同名（12-09 定调）：视觉模型选中的行不是全名同行的，按找不到收场，
-                    # 带上可见会话让调用方改参数，绝不「选个相近的」
-                    return False, self._no_exact_match_reason(name)
-                if self._wait_chat(name, timeout_s=2.0, alt=picked_text or None):
-                    self._search_alt = picked_text or None
-                    return True, "cv-search"
-                covered = self._title_band_covered()
-                if covered:
-                    return False, f"点开了，但主窗标题带被微信自己的窗「{covered}」盖住，核验读不到真标题——请关掉它再试"
-                why = f"点了模型选的 {element_id} 没开出目标会话"
-                self._sleep(1.0)   # 下一轮重点搜索框、重新粘贴；全程不按 Esc——
-                continue           # Esc 会把点开的会话连同搜索状态一起撤掉（12-09 用户手测实证）
-            # 没配视觉模型时的规则兜底
             compact = "".join(name.split())
             lines = [x for x in all_lines
                      if _candidate_line_matches(x.text or "", name)
@@ -886,7 +835,7 @@ class WeChatDriver:
                         self.backend.post_key(self.pid, "delete")
                         why = "字粘进了聊天输入条（搜索框没点中），已清掉自己粘的"
                 self._dump_search_scene(name, cv_ov, how=f"noresult-{attempt}")
-                if attempt == 0 and why == "":
+                if attempt == 0 and why == "没试":
                     # 严格同名（12-09 定调）：首轮就没有同名候选，重搜同词不会变出新的，
                     # 直接带可见列表收场，让调用方改参数
                     return False, self._no_exact_match_reason(name)
@@ -937,7 +886,7 @@ class WeChatDriver:
                            extra: dict | None = None) -> None:
         """人专用排障：搜索现场的截图落盘到临时目录（整窗半尺寸截图 + 全窗识别行框，文字只留长度）。
 
-        extra 有内容时一并落 extra.json——模型选点的原话和选中元素记在这里，可对账。
+        extra 有内容时一并落 extra.json——选点对账信息记在这里，可对账。
         不用 PIL：壳的打包运行时没有它（repo venv 才有），PNG 用 zlib 手工编码。"""
         try:
             import tempfile
@@ -966,6 +915,40 @@ class WeChatDriver:
             if extra:
                 (out / "extra.json").write_text(_json.dumps(extra, ensure_ascii=False, indent=1),
                                                 encoding="utf-8")
+        except Exception:  # noqa: BLE001 - 排障落盘失败不影响主流程
+            pass
+
+    def _dump_verify_scene(self, typed: str, value_read: str, chat_read: str) -> None:
+        """写入读回不一致时把现场落盘：这次打的原文、读回的原文、当时的整窗半尺寸截图。
+
+        读回判定只存哈希（Tracer 的隐私设计），「61 字里多出来的 26 字是什么」就成了解不开的悬案
+        （12-09 实证）。这里存原文+帧，本地临时目录，人自己看，下一个事故当场可判。"""
+        try:
+            import tempfile
+            import zlib
+            import struct
+            import json as _json
+            from pathlib import Path as _Path
+            cv = self._cv(force=True)
+            out = _Path(tempfile.gettempdir()) / f"deskop-verify-debug-{int(self._clock())}"
+            out.mkdir(exist_ok=True)
+            (out / "readback.json").write_text(_json.dumps(
+                {"typed": typed, "value_read": value_read, "chat_read": chat_read,
+                 "typed_len": len(typed), "value_len": len(value_read)},
+                ensure_ascii=False, indent=1), encoding="utf-8")
+            if cv is not None:
+                rgb = cv.screen.pixels().astype("uint8")[::2, ::2]
+                h, w = rgb.shape[:2]
+                raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
+
+                def chunk(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+                png = (b"\x89PNG\r\n\x1a\n"
+                       + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                       + chunk(b"IDAT", zlib.compress(raw, 6))
+                       + chunk(b"IEND", b""))
+                (out / "full-window.png").write_bytes(png)
         except Exception:  # noqa: BLE001 - 排障落盘失败不影响主流程
             pass
 
@@ -1218,6 +1201,7 @@ class WeChatDriver:
                 self._sleep(0.4)
             if not value_ok or not chat_ok:
                 self._debug_shot("verify-fail")
+                self._dump_verify_scene(text, state.value or "", state.chat_name or "")
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED,
                                          detail={"chat": mask(name), "value_read": mask(state.value or ""),
