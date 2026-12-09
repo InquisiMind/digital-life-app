@@ -1093,7 +1093,8 @@ class WeChatDriver:
                 _round_at = self._clock()
                 state = self._observe(force=True)[1]
                 if self.tracer is not None:
-                    self.tracer.log("wechat.readback-round", attempt=attempt, seconds=round(self._clock() - _round_at, 2))
+                    self.tracer.log("wechat.readback-round", attempt=attempt, seconds=round(self._clock() - _round_at, 2),
+                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""))
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
                 chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
                     or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底

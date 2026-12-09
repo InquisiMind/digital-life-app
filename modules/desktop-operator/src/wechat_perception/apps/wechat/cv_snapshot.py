@@ -92,8 +92,18 @@ def detect_panel_split_pt(screen) -> float | None:
             best_jump, best_x = right - left, x
     if best_x is None:
         return None
+    # 细化：中位数窗口有 20 列的模糊（阶差在整段平台期都一样大），取第一个越过
+    # 左右中位数中点的列当沿，精度回到单列。
+    left_med = float(np.median(bright[best_x - pad:best_x]))
+    right_med = float(np.median(bright[best_x:best_x + pad]))
+    mid = (left_med + right_med) / 2.0
+    edge_px = best_x
+    for x in range(max(best_x - pad, 0), min(best_x + pad, w)):
+        if bright[x] >= mid:
+            edge_px = x
+            break
     scale = screen.frame.scale_x
-    edge_pt = screen.frame.to_global(best_x, 0)[0]
+    edge_pt = screen.frame.to_global(edge_px, 0)[0]
     width_pt = screen.win[2] - screen.win[0]
     panel_w = edge_pt - screen.win[0]
     if not (0.20 * width_pt <= panel_w <= 0.60 * width_pt):

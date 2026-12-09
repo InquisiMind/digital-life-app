@@ -57,13 +57,14 @@ def list_scene(*, width: float = W, rows: int = 10, selected: int = 5, unread: i
     missing_time 行的时间不识别（测补插）。
     面板宽固定 485：真实微信列表面板不随窗拉伸，换 width 只改聊天侧。"""
     img = canvas(width, H, LIST_BG)
-    rect(img, (485, 0, width, 55), WHITE)    # 聊天面板标题栏白条：面板自检的特征（真窗恒有）
+    rect(img, (485, 0, width, 55), WHITE)    # 聊天面板标题栏白条
+    rect(img, (485, 55, width, H), WHITE)    # 聊天面板底白：边界检测的特征（真机列表灰、聊天白）
     world: list[tuple[str, float, float]] = []
     dot_x, badge_x = 75.0, 130.0         # 活体实测：纯点在头像左上，数字角标在头像右上（面板比 0.155/0.268）
     badge_dy = 0.01 * H
     for i in range(rows):
         cy = Y0 + i * PITCH
-        rect(img, (110.0, cy - PITCH / 2 + 2, width, cy + PITCH / 2 - 2), SEL if i == selected else LIST_BG)
+        rect(img, (110.0, cy - PITCH / 2 + 2, 485.0, cy + PITCH / 2 - 2), SEL if i == selected else LIST_BG)  # 行不越过面板线
         if i == unread:
             disc(img, dot_x, cy - badge_dy, 6.0, COLORS["badge"])
         if i == digit_badge:
@@ -80,7 +81,8 @@ def list_scene(*, width: float = W, rows: int = 10, selected: int = 5, unread: i
 def chat_scene():
     """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。"""
     img = canvas(W, H, CHAT_BG)
-    rect(img, (485, 0, W, 55), WHITE)    # 聊天面板标题栏白条：面板自检的特征
+    rect(img, (485, 55, W, 700), WHITE)    # 聊天区底白：边界检测的特征（左列表灰、右聊天白）
+    rect(img, (485, 700, W, H), LIST_BG)   # 底部工具条灰：输入条白框搁在灰上（真机结构）
     rect(img, (505.0, 700.0, 960.0, 766.0), WHITE)   # 输入框白条：输入条特征检测的目标（活体：底带大白带）
     rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)
     rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)
@@ -121,12 +123,18 @@ def test_color_components_finds_bubbles_in_order() -> None:
 
 def test_color_components_drops_chrome_that_hugs_two_edges() -> None:
     """贴住搜索框两条边的白块是界面镶边（实测：聊天区白边框把真气泡连成一大块），丢弃。"""
-    img, world = chat_scene()
-    screen = make_screen(img, world)
+    # 工具语义场景，自建画布（make_frame 升采样后 make_screen 之后的涂画进不了像素，
+    # 一切要在 make_screen 前画）：聊天区白底是边界检测要的场景特征，但白底上白块
+    # 不成块，这条工具的前提是非白底——所以这里用 CHAT_BG 当聊天底。
+    img = canvas(W, H, CHAT_BG)
+    rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)    # 对方？不，绿气泡两条
+    rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)    # 真白气泡
+    rect(img, (700.0, 600.0, 940.0, 660.0), GREEN)
+    screen = make_screen(img, [])
     bubbles = screen.profile.box("bubbles", screen.win)
     bx0, by0, bx1, by1 = bubbles
-    rect(img, (bx0, by0 + 4, bx1, by0 + 20), WHITE)   # 横贯搜索框顶部的白带
-    rect(img, (bx1 - 30, by0, bx1, by1), WHITE)       # 贴右缘整高的白边
+    rect(img, (bx0, by0 + 4, bx1, by0 + 20), WHITE)   # 横贯泡泡区顶部的白带（镶边）
+    rect(img, (bx1 - 30, by0, bx1, by1), WHITE)       # 贴右缘整高的白边（镶边）
     boxes = screen.color_components(bubbles, cv_snapshot.is_green)
     white_boxes = screen.color_components(bubbles, cv_snapshot.is_white)
     assert len(boxes) == 2          # 真气泡不受影响
@@ -262,6 +270,7 @@ def test_preview_band_does_not_steal_the_neighbor_line(tmp_path=None) -> None:
     world.append(("邻行的非常非常长的预览文字这一条很长", 240.0, y0 + 60.0 + 40.0))
     img = canvas(W, H, LIST_BG)
     rect(img, (485, 0, W, 55), WHITE)
+    rect(img, (485, 55, W, H), WHITE)    # 聊天面板底白：边界检测的特征
     target = make_target(W, H, origin=(0.0, 0.0))
     screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
     rows = cv_snapshot.session_rows(screen)
