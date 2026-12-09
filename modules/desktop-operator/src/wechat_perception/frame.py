@@ -543,9 +543,10 @@ def _capture_window_via_helper(
     if (
         daemon
         and spec.startswith("rect:")
-        and not os.environ.get("DESKOP_NO_DAEMON")
-        and str(helper).startswith(str(helper_root()))
-    ):
+        and os.environ.get("DESKOP_USE_DAEMON") == "1"   # 默认关：常驻流的首次建流会触发
+        and str(helper).startswith(str(helper_root()))   # macOS 26 的「绕过选择器」征询，
+    ):                                                   # 且授权对每次拉起都重新问（12-09
+                                                         # 实证连弹三次）。搞清持久化前不上。
         sock = daemon_socket_path()
         if _ensure_daemon(path, sock):
             data = _daemon_get(sock, spec, timeout_s=2.0)

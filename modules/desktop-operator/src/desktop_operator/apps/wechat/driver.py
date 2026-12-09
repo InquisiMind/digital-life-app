@@ -752,22 +752,30 @@ class WeChatDriver:
             # 出现目标名为准，没进就再贴，三轮不进记下原因；验证过了才还剪贴板。
             pl, pt2, pr, pb = cv.screen.win_list
             box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
-            pasted = False
+            pasted = True      # 缺省当贴上了：只有「读回成功且没见名字」才改判
+            readback_ok = False
             try:
                 # 贴前先清框：上一轮残留（读回误判会再贴，名字会翻倍）不能带进来
                 self.backend.post_key(self.pid, "a", ("cmd",))
                 self.backend.post_key(self.pid, "delete")
                 self._sleep(0.15)
                 for paste_round in range(3):
+                    if paste_round:
+                        # 再贴的唯一依据：上一轮读回【成功】且确实没见名字。
+                        # 读回失败（截不到）不算数——授权弹窗开着时系统挡一切截屏，
+                        # 把「验证不了」当「没贴上」就是 12-09 三连贴事故的病根。
+                        if not readback_ok or pasted:
+                            break
                     self.backend.post_key(self.pid, "v", ("cmd",))
                     self._sleep(0.45)
                     try:
                         # fresh=True：读回验证必须用单发直拍，常驻流的帧可能比按键还老
                         box_frame = self.perceiver.frames.capture_region(box_strip, fresh=True)
                         box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
-                    except Exception:  # noqa: BLE001 - 截不到就再贴一轮
-                        self._sleep(0.3)
-                        continue
+                    except Exception:  # noqa: BLE001 - 验证不了就当贴上了，往下走
+                        readback_ok = False
+                        break
+                    readback_ok = True
                     pasted = any(self._read_is_ours("".join((x.text or "").split()), name)
                                  for x in box_cv.screen.ocr(box_strip))
                     if pasted:
@@ -778,7 +786,7 @@ class WeChatDriver:
                 if previous:
                     self.backend.clipboard_write(previous)   # 还人家剪贴板（要还也等粘实了再还）
             if not pasted:
-                why = "名字没粘进搜索框（粘贴读回三轮都不见名字）"
+                why = "名字没粘进搜索框（读回确认框里没有名字）"
                 if probe_cv is not None:
                     self._dump_search_scene(name, probe_cv, how=f"nopaste-{attempt}")
                 self._sleep(1.0)
