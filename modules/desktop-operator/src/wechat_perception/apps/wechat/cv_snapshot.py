@@ -8,14 +8,73 @@ wechat_perception.cv_provider。比例档是"窗口内比例"，微信 4.2 实�
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from wechat_perception.cv_provider import CVScreen, LayoutProfile
 from wechat_perception.ocr_provider import OcrLine
-from wechat_perception.types import INDETERMINATE, READY, Box, Layout
-from wechat_perception.apps.wechat.snapshot import ChatMessage, InputState, SessionRow, is_time_text
+from wechat_perception.types import INDETERMINATE, READY, Box, Layout, Message
 
 TIME_PAT = re.compile(r"(?:昨天|前天|星期[一二三四五六日天]|\d{1,2}/\d{1,2})?\s*\d{1,2}:\d{2}")
 DATE_ONLY_PAT = re.compile(r"^(昨天|前天|星期[一二三四五六日天]|\d{1,2}/\d{1,2})$")
+
+_TIME_PATTERNS = (
+    re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$"),
+    re.compile(r"^(昨天|前天)$"),
+    re.compile(r"^(星期|周)[一二三四五六日天]$"),
+    re.compile(r"^\d{1,2}月\d{1,2}日$"),
+    re.compile(r"^\d{4}年\d{1,2}月\d{1,2}日$"),
+)
+_MEMBER_COUNT = re.compile(r"[（(]\d+[)）]\s*$")
+
+
+@dataclass(frozen=True)
+class SessionRow:
+    """会话列表里的一行。unread 来自截图 OCR（头像右上的数字角标）或红点标记。"""
+
+    name: str
+    preview: str
+    time_text: str
+    unread: int | None
+    muted: bool
+    pinned: bool
+    frame: Box
+    flags: tuple[str, ...] = ()
+    """认出来的标记，例如 "unread-dot"（红点无数字）。"""
+
+
+@dataclass(frozen=True)
+class InputState:
+    """当前会话的输入相关状态。"""
+
+    chat_name: str | None
+    value: str | None
+    send_enabled: bool | None
+    input_focused: bool | None
+    search_focused: bool | None
+
+
+@dataclass
+class ChatMessage(Message):
+    """微信里的一条消息。clipped 为真表示这一行有一部分被标题栏或输入区挡住，左右是按露出的部分判的。"""
+
+    chat: str | None = None
+    sender: str | None = None
+    time_text: str | None = None
+    kind: str = "text"
+    clipped: bool = False
+
+
+def is_time_text(text: str) -> bool:
+    return any(pattern.match(text) for pattern in _TIME_PATTERNS)
+
+
+def normalize_chat_name(name: str | None) -> str:
+    """比较"标题是不是这个人"之前先归一：去空白，去末尾的群成员数“(数字)”。"""
+    return _MEMBER_COUNT.sub("", re.sub(r"\s+", "", name or ""))
+
+
+def chat_name_matches(actual: str | None, expected: str) -> bool:
+    return normalize_chat_name(actual) == normalize_chat_name(expected)
 
 DEFAULT_PROFILE = LayoutProfile(
     app="wechat",

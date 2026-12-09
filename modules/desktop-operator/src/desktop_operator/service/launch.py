@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 
 from desktop_operator.config import Config
-from desktop_operator.events.gateway import TOKEN_ENV
 from desktop_operator.service import ipc
 
 START_TIMEOUT_S = 25.0
@@ -19,8 +18,7 @@ def start_background(config: Config, *, log: Path | None = None) -> int:
     """起一个脱离当前进程的常驻服务。它的输出不进这里的标准输出（MCP 的 stdio 不能被弄脏），进状态目录下的 service.log。"""
     home = Path(config.home)
     home.mkdir(parents=True, exist_ok=True)
-    # 按需拉起的是待命服务：不监控。引擎给本进程的模块令牌不往下传，带了它启动就等于开了监控。
-    env = {key: value for key, value in os.environ.items() if key != TOKEN_ENV}
+    env = dict(os.environ)
     env["DESKOP_HOME"] = str(home)
     target = log or (home / "service.log")
     with target.open("ab") as sink:

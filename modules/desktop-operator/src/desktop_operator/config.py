@@ -28,16 +28,6 @@ class SendPolicy:
 
 
 @dataclass(frozen=True)
-class EventPolicy:
-    """入站事件。只对 allowlist 里的会话生成事件，别的会话只计数。"""
-
-    allowlist: tuple[str, ...] = (FILE_TRANSFER,)
-    poll_interval_s: float = 0.5
-    debounce_s: float = 1.5
-    max_pending: int = 500
-
-
-@dataclass(frozen=True)
 class ForegroundPolicy:
     """切会话要让微信到前台一两秒。只有用户一段时间没碰键盘鼠标时才动；allowed 为 False 时完全不抢前台。"""
 
@@ -52,14 +42,6 @@ class ForegroundPolicy:
 
 
 @dataclass(frozen=True)
-class AppsPolicy:
-    """微信之外的应用。allowlist（名字或 bundle id）里的可以启动、退出；按菜单项默认一律要人来，menu 为真时名单里的也可以。"""
-
-    allowlist: tuple[str, ...] = ()
-    menu: bool = False
-
-
-@dataclass(frozen=True)
 class PrivacyPolicy:
     """输出里给不给原文。expose_names 为 False 时，白名单外的会话名一律掩码。"""
 
@@ -68,28 +50,11 @@ class PrivacyPolicy:
 
 
 @dataclass(frozen=True)
-class VisionPolicy:
-    """视觉模型（OpenAI 兼容的 chat/completions + 图片输入）。搜索下拉里"选哪条是
-    目标会话"这类看图判断交给它；三项任一缺省 = 不用视觉模型，走 OCR 规则兜底。"""
-
-    base_url: str = ""
-    api_key: str = ""
-    model: str = ""
-    options_json: str = ""
-    """随请求附带的额外字段（JSON 文本）。智谱的思考模型要给 {"thinking": {"type": "disabled"}}，不然思考吃光输出。"""
-
-
-@dataclass(frozen=True)
 class Config:
     home: Path = field(default_factory=lambda: default_home())
     send: SendPolicy = field(default_factory=SendPolicy)
-    events: EventPolicy = field(default_factory=EventPolicy)
     foreground: ForegroundPolicy = field(default_factory=ForegroundPolicy)
     privacy: PrivacyPolicy = field(default_factory=PrivacyPolicy)
-    apps: AppsPolicy = field(default_factory=AppsPolicy)
-    vlm: VisionPolicy = field(default_factory=VisionPolicy)
-    auto_release_s: float = 120.0
-    """切到别的会话后，多少秒没再操作就切回用户原来开着的那个（要等用户停手）。0 表示不自动切回，只认显式的 release。"""
 
     @property
     def config_path(self) -> Path:
@@ -106,15 +71,6 @@ class Config:
     @property
     def socket_path(self) -> Path:
         return socket_path()
-
-    @property
-    def inbox_path(self) -> Path:
-        return self.home / "inbox.jsonl"
-
-    @property
-    def push_path(self) -> Path:
-        """事件推给引擎推进到哪儿了（push.json）。服务重启后接着推，不重发。"""
-        return self.home / "push.json"
 
     @property
     def sends_path(self) -> Path:
@@ -160,19 +116,14 @@ class Config:
         return replace(
             self,
             send=merge(self.send, data.get("send")),
-            events=merge(self.events, data.get("events")),
             foreground=merge(self.foreground, data.get("foreground")),
             privacy=merge(self.privacy, data.get("privacy")),
-            apps=merge(self.apps, data.get("apps")),
-            vlm=merge(self.vlm, data.get("vlm")),
-            **({"auto_release_s": float(data["auto_release_s"])} if "auto_release_s" in data else {}),
         )
 
     def to_dict(self) -> dict:
         out = asdict(self)
         out["home"] = str(self.home)
-        for section in ("send", "events", "apps"):
-            out[section]["allowlist"] = list(out[section]["allowlist"])
+        out["send"]["allowlist"] = list(out["send"]["allowlist"])
         return out
 
 

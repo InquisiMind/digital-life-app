@@ -1,11 +1,7 @@
 """微信桌面端感知服务。
 
-识流 AI 助手把布局检测、未读红点、消息检测、视觉定位、视觉判定放在它的云端；本包在 macOS 本机给出同构的实现：
-无障碍树优先，取不到的用像素规则和本机文字识别，最后才调视觉模型。设计与依据见上级目录的 PERCEPTION.md。
-
-分层：
-- 内核：types / geometry / target / frame / ax_provider / pixels / ocr_provider / vlm_provider / validate / fusion / trace
-- 应用适配：apps/wechat（选择器表与界面解析）
+截屏（frame + native/capture）→ 本机文字识别（ocr_provider）→ 微信语义（apps/wechat/cv_snapshot），
+fusion 把三层组装成对外的几个读法。设计与依据见上级目录的 PERCEPTION.md。
 
 系统框架一律在函数内惰性导入，包本身可在任何平台被导入，纯逻辑部分可以脱离 macOS 做单元测试。
 """

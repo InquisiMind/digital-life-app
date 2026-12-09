@@ -107,33 +107,12 @@ class Host:
         pid = wechat_pid()
         if pid is None:
             raise HostUnavailable("微信没有在运行")
-        perceiver = Perceiver(target=resolve_window(pid), capture=self.capture, vlm=self._vlm())
+        perceiver = Perceiver(target=resolve_window(pid), capture=self.capture)
         return WeChatDriver(
             perceiver, MacBackend(pid, foreground=self.config.foreground), MacWrites(pid),
             policy=policy, quota=quota, stop=stop, send_log=send_log, tracer=tracer,
             foreground=self.config.foreground, send_policy=self.config.send,
         )
-
-    def _vlm(self) -> Any:
-        """视觉模型：优先配置文件里的 vlm 段，其次环境变量 WX_PERCEPTION_VISION_*，都没有就是 None
-        （搜索候选退回 OCR 规则兜底）。"""
-        import json as _json
-
-        from wechat_perception.vlm_provider import VLMConfig, VLMProvider
-
-        v = self.config.vlm
-        if v.base_url and v.api_key and v.model:
-            options: dict = {}
-            if v.options_json.strip():
-                try:
-                    loaded = _json.loads(v.options_json)
-                    if isinstance(loaded, dict):
-                        options = loaded
-                except ValueError:
-                    logger.warning("vlm.options_json 不是合法 JSON，忽略")
-            return VLMProvider(VLMConfig(base_url=v.base_url.rstrip("/"), api_key=v.api_key, model=v.model, options=options))
-        from_env = VLMConfig.from_env()
-        return VLMProvider(from_env) if from_env is not None else None
 
     def facts(self) -> dict[str, Any]:
         from desktop_operator.idle import user_idle_seconds

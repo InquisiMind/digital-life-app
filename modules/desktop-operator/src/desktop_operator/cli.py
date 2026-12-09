@@ -1,12 +1,7 @@
 """deskop：命令行。人在键盘上敲，所以身份是 human。
 
-常驻服务在跑时它是个客户端；没在跑时它自己临时顶上（做完这一条命令就退出，不监听入站事件）。
+常驻服务在跑时它是个客户端；没在跑时它自己临时顶上（做完这一条命令就退出）。
 带 --agent 可以按智能体的身份调一遍，看看它会看到什么。
-
-常驻服务有两种活法，区别只在于带不带引擎的凭据启动：
-- 待命：应付认读和操作，不盯微信消息。被工具调用拉起来的、deskop start 拉起来的都是它。
-- 监控：盯着事件名单里的会话，来了消息推给引擎。引擎托管启动时自带凭据；人也可以 deskop monitor on 自己开。
-引擎要托管、而待命服务已经在跑时，不抢它的锁：把监控连同凭据交给它，自己守在旁边（见 _stand_in）。
 """
 
 from __future__ import annotations
@@ -16,32 +11,24 @@ import json
 import os
 import signal
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 
 from desktop_operator import __version__
 from desktop_operator.config import Config, default_home
 from desktop_operator.errors import Busy, OperatorError
-from desktop_operator.events.gateway import from_env as gateway_from_env
-from desktop_operator.events.gateway import load_gateway
 from desktop_operator.service import ipc, launch
 from desktop_operator.service.operator import AGENT, HUMAN, TOOLS, Operator
 
 EXIT_OK, EXIT_FAILED, EXIT_UNAVAILABLE = 0, 1, 2
-KEEPER_POLL_S = 1.0
-"""守在待命服务旁边的那个进程多久看一眼它还在不在。"""
-EXIT_RESTART = 3
-"""常驻服务的退出码，引擎把它当"崩了，请重拉"。deskop stop-service 打在引擎托管的服务上时用：
-托管的服务启停归引擎管，命令行停不掉它，只能请它重启（改了配置就是这么生效的）。要它停：模块中心关开关。"""
 
 
-def make_operator(config: Config, *, watching: bool = False) -> Operator:
+def make_operator(config: Config) -> Operator:
     """真机上的装配。测试里换掉这一个函数，整套命令行就能在没有 macOS 框架的机器上跑。
 
-    不常驻时（一次性的命令）截图用 auto：编不出截图助手就本进程直接截，做完就退，不碍事。常驻时只能用助手。
+    一次性的命令截图用 auto：编不出截图助手就本进程直接截，做完就退，不碍事。常驻服务走 Operator.live 自己的 helper。
     """
-    return Operator.live(config, watching=watching, capture="helper" if watching else "auto")
+    return Operator.live(config, capture="auto")
 
 
 class Remote:
@@ -93,10 +80,6 @@ def cmd_send(args, channel) -> dict:
                                          "confirm": bool(args.yes)}, caller=args.caller)
 
 
-def cmd_events(args, channel) -> dict:
-    return channel.call("events", {"since": args.since, "wait_s": args.wait, "limit": args.limit}, caller=args.caller)
-
-
 def cmd_release(args, channel) -> dict:
     return channel.call("release", caller=args.caller)
 
@@ -113,53 +96,12 @@ def cmd_disallow(args, channel) -> dict:
     return channel.call("disallow", {"chat": args.chat}, caller=args.caller)
 
 
-def cmd_allow_app(args, channel) -> dict:
-    return channel.call("allow_app", {"app": args.app}, caller=args.caller)
-
-
-def cmd_disallow_app(args, channel) -> dict:
-    return channel.call("disallow_app", {"app": args.app}, caller=args.caller)
-
-
 def cmd_stop(args, channel) -> dict:
     return channel.call("stop", {"reason": " ".join(args.reason)}, caller=args.caller)
 
 
 def cmd_resume(args, channel) -> dict:
     return channel.call("resume", caller=args.caller)
-
-
-def cmd_apps(args, channel) -> dict:
-    name = args.apps_command
-    if name == "press-menu":
-        params = {"app": args.app, "menu": args.menu, "item": args.item}
-    elif name in ("launch", "quit"):
-        params = {"app": args.app}
-    else:
-        params = {"app": args.app}
-    if name in ("launch", "quit", "press-menu"):
-        params["confirm"] = bool(args.yes)
-    return channel.call({"fingerprint": "app_fingerprint", "menus": "app_menus", "launch": "app_launch",
-                         "quit": "app_quit", "press-menu": "app_press_menu"}[name], params, caller=args.caller)
-
-
-def cmd_volume(args, channel) -> dict:
-    action = args.volume_command or "get"
-    params: dict[str, Any] = {"action": action}
-    if action == "set":
-        if args.level is None:
-            print("用法：deskop volume set <0-100>", file=sys.stderr)
-            raise SystemExit(EXIT_UNAVAILABLE)
-        params["level"] = args.level
-    return channel.call("system_volume", params, caller=args.caller)
-
-
-def _volume(r: dict) -> str:
-    result = r.get("result") or {}
-    if "volume" not in result:
-        return json.dumps(r, ensure_ascii=False)
-    state = "静音" if result.get("muted") else "出声"
-    return f"音量 {result['volume']}/100，{state}。"
 
 
 def cmd_tools(args, channel) -> dict:
@@ -183,99 +125,42 @@ def cmd_config(args, channel) -> dict:
 
 
 def cmd_serve(args, config) -> int:
-    """当常驻服务。带着引擎的凭据启动（引擎托管）就监控；没带就是待命。"""
+    """当常驻服务：占着锁、开着本地接口，一直应答到被停。"""
     logging_config()
-    gateway = gateway_from_env() or load_gateway(config.home)  # 人自己开过监控的（gateway.json）：重启后接着监控
     while True:
         operator = Operator.live(config)
         try:
             operator.lock.acquire()
         except Busy as exc:
-            if gateway is None or gateway.origin != "env":
-                print(str(exc), file=sys.stderr)
-                return EXIT_UNAVAILABLE
-            outcome = _stand_in(operator, config, gateway)
-            operator.close()
-            if outcome != "takeover":
-                return outcome
-            continue  # 待命服务退出了：自己顶上，当引擎监督的那个常驻服务
+            print(str(exc), file=sys.stderr)
+            return EXIT_UNAVAILABLE
         try:
-            return _run_service(operator, config, gateway)
+            return _run_service(operator, config)
         finally:
             operator.close()
 
 
-def _run_service(operator, config, gateway) -> int:
-    """占着锁、开着本地接口，一直应答到被停。"""
-    managed = gateway is not None and gateway.origin == "env"
-    server = ipc.Server(operator, config.socket_path, shutdown_code=EXIT_RESTART if managed else EXIT_OK)
+def _run_service(operator, config) -> int:
+    server = ipc.Server(operator, config.socket_path, shutdown_code=EXIT_OK)
     try:
         server.open()
     except OperatorError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_UNAVAILABLE
-    started = operator.start(gateway=gateway)
 
     def bye(*_: Any) -> None:
-        server.close()  # 收到停止信号 = 引擎要我们停：退出码 0，引擎不重拉
+        server.close()  # 收到停止信号就退：引擎/用户要我们停
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, bye)
-    print(f"deskop {__version__} 在跑：pid {os.getpid()}，状态目录 {config.home}。"
-          + ("监控中：事件名单里的会话来了消息就推给引擎。" if started["monitoring"] else "待命：不盯微信消息。")
-          + "停掉：deskop stop-service", file=sys.stderr, flush=True)
+    print(f"deskop {__version__} 在跑：pid {os.getpid()}，状态目录 {config.home}。停掉：deskop stop-service",
+          file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     finally:
         operator.close()
         server.close()
     return server.exit_code
-
-
-def _stand_in(operator, config, gateway) -> int | str:
-    """引擎要我们当常驻服务，但已经有一个待命服务在跑（被工具调用拉起来的）。
-
-    不抢它的锁：把"开始监控"连同凭据交给它，自己守在旁边。它退出了，自己顶上（返回 "takeover"）。
-    收到停止信号（引擎停了、开关关了）：先把监控从它那里收回来，再退出。
-    """
-    handed = _hand_over(config, gateway)
-    print("已有待命服务在跑：监控已交给它，本进程守在旁边；它退出后由本进程接上。", file=sys.stderr, flush=True)
-    stopping = threading.Event()
-
-    def bye(*_: Any) -> None:
-        stopping.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, bye)
-    while not stopping.wait(KEEPER_POLL_S):
-        if ipc.is_running(config.socket_path, timeout_s=2.0):
-            handed = handed or _hand_over(config, gateway)  # 上一次没交成，它还在：再交一次
-            continue
-        try:
-            operator.lock.acquire()
-        except Busy:
-            continue  # 别的进程抢先了一步（多半又是一个被工具调用拉起来的待命服务）：下一轮把监控交给它
-        operator.lock.release()
-        return "takeover"
-    try:
-        ipc.call(config.socket_path, "monitor_off", {"origin": "handover"}, caller=HUMAN, timeout_s=5.0)
-    except (OSError, ValueError):
-        pass  # 它已经不在了
-    return EXIT_OK
-
-
-def _hand_over(config, gateway) -> bool:
-    """把监控连同凭据交给在跑的那个服务，交成了返回真。它本身就是引擎托管的时候不用交，等它退出就是。"""
-    try:
-        response = ipc.call(config.socket_path, "monitor_on", {"url": gateway.url, "token": gateway.token, "origin": "handover"},
-                            caller=HUMAN, timeout_s=15.0)
-    except (OSError, ValueError) as exc:
-        response = {"ok": False, "error": {"message": str(exc)}}
-    error = response.get("error") or {}
-    if response.get("ok") or error.get("code") == "already_managed":
-        return True
-    print(f"监控交不给在跑的服务：{error.get('message', '它没应答')}", file=sys.stderr, flush=True)
-    return False
 
 
 def cmd_start(args, config) -> int:
@@ -292,26 +177,11 @@ def cmd_start(args, config) -> int:
 
 
 def cmd_stop_service(args, config) -> int:
-    managed = False
-    try:  # 引擎托管的服务停不掉，只能请它重启：先把话说在前面
-        monitor = (ipc.call(config.socket_path, "status", timeout_s=5.0).get("result") or {}).get("monitor") or {}
-        managed = monitor.get("origin") in ("env", "handover")
-    except (OSError, ValueError):
-        pass
     if launch.stop_background(config):
-        print("已请常驻服务退出。" + ("它由引擎托管着，引擎会把它重新拉起来；要它停，在模块中心关掉开关。" if managed else ""))
+        print("已请常驻服务退出。")
         return EXIT_OK
     print("常驻服务没停下来。", file=sys.stderr)
     return EXIT_UNAVAILABLE
-
-
-def cmd_monitor(args, channel) -> dict:
-    what = args.monitor_command
-    if what == "on":
-        return channel.call("monitor_on", {"url": args.gateway, "token": args.token}, caller=args.caller)
-    if what == "off":
-        return channel.call("monitor_off", {}, caller=args.caller)
-    return channel.call("status", caller=args.caller)
 
 
 def cmd_mcp(args, config) -> int:
@@ -329,13 +199,9 @@ def logging_config() -> None:
 def _example_config() -> dict:
     return {
         "_说明": "键和字段名一一对应；没写的用默认值。改完要重启常驻服务才生效：deskop stop-service（引擎托管的，引擎会把它重新拉起来）",
-        "_监控": "监听微信消息并推给引擎是另一回事，不在这里配：deskop monitor on / off，或者在引擎的模块中心打开开关",
         "send": {"allowlist": ["文件传输助手"], "mode": "assist", "per_minute": 10, "per_hour": 60, "per_day": 200},
-        "events": {"allowlist": ["文件传输助手"], "poll_interval_s": 0.5, "debounce_s": 1.5},
-        "foreground": {"allowed": True, "idle_keyboard_s": 3.0, "idle_mouse_s": 0.5},
+        "foreground": {"allowed": True, "idle_keyboard_s": 1.2, "idle_mouse_s": 0.5},
         "privacy": {"expose_names": False, "trace_text": False},
-        "apps": {"allowlist": [], "menu": False},
-        "auto_release_s": 120,
     }
 
 
@@ -371,14 +237,6 @@ def render(command: str, args, r: dict) -> str:
         return _read(r)
     if command == "send":
         return _send(r)
-    if command == "events":
-        return _events(r)
-    if command == "monitor":
-        return _monitor(args.monitor_command, r)
-    if command == "apps":
-        return _apps(args.apps_command, r)
-    if command == "volume":
-        return _volume(r)
     if command == "tools":
         return "\n".join(f"{name:<18} {tool['description']}" for name, tool in r["tools"].items())
     if command == "release":
@@ -395,10 +253,6 @@ def render(command: str, args, r: dict) -> str:
         return f"已放行「{r['chat']}」：现在智能体也可以给它发消息、读它，重启后仍然有效。收回：deskop disallow {r['chat']}"
     if command == "disallow":
         return f"已收回「{r['chat']}」的放行。" + ("它还在配置的发送名单里，所以照样可以发。" if r.get("still_in_config_allowlist") else "")
-    if command == "allow-app":
-        return f"已放行应用「{r['app']}」（{r['bundle_id'] or '没有 bundle id'}）：现在智能体可以启动、退出它" + ("，也可以按它的菜单项。" if r.get("menu") else "；按菜单项仍然要人在命令行里带 --yes。")
-    if command == "disallow-app":
-        return f"已收回应用「{r['app']}」的放行。"
     return json.dumps(r, ensure_ascii=False, indent=2)
 
 
@@ -412,49 +266,23 @@ def _dur(seconds: float) -> str:
 
 
 def _status(r: dict) -> str:
-    wechat, chat, quota, events, front = r["wechat"], r["chat"], r["quota"], r["events"], r["foreground"]
+    wechat, chat, quota, front = r["wechat"], r["chat"], r["quota"], r["foreground"]
     granted = r["granted"] or ["（无）"]
-    apps = r["apps"]
     lines = [
         f"服务：deskop {r['version']}，pid {r['pid']}，已运行 {_dur(r['uptime_s'])}；状态目录 {r['home']}",
         f"微信：{'在跑' if wechat['running'] else '没在跑'}（pid {wechat.get('pid')}，版本 {wechat.get('version') or '未知'}）"
         + ("" if wechat["available"] else f" —— {wechat['problem'] or '界面读不到'}"),
         f"当前打开：{chat.get('open') or '（没有）'}；输入框{'为空' if chat.get('input_empty') else '有内容'}"
         + ("；这是我们切过去的" if chat.get("pinned") else ""),
-        f"急停：{'是（' + r['stop_reason'] + '）' if r['stopped'] else '否'}；模式：{r['mode']}；"
-        + (f"{r['auto_release_s']:g} 秒没操作自动切回" if r["auto_release_s"] > 0 else "不自动切回"),
-        f"发送名单：{'、'.join(r['allowlist']) or '（无）'}；已放行：{'、'.join(granted)}；事件名单：{'、'.join(r['events_allowlist']) or '（无）'}",
+        f"急停：{'是（' + r['stop_reason'] + '）' if r['stopped'] else '否'}；模式：{r['mode']}；切换后要人 deskop release 才切回",
+        f"发送名单：{'、'.join(r['allowlist']) or '（无）'}；已放行：{'、'.join(granted)}",
         f"配额（已用/上限）：每分钟 {quota['used']['minute']}/{quota['per_minute']}，每小时 {quota['used']['hour']}/{quota['per_hour']}，"
         f"每天 {quota['used']['day']}/{quota['per_day']}；同一会话间隔 {quota['per_chat_min_interval_s']:g} 秒",
-        f"应用名单：{'、'.join(apps['allowlist']) or '（无）'}；已放行：{'、'.join(apps['granted']) or '（无）'}；按菜单项：{'允许名单内' if apps['menu'] else '一律要人带 --yes'}",
-        f"事件：最新序号 {events['latest_seq']}；监听{'中' if events['watching'] else '没开'}"
-        + (f"（现在每 {events['poll_interval_s']:g} 秒读一次，" if events["watching"] else "（")
-        + f"已出 {events['watcher'].get('emitted', 0)} 条，读失败 {events['watcher'].get('errors', 0)} 次）",
-        _monitor_line(r),
         f"机器：前台 {front.get('front_app') or '未知'}；用户{'停手' if front.get('user_idle') else '在用'}；屏幕{'锁定' if front.get('screen_locked') else '未锁'}；"
         f"辅助功能权限{'有' if front.get('ax_trusted') else '没有'}；录屏权限{'有' if front.get('capture_allowed') else '没有'}",
         f"截图：{_capture_line(r.get('capture') or {})}",
     ]
     return "\n".join(lines)
-
-
-def _monitor_line(r: dict) -> str:
-    """监控那一行：开没开、谁开的、推到哪儿、推了多少。"""
-    m = r.get("monitor") or {}
-    if not m.get("watching"):
-        return "监控：没开（不盯微信消息）" + (f" —— {m['note']}" if m.get("note") else "")
-    who = {"env": "引擎托管", "handover": "引擎托管，交给了这个待命服务", "manual": "人在命令行里开的"}.get(m.get("origin"), "不知道谁开的")
-    p = m.get("pusher") or {}
-    return (f"监控：开着（{who}），推给 {m['gateway']}；已推 {p.get('pushed', 0)} 条，没推出去 {p.get('failed', 0)} 次，"
-            f"没人收 {p.get('dropped', 0)} 条，太旧跳过 {p.get('skipped', 0)} 条")
-
-
-def _monitor(what: str, r: dict) -> str:
-    if what == "on":
-        return f"监控已开：盯「{'」「'.join(r['chats'])}」这些事件名单里的会话，来了消息就推给引擎（{r['gateway']}）。"
-    if what == "off":
-        return "监控已停：不盯微信消息了，服务接着待命。" if r.get("changed") else f"监控本来就没开。{r.get('note', '')}".rstrip()
-    return _monitor_line(r)
 
 
 def _capture_line(capture: dict) -> str:
@@ -512,39 +340,11 @@ def _send(r: dict) -> str:
     return text
 
 
-def _events(r: dict) -> str:
-    if not r["events"]:
-        tail = "" if r.get("watching") else "（没在监控，不会产生新事件：deskop monitor on）"
-        return f"没有比 {r['since']} 新的事件{tail}"
-    lines = [f"{len(r['events'])} 条，最新序号 {r['latest_seq']}："]
-    for e in r["events"]:
-        stamp = f"[{e['seq']}]"
-        body = e.get("preview") or e.get("text") or ""
-        if e["kind"] == "preview":
-            parts = [stamp, "preview ", e["chat"], f"未读 {e['unread']}(+{e['unread_delta']})", e.get("time_text") or "", body]
-        else:
-            parts = [stamp, "message ", e["chat"], e.get("time_text") or "", body or "［非文字消息］"]
-        lines.append("  " + " ".join(part for part in parts if part))
-    return "\n".join(lines)
-
-
-def _apps(command: str, r: dict) -> str:
-    if command == "fingerprint":
-        return (f"{r['name']}（pid {r['pid']}）：{r['nodes']} 个元素，{r['pressable']} 个能按，{r['inputs']} 个输入框，"
-                f"{r['identified']} 个带标识，{r['menu_items']} 个菜单项，{len(r['windows'])} 个窗口，用时 {r['seconds']} 秒。{r['note']}")
-    if command == "menus":
-        lines = []
-        for title, items in r.items():
-            lines.append(f"{title}：" + "  ".join(f"{i['title']}{'[' + i['shortcut'] + ']' if i['shortcut'] else ''}{'（灰）' if i['enabled'] is False else ''}{' ▸' if i['submenu'] else ''}" for i in items))
-        return "\n".join(lines) or "（没有读到菜单）"
-    return json.dumps(r, ensure_ascii=False)
-
-
 # ---- 解析 ----------------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="deskop", description="操作这台 Mac 上的微信和别的应用。默认只对「文件传输助手」动手。")
+    parser = argparse.ArgumentParser(prog="deskop", description="操作这台 Mac 上的微信。默认只对「文件传输助手」动手。")
     parser.add_argument("--json", action="store_true", help="按 JSON 输出")
     parser.add_argument("--raw", action="store_true", help="会话名和预览不给掩码")
     parser.add_argument("--home", help="状态目录（默认 ~/Library/Application Support/desktop-operator）")
@@ -570,50 +370,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--release", action="store_true", help="发完立刻切回原来的会话")
     p.add_argument("--keep-open", action="store_true", help="不常驻时也让会话开着")
     p.set_defaults(func=cmd_send)
-    p = sub.add_parser("events", help="入站事件")
-    p.add_argument("--since", type=int, default=0)
-    p.add_argument("--wait", type=float, default=0.0, help="最长等几秒")
-    p.add_argument("--limit", type=int, default=50)
-    p.set_defaults(func=cmd_events)
     sub.add_parser("release", help="切回用户原来开着的会话").set_defaults(func=cmd_release)
     sub.add_parser("clear", help="清空当前输入框里的草稿（只有人能用）").set_defaults(func=cmd_clear)
     sub.add_parser("allow", help="放行一个名单外的会话").add_argument("chat")
     sub.choices["allow"].set_defaults(func=cmd_allow)
     sub.add_parser("disallow", help="收回放行").add_argument("chat")
     sub.choices["disallow"].set_defaults(func=cmd_disallow)
-    sub.add_parser("allow-app", help="放行一个微信之外的应用").add_argument("app")
-    sub.choices["allow-app"].set_defaults(func=cmd_allow_app)
-    sub.add_parser("disallow-app", help="收回对应用的放行").add_argument("app")
-    sub.choices["disallow-app"].set_defaults(func=cmd_disallow_app)
     p = sub.add_parser("stop", help="急停")
     p.add_argument("reason", nargs="*")
     p.set_defaults(func=cmd_stop)
     sub.add_parser("resume", help="解除急停").set_defaults(func=cmd_resume)
-
-    apps = sub.add_parser("apps", help="微信之外的应用：体检、读菜单、启动、退出、按菜单项")
-    apps.set_defaults(func=cmd_apps, apps_command=None)
-    inner = apps.add_subparsers(dest="apps_command", required=True)
-    inner.add_parser("fingerprint").add_argument("app")
-    inner.add_parser("menus").add_argument("app")
-    for name, yes in (("launch", "启动"), ("quit", "退出")):
-        p = inner.add_parser(name, help=yes)
-        p.add_argument("app")
-        p.add_argument("--yes", action="store_true", help="名单外的应用，这一次我点头")
-    p = inner.add_parser("press-menu", help="按菜单栏里的一项")
-    p.add_argument("app")
-    p.add_argument("menu")
-    p.add_argument("item")
-    p.add_argument("--yes", action="store_true", help="名单外的应用，这一次我点头")
-
-    volume = sub.add_parser("volume", help="系统音量：读、调大调小、静音（不经过任何应用）")
-    volume.set_defaults(func=cmd_volume, volume_command=None)
-    volume_inner = volume.add_subparsers(dest="volume_command")
-    volume_inner.add_parser("up", help="调大一格")
-    volume_inner.add_parser("down", help="调小一格")
-    volume_inner.add_parser("mute", help="静音")
-    volume_inner.add_parser("unmute", help="取消静音")
-    p = volume_inner.add_parser("set", help="设到某一格")
-    p.add_argument("level", type=int, help="0 到 100")
 
     sub.add_parser("serve", help="在前台当常驻服务（一般用 start）").set_defaults(func=None)
     p = sub.add_parser("start", help="把常驻服务拉到后台")
@@ -622,14 +388,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop-service", help="停掉常驻服务").set_defaults(func=None)
     sub.add_parser("mcp", help="当 MCP 服务（stdio），给宿主接").set_defaults(func=None)
     sub.add_parser("tools", help="列出所有操作").set_defaults(func=cmd_tools)
-    p = sub.add_parser("monitor", help="监听微信消息并推给引擎（人开的监控，服务重启后还在）")
-    p.set_defaults(func=cmd_monitor, gateway="", token="")
-    inner = p.add_subparsers(dest="monitor_command", required=True)
-    q = inner.add_parser("on", help="开始监控。省略 --token 就向引擎登记，换一把令牌")
-    q.add_argument("--gateway", default="", help="引擎地址（默认 http://127.0.0.1:8642，或环境变量 DL_GATEWAY_URL）")
-    q.add_argument("--token", default="", help="引擎给的令牌；省略就向引擎换")
-    inner.add_parser("off", help="停止监控，服务接着待命")
-    inner.add_parser("status", help="看监控现状")
     p = sub.add_parser("config", help="看配置 / 生成一份")
     p.add_argument("config_command", nargs="?", choices=("show", "init", "path"))
     p.set_defaults(func=cmd_config)
@@ -648,13 +406,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stop_service(args, config)
     if args.command == "mcp":
         return cmd_mcp(args, config)
-    if args.command == "monitor" and args.monitor_command == "on" and not args.standalone and not ipc.is_running(config.socket_path):
-        if not launch.ensure_running(config):  # 监控是常驻服务做的事：它不在就先把它拉起来
-            print(f"常驻服务起不来。看日志：{Path(config.home) / 'service.log'}", file=sys.stderr)
-            return EXIT_UNAVAILABLE
     operator = None
     try:
-        # 客户端/本地分岔前多探几轮：服务忙时（感知轮询占着事件循环）一次握手常探不中，
+        # 客户端/本地分岔前多探几轮：服务忙时（一次发送占着队列）一次握手常探不中，
         # 探不中就抢锁会报「另一个进程正占着」，把明明活着的服务晾在一边
         if not args.standalone and ipc.is_running(config.socket_path, retries=4, retry_gap_s=1.0):
             channel: Remote | Local = Remote(config.socket_path)

@@ -8,7 +8,7 @@ import os
 import pytest
 
 from desktop_operator import click, cli, config, front, idle, keys
-from desktop_operator.config import AppsPolicy, Config, EventPolicy, FILE_TRANSFER, ForegroundPolicy, SendPolicy
+from desktop_operator.config import Config, FILE_TRANSFER, ForegroundPolicy, SendPolicy
 from desktop_operator.errors import Busy, NeedsConfirmation, NotAllowed, OperatorError, QuotaExceeded, Stopped, Unsupported
 from desktop_operator.safety import policy, state
 
@@ -139,20 +139,19 @@ def test_send_turns_framework_errors_into_reasons() -> None:
 def test_config_overlay_ignores_unknown_keys_and_normalises_lists(tmp_path) -> None:
     base = Config(home=tmp_path)
     merged = base.overlay({"send": {"allowlist": ["甲", "乙"], "mode": "deny", "nope": 1, "per_minute": 3},
-                           "apps": {"allowlist": ["网易云音乐"], "menu": True}, "auto_release_s": "30", "junk": {"x": 1}})
+                           "junk": {"x": 1}})
     assert merged.send.allowlist == ("甲", "乙") and merged.send.mode == "deny" and merged.send.per_minute == 3
-    assert merged.send.per_hour == 60 and merged.events.allowlist == (FILE_TRANSFER,)
-    assert merged.apps == AppsPolicy(allowlist=("网易云音乐",), menu=True) and merged.auto_release_s == 30.0
+    assert merged.send.per_hour == 60
     assert base.send.allowlist == (FILE_TRANSFER,)  # 原来的没被改
     shown = merged.to_dict()
-    assert shown["home"] == str(tmp_path) and shown["send"]["allowlist"] == ["甲", "乙"] and shown["apps"]["menu"] is True
+    assert shown["home"] == str(tmp_path) and shown["send"]["allowlist"] == ["甲", "乙"]
 
 
 def test_config_load_reads_the_file_and_survives_a_broken_one(tmp_path) -> None:
     assert Config(home=tmp_path).load().send.mode == "assist"
     (tmp_path / "config.json").write_text(json.dumps({"send": {"mode": "deny"}, "privacy": {"expose_names": True}}), encoding="utf-8")
     loaded = Config(home=tmp_path).load()
-    assert loaded.send.mode == "deny" and loaded.privacy.expose_names is True and loaded.events.poll_interval_s == 0.5
+    assert loaded.send.mode == "deny" and loaded.privacy.expose_names is True
     for junk in ("{不是 json", "[1, 2]"):
         (tmp_path / "config.json").write_text(junk, encoding="utf-8")
         assert Config(home=tmp_path).load().send.mode == "assist"
@@ -160,8 +159,8 @@ def test_config_load_reads_the_file_and_survives_a_broken_one(tmp_path) -> None:
 
 def test_paths_hang_off_the_home(tmp_path, monkeypatch) -> None:
     conf = Config(home=tmp_path)
-    assert [conf.config_path.name, conf.stop_path.name, conf.lock_path.name, conf.inbox_path.name, conf.sends_path.name,
-            conf.trace_path.name, conf.grants_path.name] == ["config.json", "STOP", "wechat.lock", "inbox.jsonl", "sends.jsonl", "trace.jsonl", "grants.json"]
+    assert [conf.config_path.name, conf.stop_path.name, conf.lock_path.name, conf.sends_path.name,
+            conf.trace_path.name, conf.grants_path.name] == ["config.json", "STOP", "wechat.lock", "sends.jsonl", "trace.jsonl", "grants.json"]
     path = conf.socket_path
     assert len(os.fsencode(str(path))) < 100 and path.name == f"deskop-{os.getuid()}.sock"
     monkeypatch.setenv("TMPDIR", "/nonexistent")  # 不跟着环境变量走：宿主拉起的子进程里往往没有它
@@ -175,40 +174,23 @@ def test_paths_hang_off_the_home(tmp_path, monkeypatch) -> None:
 
 
 def test_chat_lists() -> None:
-    chats = policy.ChatPolicy(send=SendPolicy(), events=EventPolicy())
+    chats = policy.ChatPolicy(send=SendPolicy())
     assert chats.decide(FILE_TRANSFER) == policy.ALLOW and chats.decide_read(FILE_TRANSFER) == policy.ALLOW
     assert chats.decide("张三") == policy.CONFIRM and chats.decide("  ") == policy.DENY
-    assert chats.decide_read("张三") == policy.CONFIRM and not chats.allows_events("张三")
+    assert chats.decide_read("张三") == policy.CONFIRM
     with pytest.raises(NeedsConfirmation):
         chats.check_send("张三")
     with pytest.raises(NeedsConfirmation):
         chats.check_read("张三")
     chats.grant("张三")
-    assert chats.decide(" 张三 ") == policy.ALLOW and chats.decide_read("张三") == policy.ALLOW and not chats.allows_events("张三")
+    assert chats.decide(" 张三 ") == policy.ALLOW and chats.decide_read("张三") == policy.ALLOW
     chats.revoke("张三")
-    strict = policy.ChatPolicy(send=SendPolicy(mode="deny"), events=EventPolicy())
+    strict = policy.ChatPolicy(send=SendPolicy(mode="deny"))
     with pytest.raises(NotAllowed):
         strict.check_send("张三")
     with pytest.raises(NotAllowed):
         strict.check_read("张三")
     assert strict.decide_read(FILE_TRANSFER) == policy.ALLOW
-    events_only = policy.ChatPolicy(send=SendPolicy(mode="deny"), events=EventPolicy(allowlist=("群",)))
-    assert events_only.decide_read("群") == policy.ALLOW and events_only.decide("群") == policy.DENY
-
-
-def test_app_lists() -> None:
-    apps = policy.AppPolicy(apps=AppsPolicy(allowlist=("网易云音乐", "com.apple.Music"), menu=False))
-    assert apps.decide(("Music", "com.apple.Music")) == policy.ALLOW
-    assert apps.decide(("Music", "com.apple.Music"), menu=True) == policy.CONFIRM  # 按菜单项另有一把锁
-    with pytest.raises(NeedsConfirmation) as locked:
-        apps.check(("Music", "com.apple.Music"), menu=True, action="在")
-    assert locked.value.detail == {"app": ["Music", "com.apple.Music"], "how": "apps.menu"}
-    with pytest.raises(NeedsConfirmation) as outside:
-        apps.check(("Finder", "com.apple.finder"), action="启动")
-    assert outside.value.detail == {"app": ["Finder", "com.apple.finder"], "how": "allow-app"} and "deskop allow-app" in str(outside.value)
-    apps.granted.add("com.apple.finder")  # 放行时记的是应用名，这里按 bundle id 也要对得上
-    assert apps.decide(("", "com.apple.finder")) == policy.ALLOW and apps.decide(("", None), menu=True) == policy.CONFIRM
-    assert policy.AppPolicy(apps=AppsPolicy(menu=True)).decide(("X",), menu=True) == policy.CONFIRM
 
 
 def test_quota_windows() -> None:

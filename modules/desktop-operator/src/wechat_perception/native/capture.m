@@ -12,7 +12,12 @@
  * SC 不行（接口不可用/超时 2.5s/返回失败）就落回 CG 老路；按窗口 id 截保持 CG
  * ——那条语义是连被遮挡的窗口也照拍，SC 给不了。
  *
- * 用法：capture WINDOW_ID | capture rect:X,Y,W,H | capture daemon SOCK_PATH
+ * 曾经有过常驻流模式（daemon，每屏一条 SCStream + socket 应答）：快但 macOS 26 的
+ * "绕过系统无痕浏览窗口选择器"授权对每次 daemon 拉起都重新征询（12-09 实证连弹三次），
+ * 弹窗期间系统挡住一切截屏，连锁造成三连贴事故。已整个删除；授权持久化搞清楚之前
+ * 不再回来，速度走"少拍帧"。
+ *
+ * 用法：capture WINDOW_ID | capture rect:X,Y,W,H
  * 标准输出（二进制）：20 字节的头，然后是像素
  *   头：魔数 "WXCG"、版本 1、3 个保留字节 0、宽、高、每行字节数（各 4 字节，大端）
  *   像素：RGBA8（预乘 alpha），行从上到下，行内从左到右，行尾可能有填充
@@ -129,298 +134,6 @@ static CGImageRef cg_capture_window(CGWindowID window_id) {
         kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
 }
 
-static int emit_image(int fd, CGImageRef image);
-
-/* ==================== 常驻流模式（daemon） ====================
- * 每块在屏显示器各开一条 SCStream 常驻推帧（6fps）+ 本机 socket 应答。为什么：
- * 单发模式每次都要重新建流，建流那一下怕并发（机器上有别的截屏客户端时整段卡死，
- * 16:48 实证）；流建好之后取帧就是内存里裁一段，谁也抢不了。rect 落在哪块屏就从
- * 哪块屏的帧里裁（全局点坐标，原点主屏左上）。
- *
- * 协议（每条连接一问一答，应答完关连接）：
- *   客户端发一行 "rect:X,Y,W,H"   → 应回 WXCG 头+像素（从所在屏最新帧裁出）
- *   客户端发一行别的（按窗 id 等）→ 应回 "NOP\n"（走单发那条路）
- *   客户端发一行 "QUIT"           → 流程退出
- * 180 秒没人来取帧就自己退出，frame.py 下次用时再拉起。 */
-
-static const double DAEMON_IDLE_EXIT_S = 180.0;
-static const double DAEMON_STALE_WAIT_S = 0.8;  /* 帧太陈就等新帧，等不到给陈的 */
-
-@interface FrameStore : NSObject <SCStreamOutput>
-{
-    NSLock *_lock;
-    void *_bytes;            /* malloc 的 RGBA 行包 */
-    NSUInteger _width, _height, _stride;
-    double _stamp;           /* 该帧到达的墙钟秒 */
-}
-- (void)storeFromSampleBuffer:(CMSampleBufferRef)sample;
-@end
-
-@implementation FrameStore
-- (instancetype)init {
-    if ((self = [super init])) {
-        _lock = [[NSLock alloc] init];
-        _width = _height = _stride = 0;
-        _stamp = 0;
-    }
-    return self;
-}
-
-- (void)dealloc {
-    free(_bytes);
-}
-
-- (void)storeFromSampleBuffer:(CMSampleBufferRef)sample {
-    if (!CMSampleBufferIsValid(sample)) return;
-    CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(sample);
-    if (pixel == NULL || CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA) return;
-    CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-    size_t w = CVPixelBufferGetWidth(pixel);
-    size_t h = CVPixelBufferGetHeight(pixel);
-    size_t src_stride = CVPixelBufferGetBytesPerRow(pixel);
-    const unsigned char *src = CVPixelBufferGetBaseAddress(pixel);
-    if (src != NULL && w > 1 && h > 1) {
-        size_t dst_stride = w * 4;
-        unsigned char *dst = (unsigned char *)malloc(dst_stride * h);
-        if (dst != NULL) {
-            for (size_t y = 0; y < h; y++) {
-                const unsigned char *row = src + y * src_stride;
-                unsigned char *out = dst + y * dst_stride;
-                for (size_t x = 0; x < w; x++) {
-                    /* BGRA（预乘）→ RGBA（预乘），WXCG 协议的排布 */
-                    out[x * 4 + 0] = row[x * 4 + 2];
-                    out[x * 4 + 1] = row[x * 4 + 1];
-                    out[x * 4 + 2] = row[x * 4 + 0];
-                    out[x * 4 + 3] = row[x * 4 + 3];
-                }
-            }
-            [_lock lock];
-            free(_bytes);
-            _bytes = dst;
-            _width = w;
-            _height = h;
-            _stride = dst_stride;
-            _stamp = [NSDate date].timeIntervalSince1970;
-            [_lock unlock];
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-}
-
-- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeScreen) [self storeFromSampleBuffer:sampleBuffer];
-}
-
-/* 把全局点坐标矩形裁成 WXCG 帧写进 fd。返回：0 写好；1 矩形不在本屏；2 没有可用帧。 */
-- (int)writeRect:(CGRect)rectPts bounds:(CGRect)bounds scale:(double)scale fd:(int)fd {
-    /* 全局点坐标 → 本屏帧内像素坐标 */
-    double rx = rectPts.origin.x - bounds.origin.x;
-    double ry = rectPts.origin.y - bounds.origin.y;
-    double rw = rectPts.size.width, rh = rectPts.size.height;
-    double deadline = [NSDate date].timeIntervalSince1970 + DAEMON_STALE_WAIT_S;
-    for (;;) {
-        [_lock lock];
-        void *bytes = _bytes;
-        NSUInteger w = _width, h = _height, stride = _stride;
-        double stamp = _stamp;
-        [_lock unlock];
-        if (bytes != NULL && w > 1 && h > 1) {
-            int x0 = (int)lround(rx * scale);
-            int y0 = (int)lround(ry * scale);
-            int cw = (int)lround(rw * scale);
-            int ch = (int)lround(rh * scale);
-            if (x0 < 0 || y0 < 0 || cw <= 1 || ch <= 1 ||
-                x0 + cw > (int)w || y0 + ch > (int)h) {
-                return 1;   /* 矩形不落在本屏帧里 */
-            }
-            unsigned char header[20];
-            memcpy(header, "WXCG", 4);
-            header[4] = 1;
-            header[5] = header[6] = header[7] = 0;
-            put_u32(header + 8, (uint32_t)cw);
-            put_u32(header + 12, (uint32_t)ch);
-            put_u32(header + 16, (uint32_t)(cw * 4));
-            if (!write_all(fd, header, sizeof(header))) return 2;
-            unsigned char *row = (unsigned char *)malloc((size_t)cw * 4);
-            if (row == NULL) return 2;
-            int failed = 0;
-            for (int y = 0; y < ch; y++) {
-                memcpy(row, (const unsigned char *)bytes + (size_t)(y0 + y) * stride + (size_t)x0 * 4,
-                       (size_t)cw * 4);
-                if (!write_all(fd, row, (size_t)cw * 4)) { failed = 1; break; }
-            }
-            free(row);
-            return failed ? 2 : 0;
-        }
-        if ([NSDate date].timeIntervalSince1970 > deadline) {
-            fprintf(stderr, "daemon: 屏还没有帧\n");
-            return 2;
-        }
-        [NSThread sleepForTimeInterval:0.05];
-        (void)stamp;
-    }
-}
-@end
-
-static int run_daemon(const char *path) {
-    if (@available(macOS 12.3, *)) {
-        /* 1) 枚举在屏显示器，每块屏各起一条流。枚举/开流怕并发（建流都要过窗口服务
-         * 器），一次不行歇 1 秒再来——这条只在进程开头走一次，值得等。 */
-        __block SCShareableContent *content = nil;
-        /* 最多 3 轮：每一轮枚举都可能触发一次系统征询弹窗，重试就是弹窗轰炸
-         * （12-09 实证：8 轮重试让授权弹窗连着弹）。3 轮不成放弃，下次用再拉起。 */
-        for (int round = 0; round < 3 && content == nil; round++) {
-            if (round) [NSThread sleepForTimeInterval:2.0];
-            dispatch_semaphore_t got = dispatch_semaphore_create(0);
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
-                                                         completionHandler:^(SCShareableContent *c, NSError *error) {
-                if (error == nil) content = c;
-                dispatch_semaphore_signal(got);
-            }];
-            dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC));
-            if (content == nil) fprintf(stderr, "daemon: 枚举第 %d 轮失败，再试\n", round + 1);
-        }
-        if (content == nil) {
-            fputs("daemon: 枚举可截内容失败\n", stderr);
-            return 4;
-        }
-        NSMutableArray *streams = [NSMutableArray array];
-        NSMutableArray *stores = [NSMutableArray array];
-        NSMutableArray *boundsList = [NSMutableArray array];
-        NSMutableArray *scales = [NSMutableArray array];
-        for (SCDisplay *display in content.displays) {
-            if (streams.count >= 4) break;   /* 多屏机器别没边 */
-            CGRect bounds = CGDisplayBounds(display.displayID);
-            double pts_w = bounds.size.width;
-            double px_w = (double)CGDisplayPixelsWide(display.displayID);
-            double scale = pts_w > 0 ? px_w / pts_w : 1.0;
-            if (scale <= 0) scale = 1.0;
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-            config.width = (NSInteger)(pts_w * scale);
-            config.height = (NSInteger)(bounds.size.height * scale);
-            config.minimumFrameInterval = CMTimeMake(1, 6);   /* 6fps：够新鲜、不费电 */
-            config.queueDepth = 2;
-            config.showsCursor = NO;
-            config.pixelFormat = kCVPixelFormatType_32BGRA;
-            FrameStore *store = [[FrameStore alloc] init];
-            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:nil];
-            dispatch_queue_t frames = dispatch_queue_create("wechat-capture-frames", DISPATCH_QUEUE_SERIAL);
-            NSError *add_err = nil;
-            if (![stream addStreamOutput:store type:SCStreamOutputTypeScreen sampleHandlerQueue:frames error:&add_err] || add_err != nil) {
-                fprintf(stderr, "daemon: 屏 %u 挂输出失败 %s\n", display.displayID,
-                        add_err.localizedDescription.UTF8String ?: "?");
-                continue;
-            }
-            __block NSError *start_err = nil;
-            dispatch_semaphore_t started = dispatch_semaphore_create(0);
-            [stream startCaptureWithCompletionHandler:^(NSError *error) {
-                start_err = error;
-                dispatch_semaphore_signal(started);
-            }];
-            if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || start_err != nil) {
-                /* 开流失败不重试：每次开流都可能弹系统征询，重试就是弹窗轰炸。
-                 * 这块屏缺席只影响落在它上面的 rect（回 NOP 走单发），主屏通常一把过。 */
-                fprintf(stderr, "daemon: 屏 %u 流没起来 %s，本屏缺席\n", display.displayID,
-                        start_err.localizedDescription.UTF8String ?: "超时");
-                continue;
-            }
-            [streams addObject:stream];
-            [stores addObject:store];
-            [boundsList addObject:[NSValue valueWithRect:bounds]];
-            [scales addObject:@(scale)];
-            fprintf(stderr, "daemon: 屏 %u 就绪 %.0fx%.0f@%.1fx\n", display.displayID,
-                    bounds.size.width, bounds.size.height, scale);
-        }
-        if (streams.count == 0) {
-            fputs("daemon: 一条流都没起来\n", stderr);
-            return 4;
-        }
-
-        /* 2) socket 服务 */
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) { perror("daemon socket"); return 5; }
-        unlink(path);
-        struct sockaddr_un addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
-            perror("daemon bind/listen");
-            return 5;
-        }
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-        signal(SIGPIPE, SIG_IGN);   /* 客户端提前断开别把流程带走 */
-
-        double last_client = [NSDate date].timeIntervalSince1970;
-        for (;;) {
-            if ([NSDate date].timeIntervalSince1970 - last_client > DAEMON_IDLE_EXIT_S) {
-                fprintf(stderr, "daemon: 没人来取帧，自己退出\n");
-                unlink(path);
-                return 0;
-            }
-            int client = accept(fd, NULL, NULL);
-            if (client < 0) {
-                [NSThread sleepForTimeInterval:0.05];
-                continue;
-            }
-            last_client = [NSDate date].timeIntervalSince1970;
-            /* BSD 上 accept 出来的口继承监听口的 O_NONBLOCK，大块像素写入会被
-             * EAGAIN 打断；接进来就转回阻塞写。 */
-            fcntl(client, F_SETFL, 0);
-            char request[128];
-            ssize_t n = read(client, request, sizeof(request) - 1);
-            if (n <= 0) { close(client); continue; }
-            request[n] = '\0';
-            char *nl = strchr(request, '\n');
-            if (nl) *nl = '\0';
-            if (strcmp(request, "QUIT") == 0) {
-                fputs("daemon: 收到 QUIT\n", stderr);
-                close(client);
-                unlink(path);
-                return 0;
-            }
-            if (strncmp(request, "rect:", 5) == 0) {
-                double v[4];
-                char *p = request + 5, *end = NULL;
-                int ok = 1;
-                for (int i = 0; i < 4; i++) {
-                    v[i] = strtod(p, &end);
-                    if (end == p) { ok = 0; break; }
-                    p = end;
-                    if (i < 3 && *p == ',') p++;
-                }
-                int rc = 1;
-                if (ok && v[2] > 0 && v[3] > 0) {
-                    CGRect rect = CGRectMake(v[0], v[1], v[2], v[3]);
-                    for (NSUInteger i = 0; i < streams.count; i++) {
-                        CGRect bounds = [boundsList[i] rectValue];
-                        /* 矩形原点落在哪块屏就从哪块屏裁 */
-                        if (rect.origin.x >= bounds.origin.x - 0.5 &&
-                            rect.origin.y >= bounds.origin.y - 0.5 &&
-                            rect.origin.x < bounds.origin.x + bounds.size.width &&
-                            rect.origin.y < bounds.origin.y + bounds.size.height) {
-                            rc = [stores[i] writeRect:rect bounds:bounds scale:[scales[i] doubleValue] fd:client];
-                            break;
-                        }
-                    }
-                }
-                if (rc == 0) {
-                    close(client);
-                    continue;
-                }
-                /* 裁不出来：让调用方走单发 */
-                write_all(client, "NOP\n", 4);
-                close(client);
-                continue;
-            }
-            write_all(client, "NOP\n", 4);
-            close(client);
-        }
-    }
-    return 4;
-}
-
 static int emit_image(int fd, CGImageRef image) {
     if (image == NULL) {
         if (tried_and_failed) {
@@ -470,8 +183,8 @@ static int emit_image(int fd, CGImageRef image) {
 }
 
 int main(int argc, char **argv) {
-    if ((argc != 2 && argc != 3) || argv[1][0] == '\0') {
-        fputs("usage: capture WINDOW_ID | capture rect:X,Y,W,H | capture daemon SOCK_PATH\n", stderr);
+    if (argc != 2 || argv[1][0] == '\0') {
+        fputs("usage: capture WINDOW_ID | capture rect:X,Y,W,H\n", stderr);
         return 2;
     }
     if (!CGPreflightScreenCaptureAccess()) {
@@ -479,9 +192,6 @@ int main(int argc, char **argv) {
         return 3;
     }
     @autoreleasepool {
-        if (argc == 3 && strcmp(argv[1], "daemon") == 0) {
-            return run_daemon(argv[2]); /* path 透传 */
-        }
         CGImageRef image = NULL;
         if (strncmp(argv[1], "rect:", 5) == 0) {
             char *p = argv[1] + 5;

@@ -24,9 +24,16 @@ logger = logging.getLogger(__name__)
 
 from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
-from wechat_perception.apps.wechat.snapshot import InputState
 from wechat_perception.ax_provider import AXIndex
-from wechat_perception.apps.wechat.cv_snapshot import DEFAULT_PROFILE, WechatCvBackend, chat_blocked, input_strip, is_green, row_selected
+from wechat_perception.apps.wechat.cv_snapshot import (
+    DEFAULT_PROFILE,
+    InputState,
+    WechatCvBackend,
+    chat_blocked,
+    input_strip,
+    is_green,
+    row_selected,
+)
 from wechat_perception.fusion import Perceiver
 from wechat_perception.geometry import box_center
 from wechat_perception.types import Box, Point

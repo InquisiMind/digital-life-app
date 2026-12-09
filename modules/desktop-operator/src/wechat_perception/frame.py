@@ -443,115 +443,19 @@ _HELPER_ERRORS = {
 }
 
 
-# ---- 常驻流（daemon）快道：rect 一律先走它（12-09） ----
-# 单发助手每次都要重新建流，建流那一下怕并发（机器上有别的截屏客户端时整段卡死，
-# 16:48 实证 18.5s）；daemon 起一次流（每块在屏屏各一条，6fps），之后取帧是内存里
-# 裁一段，18-56ms，谁也抢不了。socket 按源码指纹放助手缓存目录；180 秒没人取帧它
-# 自己退出，下次用时再拉起。DESKOP_NO_DAEMON=1 可以强制单发（排障用）。
-
-
-def daemon_socket_path() -> Path:
-    digest = hashlib.sha256(helper_source().read_bytes()).hexdigest()[:12]
-    return helper_root() / f"capture-{digest}-daemon.sock"
-
-
-def _daemon_get(sock: Path, spec: str, *, timeout_s: float = 2.5) -> bytes | None:
-    """向 daemon 发一行请求，应答 WXCG 字节；应答 NOP 或任何失手都回 None（走单发）。"""
-    import socket as _socket
-
-    conn = None
-    try:
-        conn = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        conn.settimeout(timeout_s)
-        conn.connect(str(sock))
-        conn.sendall(spec.encode() + b"\n")
-        head = bytearray()
-        while len(head) < 4:
-            chunk = conn.recv(4 - len(head))
-            if not chunk:
-                return None
-            head.extend(chunk)
-        if bytes(head[:4]) == b"NOP\n":
-            return None
-        while len(head) < HELPER_HEADER.size:
-            chunk = conn.recv(HELPER_HEADER.size - len(head))
-            if not chunk:
-                return None
-            head.extend(chunk)
-        _, _, width, height, stride = HELPER_HEADER.unpack_from(bytes(head))
-        expected = stride * height
-        body = bytearray()
-        while len(body) < expected:
-            chunk = conn.recv(min(1 << 20, expected - len(body)))
-            if not chunk:
-                return None
-            body.extend(chunk)
-        return bytes(head) + bytes(body)
-    except OSError:
-        return None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-
-def _daemon_alive(sock: Path) -> bool:
-    """探活：daemon 对任何非 rect 请求一律回 NOP，正好当心跳。"""
-    return _daemon_get(sock, "PING", timeout_s=1.0) == b"NOP\n"
-
-
-_DAEMON_SPAWN_GUARD = threading.Lock()
-
-
-def _ensure_daemon(helper: Path, sock: Path) -> bool:
-    """daemon 在就直用；不在就拉起后立刻返回（发完就不管）。
-
-    起流要枚举内容再开流，机器上有别的截屏客户端时这一步会拖十几秒——不值得在
-    取帧的路上等它：本拍先走单发老路，daemon 起来后后续拍自然切到快道。
-    独立会话拉起，壳退出它也不死，靠空闲 180 秒自杀回收。stderr 落日志文件，
-    起不来时能看尸检（svc 根目录 capture-daemon.log）。"""
-    if sock.exists() and _daemon_alive(sock):
-        return True
-    with _DAEMON_SPAWN_GUARD:
-        if sock.exists() and _daemon_alive(sock):
-            return True
-        try:
-            log = open(sock.with_suffix(".log"), "ab")
-            subprocess.Popen(
-                [str(helper), "daemon", str(sock)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                start_new_session=True,
-            )
-        except OSError:
-            return False
-        return sock.exists() and _daemon_alive(sock)
+# 常驻流（daemon）快道已删：macOS 26 的「绕过系统无痕浏览窗口选择器」授权对每次
+# daemon 拉起都重新征询（12-09 实证连弹三次），弹窗期间系统挡住一切截屏，连锁造成
+# 三连贴事故。速度优化走"少拍帧"（合并读回、复用区域帧），不动截屏机制。
 
 
 def _capture_window_via_helper(
     spec: str, *, helper: Path | None = None, runner=subprocess.run, lock_path: str | None = None, wait_s: float = CAPTURE_WAIT_S,
-    daemon: bool = True,
 ) -> tuple[np.ndarray, int, int]:
     """让截图助手截一个窗口（"窗口id"）或屏幕矩形（"rect:X,Y,W,H"），返回 (像素, 宽, 高)。
     助手是同一个可执行文件，同时跑两个会互踢，所以按次加锁。"""
     path = helper if helper is not None else ensure_helper()
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
-    # 常驻流快道：rect 一律先问 daemon，应答 NOP 或失手再落单发老路。只在真实
-    # 运行走（helper 在缓存目录下——测试传的临时路径不进快道；没被环境关掉）。
-    if (
-        daemon
-        and spec.startswith("rect:")
-        and os.environ.get("DESKOP_USE_DAEMON") == "1"   # 默认关：常驻流的首次建流会触发
-        and str(helper).startswith(str(helper_root()))   # macOS 26 的「绕过选择器」征询，
-    ):                                                   # 且授权对每次拉起都重新问（12-09
-                                                         # 实证连弹三次）。搞清持久化前不上。
-        sock = daemon_socket_path()
-        if _ensure_daemon(path, sock):
-            data = _daemon_get(sock, spec, timeout_s=2.0)
-            if data is not None:
-                return decode_helper_output(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     # 卡死就杀掉重发：16:28 sample 实证请求卡死在 replayd 代理的信号量上，重发一次
     # 通常立刻落地（0.3s）——所以超时设短、轮数设多，别陪一个死请求等满全程。
@@ -716,9 +620,7 @@ class FrameSource:
         区域帧走独立角色（"-region"）的助手二进制和锁：搜索切换一轮要用 3-6 张区域
         帧，和高频轮询的主路径分道走，replayd 按可执行路径配对就永远配不上——同名
         并发一撞就是 30 秒互卡（2026-12-08 深夜实测：王雷切换一轮吃 8-10 秒卡顿）。
-        fresh=True 走单发直拍不吃常驻流：常驻流的帧可以比刚发生的按键早零点几秒
-        （12-09 粘贴读回事故：读到贴之前的旧帧，验证判「没贴上」又贴一遍，名字翻倍）。
-        「做完一个动作立刻读回验证」的帧一律 fresh。"""
+        常驻流快道已删；fresh 参数保留（动作后的核验将来仍要强拍新帧的语义锚点）。"""
         l, t, r, b = bounds
         rgba = None
         image = None
@@ -728,7 +630,7 @@ class FrameSource:
                 self._mode = "helper"
                 rgba, _, _ = _capture_window_via_helper(
                     f"rect:{l:.1f},{t:.1f},{r - l:.1f},{b - t:.1f}", helper=helper,
-                    lock_path=str(helper_lock_path("region")), daemon=not fresh)
+                    lock_path=str(helper_lock_path("region")))
             elif self._capture == "helper":
                 raise FrameError(HELPER_UNAVAILABLE)
         if rgba is None:

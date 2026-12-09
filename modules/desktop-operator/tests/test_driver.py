@@ -8,7 +8,7 @@ import pytest
 from operator_helpers import FTS, HIDDEN_CHAT, OTHER_CHAT, OTHER_PID, WX_PID, FakeBackend, FakeWrites, World, make_perceiver
 
 from desktop_operator.apps.wechat.driver import WeChatDriver
-from desktop_operator.config import EventPolicy, ForegroundPolicy, SendPolicy
+from desktop_operator.config import ForegroundPolicy, SendPolicy
 from desktop_operator.errors import (
     Busy, ChatChanged, NeedsConfirmation, NotAllowed, OperatorError, QuotaExceeded, Stopped,
     SwitchFailed, VerificationFailed,
@@ -32,7 +32,7 @@ def build(world: World, tmp_path, *, send: SendPolicy | None = None, foreground:
           granted: tuple[str, ...] = (), clock: Clock | None = None) -> tuple[WeChatDriver, StopToken, SendLog, Clock]:
     clock = clock or Clock()
     send = send or SendPolicy()
-    policy = ChatPolicy(send=send, events=EventPolicy())
+    policy = ChatPolicy(send=send)
     for name in granted:
         policy.grant(name)
     stop = StopToken(tmp_path / "STOP")

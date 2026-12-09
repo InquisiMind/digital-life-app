@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from desktop_operator.config import AppsPolicy, EventPolicy, SendPolicy
+from desktop_operator.config import SendPolicy
 from desktop_operator.errors import NeedsConfirmation, NotAllowed, QuotaExceeded
 
 ALLOW = "allow"
@@ -27,7 +27,6 @@ class ChatPolicy:
     """会话级白名单。allowlist 来自配置；granted 是本次运行里由人临时放行的（`deskop allow`）。"""
 
     send: SendPolicy
-    events: EventPolicy
     granted: set[str] = field(default_factory=set)
 
     def decide(self, chat: str) -> str:
@@ -51,11 +50,11 @@ class ChatPolicy:
         raise NotAllowed("这个会话不在发送白名单里", detail={"chat": masked})
 
     def decide_read(self, chat: str) -> str:
-        """读一个会话：发送白名单或事件白名单里有它就行。"""
+        """读一个会话：发送白名单里有它就行。"""
         name = (chat or "").strip()
         if not name:
             return DENY
-        if any(same_chat(name, item) for item in (*self.send.allowlist, *self.events.allowlist, *self.granted)):
+        if any(same_chat(name, item) for item in (*self.send.allowlist, *self.granted)):
             return ALLOW
         return CONFIRM if self.send.mode == "assist" else DENY
 
@@ -68,41 +67,11 @@ class ChatPolicy:
             raise NeedsConfirmation("读这个会话要先放行：它不在白名单里", detail={"chat": masked, "how": "allow"})
         raise NotAllowed("这个会话不在白名单里，不读", detail={"chat": masked})
 
-    def allows_events(self, chat: str) -> bool:
-        return any(same_chat(chat, item) for item in self.events.allowlist)
-
     def grant(self, chat: str) -> None:
         self.granted.add((chat or "").strip())
 
     def revoke(self, chat: str) -> None:
         self.granted.discard((chat or "").strip())
-
-
-@dataclass
-class AppPolicy:
-    """微信之外的应用的口子。名单里写名字或 bundle id，对上哪个都算。"""
-
-    apps: AppsPolicy
-    granted: set[str] = field(default_factory=set)
-
-    def decide(self, identities: Iterable[str], *, menu: bool = False) -> str:
-        """启动、退出：名单里的放行。按菜单项：还得 apps.menu 为真。其余都要人点头。"""
-        names = {n.strip() for n in identities if n and n.strip()}
-        listed = bool(names & {*self.apps.allowlist, *self.granted})
-        if listed and (not menu or self.apps.menu):
-            return ALLOW
-        return CONFIRM
-
-    def check(self, identities: Iterable[str], *, menu: bool = False, action: str = "操作") -> None:
-        identities = tuple(n for n in identities if n)
-        if self.decide(identities, menu=menu) == ALLOW:
-            return
-        shown = sorted(set(identities))
-        if self.decide(identities) == ALLOW:  # 名单里有，只是"按菜单项"这把锁没开
-            raise NeedsConfirmation(f"{action}这个应用要按菜单项，默认得人来：配置里 apps.menu 为真后名单里的应用才可以",
-                                    detail={"app": shown, "how": "apps.menu"})
-        raise NeedsConfirmation(f"{action}这个应用不在名单里，要人先放行（deskop allow-app <应用>，或写进配置的 apps.allowlist）",
-                                detail={"app": shown, "how": "allow-app"})
 
 
 class Quota:

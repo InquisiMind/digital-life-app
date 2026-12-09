@@ -50,7 +50,6 @@ def test_the_agent_sees_exactly_the_safe_subset() -> None:
     send = tools["wechat_send_message"].parameters
     assert send["required"] == ["chat", "text"]
     assert send["properties"]["chat"]["description"].startswith("会话名") and send["properties"]["keep_open"]["default"] is True
-    assert tools["wechat_events"].parameters["properties"]["wait_s"]["description"].startswith("最长等几秒")
 
 
 def test_calls_reach_the_service_as_an_agent_and_never_raise(wire) -> None:
@@ -60,10 +59,8 @@ def test_calls_reach_the_service_as_an_agent_and_never_raise(wire) -> None:
     assert asked == [("status", {}, "agent")]
     call(mcp.call_tool("wechat_send_message", {"chat": "文件传输助手", "text": "你好", "client_msg_id": "x1"}))
     assert asked[-1] == ("send_message", {"chat": "文件传输助手", "text": "你好", "client_msg_id": "x1", "keep_open": True}, "agent")
-    call(mcp.call_tool("wechat_events", {"since": 3, "wait_s": 20}))
-    assert asked[-1] == ("events", {"since": 3, "wait_s": 20.0, "limit": 50}, "agent")
-    call(mcp.call_tool("app_press_menu", {"app": "网易云音乐", "menu": "控制", "item": "播放"}))
-    assert asked[-1] == ("app_press_menu", {"app": "网易云音乐", "menu": "控制", "item": "播放"}, "agent")
+    call(mcp.call_tool("wechat_release", {}))
+    assert asked[-1] == ("release", {}, "agent")
 
 
 def test_the_preview_marker_only_follows_a_status_that_works(wire) -> None:
@@ -75,7 +72,7 @@ def test_the_preview_marker_only_follows_a_status_that_works(wire) -> None:
 
 
 def test_the_declaration_hides_nothing_behind_an_opener() -> None:
-    """不设开门工具：11 个工具默认全部可见。
+    """不设开门工具：5 个工具默认全部可见。
 
     2026-12-04 壳上实测：设了 open_via 之后，门后的 app_* 智能体找不到（tool_more 只在授权面里找），
     让它看别的应用就改走命令行了。

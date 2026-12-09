@@ -349,7 +349,7 @@ class Clock:
         self.mono += seconds
 
 
-def fake_operator(config, world: World | None = None, *, running: bool = True, watching: bool = False,
+def fake_operator(config, world: World | None = None, *, running: bool = True,
                   facts: dict | None = None, read_idle=None, real_time: bool = False,
                   **extra) -> tuple[Any, World, Clock, list]:
     """一个真的 Operator，底下是假的微信、假的机器事实。第四个返回值记着流程对象被装配了几次。"""
@@ -373,6 +373,5 @@ def fake_operator(config, world: World | None = None, *, running: bool = True, w
     operator = Operator(config, driver_factory=factory,
                         facts=facts if facts is not None else (lambda: {"wechat_pid": WX_PID, "wechat_version": "4.2.0", "front_app": "ZCode"}),
                         read_idle=read_idle or (lambda: (99.0, 99.0)),
-                        clock=time.time if real_time else clock, monotonic=time.monotonic if real_time else (lambda: clock.mono),
-                        sleep=time.sleep if real_time else clock.advance, watching=watching, **extra)
+                        clock=time.time if real_time else clock, **extra)
     return operator, world, clock, builds

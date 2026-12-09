@@ -5,16 +5,13 @@ from __future__ import annotations
 import pytest
 
 from perception_helpers import (
-    COLORS,
     FakeAX,
     FakeFrameSource,
     FakeOCR,
     WINDOW,
-    disc,
     draw_wechat_window,
     make_frame,
     make_target,
-    session_row,
     wechat_tree,
 )
 from wechat_perception import fusion
@@ -23,12 +20,11 @@ from wechat_perception.trace import MemoryTrace
 from wechat_perception.types import LEFT, RIGHT
 
 
-def build(*, with_frame: bool = True, ocr: FakeOCR | None = None, locked: bool = False, moving: bool = False):
+def build(*, with_frame: bool = True, ocr: FakeOCR | None = None, locked: bool = False):
     root, named = wechat_tree()
     target = make_target(WINDOW[2] - WINDOW[0], WINDOW[3] - WINDOW[1])
     frame = make_frame(draw_wechat_window(), target)
     frames = FakeFrameSource(frame) if with_frame else FakeFrameSource(raise_with=FrameError("没有录屏权限"))
-    frames.moving = moving
     trace = MemoryTrace()
     # 锁屏状态由测试指定，不看跑测试的那台机器现在锁没锁
     perceiver = fusion.Perceiver(
@@ -41,98 +37,19 @@ def build(*, with_frame: bool = True, ocr: FakeOCR | None = None, locked: bool =
 
 def test_a_locked_screen_fails_every_call_with_one_clear_reason() -> None:
     perceiver, _, _, trace = build(locked=True)
-    for result in (perceiver.layout(), perceiver.unread(), perceiver.read_chat(), perceiver.sessions(),
-                   perceiver.input_state(), perceiver.ground("发送"), perceiver.verify_chat("张三")):
+    for result in (perceiver.read_chat(), perceiver.sessions(),
+                   perceiver.input_state(), perceiver.verify_chat("张三")):
         assert not result.ok and result.source == "host" and result.data is None
         assert result.error == fusion.SCREEN_LOCKED
     assert perceiver.frames.captures == 0  # 锁屏时连截图都不用截
     assert all(event["error"] == fusion.SCREEN_LOCKED for event in trace.events)
 
 
-def test_missing_dots_are_forgiven_while_the_list_is_moving() -> None:
-    perceiver, _, _, _ = build(moving=True)
-    unread = perceiver.unread()
-    assert unread.data.dot_missing == [2] and unread.detail["moving"] is True
-    assert unread.confidence == 0.97  # 界面在动，圆点对不上不算数
-    still = build()[0].unread()
-    assert still.detail["moving"] is False and still.confidence == pytest.approx(0.82)
-
-
-def test_layout_comes_from_the_accessibility_tree() -> None:
-    perceiver, named, _, trace = build()
-    result = perceiver.layout()
-    assert result.ok and result.source == "ax" and result.confidence == 1.0
-    assert result.data.chat_name == "张三" and result.data.input_area == (417, 850, 960, 929)
-    assert result.detail["problems"] == [] and result.detail["missing"] == []
-    assert result.detail["ax_nodes"] > 10
-    assert trace.events and trace.events[0]["op"] == "layout" and trace.events[0]["ok"] is True
-
-
-def test_layout_flags_a_selector_that_points_somewhere_wrong() -> None:
-    perceiver, named, _, _ = build()
-    named["search"].frame = (96, 500, 343, 518)
-    result = perceiver.layout()
-    assert result.ok and result.confidence == 0.5
-    assert result.detail["problems"] == ["search_bar"]
-
-
-def test_sessions_and_unread() -> None:
+def test_sessions() -> None:
     perceiver, named, _, _ = build()
     sessions = perceiver.sessions()
     assert sessions.ok and [row.unread for row in sessions.data] == [3, None, 1]
     assert "pixel:red_badge" in sessions.fallbacks
-
-    unread = perceiver.unread()
-    assert unread.ok and unread.source == "ax" and unread.data.has_unread is True
-    assert unread.data.total == 4
-    assert unread.data.row_badges == [(60, 201, 397, 266), (60, 331, 397, 396)]
-    assert unread.data.dot_missing == [2]  # 丙那行有条数、没画圆点
-    assert unread.data.dot_only == []
-    assert unread.confidence == pytest.approx(0.97 - 0.15)
-    assert unread.data.entrance_badged is False
-
-
-def test_unread_counts_win_when_nothing_disagrees() -> None:
-    perceiver, named, _, _ = build()
-    named["row_c"].title = "李四\n[抱拳][抱拳]\n星期三"  # 丙其实没有未读
-    unread = perceiver.unread()
-    assert unread.data.total == 3 and unread.data.dot_missing == [] and unread.data.dot_only == []
-    assert unread.confidence == 0.97
-
-
-def test_no_unread_at_all() -> None:
-    perceiver, named, frame, _ = build()
-    named["row_a"].title = "群甲\n某人: 在吗\n12:34\n消息免打扰"
-    named["row_c"].title = "李四\n[抱拳][抱拳]\n星期三"
-    session_row(frame.rgba, (60, 41, 397, 106), dot=False)  # 把甲那行的圆点也擦掉
-    unread = perceiver.unread()
-    assert unread.data.has_unread is False and unread.data.total == 0
-    assert unread.data.row_badges == [] and unread.confidence == 0.95
-
-
-def test_a_dot_without_a_count_is_reported_with_low_confidence() -> None:
-    perceiver, named, frame, _ = build()
-    named["row_c"].title = "李四\n[抱拳][抱拳]\n星期三"
-    disc(frame.rgba, 60 + 48, 266 - 160 + 14, 4.5, COLORS["badge"])  # 乙没有条数，但头像右上有个红点
-    unread = perceiver.unread()
-    assert unread.data.has_unread is True and unread.data.total == 3
-    assert unread.data.dot_only == [1] and unread.source == "ax" and unread.data.dot_missing == []
-    assert unread.confidence == pytest.approx(0.97 - 0.1)
-
-
-def test_unread_still_works_without_a_screenshot() -> None:
-    perceiver, _, _, _ = build(with_frame=False)
-    unread = perceiver.unread()
-    assert unread.ok and unread.data.has_unread and unread.data.total == 4
-    assert unread.data.dot_missing == [] and unread.data.entrance_badged is None
-    assert unread.fallbacks == [] and unread.confidence == 0.9
-
-
-def test_no_session_list_is_a_failure() -> None:
-    perceiver, named, _, _ = build()
-    named["sessions"].identifier = "something_else"
-    unread = perceiver.unread()
-    assert not unread.ok and "没有读到会话列表" in unread.error
 
 
 def test_read_chat_gets_sides_from_pixels_and_text_from_the_tree() -> None:
@@ -195,44 +112,6 @@ def test_read_chat_without_a_screenshot_has_no_sides() -> None:
     assert result.fallbacks == [] and result.data.last_role is None
 
 
-def test_ground_finds_a_titled_element_first() -> None:
-    perceiver, _, _, _ = build()
-    result = perceiver.ground("发送")
-    assert result.ok and result.source == "ax" and result.data.points["target"] == (925.0, 875.0)
-    assert result.detail["box"] == [900, 860, 950, 890]
-
-
-def test_ground_respects_the_region() -> None:
-    perceiver, _, _, _ = build()
-    assert perceiver.ground("发送", region=(0, 160, 400, 985)).ok is False
-    assert perceiver.ground("发送", region=(800, 820, 1000, 920)).ok
-
-
-def test_ground_falls_back_to_the_vision_model_only_if_configured() -> None:
-    perceiver, _, _, _ = build()
-    result = perceiver.ground("不存在的按钮")
-    assert not result.ok and result.source == "ax"
-    assert "WX_PERCEPTION_VISION" in result.error
-    assert perceiver.ask("标题是不是张三？").ok is False
-
-
-def test_ground_with_a_vision_model() -> None:
-    class FakeVLM:
-        calls: list = []
-
-        def ground(self, frame, box, target):
-            FakeVLM.calls.append((box, target))
-            from wechat_perception.types import Ground, Result
-
-            return Result(ok=True, data=Ground(points={"target": (30.0, 282.0)}), source="vlm", confidence=0.6)
-
-    perceiver, _, _, _ = build()
-    perceiver.vlm = FakeVLM()  # type: ignore[assignment]
-    result = perceiver.ground("不存在的按钮")
-    assert result.ok and result.source == "vlm" and result.fallbacks == ["ax"]
-    assert FakeVLM.calls[0][1] == "不存在的按钮"
-
-
 def test_verify_chat_compares_the_title() -> None:
     perceiver, _, _, _ = build()
     assert perceiver.verify_chat("张三").data.value is True
@@ -262,8 +141,7 @@ def test_perception_errors_become_failed_results() -> None:
 
 def test_every_call_is_traced() -> None:
     perceiver, _, _, trace = build()
-    perceiver.layout()
     perceiver.sessions()
     perceiver.read_chat()
-    assert [event["op"] for event in trace.events] == ["layout", "sessions", "read_chat"]
+    assert [event["op"] for event in trace.events] == ["sessions", "read_chat"]
     assert all("elapsed_ms" in event and "frame_id" in event for event in trace.events)
