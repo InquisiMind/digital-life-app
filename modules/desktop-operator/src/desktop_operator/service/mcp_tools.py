@@ -60,7 +60,7 @@ def register(mcp, remote: Remote) -> None:
         client_msg_id: Annotated[str | None, Field(description="调用方生成的去重编号；同一个编号只发一次——文件重发就是重复文件")] = None,
     ) -> dict[str, Any]:
         """往一个会话发一个本地文件。结果 state 三态同 wechat_send_message：sent / failed / unknown。
-        走微信输入条上的「文件」按钮和系统的打开面板，键入路径、不碰剪贴板；默认只放行「文件传输助手」。"""
+        文件引用写进剪贴板，聊天框里 ⌘V 成文件卡片、回车发送；剪贴板发完立刻还原。默认只放行「文件传输助手」。"""
         return remote.call("send_file", {"chat": chat, "path": path, "client_msg_id": client_msg_id})
 
     @mcp.tool()

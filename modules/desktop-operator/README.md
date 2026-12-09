@@ -117,7 +117,7 @@ deskop tools / config show|init|path
 | `mcp_deskop_sessions` | 会话列表（名单外是掩码） |
 | `mcp_deskop_read_chat` | 读末尾的消息 |
 | `mcp_deskop_send_message` | 发文字（三态结果）。模拟人打字：逐段出现，偶尔退回重打；不能带换行 |
-| `mcp_deskop_send_file` | 发一个本地文件（图片也走这里）。三态结果同发文字 |
+| `mcp_deskop_send_file` | 发一个本地文件（图片也走这里）：文件引用进剪贴板，聊天框 ⌘V、回车；剪贴板发完还原。三态结果同发文字 |
 | `mcp_deskop_events` | 取入站事件：事件名单里的会话来了新消息。`wait_s` 可以长等，不要空转轮询；引擎开着监控时来消息会直接叫醒实例 |
 | `mcp_deskop_release` | 切回用户原来开着的会话 |
 

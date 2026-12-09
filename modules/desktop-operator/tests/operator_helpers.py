@@ -72,8 +72,11 @@ class World:
         self.foreground_allowed = True
         self.clicks: list[tuple[float, float, tuple[str, ...] | None]] = []
         self.keys: list[tuple[str, tuple[str, ...]]] = []
+        self.clipboard_file: str | None = None   # 剪贴板里现在放着哪个文件的引用
+        self.clipboard_saves = 0                 # 发文件流程拍剪贴板现状的次数
+        self.clipboard_restores = 0              # 发文件流程还剪贴板的次数
         self.texts: list[str] = []
-        """投给「微信」的字符键（post_text）。发文件路里这是打开面板里键入的路径。"""
+        """投给「微信」的字符键（post_text）。"""
         self.activations = 0
         self.give_backs: list[int] = []
 
@@ -268,8 +271,24 @@ class FakeBackend:
             self.world.current = el.title or ""
             self.world.search = ""
 
+    def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]:
+        self.world.clipboard_saves += 1
+        return (0, [])
+
+    def pasteboard_write_file(self, path: str) -> None:
+        self.world.clipboard_file = path
+
+    def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
+        self.world.clipboard_restores += 1
+        self.world.clipboard_file = None
+        return True
+
     def post_key(self, pid: int, key: str, mods: Iterable[str] = ()) -> None:
         self.world.keys.append((key, tuple(mods)))
+        if key == "v" and tuple(mods) == ("cmd",) and self.world.clipboard_file:
+            # 模拟微信收到 ⌘V：剪贴板里有文件引用就把它变成输入框里的文件卡片
+            from pathlib import Path as _P
+            self.world.input = f"[文件] {_P(self.world.clipboard_file).name}"
         if key == "return" and self.world.focused == "input" and self.world.input and self.world.return_sends:
             self.world.send_now()
         elif key == "delete" and self.world.focused == "input" and self.world.input:

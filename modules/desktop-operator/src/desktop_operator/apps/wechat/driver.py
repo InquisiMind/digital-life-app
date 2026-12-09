@@ -34,7 +34,6 @@ from wechat_perception.apps.wechat.cv_snapshot import (
     input_strip,
     is_green,
     row_selected,
-    toolbar_icon_points,
 )
 from wechat_perception.fusion import Perceiver
 from wechat_perception.geometry import box_center
@@ -70,6 +69,9 @@ class Backend(Protocol):
     def post_text(self, pid: int, text: str) -> None: ...
     def clipboard_write(self, text: str) -> None: ...
     def clipboard_read(self) -> str: ...
+    def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]: ...
+    def pasteboard_write_file(self, path: str) -> None: ...
+    def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool: ...
 
 
 class MacBackend:
@@ -122,6 +124,15 @@ class MacBackend:
 
     def clipboard_read(self) -> str:
         return self._keys.clipboard_read()
+
+    def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]:
+        return self._keys.pasteboard_save()
+
+    def pasteboard_write_file(self, path: str) -> None:
+        self._keys.pasteboard_write_file(path)
+
+    def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
+        return self._keys.pasteboard_restore(token)
 
 
 class MacWrites:
@@ -1304,9 +1315,10 @@ class WeChatDriver:
     def send_file(self, name: str, path: str, *, client_msg_id: str | None = None) -> SendResult:
         """往 name 发一个本地文件（图片也走这里：微信按内容自己定型）。
 
-        路子和发文字同构：切会话 → 抢前台 → 点输入条上的「文件」按钮 → 系统打开面板里
-        ⌘⇧G 键入绝对路径（不走剪贴板——验证在产生数据的层做，跟打字路一个纪律）→
-        回车选定 → 回车发送 → 聊天区核验文件名。结果三态同 send_text；幂等键同
+        粘贴大法（12-10 拍板，替掉「点文件按钮→打开面板→前往文件夹」的长链——那一路
+        对前台竞态太敏感，步骤也多）：文件引用写进剪贴板 → 聊天框 ⌘V 成文件卡片 →
+        回车发送 → 聊天区核验文件名。剪贴板用完即还：动它之前先拍照，发完（无论成败）
+        按变更号还原，期间用户动过剪贴板就不碰。结果三态同 send_text；幂等键同
         client_msg_id——文件重发就是重复文件，同一个编号绝不发第二遍。"""
         start = self._clock()
         steps: list[str] = []
@@ -1342,8 +1354,7 @@ class WeChatDriver:
         opened = self.open_chat(name)
         target = opened.resolved or name
         mark("open")
-        panels_before = self._onscreen_window_ids()
-        clicked = False
+        saved_clipboard = self.backend.pasteboard_save()
         try:
             idx, state = self._observe()
             if not self._target_matches(state.chat_name, target, opened.resolved) \
@@ -1352,7 +1363,7 @@ class WeChatDriver:
             self._ensure_front()
             mark("front")
             if self._chat_blocked():
-                raise ChatBlocked("聊天侧被内嵌面板盖住：点文件按钮和核验都会读到面板")
+                raise ChatBlocked("聊天侧被内嵌面板盖住：粘贴进不去，核验也会读到面板")
             # 发送前无条件清空输入框（send_text 同款纪律）：最后那记 Return 发的是文件卡片，
             # 框里若留着人的草稿，卡片没插成时这记回车就会把草稿当消息发出去——先把纸擦干净。
             element = idx.get(SELECTORS["input"]) if idx is not None else None
@@ -1366,42 +1377,18 @@ class WeChatDriver:
                 self._sleep(0.15)
             self._clear_input_box(element)
             mark("clear-input")
-            point = self._folder_icon_point()
-            mark("toolbar")
+            self.backend.pasteboard_write_file(str(target_path))
+            mark("clipboard")
             self.quota.acquire(name)
-            ok, why = self._cv_click(point)
-            if not ok:
-                raise OperatorError(f"点文件按钮没点成：{why}", code="file_button_click_failed")
-            clicked = True
-            panel = self._wait_open_panel(panels_before, timeout_s=4.0)
-            mark("panel" if panel else "panel-missing")
-            if panel is None:
-                self._debug_shot("no-open-panel")
-                raise OperatorError("点了文件按钮，系统打开面板没出来", code="open_panel_missing")
-            # 前往文件夹：⌘⇧G 是系统打开面板的标准入口；键入绝对路径、回车选定。
-            # 打开面板可能跑在系统的 XPC 服务进程里，所以面板判定认「新出现的窗口」不认进程。
-            self.backend.post_key(self.pid, "g", ("cmd", "shift"))
-            self._sleep(0.5)
-            self.backend.post_text(self.pid, str(target_path))
-            self._sleep(0.5)
-            # 面板半路死掉的话键焦点回主窗，路径会落进聊天输入框：在任何回车之前查，
-            # 查到就清掉收场——一记回车都不能按，按了就是把路径当消息发出去。
-            _idx, _state = self._observe()
-            if str(target_path) in (_state.value or ""):
-                self._clear_input(expected=_state.value or "")
-                self._debug_shot("path-into-input")
-                raise OperatorError("打开面板半路没了，路径落进了聊天输入框——已清掉，没有发出任何东西",
-                                    code="open_panel_lost")
-            self.backend.post_key(self.pid, "return")
-            self._sleep(0.9)
-            if self._wait_open_panel(panels_before, timeout_s=1.5):
-                # 第一记回车只是提交了「前往文件夹」的路径，面板还开着——再回车一次（=点「打开」）
-                self.backend.post_key(self.pid, "return")
-                self._sleep(0.6)
-            mark("pick")
-            if self._wait_open_panel(panels_before, timeout_s=1.0):
-                self._debug_shot("open-panel-stuck")
-                raise OperatorError("选完文件面板还开着：路径可能没进去", code="open_panel_stuck")
+            self.backend.post_key(self.pid, "v", ("cmd",))
+            self._sleep(0.8)
+            mark("paste")
+            # 卡片进没进去得核实：AX 的 value 读不到文件卡片，认发送按钮——空框时它是不亮的。
+            _idx, pasted = self._observe()
+            if not pasted.send_enabled:
+                self._debug_shot("paste-no-effect")
+                raise OperatorError("⌘V 之后输入框还是空的：文件卡片没进去（前台或焦点被人动了），可以原样重试",
+                                    code="paste_no_effect")
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次系统动作的间隔
             mark("press-return")
             self.backend.post_key(self.pid, "return")
@@ -1426,12 +1413,7 @@ class WeChatDriver:
             detail: dict[str, Any] = {"steps": timeline}
             if getattr(exc, "detail", None):
                 detail["error"] = exc.detail
-            if clicked and self._wait_open_panel(panels_before, timeout_s=0.0):
-                # 打开面板还开着必须收场——弹窗期间系统挡一切截屏（12-09 三连贴的教训）。
-                # Esc 是系统面板的标准取消键；搜索路的禁 Esc 管的是微信自己的搜索浮层，不适用这里。
-                self.backend.post_key(self.pid, "escape")
-                self._sleep(0.4)
-                detail["panel_dismissed"] = not self._wait_open_panel(panels_before, timeout_s=0.5)
+            detail["clipboard_restored"] = self.backend.pasteboard_restore(saved_clipboard)
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=str(target_path),
                                  seconds=self._clock() - start, reason=exc.code, mode="file", steps=timeline,
                                  detail=detail)
@@ -1439,8 +1421,13 @@ class WeChatDriver:
             if self.tracer is not None:
                 self.tracer.log("wechat.send-file", ok=False, seconds=self._clock() - start, code=exc.code, chat=name)
             raise
+        except BaseException:
+            # 预料之外的异常：剪贴板里是我们写的文件引用，一样要还（详细记录在 OperatorError 那条里）。
+            self.backend.pasteboard_restore(saved_clipboard)
+            raise
         self.send_log.record(chat=name, state=result.state, client_msg_id=client_msg_id or "", text=str(target_path),
                              seconds=result.seconds, reason=reason, mode="file", steps=timeline)
+        result.detail["clipboard_restored"] = self.backend.pasteboard_restore(saved_clipboard)
         self.last_operation = self._clock()
         if self.tracer is not None:
             self.tracer.log("wechat.send-file", ok=result.state == SENT, seconds=result.seconds,
@@ -1456,60 +1443,6 @@ class WeChatDriver:
         a = "".join((filename or "").split())
         b = "".join((bubble or "").split())
         return bool(a) and bool(b) and a in b
-
-    def _folder_icon_point(self) -> Point:
-        """输入面板工具条上「文件」按钮的位置：先在工具条带里找图标簇（从左数第三个），
-        找不到才退到窗口的固定比例（2026-12-10 真机像素实测：📁 在窗宽 33.7%、窗高 95.5% 处）。
-        图标簇找不到时的裸比例是兜底不是主路——点错邻居（✂ 会进截图模式）是事故。"""
-        cv = self._cv()
-        if cv is not None:
-            points = toolbar_icon_points(cv.screen)
-            if len(points) >= 3:
-                if self.tracer is not None:
-                    self.tracer.log("cv-toolbar-pick", picked=2, count=len(points))
-                return points[2]
-            if self.tracer is not None:
-                self.tracer.log("cv-toolbar-pick", picked=None, count=len(points))
-        left, top, right, bottom = self.perceiver.target.bounds
-        return (left + 0.337 * (right - left), top + 0.9555 * (bottom - top))
-
-    def _onscreen_window_ids(self) -> set[int]:
-        """全系统当前在屏的窗口 id（任意进程、任意层）。发文件前后各拍一次，差集就是
-        弹出的打开面板——面板在现代 macOS 上跑在系统的 XPC 服务进程里，认微信的 pid 会漏。"""
-        import Quartz
-
-        out: set[int] = set()
-        for info in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []:
-            out.add(int(info.get("kCGWindowNumber", -1)))
-        return out
-
-    def _wait_open_panel(self, before: set[int], *, timeout_s: float) -> tuple[int, Box] | None:
-        """等系统打开面板出现：点击之后新出现的、和主窗相交的、尺寸像面板的窗口。
-
-        判定只认三件事：「点击前不存在」（before 差集，天然排除独立聊天窗这类老窗）、
-        「位置和主窗相交」（排除别处冒出来的通知横幅之类）、「块头够大」（≥200x100，
-        排除 tooltip/悬浮小条）。不认进程、不认窗名。到点没出现返回 None。"""
-        import Quartz
-
-        deadline = self._clock() + max(0.0, timeout_s)
-        left, top, right, bottom = self.perceiver.target.bounds
-        while True:
-            for info in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []:
-                wid = int(info.get("kCGWindowNumber", -1))
-                if wid in before or wid == self.perceiver.target.window_id:
-                    continue
-                b = info.get("kCGWindowBounds")
-                if not b:
-                    continue
-                cl, ct = float(b["X"]), float(b["Y"])
-                cr, cb = cl + float(b["Width"]), ct + float(b["Height"])
-                if cr - cl < 200 or cb - ct < 100:
-                    continue
-                if cl < right and cr > left and ct < bottom and cb > top:
-                    return wid, (cl, ct, cr, cb)
-            if self._clock() >= deadline:
-                return None
-            self._sleep(0.25)
 
     def _row_carries_message(self, name: str, text: str) -> bool:
         """内嵌面板盖住聊天区时的替代核验：会话行在列表面板里永远看得见。

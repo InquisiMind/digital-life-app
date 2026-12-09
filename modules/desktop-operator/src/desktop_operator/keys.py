@@ -95,6 +95,50 @@ class SystemKeys:
 
         return NSPasteboard.generalPasteboard().stringForType_("public.utf8-plain-text") or ""
 
+    def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]:
+        """拍下剪贴板现状（变更号 + 能读出字节的所有条目），供发完文件后还原。
+
+        发文件的粘贴要占用户的剪贴板：用完必须还。承诺型条目（读不出字节的）跳过，
+        还原时少它一个类型，正文内容不丢。"""
+        from AppKit import NSPasteboard
+
+        board = NSPasteboard.generalPasteboard()
+        items: list[tuple[str, bytes]] = []
+        for uti in board.types() or ():
+            try:
+                data = board.dataForType_(uti)
+            except Exception:
+                continue
+            if data is not None:
+                items.append((str(uti), bytes(data)))
+        return board.changeCount(), items
+
+    def pasteboard_write_file(self, path: str) -> None:
+        """把一个本地文件写成剪贴板里的文件引用（Finder ⌘C 的同款语义）。
+
+        微信聊天框 ⌘V 它，得到的是文件卡片。"""
+        from AppKit import NSPasteboard
+        from Foundation import NSURL
+
+        url = NSURL.fileURLWithPath_(path)
+        board = NSPasteboard.generalPasteboard()
+        board.clearContents()
+        if not board.writeObjects_([url]):
+            raise RuntimeError("剪贴板不收这个文件引用")
+
+    def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
+        """还剪贴板。期间用户动过剪贴板（变更号变了）就不动它——那是用户新放的东西。返回是否还原了。"""
+        from AppKit import NSPasteboard
+
+        count, items = token
+        board = NSPasteboard.generalPasteboard()
+        if board.changeCount() != count or not items:
+            return False
+        board.clearContents()
+        for uti, data in items:
+            board.setData_forType_(data, uti)
+        return True
+
 
 def send(key_sink: Callable[..., None], pid: int, key: str, mods: Iterable[str] = ()) -> None:
     """把按键发出去，并把系统的失败转成带原因的错误。"""
