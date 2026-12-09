@@ -125,14 +125,17 @@ def test_foreground_can_be_forbidden(tmp_path) -> None:
 def test_quota_limits_the_rate_per_chat_and_per_minute(tmp_path) -> None:
     clock = Clock()
     world = World(current=FTS)
-    driver, _, _, _ = build(world, tmp_path, send=SendPolicy(per_minute=2), clock=clock)
+    # 间隔给 20s：假时钟跟着流程里的 sleep 走，发送内部 sleep 总和远到不了 20s，
+    # 断言就不会被流程耗时漂移顶穿（0.2→0.6 的重绘等待曾把 3s 间隔顶穿）
+    driver, _, _, _ = build(world, tmp_path,
+                            send=SendPolicy(per_minute=2, per_chat_min_interval_s=20.0), clock=clock)
     assert driver.send_text(FTS, "一").state == "sent"
     with pytest.raises(QuotaExceeded) as too_soon:
         driver.send_text(FTS, "二")
     assert too_soon.value.detail["window"] == "per_chat"
-    clock.advance(4)
+    clock.advance(21)
     assert driver.send_text(FTS, "二").state == "sent"
-    clock.advance(4)
+    clock.advance(21)
     with pytest.raises(QuotaExceeded) as too_many:
         driver.send_text(FTS, "三")
     assert too_many.value.detail == {"window": "minute", "limit": 2, "used": 2}
