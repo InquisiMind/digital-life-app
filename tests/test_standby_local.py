@@ -314,3 +314,20 @@ def test_gate_fallback_permits_cloud_when_local_down():
     assert s._standby_local_active() is False
     assert s._wake_gate_permits(b"\x01" * 3200, True) is True   # 放行开云流
     assert len(s._standby_seg.buf) == 0                         # 不进本地段
+
+
+def test_segmenter_max_length_force_close():
+    """30s 强制收口上限：VAD 持续误跳会把段灌成巨段（19:05 实弹 213s/
+    6.8MB）——到顶即收，不再无限灌。"""
+    s = _seg()
+    s.absorb(b"\x01" * 3200, True, 0.0)
+    filler = b"\x02" * 3200                   # 0.1s 音频（32KB/s 同帧率）
+    out = None
+    t = 0.1
+    for _ in range(350):                      # 35s 连续帧 > 30s 上限
+        out = s.absorb(filler, True, t)
+        t += 0.1
+        if out is not None:
+            break
+    assert out is not None                    # 顶到上限收口了
+    assert len(out) >= s.MAX_SEGMENT_BYTES

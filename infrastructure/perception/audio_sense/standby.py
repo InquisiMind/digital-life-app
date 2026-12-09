@@ -39,6 +39,8 @@ class StandbySegmenter:
     QUIET_END_S = 0.8   # 静音收口（2026-12-09 zhp「反应慢」提速：1.2→0.8，
     #                    词间停顿 0.3~0.6s 不劈句；env 可调免重部署）
     MIN_SEGMENT_BYTES = 3200   # 16k*2B=32KB/s，0.1s 以下不算话
+    MAX_SEGMENT_BYTES = 960_000  # 30s 强制收口上限（VAD 持续误跳会把段灌成
+    #                            巨段：19:05 实弹 213s/6.8MB，延迟与内存双坑）
     MIN_SEGMENT_RMS = 120      # 能量地板（2026-12-09 实弹：rms=22/55 近静音段
     #                          转写出 'ま。'/'그。' 幻觉；真声实测 262~824；
     #                          env DIGITAL_LIFE_STANDBY_MIN_RMS 可调）
@@ -60,7 +62,8 @@ class StandbySegmenter:
     def absorb(self, pcm: bytes, vad_speech: bool, now: float):
         if vad_speech:
             if (self.buf and self.last_speech is not None
-                    and now - self.last_speech > self.QUIET_END_S):
+                    and (now - self.last_speech > self.QUIET_END_S
+                         or len(self.buf) >= self.MAX_SEGMENT_BYTES)):
                 out = self._close()
                 self.buf.extend(pcm)
                 self.last_speech = now
@@ -69,7 +72,8 @@ class StandbySegmenter:
             self.last_speech = now
             return None
         if (self.buf and self.last_speech is not None
-                and now - self.last_speech > self.QUIET_END_S):
+                and (now - self.last_speech > self.QUIET_END_S
+                     or len(self.buf) >= self.MAX_SEGMENT_BYTES)):
             return self._close() or None
         # 段开着且未到收口：非人声帧也续录。VAD 词中掉线会把尾字截走
         # （18:51 实弹段 0.64s/原声 1.32s 腰斩案），与云路 SPEAK_HOLD
