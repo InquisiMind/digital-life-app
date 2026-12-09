@@ -711,8 +711,8 @@ class WeChatDriver:
         实证事实（录屏+壳运行时事件矩阵+识流源码）：①下拉是独立悬浮窗，按窗口 id 截
         主窗看不见它——按屏幕矩形截（capture_region，图里合成悬浮窗）；壳的窗口清单
         不吐在屏标记，按窗口找悬浮窗永远找不到。②壳运行时的合成点击必须真移光标+显式
-        HID 事件源（post_click 已改）。③搜索词走剪贴板粘贴，整串一次到位，粘完还人家
-        剪贴板。④浮层激活认签名（「搜索网络结果/最近在搜」），没等到不写词。⑤候选精确
+        HID 事件源（post_click 已改）。③搜索词直接键入（盲打同款机制，不走剪贴板）；
+        送没送进去由结果轮询判——刷新了就是进去了。④浮层激活认签名（「搜索网络结果/最近在搜」），没等到不写词。⑤候选精确
         匹配优先、逐个试点，每点一个自己核标题，不对就试下一条（禁 Esc）；一个候选都没有才
         查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
         开的是「搜一搜」全网面板，不是会话。⑦搜索框点位必须按列表面板参照算：比例档
@@ -783,56 +783,25 @@ class WeChatDriver:
                         self._dump_search_scene(name, probe_cv, how=f"noact-{attempt}")
                     self._sleep(1.0)   # 不按 Esc（整条搜索路禁 Esc）：下一轮点搜索框会重置状态
                     continue
-                previous = self.backend.clipboard_read()
-                self.backend.clipboard_write(name)
-                # 粘贴读回（12-09 事故）：cmd+v 是异步投递，投完立刻还剪贴板，微信消费时
-                # 粘到的就是人家的旧剪贴板——浮层开了、框是空的。粘没粘进以浮层顶带里
-                # 出现目标名为准，没进就再贴，三轮不进记下原因；验证过了才还剪贴板。
-                pl, pt2, pr, pb = cv.screen.win_list
-                box_strip = (pl, pt2, pr, pt2 + 0.09 * (pb - pt2))
-                pasted = True      # 缺省当贴上了：只有「读回成功且没见名字」才改判
-                readback_ok = False
-                try:
-                    for paste_round in range(3):
-                        # 贴前清框，每一轮都清：上一轮残留不能带进来（再贴不清框，
-                        # 读回误判一次名字就翻一倍——19:20 王雷轮 王雷王雷王雷 实证）
-                        self.backend.post_key(self.pid, "a", ("cmd",))
-                        self._sleep(0.1)
-                        self.backend.post_key(self.pid, "delete")
-                        self._sleep(0.15)
-                        self.backend.post_key(self.pid, "v", ("cmd",))
-                        self._sleep(0.45)
-                        try:
-                            # fresh=True：读回验证必须用单发直拍，常驻流的帧可能比按键还老
-                            box_frame = self.perceiver.frames.capture_region(box_strip, fresh=True)
-                            box_cv = WechatCvBackend(box_frame, self.perceiver.ocr_engine)
-                        except Exception:  # noqa: BLE001 - 验证不了就当贴上了，往下走
-                            readback_ok = False
-                            break
-                        readback_ok = True
-                        # 走到第二轮的唯一路径就是「读回成功且没见名字」：授权弹窗开着时
-                        # 系统挡一切截屏，把「验证不了」当「没贴上」就是三连贴的病根
-                        pasted = any(_paste_landed("".join((x.text or "").split()), name)
-                                     for x in box_cv.screen.ocr(box_strip))
-                        if pasted:
-                            break
-                    if self.tracer is not None:
-                        self.tracer.log("wechat.paste", ok=pasted, rounds=paste_round + 1)
-                finally:
-                    if previous:
-                        self.backend.clipboard_write(previous)   # 还人家剪贴板（要还也等粘实了再还）
-                if not pasted:
-                    why = "名字没粘进搜索框（读回确认框里没有名字）"
-                    if probe_cv is not None:
-                        self._dump_search_scene(name, probe_cv, how=f"nopaste-{attempt}")
-                    self._sleep(1.0)
-                    continue
-                box_ready = True   # 框里已核实是目标名：后续轮次只重读结果，不再动框
-            # 下拉实时搜：轮询到结果刷新出来就走（首拍 0.5 秒、之后 0.3），不再干等 1.2 秒。
-            # 「刷新了」的判据：识别文本和激活时（还是「最近在搜」的内容）不一样，或出现了目标名。
-            # 兜底是轮完一遍用最后一帧——慢一点，但行为和原来的固定等待一样稳。
+                # 写词：直接键入（和聊天输入框盲打同一机制，实弹验证过可靠）。
+                # 不走剪贴板——粘贴要处理「还剪贴板 vs 微信异步消费」的赛跑，验证只能靠
+                # 截屏看前端；键入没有这个赛跑，送没送进去由结果轮询判（刷新了=进去了）。
+                # 19:44 用户点破：为自己写进剪贴板的字符串去截屏 OCR，蠢。
+                self.backend.post_key(self.pid, "a", ("cmd",))   # 框里有残留先清掉，防拼接
+                self._sleep(0.1)
+                self.backend.post_key(self.pid, "delete")
+                self._sleep(0.1)
+                self.backend.post_text(self.pid, name)
+                self._sleep(0.3)   # 等下拉按新词刷新
+                if self.tracer is not None:
+                    self.tracer.log("wechat.search-type", chars=len(name))
+                box_ready = True   # 已写入：后续轮次只重读结果，不动框；结果一直不刷新才重写
+            # 下拉实时搜：轮询到结果刷新出来就走（首拍 0.5 秒、之后 0.3）。
+            # 「刷新了」= 词进去了的证据：识别文本和写词前（还是「最近在搜」）不一样，
+            # 或出现了目标名。轮完一遍还没刷新 → 词可能没进去 → 下一轮清掉重打。
             cv_ov = None
             baseline = tuple(texts)
+            refreshed = False
             for poll in range(5):
                 self._sleep(0.5 if poll == 0 else 0.3)
                 try:
@@ -843,9 +812,11 @@ class WeChatDriver:
                     cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
                 lines_now = ["".join((x.text or "").split()) for x in cv_ov.screen.ocr(results_region)]
                 if any(_paste_landed(s, name) for s in lines_now) or tuple(lines_now) != baseline:
+                    refreshed = True
                     break
-            if cv_ov is None:
-                why = "下拉结果区截不到"
+            if not refreshed:
+                why = "结果区没刷新：词可能没进去，下轮清掉重打"
+                box_ready = False
                 self._sleep(1.0)
                 continue
             region_frame = cv_ov.screen.frame
