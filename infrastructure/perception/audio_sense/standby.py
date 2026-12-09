@@ -36,26 +36,19 @@ def standby_local_enabled() -> bool:
 
 
 class StandbySegmenter:
-    """值守本地分段器：人声帧攒段，静音收口+段内部分判定（纯逻辑，无 IO）。
+    """值守本地分段器：人声帧攒段，静音收口（纯逻辑，无 IO）。
 
     段语义与云路 VAD 门同构：vad_speech 帧进段；短静音（词间停顿）继续
-    攒；静音超 QUIET_END_S 收口为一「句」。收口早延迟大（1.2s+转写），
-    故段内每攒满 PARTIAL_EVERY_BYTES 出一次「部分段」——边说边判，唤醒词
-    一出口（约 0.5s 音频）即触发升级，不等说完（zhp 2026-12-09 延迟纠偏）。
-    MIN_SEGMENT_BYTES 以下的收口段（呼吸/碰撞噪点）丢弃。播报期弃权由
-    调用方把关（不喂帧）。
+    攒；静音超 QUIET_END_S 收口为一「句」。MIN_SEGMENT_BYTES 以下的收口
+    段（呼吸/碰撞噪点）丢弃（b""）。播报期弃权由调用方把关（不喂帧）。
 
-    absorb 返回：None=未收口未出部分；("partial", bytes)=段内部分判定
-    （全段）；("final", bytes)=静音收口（b""=噪点弃）。"""
+    absorb 返回：None=未收口；bytes=收口段（b""=噪点弃）。"""
     QUIET_END_S = 1.2
-    MIN_SEGMENT_BYTES = 3200    # 16k*2B=32KB/s，0.1s 以下不算话
-    PARTIAL_MIN_BYTES = 16000   # 0.5s 起判——「小满」两个字约 0.5s
-    PARTIAL_EVERY_BYTES = 25600   # 部分判定节拍（0.8s 新音频出一次）
+    MIN_SEGMENT_BYTES = 3200   # 16k*2B=32KB/s，0.1s 以下不算话
 
     def __init__(self) -> None:
         self.buf = bytearray()
         self.last_speech: float | None = None   # None=无话中（0.0 是合法锚点）
-        self._partial_mark: int = 0             # 已部分判定过的字节数
 
     def absorb(self, pcm: bytes, vad_speech: bool, now: float):
         if vad_speech:
@@ -64,36 +57,25 @@ class StandbySegmenter:
                 out = self._close()
                 self.buf.extend(pcm)
                 self.last_speech = now
-                return ("final", out) if out else None
+                return out or None
             self.buf.extend(pcm)
             self.last_speech = now
-            # 部分判定节拍：首判 0.5s 起（「小满」约 0.5s 音频），之后每
-            # 0.8s 新音频再判一次（边说边判，命中即提前升级）
-            step = (self.PARTIAL_MIN_BYTES if self._partial_mark == 0
-                    else self.PARTIAL_EVERY_BYTES)
-            if (len(self.buf) >= self.PARTIAL_MIN_BYTES
-                    and len(self.buf) - self._partial_mark >= step):
-                self._partial_mark = len(self.buf)
-                return ("partial", bytes(self.buf))
             return None
         if (self.buf and self.last_speech is not None
                 and now - self.last_speech > self.QUIET_END_S):
-            out = self._close()
-            return ("final", out) if out else None
+            return self._close() or None
         return None
 
     def _close(self) -> bytes:
         out = bytes(self.buf)
         self.buf.clear()
         self.last_speech = None
-        self._partial_mark = 0
         return out if len(out) >= self.MIN_SEGMENT_BYTES else b""
 
     def reset(self) -> None:
-        """升弃段（升级成功后云流接管，段残留无意义）。"""
+        """清段（投递后云流接管后续话，段残留无意义）。"""
         self.buf.clear()
         self.last_speech = None
-        self._partial_mark = 0
 
     def flush(self) -> bytes:
         """强制收口（会话停止/值守退出时调用）。"""

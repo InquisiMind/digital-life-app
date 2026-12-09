@@ -442,11 +442,14 @@ class WebVoiceSession:
         self._local_asr_stream = None
         self._local_finalize_inflight = False   # 转写 worker 在跑（tick 不叠发）
         # 值守本地闸（2026-12-09 zhp 拍板切流）：值守期人声不上云，攒本地
-        # SenseVoice 分段转写，含唤醒词才 preroll+升级云流。懒构建见
-        # _standby_local_active；False=已探明不可用（防每帧重探）。
+        # SenseVoice 分段转写，命中唤醒词→本地文本直接投递（文本交接）+
+        # 开流接后续。懒构建见 _standby_local_active；False=已探明不可用
+        # （防每帧重探）。
         self._standby_local_asr = None
         self._standby_seg = None
-        self._standby_upgrading = False
+        # 值守本地投递与云流 reader 回调共用 _on_sentence 的互斥（毫秒级
+        # 串行——两线程并发动队列/声纹状态会互踩）
+        self._sentence_gate_lock = threading.Lock()
         if _provider == "sensevoice":
             # 本地 ASR（2026-11-07 三档产品，zhp"开源版免费好用"）：零凭据零外发，
             # 终断后整段转写（无 partial 草稿——说完直接出全文），下游 on_sentence
@@ -1267,26 +1270,23 @@ class WebVoiceSession:
         return self._standby_local_asr is not False
 
     def _standby_local_gate(self, pcm: bytes, vad: bool) -> None:
-        """值守本地段的帧级处理：攒段/部分判定/收口（段交异步裁判）。"""
+        """值守本地段的帧级处理：攒段/收口（收口段交异步裁判）。"""
         if getattr(self, "floor_active", False):
             return   # 播报期弃权：小满自己的 TTS 不进段（自食防线）
         out = self._standby_seg.absorb(pcm, vad, time.time())
         if not out:
-            return
-        kind, seg = out
-        if not seg:
-            return   # 收口噪点弃
-        threading.Thread(target=self._standby_local_judge,
-                         args=(seg, kind == "partial"),
+            return   # 未收口 / 噪点弃
+        threading.Thread(target=self._standby_local_judge, args=(out,),
                          name="standby-local-judge", daemon=True).start()
 
-    def _standby_local_judge(self, pcm: bytes, partial: bool = False) -> None:
-        """段裁判：本地转写→唤醒判定。
+    def _standby_local_judge(self, pcm: bytes) -> None:
+        """段裁判：本地转写→唤醒判定→**文本交接**（2026-12-09 zhp 定）。
 
-        命中（部分/收口皆可）→ preroll+升级云流重转写（早判=说出一半就
-        升级，不等说完——zhp 延迟纠偏）。收口未命中→文本进 _silent_buf
-        （值守背景收集，与云路语义对齐，唤醒时随四分规格汇总带出）；
-        部分未命中=继续听（收口再判）。"""
+        命中→本地文本直接投递（走 _on_sentence 全链=声纹/回声闸/队列/
+        值守哨兵复用，本地 CER 误差不进正账的承诺由「正账只有云文本」
+        调整为「本地 1.6% 上界够用，zhp 拍板直接投」），随后懒开云流
+        接后续话——零重转写零 preroll 截头零重复投递。
+        收口未命中→文本进 _silent_buf（值守背景收集，与云路同账）。"""
         try:
             text = self._standby_local_asr.transcribe(pcm, 16000)
         except Exception as exc:
@@ -1294,8 +1294,7 @@ class WebVoiceSession:
             return
         if not text:
             return
-        logger.info("standby local heard%s: %r",
-                    "（部分）" if partial else "", text[:40])
+        logger.info("standby local heard: %r", text[:40])
         try:
             from infrastructure.perception.voice_router import wake_hit_in_text
             kw = wake_hit_in_text(text, self._silent_keywords)
@@ -1303,42 +1302,14 @@ class WebVoiceSession:
             kw = next((k for k in self._silent_keywords
                        if k and str(k) in text), None)
         if not kw:
-            if not partial and self._in_silent():
-                # 背景收集：与云路同账（_silent_buf 带说话人前缀+墙钟 ts），
-                # 唤醒时随汇总带出/周期 silent_ack 投递——值守语义不再变薄
-                label = (getattr(self, "_pending_speaker_label", "") or "")
+            if self._in_silent():
                 self._silent_buf.append((time.time(),
-                                         f"{label or _unknown_speaker()}：{text}"))
+                                         f"{_unknown_speaker()}：{text}"))
             return
-        # 升级预检（2026-12-09 zhp「拦了要告出来」）：日预算已耗尽时不空喊
-        # ——本地听见了、云流升不了级=喊了不理，必须告出（气泡已由
-        # _asr_budget_sleep_notice 发过一次，这里进告警中心留账）。
-        if self._asr_budget_exceeded():
-            logger.info("standby local: 唤醒命中 %s 但日预算耗尽，升级被挡", kw)
-            try:
-                from infrastructure.observability.alerts import report_alert
-                report_alert("standby_upgrade_blocked",
-                             "值守听到唤醒但 ASR 日预算耗尽，升级云流被挡"
-                             "（明天自动恢复或调 ASR_DAILY_BUDGET_MIN）")
-            except Exception:
-                pass
-            return
-        logger.info("standby local: 唤醒命中 %s（%s）→ preroll+升级云流",
-                    kw, "部分早判" if partial else "收口判定")
-        cap = voice_stream.preroll_cap(lazy=True, stream_absent=True)
-        proceed = False
-        with self._stream_lock:
-            if (self._stream is None and not self._stream_creating
-                    and not self._standby_upgrading):
-                self._standby_upgrading = True
-                self._preroll.extend(pcm[-cap:])   # 本段补进预滚，云流重转写
-                proceed = True
-        if proceed:
-            try:
-                self._gate_opened()   # 复用懒开流：kick_reopen+就绪补喂 preroll
-            finally:
-                self._standby_upgrading = False
-            self._standby_seg.reset()   # 云流接管，段残留清账
+        logger.info("standby local: 唤醒命中 %s → 本地文本直接投递+开流接后续", kw)
+        with self._sentence_gate_lock:   # 与云流 reader 回调互斥（毫秒级串行）
+            self._on_sentence(text)
+        self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
 
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
         """睡着期开流判定；流开着/本地档/VAD 不可用一律放行（见上注释）。"""
@@ -1349,14 +1320,13 @@ class WebVoiceSession:
         if vad_speech is None:
             return True   # VAD 不可用走能量门老路，不叠加判定
         # 值守本地闸（2026-12-09 zhp 拍板切流，DIGITAL_LIFE_STANDBY_LOCAL）：
-        # 值守期人声不上云——攒本地 SenseVoice 分段转写，含唤醒词→段塞
-        # preroll+升级云流重转写（云流接手后本函数顶部旁路即恢复常态）；
-        # 未命中→只记日志（背景收集 v1 挂账，本地文本不混正账）。模型缺失/
-        # 开关关自动回退现行为（宁可烧钱不能聋）。播报期弃权（TTS 自食
-        # 防线，与声纹 A 刀「播报期识别弃权」同构）。
+        # 值守期人声不上云——攒本地 SenseVoice 分段转写，命中唤醒词→本地
+        # 文本直接投递（文本交接）+开流接后续话；未命中→进值守背景账。
+        # 模型缺失/开关关自动回退现行为（宁可烧钱不能聋）。播报期弃权
+        # （TTS 自食防线，与声纹 A 刀「播报期识别弃权」同构）。
         if self._in_silent() and self._standby_local_active():
-            if self._stream_creating or self._standby_upgrading:
-                return True   # 升级中：帧照走 preroll，云流就绪即接管
+            if self._stream_creating:
+                return True   # 开流中：帧照走 preroll，云流就绪即接管
             self._standby_local_gate(pcm, bool(vad_speech))
             return False      # 值守期一律不开云流
         mode = (os.getenv("ASR_GATE_MODE") or "shadow").strip().lower()
@@ -2962,6 +2932,12 @@ class WebVoiceSession:
         return True
 
     def _on_sentence(self, text: str, bg_ms: int = 0, ed_ms: int = 0) -> None:
+        """成句入口（串行闸）：值守本地投递线程与云流 reader 线程共用本口，
+        加锁串行防两线程并发踩队列/声纹状态（毫秒级，无热点）。"""
+        with self._sentence_gate_lock:
+            self._on_sentence_impl(text, bg_ms, ed_ms)
+
+    def _on_sentence_impl(self, text: str, bg_ms: int = 0, ed_ms: int = 0) -> None:
         """成句确认（= 前端白字出现）。处理链：声纹 → 白字上屏 → 停播判定 → 聚合注入。
 
         声纹门禁在最前（2026-10-29 zhp：办公环境同事说话不该到 agent 那里）：
