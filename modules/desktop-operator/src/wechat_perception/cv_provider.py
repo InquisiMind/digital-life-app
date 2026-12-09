@@ -121,6 +121,7 @@ class CVScreen:
         self.win_list = self.win
         self.win_chat = self.win
         self._px: np.ndarray | None = None
+        self._ocr_cache: dict[tuple[str, Box], list[OcrLine]] = {}
 
     # ---- 像素原语 -----------------------------------------------------------------------
 
@@ -194,7 +195,14 @@ class CVScreen:
     # ---- 文字原语 -----------------------------------------------------------------------
 
     def ocr(self, box: Box) -> list[OcrLine]:
-        return self._ocr.recognize(self.frame, box)
+        """同帧同区域的识别只跑一次：一次发送会对同一帧的标题带、输入条反复读，
+        Vision 识别一次 0.3~1.5 秒，像素没变结果必然一样，重跑纯浪费。"""
+        key = (self.frame.frame_id, box)
+        hit = self._ocr_cache.get(key)
+        if hit is None:
+            hit = self._ocr.recognize(self.frame, box)
+            self._ocr_cache[key] = hit
+        return list(hit)
 
     @staticmethod
     def cluster_bands(lines: list[OcrLine], anchors: list[float], half: float) -> list[list[OcrLine]]:

@@ -285,3 +285,24 @@ def test_preview_band_does_not_steal_the_neighbor_line(tmp_path=None) -> None:
     rows = cv_snapshot.session_rows(screen)
     mine = next((r for r in rows if r.name == "联系人1"), None)
     assert mine is not None and mine.preview == "本行自己的短预览"
+
+
+def test_ocr_same_frame_same_box_runs_once() -> None:
+    """同帧同区域的识别只跑一次：一次发送会对同一帧的标题带反复读，重跑是纯浪费。"""
+    calls: list[tuple] = []
+
+    class CountingOCR:
+        def recognize(self, frame, box):
+            calls.append(box)
+            return [OcrLine("标题", 1.0, (100.0, 10.0, 180.0, 26.0))]
+
+    img = canvas(W, H, CHAT_BG)
+    target = make_target(W, H, origin=(0.0, 0.0))
+    screen = cv_snapshot.open_screen(make_frame(img, target), CountingOCR())
+    box = (0.0, 0.0, 400.0, 60.0)
+    first = screen.ocr(box)
+    second = screen.ocr(box)
+    assert len(calls) == 1                      # 只识别一次
+    assert first == second and first[0].text == "标题"
+    assert screen.ocr((0.0, 0.0, 400.0, 61.0))  # 区域不同要重跑
+    assert len(calls) == 2

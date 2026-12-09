@@ -196,9 +196,9 @@ def test_pick_chat_entry_answers_element_id(monkeypatch) -> None:
     seen: list[str] = []
     provider = VLMProvider(VLMConfig("https://example.test/v1", "k", "m"))
     table = [
-        {"id": "e1", "section": "会话区", "text": "功能"},
-        {"id": "e2", "section": "会话区", "text": "文件传输助手"},
-        {"id": "e3", "section": "网页建议", "text": "文件传输助手京东购物"},
+        {"id": "e1", "section": "联系人区", "text": "功能"},
+        {"id": "e2", "section": "联系人区", "text": "文件传输助手"},
+        {"id": "e3", "section": "网页建议区", "text": "文件传输助手京东购物"},
     ]
 
     def complete(*, image_base64, prompt):
@@ -208,7 +208,7 @@ def test_pick_chat_entry_answers_element_id(monkeypatch) -> None:
     monkeypatch.setattr(provider, "complete", complete)
     result = provider.pick_chat_entry(a_frame(), (100, 200, 130, 220), "文件传输助手", table)
     assert result.ok and result.data["element"] == "e2" and result.data["raw"] == "ELEMENT: e2"
-    assert "e1 [会话区] 功能" in seen[0] and "e3 [网页建议]" in seen[0]
+    assert "e1 [联系人区] 功能" in seen[0] and "e3 [网页建议区]" in seen[0]
     assert "「文件传输助手」" in seen[0] and "网页搜索建议" in seen[0] and "ELEMENT:" in seen[0]
 
     none_case = VLMProvider(VLMConfig("https://example.test/v1", "k", "m"))

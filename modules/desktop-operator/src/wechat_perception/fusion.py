@@ -114,8 +114,10 @@ class Perceiver:
         """重新读窗口的位置和尺寸。窗口被挪动或缩放后，之前按旧几何算出的坐标都要作废。"""
         self.target = self._refresh(self.target)
 
-    def frame(self, *, force: bool = False) -> Frame:
-        return self.frames.capture(self.target, force=force)
+    def frame(self, *, force: bool = False, max_age_ms: int | None = None) -> Frame:
+        """force=强拍新帧（动作之后的核验必须用）；否则可按 max_age_ms 复用刚截过的帧
+        （None=帧源默认 100ms）。发送链路里连续读状态共用一帧，是压缩时效的主杠杆。"""
+        return self.frames.capture(self.target, force=force, max_age_ms=max_age_ms)
 
     def _measure(self, op: str, body: Callable[[], Result[T]]) -> Result[T]:
         """统一计时、记轨迹、把感知层的异常收成一次失败的返回。"""

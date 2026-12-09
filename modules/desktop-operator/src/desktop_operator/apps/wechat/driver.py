@@ -157,6 +157,9 @@ class SwitchRecord:
     switched: bool = False
     how: str = ""
     seconds: float = 0.0
+    resolved: str = ""
+    """搜索结果行的识别文本（联系人全名）。调用名是简称时（摸鱼人→摸鱼人张三三），
+    后续所有标题核验认原名或这个名字都行——不然长度门永远判假。"""
 
 
 def title_band_diff(band: np.ndarray | None, ref: np.ndarray) -> float | None:
@@ -195,16 +198,37 @@ def _candidate_line_matches(read: str | None, name: str) -> bool:
     return b in a
 
 
+_SECTION_HEADERS = ("最常使用", "联系人", "群聊", "最近使用", "聊天记录", "搜索聊天记录", "搜索网络结果", "最近在搜")
+"""下拉框里见过的分区头。头的识别行不是候选（点了没用），也是分区边界。"""
+
+
 def _candidate_elements(lines: list) -> list[tuple[str, Any, str]]:
-    """下拉框的元素表（纯函数）：识别行自上而下编成 e1..eN，附分区名。模型选条只许
-    引用 id，点击的框由这张表给出——模型做判断、不做定位（12-09 用户定的协议）。"""
-    web_top = next((x.box[1] for x in lines
-                    if "搜索网络结果" in "".join((x.text or "").split())), None)
+    """下拉框的元素表（纯函数）：识别行自上而下编成 e1..eN，按分区如实标段。模型选条
+    只许引用 id，点击的框由这张表给出——模型做判断、不做定位（12-09 用户定的协议）。
+
+    分区语义不裁剪在代码里（12-09 王雷轮用户定调：这类常识是教给模型的——「聊天记录」
+    分区下是搜记录命中、点了不开会话，讲给模型听，让它自己判断），这里只标段：
+      联系人区（最常使用/联系人/群聊/最近使用）= 能点开会的；
+      聊天记录区、网页建议区 = 如实入表、标明段名，选不选由模型按学到的常识判断。
+    分区头（「最常使用」这类标题行）不是候选，不入表。"""
+    def _top(word: str) -> float | None:
+        return next((x.box[1] for x in lines if word in "".join((x.text or "").split())), None)
+
+    record_top = _top("聊天记录")   # 「搜索聊天记录」变体也含这四个字，一并兜住
+    web_top = _top("搜索网络结果")
     out: list[tuple[str, Any, str]] = []
     for x in sorted(lines, key=lambda x: (x.box[1], x.box[0])):
         if (x.box[2] - x.box[0]) < 16:   # 单字符杂点不入表
             continue
-        section = "网页建议" if web_top is not None and x.box[1] > web_top else "会话区"
+        text = "".join((x.text or "").split())
+        if any(h in text for h in _SECTION_HEADERS):
+            continue   # 分区头只是标题，不是可点的条目
+        if record_top is not None and x.box[1] > record_top and (web_top is None or x.box[1] < web_top):
+            section = "聊天记录区"
+        elif web_top is not None and x.box[1] > web_top:
+            section = "网页建议区"
+        else:
+            section = "联系人区"
         out.append((f"e{len(out) + 1}", x, section))
     return out
 
@@ -236,6 +260,14 @@ class WeChatDriver:
         self._prev_front: int | None = None
         self._pinned: str | None = None
         self._switched_by_us = False
+        self._frame_ttl_ms = 1500
+        """读状态的帧复用时限：一次发送里连续读（观察→输入条→标题带参照）共用一帧。
+        动作（点击/按键）之后的核验一律 force 强拍新帧，不吃这个缓存。"""
+        self._wake_tried = False
+        """塌树唤醒只试一次：微信 4.2 的树门在它手里，每条消息都试一遍唤醒白等 0.5 秒。"""
+        self._search_alt: str | None = None
+        self._last_band_pixels: np.ndarray | None = None
+        """搜索点中的联系人行识别文本（全名）。open_chat 带出成 SwitchRecord.resolved。"""
         self.last_operation: float = clock()
 
     @property
@@ -280,7 +312,7 @@ class WeChatDriver:
 
     def _cv(self, *, force: bool = False) -> WechatCvBackend | None:
         try:
-            frame = self.perceiver.frame(force=force)
+            frame = self.perceiver.frame(force=force, max_age_ms=None if force else self._frame_ttl_ms)
         except Exception:  # noqa: BLE001 - 截不了图（锁屏、窗口没了）按没有 CV 档处理
             return None
         return WechatCvBackend(frame, self.perceiver.ocr_engine)
@@ -342,9 +374,67 @@ class WeChatDriver:
         self.backend.post_click(point)
         return True, ""
 
+    _STRAY_WINDOW_TITLES = ("搜索聊天记录", "图片和视频")
+    """误点/残留会留下的微信工具窗。你切到微信根本看不见它们，但它们会压住主窗的标题带，
+    让所有标题核验读到的是它们的像素（12-09 实证：三轮搜索全因它白烧）。"""
+
+    def _stray_windows(self) -> list[tuple[int, str, tuple[float, float, float, float]]]:
+        """微信进程里主窗之外的已知工具窗：(窗口 id, 标题, 边框)。"""
+        import Quartz
+
+        out: list[tuple[int, str, tuple[float, float, float, float]]] = []
+        for info in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []:
+            if int(info.get("kCGWindowOwnerPID", -1)) != self.pid or int(info.get("kCGWindowLayer", -1)) != 0:
+                continue
+            wid = int(info.get("kCGWindowNumber", -1))
+            if wid == self.perceiver.target.window_id:
+                continue
+            title = str(info.get("kCGWindowName") or "")
+            if title in self._STRAY_WINDOW_TITLES:
+                b = info.get("kCGWindowBounds")
+                out.append((wid, title, (float(b["X"]), float(b["Y"]), float(b["X"]) + float(b["Width"]), float(b["Y"]) + float(b["Height"]))))
+        return out
+
+    def _close_stray_windows(self) -> list[str]:
+        """把这些窗关掉——自动化自己的内务，不留给人（12-09 用户定调）。
+
+        关法：点一下它的顶条让它成为 key 窗，cmd+w。cmd+w 只关当前 key 窗，不碰主窗、
+        也不用 Esc——Esc 是搜索流程的禁手（会把点开的会话连搜索状态一起撤掉）。
+        点完核验窗真没了才算；没关掉的不硬来，交给被盖检测如实报。"""
+        closed: list[str] = []
+        for wid, title, (l, t, r, b) in self._stray_windows():
+            # 直投 post_click：_cv_click 的「点必须在主窗里」守卫会拒掉主窗范围外的
+            # 工具窗（查看器顶条就在主窗上边之外）。前台是微信这点 _ensure_front 已保证。
+            self.backend.post_click((l + (r - l) / 2, t + 10.0))
+            self._sleep(0.25)
+            self.backend.post_key(self.pid, "w", ("cmd",))
+            self._sleep(0.35)
+            if not any(w[0] == wid for w in self._stray_windows()):
+                closed.append(title)
+        return closed
+
+    def _title_band_covered(self) -> str:
+        """主窗标题带被微信自己的其他窗盖住时返回盖住者的标题（核验读不到真标题的原因），没有则空串。"""
+        import Quartz
+
+        l, t, r, b = self.perceiver.target.bounds
+        band = (l + 0.40 * (r - l), t, r, t + 0.06 * (b - t))
+        for info in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []:
+            if int(info.get("kCGWindowOwnerPID", -1)) != self.pid or int(info.get("kCGWindowLayer", -1)) != 0:
+                continue
+            wid = int(info.get("kCGWindowNumber", -1))
+            if wid == self.perceiver.target.window_id:
+                continue
+            cb = info.get("kCGWindowBounds")
+            cl, ct, cr, cbm = float(cb["X"]), float(cb["Y"]), float(cb["X"]) + float(cb["Width"]), float(cb["Y"]) + float(cb["Height"])
+            if cl < band[2] and cr > band[0] and ct < band[3] and cbm > band[1]:
+                return str(info.get("kCGWindowName") or "未命名的微信窗口")
+        return ""
+
     def _ensure_front(self) -> None:
         """CV 档要真点击、真键盘，微信必须在前台。不在就按前台政策等空档、提前台。"""
         if self.backend.front_pid() == self.pid:
+            self._close_stray_windows()
             return
         if not self.foreground.allowed:
             raise OperatorError("需要微信到前台，而配置里不允许抢前台（foreground.allowed）", code="foreground_denied")
@@ -359,6 +449,7 @@ class WeChatDriver:
             self._sleep(0.25)
             if self.backend.front_pid() == self.pid:
                 self._sleep(0.4)   # 前台归位后再稳一下，Qt 才收得进第一下点击
+                self._close_stray_windows()
                 return
 
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
@@ -382,11 +473,13 @@ class WeChatDriver:
         if self._tree_is_exposed(idx, state):
             self._cv_mode = False
             return idx, state
-        self.perceiver.ax.wake()
-        self._sleep(0.5)
-        idx, state = self._observe()
-        if self._tree_is_exposed(idx, state):
-            return idx, state
+        if not self._wake_tried:
+            self._wake_tried = True   # 唤醒只试一次：树门在微信手里，试过了不会回来，别每条消息白等 0.5 秒
+            self.perceiver.ax.wake()
+            self._sleep(0.5)
+            idx, state = self._observe()
+            if self._tree_is_exposed(idx, state):
+                return idx, state
         if self._cv_mode:
             # 树救不活，但 CV 档读到了内容：照常干活，能力降级（没有搜索定位、没有未读条数）
             return idx, state
@@ -442,6 +535,7 @@ class WeChatDriver:
     def open_chat(self, name: str) -> SwitchRecord:
         """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下，再把前台还回去。"""
         self.stop.check()
+        self._search_alt = None
         _, state = self._observe()
         if self._name_read_matches(state.chat_name, name):
             self._pinned = name
@@ -479,16 +573,16 @@ class WeChatDriver:
                     how = "search"
             if not ok:
                 raise SwitchFailed(f"没有点成：{why}")
-            if not self._wait_chat(name, timeout_s=1.5):
+            if not self._wait_chat(name, timeout_s=1.5, alt=self._search_alt):
                 raise SwitchFailed("点了，但标题栏不是这个会话")
         finally:
             self._give_back()
-        self._pinned = name
+        self._pinned = self._search_alt or name   # 记全名：release/恢复时的标题比对才对得上
         self._switched_by_us = True
         self.last_operation = self._clock()
         if self.tracer is not None:
             self.tracer.log("wechat.open", how=how, seconds=self._clock() - start)
-        return SwitchRecord(switched=True, how=how, seconds=self._clock() - start)
+        return SwitchRecord(switched=True, how=how, seconds=self._clock() - start, resolved=self._search_alt or "")
 
     def _open_by_search(self, idx: AXIndex, name: str) -> tuple[bool, str]:
         """行不可见时走搜索：点搜索框、写名字、点标题精确等于名字的那条结果。"""
@@ -566,8 +660,8 @@ class WeChatDriver:
                 return False, f"搜索框没点成：{why}"
             activated = False
             probe_cv = None
-            for _ in range(6):
-                self._sleep(0.5)
+            for _ in range(8):
+                self._sleep(0.25 if probe_cv is None else 0.3)   # 下拉出现通常在半秒内，第一拍快探
                 try:
                     probe = self.perceiver.frames.capture_region(results_region)
                 except Exception:  # noqa: BLE001 - 截不到就再等一轮
@@ -587,16 +681,29 @@ class WeChatDriver:
             previous = self.backend.clipboard_read()
             self.backend.clipboard_write(name)
             self.backend.post_key(self.pid, "v", ("cmd",))
-            self._sleep(1.2)   # 下拉实时搜，结果渲染要一拍
             if previous:
-                self.backend.clipboard_write(previous)   # 还人家剪贴板
-            try:
-                region_frame = self.perceiver.frames.capture_region(results_region)
-            except Exception:  # noqa: BLE001 - 截不到就当这轮没结果
+                self.backend.clipboard_write(previous)   # 还人家剪贴板（渲染不依赖剪贴板，先还）
+            # 下拉实时搜：轮询到结果刷新出来就走（首拍 0.5 秒、之后 0.3），不再干等 1.2 秒。
+            # 「刷新了」的判据：识别文本和激活时（还是「最近在搜」的内容）不一样，或出现了目标名。
+            # 兜底是轮完一遍用最后一帧——慢一点，但行为和原来的固定等待一样稳。
+            cv_ov = None
+            baseline = tuple(texts)
+            for poll in range(5):
+                self._sleep(0.5 if poll == 0 else 0.3)
+                try:
+                    region_frame = self.perceiver.frames.capture_region(results_region)
+                except Exception:  # noqa: BLE001 - 截不到就再等一轮
+                    continue
+                if cv_ov is None or cv_ov.screen.frame is not region_frame:
+                    cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
+                lines_now = ["".join((x.text or "").split()) for x in cv_ov.screen.ocr(results_region)]
+                if any(self._read_is_ours(s, name) for s in lines_now) or tuple(lines_now) != baseline:
+                    break
+            if cv_ov is None:
                 why = "下拉结果区截不到"
                 self._sleep(1.0)
                 continue
-            cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
+            region_frame = cv_ov.screen.frame
             vlm = self.perceiver.vlm
             all_lines = list(cv_ov.screen.ocr(results_region))
             table = _candidate_elements(all_lines)
@@ -613,11 +720,13 @@ class WeChatDriver:
                 raw = str(picked.data.get("raw") or "")
                 self._dump_search_scene(name, cv_ov, how=f"vlmpick-{attempt}",
                                         extra={"model_raw": raw[:300], "picked": element_id,
-                                               "elements": [i["id"] + " " + i["section"] for i in table_data]})
+                                               "elements": [f'{i["id"]} [{i["section"]}] {i["text"]}' for i in table_data]})
                 point = None
+                picked_text = ""
                 for eid, line, _section in table:
                     if eid == element_id:
                         point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
+                        picked_text = (line.text or "").strip()
                         break
                 if point is None:
                     why = f"视觉模型没选出来（回答：{raw[:60] or picked.error}）"
@@ -628,8 +737,14 @@ class WeChatDriver:
                     self._sleep(1.0)
                     continue
                 self._sleep(0.4)
-                if self._wait_chat(name, timeout_s=2.0):
+                # alt=选中行的识别文本：调用名是简称时（摸鱼人→摸鱼人张三三）标题是全名，
+                # 只比原名长度门永远判假（12-09 摸鱼人轮实证）
+                if self._wait_chat(name, timeout_s=2.0, alt=picked_text or None):
+                    self._search_alt = picked_text or None
                     return True, "cv-search"
+                covered = self._title_band_covered()
+                if covered:
+                    return False, f"点开了，但主窗标题带被微信自己的窗「{covered}」盖住，核验读不到真标题——请关掉它再试"
                 why = f"点了模型选的 {element_id} 没开出目标会话"
                 self._sleep(1.0)   # 下一轮重点搜索框、重新粘贴；全程不按 Esc——
                 continue           # Esc 会把点开的会话连同搜索状态一起撤掉（12-09 用户手测实证）
@@ -659,7 +774,8 @@ class WeChatDriver:
                 if not ok:
                     continue
                 self._sleep(0.4)
-                if self._wait_chat(name, timeout_s=2.0):
+                if self._wait_chat(name, timeout_s=2.0, alt=(line.text or "").strip() or None):
+                    self._search_alt = (line.text or "").strip()
                     opened = True
                     break
                 # 没开成目标会话就试下一条；全程不按 Esc（同上，Esc 会把点开的会话一起撤掉）
@@ -705,11 +821,17 @@ class WeChatDriver:
         except Exception:  # noqa: BLE001 - 排障落盘失败不影响主流程
             pass
 
-    def _wait_chat(self, name: str, *, timeout_s: float) -> bool:
+    def _wait_chat(self, name: str, *, timeout_s: float, alt: str | None = None) -> bool:
+        """标题核验。alt=本次操作点中的联系人行识别文本：调用名是简称时（摸鱼人→
+        摸鱼人张三三）标题读回的全名跟原名长度对不上，认原名或 alt 任一即过。"""
         start = self._clock()
+        first = True
         while True:
-            if self._name_read_matches(self._observe()[1].chat_name, name):
+            # 头一读必须强拍：调用方刚点完，缓存里可能还是点击前的画面，拿旧帧核验等于没核
+            read = self._observe(force=first)[1].chat_name
+            if self._name_read_matches(read, name) or (alt and self._name_read_matches(read, alt)):
                 return True
+            first = False
             if self._clock() - start >= timeout_s:
                 return False
             self._sleep(0.1)
@@ -796,11 +918,12 @@ class WeChatDriver:
                                   steps=["replayed"], detail={"chars": len(text), "first_seconds": earlier.get("seconds")})
         self.quota.check(name)
         idx, state = self._ensure_ax_tree(*self._observe())  # 先确认界面树活着，别在塌掉的树上找控件
-        self.open_chat(name)
+        opened = self.open_chat(name)
+        target = opened.resolved or name   # 简称搜索点中的是全名行，后续核验认全名（resolved）
         mark("open")
         try:
             idx, state = self._observe()
-            if not self._name_read_matches(state.chat_name, name):
+            if not self._name_read_matches(state.chat_name, target):
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
@@ -823,7 +946,7 @@ class WeChatDriver:
             # 段间守门的快路参照：确认会话没错后取一次标题带像素（复用刚拍的缓存帧，
             # 不额外截图）。之后每段守门先比像素，说不准才跑 OCR。
             band_ref = self._title_band_pixels(self._cv()) if self._cv_mode else None
-            self._type_like_human(element, text, name, band_ref=band_ref)
+            self._type_like_human(element, text, target, band_ref=band_ref)
             mark("write")
             self._sleep(0.2)
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
@@ -831,15 +954,17 @@ class WeChatDriver:
             # 强拍新帧重读三轮，任何一帧对上就继续。
             value_ok = False
             for _ in range(3):
+                mark("readback")
                 state = self._observe(force=True)[1]
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
-                if value_ok and self._name_read_matches(state.chat_name, name):
+                if value_ok and self._name_read_matches(state.chat_name, target):
                     break
                 self._sleep(0.4)
-            if not value_ok or not self._name_read_matches(state.chat_name, name):
+            if not value_ok or not self._name_read_matches(state.chat_name, target):
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED, detail={"chat": mask(name)})
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
+            mark("press-return")
             self.backend.post_key(self.pid, "return")
             cleared = self._wait_input_empty(timeout_s=2.5)
             if not cleared and self.send_policy.fallback_command_return:
@@ -855,15 +980,18 @@ class WeChatDriver:
                 state, reason = FAILED, "按了发送键，输入框没有清空"
             else:
                 self._sleep(0.4)
-                chat_ok = self._name_read_matches(self._observe()[1].chat_name, name)
+                # Return 会触发全窗重绘，每一读都强拍新帧：缓存里是按键前的画面，核不了「发到哪了」
+                mark("title-check")
+                chat_ok = self._name_read_matches(self._observe(force=True)[1].chat_name, target)
                 for _ in range(2):          # 单帧识别会撞上标题带的瞬时杂行（飘着的时间签等），重读两轮
                     if chat_ok:
                         break
                     self._sleep(0.5)
-                    chat_ok = self._name_read_matches(self._observe()[1].chat_name, name)
+                    chat_ok = self._name_read_matches(self._observe(force=True)[1].chat_name, target)
                 if not chat_ok:
                     state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
                 else:
+                    mark("bubble-check")
                     seen = self._last_message()
                     # CV 档读列表也走识别，允许字符级噪声（_value_matches）；树档精确相等
                     text_seen = seen is not None and (
@@ -872,7 +1000,8 @@ class WeChatDriver:
                         # 气泡没读到不一定是没发出去：Return 后全窗重绘，头几帧里新气泡
                         # 可能还没画出来。会话行永远看得见，预览/时间刚被这条消息更新——
                         # 行核验不再只在内嵌面板遮挡时兜底，平时也兜一道。
-                        if self._row_carries_message(name, text):
+                        mark("row-check")
+                        if self._row_carries_message(target, text):
                             mark("verify-by-row")
                         else:
                             state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
@@ -881,7 +1010,7 @@ class WeChatDriver:
             mark("verify")
             result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
                                 seconds=self._clock() - start, reason=reason, steps=steps,
-                                detail={"step_seconds": dict(marks), "steps": timeline})
+                                detail={"step_seconds": dict(marks), "steps": timeline, "resolved": target})
         except OperatorError as exc:
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
                                  seconds=self._clock() - start, reason=exc.code, mode="silent", steps=timeline)
@@ -949,9 +1078,12 @@ class WeChatDriver:
 
     def _wait_input_empty(self, *, timeout_s: float) -> bool:
         start = self._clock()
+        first = True
         while True:
-            if not (self._observe()[1].value or "").strip():
+            # 头一读必须强拍：Return 前的帧里输入框还挂着刚打的字，拿旧帧会误判「没发出去」
+            if not (self._observe(force=first)[1].value or "").strip():
                 return True
+            first = False
             if self._clock() - start >= timeout_s:
                 return False
             self._sleep(0.1)
@@ -1103,6 +1235,7 @@ class WeChatDriver:
         if cv is None:
             return None
         band = self._title_band_pixels(cv)
+        self._last_band_pixels = band   # 滚动参照用：守门快路的「上一段画面」
         diff = title_band_diff(band, ref)
         return None if diff is None else diff <= 2.0
 
@@ -1113,11 +1246,22 @@ class WeChatDriver:
         清理也只清自己：框里是全文或全文的前缀才清，混着别人草稿的原样保留。
         """
 
+        last_band: list[np.ndarray | None] = [None]
+
         def guard() -> None:
             self.stop.check()
             # 快路：像素 diff 说"没变"就不用跑整窗 OCR（识别一帧 0.3~2 秒，是打字
             # 「看着卡住」的主要来源）。说不准才落到下面的 OCR 守门。
-            if band_ref is not None and self._title_band_unchanged(band_ref):
+            # 滚动参照：打字本身触发全窗重绘，和「打字前」的参照带比 diff 永远超标
+            # （12-09 摸鱼人轮实证：16 字 26 秒，段段掉 OCR）。和上一段落定的画面比，
+            # 重绘落定后 diff 归零；初始参照兜住「第一段之前没打过字」的情形。
+            ref = band_ref if last_band[0] is None else last_band[0]
+            verdict = self._title_band_unchanged(ref)
+            if verdict is True:
+                if self._last_band_pixels is not None:
+                    last_band[0] = self._last_band_pixels
+                return
+            if verdict is False and band_ref is not None and self._title_band_unchanged(band_ref) is True:
                 return
             current = self._observe()[1].chat_name
             if self._name_read_matches(current, chat):

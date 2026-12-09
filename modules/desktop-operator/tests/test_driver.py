@@ -53,7 +53,10 @@ def test_send_in_the_open_chat_is_silent(tmp_path) -> None:
     world = World(current=FTS)
     driver, _, send_log, _ = build(world, tmp_path)
     result = driver.send_text(FTS, "你好")
-    assert result.state == "sent" and result.steps == ["open", "clear-input", "write", "return", "verify"]
+    # readback/press-return/title-check/bubble-check 是 12-09 加的细分埋点：读回循环、
+    # 按键、Return 后标题核、气泡核各记一步，「卡在哪」能对到 2 秒以内
+    assert result.state == "sent" and result.steps == [
+        "open", "clear-input", "write", "readback", "press-return", "return", "title-check", "bubble-check", "verify"]
     assert world.chats[FTS][-1] == ("right", "你好") and world.input == ""
     assert world.activations == 0 and world.clicks == [] and world.front == OTHER_PID
     assert [r["state"] for r in send_log._log.read()] == ["sent"]
@@ -242,25 +245,39 @@ def test_candidate_line_matches_merged_section_headers() -> None:
 
 
 def test_candidate_elements_numbered_top_down_with_sections() -> None:
-    """元素表协议的表：自上而下编 e1..eN，「搜索网络结果」以下标成网页建议，
-    单字符杂点不入表——模型选条只许引用 id，框由这张表给出。"""
+    """元素表协议的表：自上而下编 e1..eN，按分区如实标段（联系人区/聊天记录区/网页建议区），
+    分区头不入表、单字符杂点不入表——模型选条只许引用 id，框由这张表给出；
+    分区语义是教给模型的（prompt），表只负责如实标段，不替模型裁剪。"""
     from desktop_operator.apps.wechat.driver import _candidate_elements
 
     class Line:
         def __init__(self, text, box):
             self.text, self.box = text, box
 
+    # 12-09 王雷轮的真实分区结构：最常使用 → 聊天记录 → 搜索网络结果
     lines = [
-        Line("文件传输助手京东购物", (136.0, 316.0, 253.0, 330.0)),   # 网页建议（乱序给，验证按 y 排）
-        Line("文件传输助手", (134.0, 154.0, 200.0, 168.0)),
-        Line("搜索网络结果", (134.0, 300.0, 210.0, 314.0)),
-        Line("功", (134.0, 250.0, 139.0, 264.0)),                     # 5pt 宽：杂点不入表
+        Line("文件传输助手京东购物", (136.0, 416.0, 253.0, 430.0)),   # 网页建议区（乱序给，验证按 y 排）
+        Line("王雷 我是王雷 10/25", (134.0, 254.0, 260.0, 268.0)),    # 聊天记录区：如实入表，选不选归模型
+        Line("最常使用", (134.0, 100.0, 190.0, 114.0)),               # 分区头：不入表
+        Line("王雷", (134.0, 154.0, 162.0, 168.0)),                   # 联系人区
+        Line("聊天记录", (134.0, 200.0, 196.0, 214.0)),               # 分区头：不入表
+        Line("搜索网络结果", (134.0, 400.0, 210.0, 414.0)),           # 分区头：不入表
+        Line("功", (134.0, 350.0, 139.0, 364.0)),                     # 5pt 宽：杂点不入表
     ]
     table = _candidate_elements(lines)
     assert [eid for eid, _line, _section in table] == ["e1", "e2", "e3"]
-    # 分界行自己不大于 web_top，标会话区（它是分隔线文本，模型不会选它当会话）
-    assert [section for _eid, _line, section in table] == ["会话区", "会话区", "网页建议"]
-    assert table[0][1].text == "文件传输助手"
+    assert [section for _eid, _line, section in table] == ["联系人区", "聊天记录区", "网页建议区"]
+    assert table[0][1].text == "王雷"
+
+    # 没有「聊天记录」头时（OCR 漏了标题）：网络结果以上按联系人区如实标，
+    # 分区语义靠教给模型的常识兜底，不在代码里猜
+    lines_no_record = [
+        Line("文件传输助手", (134.0, 154.0, 200.0, 168.0)),
+        Line("搜索网络结果", (134.0, 300.0, 210.0, 314.0)),
+        Line("文件传输助手京东购物", (136.0, 316.0, 253.0, 330.0)),
+    ]
+    table2 = _candidate_elements(lines_no_record)
+    assert [section for _eid, _line, section in table2] == ["联系人区", "网页建议区"]
 
 
 def test_typing_guard_fast_path_skips_the_ocr(tmp_path) -> None:
@@ -469,3 +486,12 @@ def test_sessions_snapshot_counts_unread(tmp_path) -> None:
     assert snap.current_chat == OTHER_CHAT and snap.visible == 3
     limited = driver.sessions(limit=1)
     assert len(limited.rows) == 1 and limited.visible == 3
+
+
+def test_wait_chat_accepts_the_picked_full_name(tmp_path) -> None:
+    """简称搜索点中的是全名行：核验认原名或选中行识别文本任一（12-09 摸鱼人→摸鱼人张三三实证，
+    长度门 6 字 vs 3 字永远判假，白烧三轮重搜）。"""
+    world = World(current="摸鱼人张三三", visible=[FTS])
+    driver, _, _, _ = build(world, tmp_path)
+    assert driver._wait_chat("摸鱼人", timeout_s=1.0, alt="摸鱼人张三三")
+    assert not driver._wait_chat("摸鱼人", timeout_s=0.2)
