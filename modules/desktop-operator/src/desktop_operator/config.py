@@ -30,6 +30,16 @@ class SendPolicy:
 
 
 @dataclass(frozen=True)
+class EventPolicy:
+    """入站事件。只对 allowlist 里的会话生成事件，别的会话只计数。"""
+
+    allowlist: tuple[str, ...] = (FILE_TRANSFER,)
+    poll_interval_s: float = 0.5
+    debounce_s: float = 1.5
+    max_pending: int = 500
+
+
+@dataclass(frozen=True)
 class ForegroundPolicy:
     """切会话要让微信到前台一两秒。只有用户一段时间没碰键盘鼠标时才动；allowed 为 False 时完全不抢前台。"""
 
@@ -55,6 +65,7 @@ class PrivacyPolicy:
 class Config:
     home: Path = field(default_factory=lambda: default_home())
     send: SendPolicy = field(default_factory=SendPolicy)
+    events: EventPolicy = field(default_factory=EventPolicy)
     foreground: ForegroundPolicy = field(default_factory=ForegroundPolicy)
     privacy: PrivacyPolicy = field(default_factory=PrivacyPolicy)
 
@@ -73,6 +84,15 @@ class Config:
     @property
     def socket_path(self) -> Path:
         return socket_path()
+
+    @property
+    def inbox_path(self) -> Path:
+        return self.home / "inbox.jsonl"
+
+    @property
+    def push_path(self) -> Path:
+        """事件推给引擎推进到哪儿了（push.json）。服务重启后接着推，不重发。"""
+        return self.home / "push.json"
 
     @property
     def sends_path(self) -> Path:
@@ -118,6 +138,7 @@ class Config:
         return replace(
             self,
             send=merge(self.send, data.get("send")),
+            events=merge(self.events, data.get("events")),
             foreground=merge(self.foreground, data.get("foreground")),
             privacy=merge(self.privacy, data.get("privacy")),
         )
@@ -125,7 +146,8 @@ class Config:
     def to_dict(self) -> dict:
         out = asdict(self)
         out["home"] = str(self.home)
-        out["send"]["allowlist"] = list(out["send"]["allowlist"])
+        for section in ("send", "events"):
+            out[section]["allowlist"] = list(out[section]["allowlist"])
         return out
 
 

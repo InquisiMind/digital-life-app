@@ -64,6 +64,16 @@ def register(mcp, remote: Remote) -> None:
         return remote.call("send_file", {"chat": chat, "path": path, "client_msg_id": client_msg_id})
 
     @mcp.tool()
+    def wechat_events(
+        since: Annotated[int, Field(description="只要序号大于它的；第一次用 0，之后用上次返回的 latest_seq")] = 0,
+        wait_s: Annotated[float, Field(description="最长等几秒才空手返回（0 到 120）；要等消息来就把这里设大，不要反复调用")] = 0.0,
+        limit: Annotated[int, Field(description="最多几条")] = 50,
+    ) -> dict[str, Any]:
+        """取入站事件。kind=preview：某个会话来了新消息，sender 和 text 是按冒号拆的，原文在 preview；
+        kind=message：当前打开的会话里的新消息，带全文。只有事件名单里的会话会生成事件。"""
+        return remote.call("events", {"since": since, "wait_s": wait_s, "limit": limit}, extra_timeout_s=125.0)
+
+    @mcp.tool()
     def wechat_release() -> dict[str, Any]:
         """把我们切过去的会话切回用户原来开着的那个（要等用户停手）。"""
         return remote.call("release")

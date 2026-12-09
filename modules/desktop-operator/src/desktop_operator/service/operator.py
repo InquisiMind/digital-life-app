@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,11 @@ from desktop_operator import __version__
 from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.config import Config
 from desktop_operator.errors import NotAllowed, OperatorError
+from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, ORIGINS, Gateway, GatewayError, clear_gateway,
+                                             normalize_url, push_event, register, save_gateway)
+from desktop_operator.events.inbox import Inbox
+from desktop_operator.events.pusher import EventPusher
+from desktop_operator.events.watcher import Poll, SessionWatcher
 from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask, text_hash
 from desktop_operator.safety.state import ExclusiveLock, SendLog, StopToken, Tracer
 
@@ -34,6 +39,12 @@ def _int(value: Any, default: int | None = None) -> int | None:
     return int(value)
 
 
+def _float(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
 VERSION = __version__
 HUMAN = "human"
 """命令行里敲命令的人。名单外的会话，他带 confirm 才能动；放行（allow）也只有他能做。"""
@@ -42,10 +53,19 @@ AGENT = "agent"
 """智能体（经 MCP）。只能在名单里动，名单外一律返回"要人放行"，confirm 参数对它不起作用。"""
 
 WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "send_file", "release", "allow", "disallow"})
-UNLOCKED = frozenset({"ping"})
+UNLOCKED = frozenset({"ping", "events", "monitor_on", "monitor_off"})
 # ping 免锁：它只是探活，掺进操作队列就会排在十几秒的发送后面，把 CLI 的「服务在不在」
-# 探测整个拖死（12-09 实测：CLI 反复报「另一个进程正占着」的真身）
+# 探测整个拖死（12-09 实测：CLI 反复报「另一个进程正占着」的真身）。
+# events 长等、监控开关要停线程，同理不能被一次正在进行的发送堵住。
 """不碰微信的操作不用占微信的锁。"""
+
+PROBE_BACKOFF_S = 5.0
+QUIET_POLL_S = 2.0
+"""没人在等事件时，监听放慢到两秒一次（一次读 10~20 毫秒；半秒一次白占三四个百分点的处理器）。"""
+ACTIVE_AFTER_EVENTS_S = 120.0
+"""有人来取过事件之后，保持半秒一次这么久。"""
+MAINTENANCE_S = 2.0
+STANDBY_NOTE = "待命：不盯微信消息，只应付认读和操作。要监听：deskop monitor on，或者在引擎的模块中心打开开关。"
 
 
 @dataclass(frozen=True)
@@ -73,6 +93,9 @@ TOOLS: dict[str, Tool] = {
                       "同一个 client_msg_id 只发一次——文件重发就是重复文件。路径必须是本机存在的普通文件。",
                       {"chat": "会话名", "path": "文件的绝对路径", "client_msg_id": "调用方生成的去重编号",
                        "confirm": "只有人（命令行）带它才有用"}, side_effect=True),
+    "events": Tool("取入站事件：kind=preview 是某个会话来了新消息（带发送者和开头一段），kind=message 是当前打开的会话里的新消息（带全文）。"
+                   "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
+                   {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
     "release": Tool("把我们切过去的会话切回用户原来开着的那个（要等用户停手）。", {}, side_effect=True),
     "clear_draft": Tool("（只有人）清空当前输入框里的草稿。框里可能是没发出去的话，智能体不能清；只清现在开着的会话的输入框，不切会话。",
                         {}, human_only=True, side_effect=True),
@@ -85,6 +108,9 @@ TOOLS: dict[str, Tool] = {
     "stop": Tool("（只有人）急停：之后所有会动应用的操作都拒绝，只读的照常。", {"reason": "原因"}, human_only=True),
     "resume": Tool("（只有人）解除急停。", {}, human_only=True),
     "ping": Tool("服务在不在。", {}),
+    "monitor_on": Tool("（只有人）开始监控：盯事件名单里的会话，来了消息就推给引擎。不带 token 时向引擎登记换取。",
+                       {"url": "引擎地址", "token": "令牌；省略就向引擎换", "origin": "这一路监控是谁开的（内部用）"}, human_only=True),
+    "monitor_off": Tool("（只有人）停止监控，常驻服务接着待命。", {"origin": "只收回这一路开的监控"}, human_only=True),
 }
 
 DriverFactory = Callable[[ChatPolicy, Quota, StopToken, SendLog, Tracer], WeChatDriver]
@@ -94,25 +120,50 @@ class Operator:
     """流程、安全收在一起。测试里塞进假的流程对象和假的机器事实，不碰任何 macOS 框架。"""
 
     def __init__(self, config: Config, *, driver_factory: DriverFactory, facts: Callable[[], dict[str, Any]] | None = None,
-                 read_idle: Callable[[], tuple[float | None, float | None]] | None = None, clock: Callable[[], float] = time.time) -> None:
+                 read_idle: Callable[[], tuple[float | None, float | None]] | None = None, clock: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 watching: bool = False, send_event: Callable[..., dict[str, Any]] = push_event,
+                 registrar: Callable[[str], Gateway] = register) -> None:
         self.config = config
         self.home = Path(config.home)
         self._factory = driver_factory
         self._facts = facts or (lambda: {})
         self._read_idle = read_idle or (lambda: (None, None))
-        self._clock = clock
-        self.policy = ChatPolicy(send=config.send)
+        self._clock, self._monotonic, self._sleep = clock, monotonic, sleep
+        self.policy = ChatPolicy(send=config.send, events=config.events)
         self.stop_token = StopToken(config.stop_path)
         self.quota = Quota(config.send, clock=clock)
         self.send_log = SendLog(config.sends_path, clock=clock)
         self.tracer = Tracer(config.trace_path, include_text=config.privacy.trace_text, clock=clock)
+        self.inbox = Inbox(config.inbox_path, max_pending=config.events.max_pending, clock=clock)
         self.lock = ExclusiveLock(config.lock_path)
         self._driver: WeChatDriver | None = None
+        self._driver_failures = 0
+        self._next_probe = 0.0
         self._op = threading.RLock()
         self._started = clock()
+        self._events_until = monotonic() + ACTIVE_AFTER_EVENTS_S
         self._load_grants()
         stamps, last = self.send_log.stamps()
         self.quota.restore(stamps, last)
+        self.watcher = SessionWatcher(
+            self._poll, self.inbox, policy=config.events, allowed=self.policy.allows_events,
+            clock=monotonic, sleep=sleep, guard=self._op, interval=self._poll_interval,
+            baseline_path=self.home / "watch_baseline.json",
+            # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
+            wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
+        )
+        # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。
+        self._watching = watching
+        self._send_event, self._registrar = send_event, registrar
+        self._gateway: Gateway | None = None
+        self._pusher: EventPusher | None = None
+        self._monitor_origin = ""
+        self._monitor_note = STANDBY_NOTE
+        self._last_pusher: dict[str, int] = {}
+        self._monitor_lock = threading.RLock()
+        self._keep = threading.Event()
+        self._keeper: threading.Thread | None = None
 
     @classmethod
     def live(cls, config: Config | None = None, **kwargs: Any) -> "Operator":
@@ -197,6 +248,10 @@ class Operator:
                 self._driver = None
                 problem = "读不到微信界面（没有辅助功能权限，或窗口刚变）"
         conf = self.config
+        try:
+            watcher_stats = dict(self.watcher.stats)
+        except Exception:  # noqa: BLE001 - 假的 watcher、老版本没有这一项就不报
+            watcher_stats = {}
         capture: dict[str, Any] = {}
         if driver is not None:
             try:
@@ -215,6 +270,10 @@ class Operator:
             "stop_reason": self.stop_token.reason() if self.stop_token.requested() else "",
             "mode": conf.send.mode,
             "allowlist": list(conf.send.allowlist),
+            "events_allowlist": list(conf.events.allowlist),
+            "events": {"latest_seq": self.inbox.latest_seq, "poll_interval_s": round(self._poll_interval(), 2),
+                       "debounce_s": conf.events.debounce_s, "watching": self._watching, "watcher": watcher_stats},
+            "monitor": self._monitor_facts(),
             "granted": sorted(self.policy.granted),
             "quota": {"used": self.quota.snapshot(), "per_minute": conf.send.per_minute, "per_hour": conf.send.per_hour,
                       "per_day": conf.send.per_day, "per_chat_min_interval_s": conf.send.per_chat_min_interval_s},
@@ -254,16 +313,38 @@ class Operator:
         tail["role_source"] = "pixels" if framed else "none"
         return tail
 
+    # ---- 事件 ------------------------------------------------------------------------------
+
+    def events(self, *, since: int = 0, limit: int = 50, wait_s: float = 0.0, caller: str = AGENT) -> dict[str, Any]:
+        since = max(0, _int(since, 0))
+        limit = max(1, min(_int(limit, 50), 500))
+        wait_s = max(0.0, min(_float(wait_s), 120.0))
+        # 有人等着事件：监听保持快的，长等期间和之后一段时间都不放慢
+        self._events_until = max(self._events_until, self._monotonic() + wait_s + ACTIVE_AFTER_EVENTS_S)
+        deadline = self._monotonic() + wait_s
+        while True:
+            found = self.inbox.since(since, limit=limit)
+            if found or self._monotonic() >= deadline:
+                break
+            self._sleep(0.2)
+        return {"events": [self._expose(e.to_dict()) for e in found], "since": since, "latest_seq": self.inbox.latest_seq,
+                "watching": self._watching}
+
     # ---- 写 ----------------------------------------------------------------------------------
 
     def send_message(self, *, chat: str, text: str, client_msg_id: str | None = None, keep_open: bool = True,
                      confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+        # 发之前就记发件箱：Return 按下到核验读完有几秒窗，监听轮询会先读到自家气泡，
+        # 事后补记赶不上。失败的发送留一条用不上的记录无害（两分钟过期）。
+        self.watcher.note_sent(chat, text)
         with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_text(chat, text, client_msg_id=client_msg_id or None, keep_open=bool(keep_open))
         return result.to_dict()
 
     def send_file(self, *, chat: str, path: str, client_msg_id: str | None = None,
                   confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+        # 文件气泡在监听眼里是媒体消息，正文多半读不出来；万一读出来就是文件名，也记上。
+        self.watcher.note_sent(chat, Path(path).name)
         with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_file(chat, path, client_msg_id=client_msg_id or None)
         return result.to_dict()
@@ -308,6 +389,51 @@ class Operator:
         if self._driver is None:
             self._driver = self._factory(self.policy, self.quota, self.stop_token, self.send_log, self.tracer)
         return self._driver
+
+    @staticmethod
+    def _unread_signal(row) -> int:
+        """行信号量：树给的未读数优先；树不给数时看红点标记。未读数即未读条数（预览变化不重复计）。
+
+        红点从无到有 → 0 到 1，增量触发；红点一直在（人没去读）不重复触发。
+        """
+        if row.unread is not None:
+            return row.unread
+        return 1 if "unread-dot" in (row.flags or ()) else 0
+
+    def _poll(self) -> Poll | None:
+        """监听线程的一次读。读不到就计数，连着几次读不到就丢掉流程对象，下一轮重新找微信。"""
+        try:
+            if self._driver is None and self._monotonic() < self._next_probe:
+                return None  # 微信不在：隔几秒再找一次，别每半秒起一个 pgrep
+            driver = self._require()
+            result = driver.perceiver.peek()
+            if not result.ok or result.data is None:
+                raise OperatorError(result.error or "没读到", code="peek_failed")
+        except Exception:  # noqa: BLE001
+            if self._driver is None:
+                self._next_probe = self._monotonic() + PROBE_BACKOFF_S
+            self._driver_failures += 1
+            if self._driver_failures >= 5:
+                self._driver, self._driver_failures = None, 0
+            return None
+        self._driver_failures = 0
+        peek = result.data
+        return Poll(
+            rows=[{"name": row.name, "unread": self._unread_signal(row), "preview": row.preview or "", "time_text": row.time_text or ""} for row in peek.rows],
+            chat=peek.state.chat_name,
+            messages=[{"kind": m.kind, "text": m.text or "", "role": m.role, "time_text": m.time_text or ""} for m in peek.messages],
+            blocked=peek.blocked,
+        )
+
+    def _poll_interval(self) -> float:
+        fast = self.config.events.poll_interval_s
+        return fast if self._monotonic() < self._events_until else max(fast, QUIET_POLL_S)
+
+    def _expose(self, event: dict[str, Any]) -> dict[str, Any]:
+        if self._may_see(str(event.get("chat") or "")):
+            return event
+        hidden = mask(str(event.get("chat") or ""))
+        return {**event, "chat": hidden, "sender": "", "text": mask(str(event.get("text") or "")), "preview": ""}
 
     def _may_see(self, chat: str | None) -> bool:
         return bool(chat) and (self.config.privacy.expose_names or self.policy.decide_read(chat) == ALLOW)
@@ -367,5 +493,109 @@ class Operator:
 
     # ---- 生命周期 ----------------------------------------------------------------------------
 
+    def start(self, *, gateway: Gateway | None = None) -> dict[str, Any]:
+        """常驻服务启动。带了引擎凭据就监控（盯消息、推给引擎）；没带就是待命，只应付认读和操作。"""
+        if self._keeper is None:
+            self._keep.clear()
+            self._keeper = threading.Thread(target=self._maintenance_loop, name="deskop-maintenance", daemon=True)
+            self._keeper.start()
+        if gateway is not None:
+            return self._start_monitoring(gateway)
+        return {"monitoring": False, "origin": "", "gateway": "", "note": self._monitor_note}
+
     def close(self) -> None:
+        self._keep.set()
+        if self._keeper is not None:
+            self._keeper.join(timeout=2.0)
+            self._keeper = None
+        with self._monitor_lock:
+            self._stop_monitoring()
         self.lock.release()
+
+    # ---- 监控：盯消息、推给引擎 -------------------------------------------------------------
+
+    def monitor_on(self, *, url: str = "", token: str = "", origin: str = "", caller: str = HUMAN) -> dict[str, Any]:
+        """开始监控：盯事件名单里的会话，来了消息就推给引擎。
+
+        只有能以人的身份调的那一方开得了：人在命令行里（deskop monitor on），或者引擎托管的那个进程转交给待命服务。
+        没带令牌就向引擎登记换一把。人自己开的记在状态目录里，服务重启后接着监控；托管转交的不记，跟着引擎走。
+        """
+        origin = origin if origin in ORIGINS else "manual"
+        if origin == "handover" and self._monitor_origin == "env":
+            raise OperatorError("这个服务本身就是引擎托管的，不接转交", code="already_managed")
+        token = (token or "").strip()
+        if token:
+            gateway = Gateway(url=normalize_url(url) or DEFAULT_GATEWAY, token=token, origin=origin)
+        else:
+            url = normalize_url(url) or DEFAULT_GATEWAY
+            try:
+                gateway = replace(self._registrar(url), origin=origin)
+            except GatewayError as exc:
+                raise OperatorError(str(exc), code="gateway_unavailable") from exc
+        if origin == "manual":
+            save_gateway(self.home, gateway)
+        return self._start_monitoring(gateway)
+
+    def monitor_off(self, *, origin: str = "", caller: str = HUMAN) -> dict[str, Any]:
+        """停止监控：不盯了、不推了，常驻服务接着待命。origin 不空时只收回那一路开的监控，别路开的不动。"""
+        with self._monitor_lock:
+            if origin and (not self._watching or self._monitor_origin != origin):
+                return {"monitoring": self._watching, "changed": False, "origin": self._monitor_origin}
+            was = self._monitor_origin
+            self._stop_monitoring(note="监控没开：不盯微信消息。")
+            if not origin:
+                clear_gateway(self.home)  # 人说了停：服务重启后也不要自己再开
+        return {"monitoring": False, "changed": bool(was), "origin": ""}
+
+    def _start_monitoring(self, gateway: Gateway) -> dict[str, Any]:
+        with self._monitor_lock:
+            self._stop_monitoring()
+            self._gateway, self._monitor_origin, self._monitor_note = gateway, gateway.origin, ""
+            self._pusher = EventPusher(self.inbox, gateway, send=self._send_event, on_rejected=self._note_rejected,
+                                       clock=self._clock, state_path=self.config.push_path)
+            self._watching = True
+            self._events_until = self._monotonic() + ACTIVE_AFTER_EVENTS_S  # 刚开始盯：先按快的来一阵，不等有人来取事件
+            self.watcher.start()
+            self._pusher.start()
+        logger.info("monitor on origin=%s gateway=%s", gateway.origin, gateway.url)
+        return {"monitoring": True, "origin": gateway.origin, "gateway": gateway.url, "event_type": EVENT_TYPE,
+                "chats": list(self.config.events.allowlist)}
+
+    def _stop_monitoring(self, *, note: str = "") -> None:
+        """收掉监控。调用方拿着 _monitor_lock。先停监听（不再产生新事件），再停推送。"""
+        self._watching = False
+        self.watcher.stop()
+        pusher, self._pusher = self._pusher, None
+        if pusher is not None:
+            self._last_pusher = dict(pusher.stats)
+            pusher.stop()
+        self._gateway, self._monitor_origin = None, ""
+        self._monitor_note = note or self._monitor_note  # 没给新说法就留着原来的（服务收摊时上次的原因还有用）
+
+    def _note_rejected(self, reason: str) -> None:
+        """推送线程里调的：引擎说了不要（令牌无效、模块停用、类型没授权）。监听立刻停，不让收件箱继续攒。"""
+        logger.warning("gateway rejected our events, monitoring stops: %s", reason)
+        self._monitor_note = f"监控已停，{reason}"
+        self._watching = False
+        self.watcher.stop()
+
+    def _monitor_facts(self) -> dict[str, Any]:
+        pusher = self._pusher
+        return {"watching": self._watching, "origin": self._monitor_origin,
+                "gateway": self._gateway.url if self._gateway is not None else "",
+                "event_type": EVENT_TYPE, "pushed_seq": pusher.cursor if pusher is not None else None,
+                "pusher": dict(pusher.stats) if pusher is not None else dict(self._last_pusher),
+                "note": self._monitor_note}
+
+    def _maintenance_loop(self) -> None:
+        """慢循环，常驻期间一直在：监控被引擎拒收后收干净。"""
+        while not self._keep.wait(MAINTENANCE_S):
+            try:
+                pusher = self._pusher
+                if pusher is not None and pusher.rejected and not self._watching:
+                    with self._monitor_lock:
+                        pusher.stop()
+                        self._last_pusher = dict(pusher.stats)
+                        self._pusher, self._gateway, self._monitor_origin = None, None, ""
+            except Exception:  # noqa: BLE001 - 维护循环不能死
+                logger.exception("后台维护出了意外")

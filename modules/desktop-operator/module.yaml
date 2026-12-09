@@ -1,13 +1,17 @@
 # deskop 模块声明——引擎「从目录安装」读的就是这一个文件。
 # 字段含义见 docs/operations/modules/module-integration-guide.md（模块接入指南）。
 name: deskop
-version: 0.5.0
+version: 0.6.0
 author: zhp
-description: Mac 微信操作：看会话、读消息、发文字；带发送名单、配额、急停。
+description: Mac 微信操作：看会话、读消息、发文字、发文件；带发送名单、配额、急停。微信事件名单里的会话来消息时能叫醒实例。
 runtime:
   kind: external
-  run_mode: managed          # 托管：随引擎启动、崩溃自动重拉
+  run_mode: managed          # 托管：随引擎启动、崩溃自动重拉；带令牌启动 = 监控微信消息
   run: ./deskop serve        # 相对模块目录
+events: [deskop.wechat_message]
+auth:
+  emit: [deskop.wechat_message]
+  rate_limit: 120            # 每分钟最多 120 条（消息多时合并进同一轮唤醒，不会刷屏）
 config_schema: []            # 业务参数在模块自己的状态目录里（deskop config），这里不代存
 tools:
   - mcp: deskop
