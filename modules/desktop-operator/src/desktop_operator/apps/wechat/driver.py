@@ -257,6 +257,8 @@ class WeChatDriver:
         self._rng_factory = rng_factory or random.Random
         self._cv_mode = False
         """这一轮观测是否处于 CV 档（微信把界面树收起来了，靠截图重建）。"""
+        self._cv_last = False
+        """上一轮观测是不是 CV 档：发送开头用它跳过一次白读（门里马上强拍新帧）。"""
         self._prev_chat: str | None = None
         self._prev_front: int | None = None
         self._pinned: str | None = None
@@ -458,15 +460,20 @@ class WeChatDriver:
         waited = self.backend.wait_idle(timeout_s=self.foreground.idle_wait_timeout_s)
         if waited is None:
             raise Busy("你正在用电脑，没等到不碰键盘鼠标的空档")
+        if self.tracer is not None:
+            self.tracer.log("wechat.front-wait", ok=True, seconds=round(waited, 2))
         if self.backend.activate(self.pid) is None:
             raise OperatorError("没能把微信提到前台", code="activate_failed")
         # 激活是异步的：窗口要等 macOS 把它变成 key window 才收点击（实测 0.25 秒
         # 不够——激活后立刻点的搜索框会被整个吞掉）。轮询到前台确认真归位再动手。
+        took_over = self._clock()
         for _ in range(12):
             self._sleep(0.25)
             if self.backend.front_pid() == self.pid:
                 self._sleep(0.4)   # 前台归位后再稳一下，Qt 才收得进第一下点击
                 self._close_stray_windows()
+                if self.tracer is not None:
+                    self.tracer.log("wechat.front-activate", ok=True, seconds=round(self._clock() - took_over, 2))
                 return
 
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
@@ -858,9 +865,11 @@ class WeChatDriver:
         重名歧义），才认「已开着」；有歧义或看不见列表就不赌，走搜索（那条路自己会带
         全名别名核验）。"""
         self._last_title_read = ""
-        for _ in range(3):
+        for attempt in range(3):
             read = self._observe(force=not self._last_title_read)[1].chat_name or ""
             self._last_title_read = read
+            if self.tracer is not None:
+                self.tracer.log("wechat.gate-read", attempt=attempt, read=read)
             if self._target_matches(read, name, None):
                 return True
             if self._cv_mode and self._row_selected(name):
@@ -1038,7 +1047,10 @@ class WeChatDriver:
                                   replayed=True, reason="这个 client_msg_id 之前已经发出过，不重复发",
                                   steps=["replayed"], detail={"chars": len(text), "first_seconds": earlier.get("seconds")})
         self.quota.check(name)
-        idx, state = self._ensure_ax_tree(*self._observe())  # 先确认界面树活着，别在塌掉的树上找控件
+        if self._cv_last:
+            idx = None   # CV 档：门里马上强拍新帧，这里再整读一遍是白拍（12-09 计时实证省 ~0.4s）
+        else:
+            idx, state = self._ensure_ax_tree(*self._observe())  # 先确认界面树活着，别在塌掉的树上找控件
         opened = self.open_chat(name)
         target = opened.resolved or name   # 简称搜索点中的是全名行，后续核验认全名（resolved）
         mark("open")
@@ -1049,7 +1061,7 @@ class WeChatDriver:
                 raise WrongChat("要写入时，当前打开的不是指定的会话", detail={"chat": mask(name)})
             if "\n" in text or "\r" in text:
                 raise OperatorError("消息里不能有换行：逐段输入会把回车当成发送", code="multiline_text")
-            element = idx.get(SELECTORS["input"])
+            element = idx.get(SELECTORS["input"]) if idx is not None else None
             if self._cv_mode:
                 # CV 档：没有树上的输入框元素，点一下输入框放焦点（等于人点输入框）
                 self._ensure_front()
