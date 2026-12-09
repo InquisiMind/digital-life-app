@@ -74,6 +74,60 @@ def instance_keywords_from_config(cfg: dict) -> list[str]:
     return [k for k in merged if k and not (k in seen or seen.add(k))]
 
 
+def _norm_syl(syl: str) -> str:
+    """音节归一：容忍尾鼻音 -n 丢失（man→ma）。
+
+    「小满」被 ASR 误写成「小马」的形态=alveolar 尾鼻音被吃掉
+    （mǎn→mǎ），是转写后唤醒漏检的最高频来源。只剥 -n 不剥 -ng：
+    mang（忙）与 ma/man 不归并——「有点小忙」是真实常用语，纳入
+    容差会高频误醒。两侧对称归一，声调已由 lazy_pinyin 去除。"""
+    if syl.endswith("n") and not syl.endswith("ng"):
+        return syl[:-1]
+    return syl
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def wake_hit_in_text(text: str, keywords) -> str | None:
+    """唤醒判定（转写后，zhp 2026-12-09 两层模型定调）：热词表管转写偏置
+    （让 ASR 尽量写出「小满」），本函数管转写之后——哪怕写成同音词
+    「小马/小妈」也要认出是在叫它。
+
+    字面子串优先（快路径），未中再走拼音网：音节去调 + 鼻音尾容差，
+    滑窗对齐。单字关键词（伪触发面太大）与非中文词不走拼音网。
+    返回命中的关键词（规范形式），无则 None。误触发面（小蚂蚁这类
+    含唤醒词音的更长词）按宁误醒不漏醒原则接受（2026-12-03 定调）。"""
+    if not text or not keywords:
+        return None
+    lowered = text.lower()
+    for kw in keywords or []:
+        kw = str(kw or "").strip()
+        if kw and kw.lower() in lowered:
+            return kw
+    try:
+        from pypinyin import lazy_pinyin
+    except Exception:
+        return None
+    if not _has_cjk(text):
+        return None
+    text_syls = [s for s in lazy_pinyin(text) if s]
+    text_norm = [_norm_syl(s) for s in text_syls]
+    for kw in keywords or []:
+        kw = str(kw or "").strip()
+        if not kw or len(kw) < 2 or not _has_cjk(kw):
+            continue
+        kw_syls = [_norm_syl(s) for s in lazy_pinyin(kw) if s]
+        n = len(kw_syls)
+        if n < 2:
+            continue
+        for i in range(len(text_norm) - n + 1):
+            if text_norm[i:i + n] == kw_syls:
+                return kw
+    return None
+
+
 def build_instance_keyword_map() -> dict[str, list[str]]:
     """遍历活跃实例，构建 ``{instance_id: [wake_words]}``。"""
     try:

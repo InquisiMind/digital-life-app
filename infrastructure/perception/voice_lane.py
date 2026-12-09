@@ -73,6 +73,7 @@ def _mode_keyword(instance_id: str, transcript: str) -> Lane:
         return Lane.NORMAL
     from infrastructure.perception.voice_router import (
         instance_keywords_from_config, read_instance_perception_config,
+        wake_hit_in_text,
     )
 
     try:
@@ -84,8 +85,7 @@ def _mode_keyword(instance_id: str, transcript: str) -> Lane:
     keywords = instance_keywords_from_config(cfg)
     if not keywords:
         return Lane.NORMAL
-    text_lower = text.lower()
-    hit = next((kw for kw in keywords if kw and str(kw).lower() in text_lower), None)
+    hit = wake_hit_in_text(text, keywords)
     if hit:
         logger.info("voice_lane: FAST（唤醒词命中 %s）instance=%s text=%s",
                     hit, instance_id[:8], text[:40])

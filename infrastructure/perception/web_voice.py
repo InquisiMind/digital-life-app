@@ -4054,10 +4054,14 @@ class WebVoiceSession:
         """句级关键词哨兵：返回命中的关键词（无则 None）。"""
         if not self._in_silent() or not text:
             return None
-        for kw in self._silent_keywords:
-            if kw and kw in text:
-                return kw
-        return None
+        try:
+            from infrastructure.perception.voice_router import wake_hit_in_text
+            return wake_hit_in_text(text, self._silent_keywords)
+        except Exception:
+            for kw in self._silent_keywords:
+                if kw and kw in text:
+                    return kw
+            return None
 
     def _emit_to_instance(self, text: str, *, in_progress: bool = False,
                           speaker_label: str = "",
