@@ -1094,7 +1094,8 @@ class WeChatDriver:
                 state = self._observe(force=True)[1]
                 if self.tracer is not None:
                     self.tracer.log("wechat.readback-round", attempt=attempt, seconds=round(self._clock() - _round_at, 2),
-                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""))
+                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""),
+                                    alt_len=len(opened.resolved or ""))
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
                 chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
                     or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底
@@ -1166,7 +1167,9 @@ class WeChatDriver:
                                  detail=detail)
             if "write" in steps:
                 try:
-                    self._clear_ours(text)   # 打出去一半炸了的字残留在别人输入框里，最误事
+                    # 这个会话这轮我们打过字，残留几乎必然是我们的：无条件清
+                    # （12-09 定调「只要有残留就直接清」）；读数错也不留脏
+                    self._clear_input(expected=text)
                 except OperatorError:
                     pass
             self._restore_front()   # 失败的发送也不许把前台留在微信（14:21 残留实证）
@@ -1264,10 +1267,14 @@ class WeChatDriver:
         self._sleep(0.15)
 
     def _clear_input(self, *, expected: str) -> None:
-        """只清掉我们自己弄进去的字：框里是它的全文，或是打字中途留下的前缀。别的内容不动。"""
+        """无条件清空（12-09 用户定调：只要有残留就直接清）。
+
+        旧版要求读回能证明是我们打的（全文或前缀）才清——OCR 读错时（草稿重叠读、
+        噪字）反而留脏。这一步只从失败路径调用：要么我们打了字（残留几乎必然是我们的），
+        要么按了发送键没清空（框里就是没发出去的原文）。"""
         idx, state = self._observe()
         value = state.value or ""
-        if value == expected or (value and expected.startswith(value)):
+        if True:
             if self._cv_mode:
                 # CV 档没有可写的输入框元素：点进输入框，全选、删除
                 self._ensure_front()
@@ -1344,12 +1351,11 @@ class WeChatDriver:
         typist.type_text(text)
 
     def _clear_ours(self, text: str) -> None:
-        """清掉我们自己打进去的字：整段对上、或打到一半的前缀（text 的开头，含单字）。
+        """只清我们自己打的字：整段对上、或打到一半的前缀（text 的开头）。
 
-        这个清理只从「我们打字的失败路径」调用：打字逐段进，中途炸掉留下的必然是
-        text 的前缀，在途的那几个字也是我们打的。别人的草稿不会恰好是我们要发的
-        那句话的开头。
-        """
+        服务于「打字途中会话被切走」场景：焦点落到的别的会话里可能是人正在打的草稿，
+        读数对不上就绝不能动（宁留脏不误删）。我们自己那个会话的失败清空走
+        _clear_input（无条件，12-09 定调）。"""
         idx, state = self._observe()
         value = (state.value or "").strip()
         if not value:

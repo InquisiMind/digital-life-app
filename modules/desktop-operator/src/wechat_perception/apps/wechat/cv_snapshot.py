@@ -394,7 +394,14 @@ def input_state(screen: CVScreen) -> InputState:
     found = input_strip(screen)
     input_box = found[0] if found else screen.profile.box("input", screen.win_chat)
     draft_lines = screen.ocr(input_box)
-    value = "\n".join(line.text for line in draft_lines) if draft_lines else ""
+    # 去重：宽面板的裁剪会让 Vision 对同一条草稿出两条重叠假设（12-09 实证：36 字的
+    # 一行读成 37+36 两条、join 成 74，读回门全拦死）。行心几乎同高的只留最长那条。
+    kept: list = []
+    for line in sorted(draft_lines, key=lambda l: len(l.text), reverse=True):
+        cy = CVScreen.line_cy(line)
+        if all(abs(cy - CVScreen.line_cy(k)) > (line.box[3] - line.box[1]) * 0.6 for k in kept):
+            kept.append(line)
+    value = "\n".join(line.text for line in kept) if kept else ""
     if _placeholderish(value):
         value = ""
 
