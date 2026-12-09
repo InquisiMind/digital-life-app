@@ -347,3 +347,34 @@ def test_row_selected_needs_the_emerald_band() -> None:
     rect(img, (485, 0, W, 55), WHITE)
     rect(img, row, GREEN)
     assert cv_snapshot.row_selected(make_screen(img, []), row) is False
+
+
+# ---- 工具条点位：裁剪偏移 ---------------------------------------------------------------------
+
+
+def test_toolbar_points_map_blob_centers_back_to_global(tmp_path=None) -> None:
+    """连通块下标是裁剪数组里的：必须加回裁剪起点再 to_global。
+
+    12-10 实弹教训：漏加这一步时点位整体平移到窗口左上角（点了标题栏还以为点中了
+    文件按钮）。这份假的 screen 用真 Frame 的换算，偏移错了这条必红。
+    """
+    import numpy as np
+    from wechat_perception.frame import Frame
+    from wechat_perception.types import WindowTarget
+
+    target = WindowTarget(pid=1, bundle_id="com.tencent.xinWeChat", app_name="微信", window_id=1, title="微信",
+                          bounds=(100.0, 200.0, 700.0, 800.0), scale=2.0, on_screen=True)
+    height = width = 1200  # 2x 于窗口 (600x600)
+    rgba = np.full((height, width, 4), 255, dtype=np.uint8)
+    frame = Frame(frame_id="t", captured_at=0.0, target=target, width=width, height=height, rgba=rgba)
+    screen = CVScreen(frame, ocr=None)
+    screen.win_chat = (200.0, 200.0, 700.0, 800.0)  # 聊天面板从 x=200 起；带 = y 740..791
+    # 三个图标块，画在帧像素坐标（裁剪区起点 (200, 1080)）：中心 (260,1130) (330,1130) (400,1130)
+    for cx in (260, 330, 400):
+        rgba[1120:1140, cx - 10:cx + 10, :3] = 40
+    points = cv_snapshot.toolbar_icon_points(screen)
+    assert len(points) == 3
+    # 全局中心 = 像素/scale + 窗口原点：(260/2+100, 1130/2+200) = (230, 765)…
+    for (x, y), (ex, ey) in zip(points, ((230.0, 765.0), (265.0, 765.0), (300.0, 765.0))):
+        assert abs(x - ex) <= 2.0 and abs(y - ey) <= 2.0, (x, y)
+    assert points[0][1] > 700  # 不是窗口顶上那一圈

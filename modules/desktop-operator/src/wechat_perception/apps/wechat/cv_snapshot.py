@@ -480,7 +480,9 @@ def toolbar_icon_points(screen: "CVScreen") -> list[tuple[float, float]]:
         w_px, h_px = max(gx) - min(gx), max(gy) - min(gy)
         if not (8 <= w_px / sx <= 60 and 6 <= h_px / sy <= 60):
             continue   # 不是图标：噪点、草稿残墨、面板压边
-        out.append(screen.frame.to_global((min(gx) + max(gx)) / 2, (min(gy) + max(gy)) / 2))
+        # 连通块下标是裁剪数组里的，先加回裁剪起点才是整帧像素下标（12-10 实弹教训：
+        # 漏加这一步，点位全跑到窗口左上角，点了标题栏还自以为点中了文件按钮）。
+        out.append(screen.frame.to_global(a_l + (min(gx) + max(gx)) / 2, a_t + (min(gy) + max(gy)) / 2))
     out.sort()
     return out
 
