@@ -26,6 +26,58 @@ def _env_on() -> bool:
     return v not in ("0", "false", "off", "no")
 
 
+def standby_local_enabled() -> bool:
+    """值守本地闸开关（DIGITAL_LIFE_STANDBY_LOCAL，缺省开；0/false/off 关）。
+
+    2026-12-09 zhp 拍板切流：值守期人声不上云——本地 SenseVoice 分段
+    转写，含唤醒词才升级云流（质量验证数：CER 1.6%/唤醒召回 8/8）。"""
+    v = (os.environ.get("DIGITAL_LIFE_STANDBY_LOCAL") or "1").strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+class StandbySegmenter:
+    """值守本地分段器：人声帧攒段，静音收口（纯逻辑，无 IO）。
+
+    段语义与云路 VAD 门同构：vad_speech 帧进段；短静音（词间停顿）继续
+    攒；静音超 QUIET_END_S 收口为一「句」。MIN_SEGMENT_BYTES 以下的段
+    （呼吸/碰撞噪点）收口为空字节串丢弃。播报期弃权由调用方把关（不喂帧）。"""
+    QUIET_END_S = 1.2
+    MIN_SEGMENT_BYTES = 3200   # 16k*2B=32KB/s，0.1s 以下不算话
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.last_speech: float | None = None   # None=无话中（0.0 是合法锚点）
+
+    def absorb(self, pcm: bytes, vad_speech: bool, now: float):
+        """喂一帧（仅过门帧）。返回收口的段字节（b""=噪点弃），未收口 None。"""
+        if vad_speech:
+            if (self.buf and self.last_speech is not None
+                    and now - self.last_speech > self.QUIET_END_S):
+                out = self._close()
+                self.buf.extend(pcm)
+                self.last_speech = now
+                return out
+            self.buf.extend(pcm)
+            self.last_speech = now
+            return None
+        if (self.buf and self.last_speech is not None
+                and now - self.last_speech > self.QUIET_END_S):
+            return self._close()
+        return None
+
+    def _close(self) -> bytes:
+        out = bytes(self.buf)
+        self.buf.clear()
+        self.last_speech = None
+        return out if len(out) >= self.MIN_SEGMENT_BYTES else b""
+
+    def flush(self) -> bytes:
+        """强制收口（会话停止/值守退出时调用）。"""
+        if not self.buf:
+            return b""
+        return self._close()
+
+
 _INITIALS = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
              "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w")
 

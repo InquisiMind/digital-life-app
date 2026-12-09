@@ -76,12 +76,19 @@ def _echo_norm(s: str) -> str:
     return _ECHO_STRIP_RE.sub("", s or "")
 
 
+def echo_gate_mode() -> str:
+    """回声闸档位（DIGITAL_LIFE_ECHO_GATE）：enforce（缺省，2026-12-09 zhp
+    拍板「做过了就放上去」）/ shadow（只记日志）/ off（全放行）。"""
+    v = (os.environ.get("DIGITAL_LIFE_ECHO_GATE") or "enforce").strip().lower()
+    return v if v in ("enforce", "shadow", "off") else "enforce"
+
+
 def echo_gate_shadow_verdict(text: str, now: float | None = None) -> str:
     """回声自食判别（shadow 口径）：命中返回判定描述，未命中返回空串。
 
     出句落在「播放窗+2s 尾巴」内且文本与刚播高度吻合 → 判回声。
     文本不同 = 真插话，永远放行（误伤插话比漏放回声更伤）。
-    enforce 由调用方决定（现 shadow 只观察不拦）。"""
+    enforce 与否由调用方按 echo_gate_mode() 决定。"""
     try:
         import difflib
 

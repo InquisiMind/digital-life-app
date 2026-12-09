@@ -63,3 +63,16 @@ def test_ring_bounded():
         _record_played_text(f"第{i}句话")
     from infrastructure.perception.voice_output import recent_played_texts
     assert len(recent_played_texts()) == 8   # maxlen=8 环形
+
+
+def test_gate_mode_default_enforce(monkeypatch):
+    """档位闸（2026-12-09 zhp 拍板「做过了就放上去」）：缺省 enforce。"""
+    from infrastructure.perception.voice_output import echo_gate_mode
+    monkeypatch.delenv("DIGITAL_LIFE_ECHO_GATE", raising=False)
+    assert echo_gate_mode() == "enforce"
+    monkeypatch.setenv("DIGITAL_LIFE_ECHO_GATE", "shadow")
+    assert echo_gate_mode() == "shadow"
+    monkeypatch.setenv("DIGITAL_LIFE_ECHO_GATE", "off")
+    assert echo_gate_mode() == "off"
+    monkeypatch.setenv("DIGITAL_LIFE_ECHO_GATE", "whatever")
+    assert echo_gate_mode() == "enforce"   # 非法值归缺省

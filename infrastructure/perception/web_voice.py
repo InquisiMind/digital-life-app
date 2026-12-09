@@ -441,6 +441,12 @@ class WebVoiceSession:
             self._barge_scope = "user"
         self._local_asr_stream = None
         self._local_finalize_inflight = False   # 转写 worker 在跑（tick 不叠发）
+        # 值守本地闸（2026-12-09 zhp 拍板切流）：值守期人声不上云，攒本地
+        # SenseVoice 分段转写，含唤醒词才 preroll+升级云流。懒构建见
+        # _standby_local_active；False=已探明不可用（防每帧重探）。
+        self._standby_local_asr = None
+        self._standby_seg = None
+        self._standby_upgrading = False
         if _provider == "sensevoice":
             # 本地 ASR（2026-11-07 三档产品，zhp"开源版免费好用"）：零凭据零外发，
             # 终断后整段转写（无 partial 草稿——说完直接出全文），下游 on_sentence
@@ -1234,6 +1240,74 @@ class WebVoiceSession:
             acc += v * v
         return (acc / len(a)) ** 0.5
 
+    def _standby_local_active(self) -> bool:
+        """值守本地闸是否生效（懒构建：env 开+SenseVoice 模型可用）。"""
+        from infrastructure.perception.audio_sense.standby import (
+            StandbySegmenter, standby_local_enabled,
+        )
+        if not standby_local_enabled():
+            return False
+        if self._standby_local_asr is None:
+            try:
+                from infrastructure.perception.local_speech import LocalSenseVoiceASR
+                asr = LocalSenseVoiceASR()
+                if not asr.available():
+                    logger.info("standby local off: sensevoice 模型不可用"
+                                "——值守回退云流（宁可烧钱不能聋）")
+                    self._standby_local_asr = False
+                    return False
+                self._standby_local_asr = asr
+                self._standby_seg = StandbySegmenter()
+                logger.info("standby local armed: 值守期人声转本地 SenseVoice"
+                            "（含唤醒词才升级云流）")
+            except Exception as exc:
+                logger.info("standby local off: %s", exc)
+                self._standby_local_asr = False
+                return False
+        return self._standby_local_asr is not False
+
+    def _standby_local_gate(self, pcm: bytes, vad: bool) -> None:
+        """值守本地段的帧级处理：攒段/收口（收口段交异步裁判）。"""
+        if getattr(self, "floor_active", False):
+            return   # 播报期弃权：小满自己的 TTS 不进段（自食防线）
+        out = self._standby_seg.absorb(pcm, vad, time.time())
+        if out:
+            threading.Thread(target=self._standby_local_judge, args=(out,),
+                             name="standby-local-judge", daemon=True).start()
+
+    def _standby_local_judge(self, pcm: bytes) -> None:
+        """段裁判：本地转写→唤醒判定→命中则 preroll+升级云流重转写。"""
+        try:
+            text = self._standby_local_asr.transcribe(pcm, 16000)
+        except Exception as exc:
+            logger.info("standby local transcribe failed: %s", exc)
+            return
+        if not text:
+            return
+        logger.info("standby local heard: %r", text[:40])
+        try:
+            from infrastructure.perception.voice_router import wake_hit_in_text
+            kw = wake_hit_in_text(text, self._silent_keywords)
+        except Exception:
+            kw = next((k for k in self._silent_keywords
+                       if k and str(k) in text), None)
+        if not kw:
+            return
+        logger.info("standby local: 唤醒命中 %s → preroll+升级云流", kw)
+        cap = voice_stream.preroll_cap(lazy=True, stream_absent=True)
+        proceed = False
+        with self._stream_lock:
+            if (self._stream is None and not self._stream_creating
+                    and not self._standby_upgrading):
+                self._standby_upgrading = True
+                self._preroll.extend(pcm[-cap:])   # 本段补进预滚，云流重转写
+                proceed = True
+        if proceed:
+            try:
+                self._gate_opened()   # 复用懒开流：kick_reopen+就绪补喂 preroll
+            finally:
+                self._standby_upgrading = False
+
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
         """睡着期开流判定；流开着/本地档/VAD 不可用一律放行（见上注释）。"""
         if self._stream is not None:
@@ -1242,6 +1316,17 @@ class WebVoiceSession:
             return True   # 本地 ASR 档零计费，不分流
         if vad_speech is None:
             return True   # VAD 不可用走能量门老路，不叠加判定
+        # 值守本地闸（2026-12-09 zhp 拍板切流，DIGITAL_LIFE_STANDBY_LOCAL）：
+        # 值守期人声不上云——攒本地 SenseVoice 分段转写，含唤醒词→段塞
+        # preroll+升级云流重转写（云流接手后本函数顶部旁路即恢复常态）；
+        # 未命中→只记日志（背景收集 v1 挂账，本地文本不混正账）。模型缺失/
+        # 开关关自动回退现行为（宁可烧钱不能聋）。播报期弃权（TTS 自食
+        # 防线，与声纹 A 刀「播报期识别弃权」同构）。
+        if self._in_silent() and self._standby_local_active():
+            if self._stream_creating or self._standby_upgrading:
+                return True   # 升级中：帧照走 preroll，云流就绪即接管
+            self._standby_local_gate(pcm, bool(vad_speech))
+            return False      # 值守期一律不开云流
         mode = (os.getenv("ASR_GATE_MODE") or "shadow").strip().lower()
         if mode == "off":
             return True
@@ -3687,13 +3772,19 @@ class WebVoiceSession:
             _intr_text, _cut_pos = "", None
         if not self._in_silent():
             self._last_dialogue_voice_at = time.time()   # 对话提交=活动（自动静默基准）
-        # 回声自食闸（shadow 先行，2026-12-08 zhp 回声问题优先）：definite 与
-        # 刚播文本高度吻合=自己的 TTS 被 ASR 转回来了（23:18 实锤），enforce
-        # 前只记日志观察一夜。真插话文本不同，永远放行。
+        # 回声自食闸（2026-12-08 zhp 回声问题优先；12-09 拍板 enforce 放上去）：
+        # definite 与刚播文本高度吻合=自己的 TTS 被 ASR 转回来了（23:18 实锤）。
+        # 档位 echo_gate_mode()：enforce 拦截不投递 / shadow 只记日志 / off 放行。
+        # 真插话文本不同，永远放行。
         try:
-            from infrastructure.perception.voice_output import echo_gate_shadow_verdict
+            from infrastructure.perception.voice_output import (
+                echo_gate_mode, echo_gate_shadow_verdict,
+            )
             _echo_v = echo_gate_shadow_verdict(text)
             if _echo_v:
+                if echo_gate_mode() == "enforce":
+                    logger.info("echo gate[enforce] dropped: %s", _echo_v)
+                    return
                 logger.info("echo gate[shadow]: %s", _echo_v)
         except Exception:
             pass
