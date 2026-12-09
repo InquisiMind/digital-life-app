@@ -441,16 +441,32 @@ def _capture_window_via_helper(
     # 助手会整段卡满超时——14:21 FTZ 轮实证（三轮读回各 12.4s，字打好却没发出去）。
     # 同一帧重试通常立刻就好，别让一记抖动把整条发送判死。
     last_timeout: Exception | None = None
+    import logging
+    import time as _time
+
+    _t0 = _time.perf_counter()
+    _lock_wait = 0.0
+    _runs: list[float] = []
     for _ in range(2):
+        _lock_at = _time.perf_counter()
         with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
+            _lock_wait += _time.perf_counter() - _lock_at
             try:
+                _run_at = _time.perf_counter()
                 proc = runner([str(path), spec], capture_output=True, timeout=HELPER_TIMEOUT_S)
+                _runs.append(round(_time.perf_counter() - _run_at, 2))
                 last_timeout = None
                 break
             except subprocess.TimeoutExpired as exc:
+                _runs.append(round(_time.perf_counter() - _run_at, 2))
                 last_timeout = exc
             except (OSError, subprocess.SubprocessError) as exc:
                 raise FrameError(f"截图助手跑不起来：{exc}") from None
+    if _time.perf_counter() - _t0 > 1.0:
+        # 秒表（12-09 治单次发送中途卡顿）：慢在「等锁」（有人在抢助手）还是「助手本身」
+        # （系统截图服务排队），两种病两个方子，账要分开记。
+        logging.getLogger(__name__).warning(
+            "截图慢：总 %.1fs = 等锁 %.1fs + 助手 %s", _time.perf_counter() - _t0, _lock_wait, _runs)
     if last_timeout is not None:
         raise FrameError(f"截图助手 {HELPER_TIMEOUT_S:.0f} 秒内没有返回") from last_timeout
     if proc.returncode != 0:

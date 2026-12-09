@@ -1088,9 +1088,12 @@ class WeChatDriver:
             # 强拍新帧重读三轮，任何一帧对上就继续。
             value_ok = False
             chat_ok = False
-            for _ in range(3):
+            for attempt in range(3):
                 mark("readback")
+                _round_at = self._clock()
                 state = self._observe(force=True)[1]
+                if self.tracer is not None:
+                    self.tracer.log("wechat.readback-round", attempt=attempt, seconds=round(self._clock() - _round_at, 2))
                 value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
                 chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
                     or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底
