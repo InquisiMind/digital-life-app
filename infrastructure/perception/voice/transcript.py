@@ -107,8 +107,17 @@ class UtteranceBuffer:
             br = "tail"
         else:
             # 句内回改（ASR 中段修订）：与旧 live 对齐取整条最新；再不行保守整条
-            self.live = t
-            br = "reset"
+            delta = self._prev_definite_revision(ts)
+            if delta is not None:
+                # 上一句定稿的修订重发（2026-12-09 实弹：definite「哎，小满，
+                # 现在几点了？」已投递，服务端对同段缓冲出修订 partial
+                # 「买小满，现在几点了」——key 未变、域对齐失效，整条落 live
+                # 被停吐 flush 二次投递，TA 答两遍）。只补增量，纯修订清空。
+                self.live = t[self._offset_of(t, len(ts) - len(delta)):] if delta else ""
+                br = "prev-definite-revision"
+            else:
+                self.live = t
+                br = "reset"
         logger.info(
             "[buf-trace] partial in=%r key=%s consumed=%r -> %s live=%r done=%d",
             t[:24], (key or "-")[-8:], self._sent_consumed[:24],
@@ -198,6 +207,30 @@ class UtteranceBuffer:
             return None
         last = blocks[-1]
         return ss[last.b + last.size:]
+
+    def _prev_definite_revision(self, ts: str) -> str | None:
+        """partial 对**上一句定稿**的修订对齐（2026-12-09 实弹新案）。
+
+        definite 投递后服务端对同段缓冲出修订 partial（key 未变、解码细化
+        「哎→买」），域对齐域（_sent_consumed=该定稿全文）仍有效但分支走
+        reset——整条修订落 live，停吐 flush 二次投递，TA 答两遍。对齐域取
+        _sent_consumed（上一句定稿，投递后仍持有，feed_partial 不动它），
+        阈值=覆盖 ≥ max(6, 0.6*来句)——6 字下限挡「嗯↔呢」级噪声，放行
+        短句修订（_align_delivered 的 12 字门槛罩不住 8 字实弹案）。
+
+        返回剥标点空格域的增量（纯修订=""，非修订=None）。已知取舍与
+        _align_delivered 同：用户原样复读刚说过的短句会被并入修订——
+        重复的代价远大于漏。"""
+        ps = self._strip(self._sent_consumed)
+        if not ps or not ts or ps == ts:
+            return None
+        sm = difflib.SequenceMatcher(None, ps, ts, autojunk=False)
+        blocks = [b for b in sm.get_matching_blocks() if b.size >= 2]
+        covered = sum(b.size for b in blocks)
+        if covered < max(6, int(0.6 * len(ts))):
+            return None
+        last = blocks[-1]
+        return ts[last.b + last.size:]
 
     def _enqueue_unmatched(self, s: str, ss: str) -> str:
         """句域对齐失败/无出队域的 definite 收口：先试跨句修订对齐——

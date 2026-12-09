@@ -2480,3 +2480,48 @@ def test_stream_error_is_logged_by_the_engine(cfg, marker, caplog):
         'voice-asr error: sauc code=55000000: {"error":"internal error"}']
     assert [m for m in pushed if m.get("type") == "asr_error"] == [
         {"type": "asr_error", "message": 'sauc code=55000000: {"error":"internal error"}'}]
+
+
+# ── 修订网·partial 对上一句定稿的修订拦截（2026-12-09 实弹案）──────────────
+
+def _raw_buf():
+    from infrastructure.perception.voice.transcript import UtteranceBuffer
+    return UtteranceBuffer()
+
+
+def test_revision_partial_of_delivered_definite_dropped():
+    """definite 投递后服务端修订重发（哎→买，8 字短句）：入口清空 live，
+    停吐 flush 不再二次投递（15:04:39/43 TA 答两遍实锤）。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？")
+    assert b.consume(force=True) == "哎，小满，现在几点了？"   # 首次投递
+    b.feed_partial("买小满，现在几点了")                       # 服务端修订
+    assert b.consume(force=True, with_unconfirmed=True) == ""   # 不二投
+
+
+def test_revision_partial_with_tail_extra_delivers_delta_only():
+    """修订带真实增量：只补尾巴，不整条重发。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？")
+    b.consume(force=True)
+    b.feed_partial("小满，现在几点了啊")
+    assert b.consume(force=True, with_unconfirmed=True) == "啊"
+
+
+def test_new_sentence_after_definite_not_suppressed():
+    """真新句（与上一句定稿低重叠）：照常进 live 可投递。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？")
+    b.consume(force=True)
+    b.feed_partial("帮我看看明天的日程")
+    assert b.consume(force=True, with_unconfirmed=True) == "帮我看看明天的日程"
+
+
+def test_growing_partial_of_new_sentence_not_suppressed():
+    """新句渐进 partial（prefix 不匹配走 reset 的常态）：逐条整条 live，不误拦。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？")
+    b.consume(force=True)
+    b.feed_partial("你帮我打开第")
+    b.feed_partial("你帮我打开第，你帮我打开就好了")
+    assert b.consume(force=True, with_unconfirmed=True) == "你帮我打开第，你帮我打开就好了"

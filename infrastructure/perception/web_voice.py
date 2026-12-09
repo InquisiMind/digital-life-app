@@ -1257,6 +1257,10 @@ class WebVoiceSession:
                 if not asr.available():
                     logger.info("standby local off: sensevoice 模型不可用"
                                 "——值守回退云流（宁可烧钱不能聋）")
+                    _report_alert("standby_local_asr_off",
+                                  "值守本地转写降级：SenseVoice 模型不可用，"
+                                  "值守期回退云流（宁可烧钱不能聋）",
+                                  self.instance_id)
                     self._standby_local_asr = False
                     return False
                 self._standby_local_asr = asr
@@ -1265,6 +1269,10 @@ class WebVoiceSession:
                             "（含唤醒词才升级云流）")
             except Exception as exc:
                 logger.info("standby local off: %s", exc)
+                _report_alert("standby_local_asr_off",
+                              f"值守本地转写降级：SenseVoice 构建失败（{exc}），"
+                              "值守期回退云流（宁可烧钱不能聋）",
+                              self.instance_id)
                 self._standby_local_asr = False
                 return False
         return self._standby_local_asr is not False
@@ -1307,8 +1315,11 @@ class WebVoiceSession:
                                          f"{_unknown_speaker()}：{text}"))
             return
         logger.info("standby local: 唤醒命中 %s → 本地文本直接投递+开流接后续", kw)
-        with self._sentence_gate_lock:   # 与云流 reader 回调互斥（毫秒级串行）
-            self._on_sentence(text)
+        # 直调 _on_sentence：wrapper 自带 _sentence_gate_lock 串行闸（值守
+        # 投递线程 vs 云 reader 线程毫秒互斥）。此前裁判自持外层锁再进
+        # wrapper=同线程二次加锁，threading.Lock 非重入 → 裁判线程死锁
+        # 持锁，云路全部堵死（2026-12-09 定位）。单点加锁即串行，无需外层。
+        self._on_sentence(text)
         self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
 
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
@@ -1324,11 +1335,16 @@ class WebVoiceSession:
         # 文本直接投递（文本交接）+开流接后续话；未命中→进值守背景账。
         # 模型缺失/开关关自动回退现行为（宁可烧钱不能聋）。播报期弃权
         # （TTS 自食防线，与声纹 A 刀「播报期识别弃权」同构）。
-        if self._in_silent() and self._standby_local_active():
-            if self._stream_creating:
-                return True   # 开流中：帧照走 preroll，云流就绪即接管
-            self._standby_local_gate(pcm, bool(vad_speech))
-            return False      # 值守期一律不开云流
+        if self._in_silent():
+            if self._standby_local_active():
+                if self._stream_creating:
+                    return True   # 开流中：帧照走 preroll，云流就绪即接管
+                self._standby_local_gate(pcm, bool(vad_speech))
+                return False      # 值守期一律不开云流
+            # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
+            # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋
+            # （2026-12-09 实弹：模型探明失败静默降级，说三句零转写）。
+            return True
         mode = (os.getenv("ASR_GATE_MODE") or "shadow").strip().lower()
         if mode == "off":
             return True

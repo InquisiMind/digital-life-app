@@ -84,6 +84,7 @@ def _session(fake_asr=None, silent=True):
     from infrastructure.perception.audio_sense.standby import StandbySegmenter
 
     s = WebVoiceSession.__new__(WebVoiceSession)
+    s.instance_id = "test"    # 降级告警参数（生产 __init__ 必有，桩同形）
     s._stream = None
     s._stream_creating = False
     s._standby_local_asr = fake_asr if fake_asr is not None else _FakeASR("")
@@ -197,3 +198,25 @@ def test_judge_transcribe_fail_silent():
     s = _session(fake_asr=_Boom())
     s._standby_local_judge(b"\x01" * 8000)   # 不抛即过
     assert not s.sentences and s._silent_buf == []
+
+
+def test_judge_delivers_through_real_wrapper_lock():
+    """裁判直调 _on_sentence（真 wrapper+真锁+桩 impl）：验证接线与串行闸
+    单点性。历史上裁判自持外层锁再进 wrapper=同线程二次加锁，Lock 非重入
+    死锁持锁、云路全堵（2026-12-09 定位）——本用例若回退旧写法会挂死。"""
+    s = _session(fake_asr=_FakeASR("小满在吗"))
+    s._on_sentence_impl = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
+    del s._on_sentence   # 露出类上真 wrapper（_session 桩只遮实例属性）
+    s._standby_local_judge(b"\x01" * 8000)
+    assert s.sentences == ["小满在吗"]
+    assert s.kick_calls == [1]
+
+
+def test_gate_fallback_permits_cloud_when_local_down():
+    """本地层不可用（探明 False）：静默期帧放行走云路（真回退）——
+    此前落旧 ASR_GATE 门+关流=值守期整段聋（12-09 实弹三句零转写）。"""
+    s = _session()
+    s._standby_local_asr = False        # 探明不可用 memo（active() 短路）
+    assert s._standby_local_active() is False
+    assert s._wake_gate_permits(b"\x01" * 3200, True) is True   # 放行开云流
+    assert len(s._standby_seg.buf) == 0                         # 不进本地段
