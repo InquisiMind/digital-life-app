@@ -198,19 +198,6 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
     assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
 
 
-def test_title_band_diff_unchanged_is_zero_for_identical_pixels() -> None:
-    """像素 diff 快路的纯函数：一样≈0（截屏无传感器噪声），不一样大，尺寸变了说不准。"""
-    import numpy as np
-    from desktop_operator.apps.wechat.driver import title_band_diff
-
-    a = np.full((30, 200, 3), 250, dtype=np.uint8)
-    assert title_band_diff(a, a.copy()) == 0.0
-    b = a.copy()
-    b[5:15, 40:120] = 60          # 名字变了：黑字进白带
-    assert title_band_diff(a, b) > 2.0
-    assert title_band_diff(a, b[:20]) is None
-
-
 def test_search_click_point_uses_panel_reference() -> None:
     """搜索框点位按列表面板参照：面板自检成功时落点在真搜索框横带内（面板左半、窗顶）。"""
     from desktop_operator.apps.wechat.driver import _search_click_point
@@ -285,27 +272,15 @@ def test_candidate_elements_numbered_top_down_with_sections() -> None:
     assert [section for _eid, _line, section in table2] == ["联系人区", "网页建议区"]
 
 
-def test_typing_guard_fast_path_skips_the_ocr(tmp_path) -> None:
-    """像素说「没变」的段间守门直接放行，不跑整窗识别——打字「看着卡住」的主要来源。"""
-    import numpy as np
+def test_typing_guard_passes_when_the_chat_is_still_the_target(tmp_path) -> None:
+    """守门：会话没变就放行（急停和读层都不触发多余动作）。
 
+    像素 diff 快路已随盲打改造删除（band_ref 白付一次整窗截图，最坏 18.5s，
+    33.33s 摸鱼人轮实证）；守门只剩 OCR 路，留给树写路。"""
     world = World(current=FTS)
     driver, _, _, _ = build(world, tmp_path)
-    calls = []
-    driver._title_band_unchanged = lambda ref: calls.append("fast") or True
-    driver._typing_guard(FTS, "你好", band_ref=np.zeros((4, 4, 3), dtype=np.uint8))()
-    assert calls == ["fast"] and world.keys == []   # 没触发任何读层动作
-
-
-def test_typing_guard_fast_path_unsure_falls_back_to_ocr(tmp_path) -> None:
-    """像素说不准（None）→ 原样走 OCR 守门，安全不放松。"""
-    import numpy as np
-
-    world = World(current=OTHER_CHAT)
-    driver, _, _, _ = build(world, tmp_path)
-    driver._title_band_unchanged = lambda ref: None
-    with pytest.raises(ChatChanged):
-        driver._typing_guard(FTS, "你好", band_ref=np.zeros((4, 4, 3), dtype=np.uint8))()
+    driver._typing_guard(FTS, "你好")()
+    assert world.keys == []
 
 
 def test_a_foreign_draft_in_the_switched_to_chat_is_not_touched(tmp_path) -> None:

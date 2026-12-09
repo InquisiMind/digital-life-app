@@ -142,15 +142,6 @@ class SwitchRecord:
     后续所有标题核验认原名或这个名字都行——不然长度门永远判假。"""
 
 
-def title_band_diff(band: np.ndarray | None, ref: np.ndarray) -> float | None:
-    """标题带像素 diff（守门快路的纯函数）：两帧同一画面 diff≈0（截屏是确定性拷贝），
-    会话名变了字必然变、diff 明显；带子拿不到或尺寸对不上（窗口缩放/面板线漂了）说不准，
-    返回 None 让调用方退回 OCR 守门。"""
-    if band is None or band.shape != ref.shape:
-        return None
-    return float(np.abs(band.astype(np.int16) - ref.astype(np.int16)).mean())
-
-
 def _search_click_point(bounds: Box, win_list: Box, panel_fallback_pt: float) -> Point:
     """搜索框的点击点（纯函数）。参照系必须是列表面板：比例档左侧区域按面板宽标定，
     面板宽固定、不随窗口伸缩；拿整窗比例硬算，宽窗上搜索框会被算到聊天工具栏里
@@ -259,7 +250,6 @@ class WeChatDriver:
         self._wake_tried = False
         """塌树唤醒只试一次：微信 4.2 的树门在它手里，每条消息都试一遍唤醒白等 0.5 秒。"""
         self._search_alt: str | None = None
-        self._last_band_pixels: np.ndarray | None = None
         """搜索点中的联系人行识别文本（全名）。open_chat 带出成 SwitchRecord.resolved。"""
         self.last_operation: float = clock()
 
@@ -1174,10 +1164,7 @@ class WeChatDriver:
             self._clear_input_box(element)
             mark("clear-input")
             self.quota.acquire(name)
-            # 段间守门的快路参照：确认会话没错后取一次标题带像素（复用刚拍的缓存帧，
-            # 不额外截图）。之后每段守门先比像素，说不准才跑 OCR。
-            band_ref = self._title_band_pixels(self._cv()) if self._cv_mode else None
-            self._type_like_human(element, text, target, band_ref=band_ref, alt=opened.resolved)
+            self._type_like_human(element, text, target, alt=opened.resolved)
             mark("write")
             self._sleep(0.2)
             # 读回要扛打字触发的全窗重绘：单帧会读到半绘的输入框（误报「读回不一致」，
@@ -1412,8 +1399,7 @@ class WeChatDriver:
                 "had_draft": before,
                 **({"note": "内嵌面板盖着聊天区，清没清干净读不可信；输入框点击已落在可见段左侧"} if blocked else {})}
 
-    def _type_like_human(self, element: Any, text: str, chat: str, band_ref: np.ndarray | None = None,
-                         alt: str | None = None) -> None:
+    def _type_like_human(self, element: Any, text: str, chat: str, alt: str | None = None) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
 
         首选真按键（定向投给微信进程）；读回对不上就改成分段写值，一次发送里自愈。
@@ -1430,13 +1416,20 @@ class WeChatDriver:
             # 中途切到别的应用收不到；万一用户在微信内部点了别的会话，残留由失败路径
             # 的清理兜住。急停仍然每段都看：纯内存判断，零开销。
             rng = self._rng_factory()
+            typed_at = self._clock()
+            chunks = 0
             for kind, payload in plan(text, rng=rng):
                 self.stop.check()
+                chunks += 1
                 if kind == "type":
                     self.backend.post_text(self.pid, str(payload))
                 else:
                     self._post_delete_keys(int(payload))
                 self._sleep(rng.uniform(0.02, 0.06))   # 段间小换气
+            # 打字耗时单独落账（19.5s 死税事故的教训：clear→write 之间零事件查不了案）
+            if self.tracer is not None:
+                self.tracer.log("wechat.type", seconds=round(self._clock() - typed_at, 2),
+                                chunks=chunks, chars=len(text))
             return
 
         typist = Typist(
@@ -1473,57 +1466,16 @@ class WeChatDriver:
         else:
             self.writes.set_value(idx.get(SELECTORS["input"]), "")
 
-    def _title_band_pixels(self, cv: WechatCvBackend) -> np.ndarray | None:
-        """标题带的像素矩阵，守门像素 diff 的参照。面板自检失败（win_chat=整窗）也能用，
-        只是带子取的位置偏宽——参照和后续比对用的是同一套几何，不影响"变没变"的判断。"""
-        try:
-            box = cv.screen.profile.box("title", cv.screen.win_chat)
-            l, t, r, b = cv.screen.frame.to_pixels(box)
-            px = cv.screen.pixels()[max(0, t):max(0, b), max(0, l):max(0, r)]
-            return px if px.size else None
-        except Exception:  # noqa: BLE001 - 几何或像素拿不到就退回 OCR 守门
-            return None
-
-    def _title_band_unchanged(self, ref: np.ndarray | None) -> bool | None:
-        """只截图不识别的守门：标题带和参照几乎一样 → 还是那个会话。
-
-        依据：标题带里只有会话名，名字不同像素必然不同；同一名字同一画面 diff≈0
-        （截屏是确定性拷贝，没有传感器噪声）。说不准（截不到图/带子尺寸变了/差别明显）
-        返回 None，调用方走原来的 OCR 守门——快路只省时间，绝不放松安全。"""
-        if ref is None:
-            return None
-        cv = self._cv(force=True)
-        if cv is None:
-            return None
-        band = self._title_band_pixels(cv)
-        self._last_band_pixels = band   # 滚动参照用：守门快路的「上一段画面」
-        diff = title_band_diff(band, ref)
-        return None if diff is None else diff <= 2.0
-
-    def _typing_guard(self, chat: str, text: str, band_ref: np.ndarray | None = None, alt: str | None = None):
+    def _typing_guard(self, chat: str, text: str, alt: str | None = None):
         """打字每段之间守门：先看急停，再看当前会话还是不是目标。
 
         被切走时按发送键是绝对禁止的——键盘投给进程，落到哪全看当时焦点。
         清理也只清自己：框里是全文或全文的前缀才清，混着别人草稿的原样保留。
+        （CV 档盲打不守门，这段只有树写路活着时才用。）
         """
-
-        last_band: list[np.ndarray | None] = [None]
 
         def guard() -> None:
             self.stop.check()
-            # 快路：像素 diff 说"没变"就不用跑整窗 OCR（识别一帧 0.3~2 秒，是打字
-            # 「看着卡住」的主要来源）。说不准才落到下面的 OCR 守门。
-            # 滚动参照：打字本身触发全窗重绘，和「打字前」的参照带比 diff 永远超标
-            # （12-09 摸鱼人轮实证：16 字 26 秒，段段掉 OCR）。和上一段落定的画面比，
-            # 重绘落定后 diff 归零；初始参照兜住「第一段之前没打过字」的情形。
-            ref = band_ref if last_band[0] is None else last_band[0]
-            verdict = self._title_band_unchanged(ref)
-            if verdict is True:
-                if self._last_band_pixels is not None:
-                    last_band[0] = self._last_band_pixels
-                return
-            if verdict is False and band_ref is not None and self._title_band_unchanged(band_ref) is True:
-                return
             current = self._observe()[1].chat_name
             if self._target_matches(current, chat, alt):
                 return
