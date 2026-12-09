@@ -1,16 +1,14 @@
-"""值守本地层影子观察员（2026-12-08 zhp 拍板：ASR 降级——静默期音频不上云）。
+"""值守本地层（2026-12-08 立项 ASR 降级；12-09 切流落地上机）。
 
-为什么存在：计费实测 96% 的流式音频无产出（12-03，268 分/天），大头是
-值守期的环境音——值守语义本只要「听到唤醒词」。终态=值守期关云流、本地
-KWS 盯唤醒词，命中才升级云 ASR。本模块是第一步（shadow）：与云 ASR 并行
-听同一路 uplink 音频，只记命中日志、零行为改变，为切流拍板拿召回实数。
+值守期人声不上云（计费实测 96% 流式音频无产出，12-03，268 分/天）：
+StandbySegmenter 攒段（静音收口）→ 本地 ASR 转写 → 唤醒判定。本地引擎
+= 热词版 transducer（web_voice 侧懒构建，LocalHotwordASR，models/asr/）
+缺失回退 SenseVoice。本模块持有分段器与 KWS 词表工具（keywords_file_for
+供评测台用；KWS 影子观察员 2026-12-09 随切流落地退役——其历史使命=
+为拍板拿召回实数，数据已交割）。
 
-事实源复用（不新造清单）：
-  - 唤醒词 = voice_router.instance_keywords_from_config（与 voice_lane 同源，
-    三级优先级：perception.wake_words → attention_keywords → display_name）
-  - 检测器 = audio_sense.kws.SherpaOnnxKWS（既有封装，int8 ~5MB，~2.2% CPU）
-  - 模型落点 = get_project_root()/models/kws/<模型子目录>（与 ns/vad 同惯例）
-开关 = DIGITAL_LIFE_KWS_SHADOW（缺省开；模型缺失自动降级 no-op，绝不炸主链）。
+唤醒词 = voice_router.instance_keywords_from_config（与 voice_lane 同源，
+三级优先级：perception.wake_words → attention_keywords → display_name）。
 """
 from __future__ import annotations
 
@@ -19,11 +17,6 @@ import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-
-def _env_on() -> bool:
-    v = (os.environ.get("DIGITAL_LIFE_KWS_SHADOW") or "1").strip().lower()
-    return v not in ("0", "false", "off", "no")
 
 
 def standby_local_enabled() -> bool:
@@ -46,6 +39,9 @@ class StandbySegmenter:
     QUIET_END_S = 0.8   # 静音收口（2026-12-09 zhp「反应慢」提速：1.2→0.8，
     #                    词间停顿 0.3~0.6s 不劈句；env 可调免重部署）
     MIN_SEGMENT_BYTES = 3200   # 16k*2B=32KB/s，0.1s 以下不算话
+    MIN_SEGMENT_RMS = 120      # 能量地板（2026-12-09 实弹：rms=22/55 近静音段
+    #                          转写出 'ま。'/'그。' 幻觉；真声实测 262~824；
+    #                          env DIGITAL_LIFE_STANDBY_MIN_RMS 可调）
 
     def __init__(self) -> None:
         self.buf = bytearray()
@@ -53,6 +49,11 @@ class StandbySegmenter:
         try:
             self.QUIET_END_S = float(
                 os.environ.get("DIGITAL_LIFE_STANDBY_QUIET_END") or 0.8)
+        except Exception:
+            pass
+        try:
+            self.MIN_SEGMENT_RMS = float(
+                os.environ.get("DIGITAL_LIFE_STANDBY_MIN_RMS") or 120)
         except Exception:
             pass
 
@@ -76,7 +77,17 @@ class StandbySegmenter:
         out = bytes(self.buf)
         self.buf.clear()
         self.last_speech = None
-        return out if len(out) >= self.MIN_SEGMENT_BYTES else b""
+        if len(out) < self.MIN_SEGMENT_BYTES:
+            return b""
+        # 能量地板：低于地板=近静音/幽灵帧攒的段，喂转写只会出幻觉
+        # （'ま。'/'그。' 级乱码+垃圾背景账），宁弃不喂。
+        import array as _array
+        import math as _math
+        _a = _array.array("h")
+        _a.frombytes(out[: len(out) // 2 * 2])
+        if _a and _math.sqrt(sum(x * x for x in _a) / len(_a)) < self.MIN_SEGMENT_RMS:
+            return b""
+        return out
 
     def reset(self) -> None:
         """清段（投递后云流接管后续话，段残留无意义）。"""
@@ -190,66 +201,3 @@ def resolve_wake_words(instance_id: str) -> list[str]:
     except Exception as exc:
         logger.debug("standby wake words resolve failed: %s", exc)
         return []
-
-
-class StandbyShadow:
-    """值守 KWS 影子：feed(pcm) 即喂，命中只记日志。模型缺失=永久 no-op。"""
-
-    def __init__(self, instance_id: str) -> None:
-        self.instance_id = instance_id
-        self.hits = 0
-        self.available = False
-        self._detector = None
-        self._err_logged = False
-        try:
-            model_dir = default_model_dir()
-            if model_dir is None:
-                logger.info("standby shadow off: no KWS model under models/kws")
-                return
-            words = resolve_wake_words(instance_id)
-            try:
-                from infrastructure.config import get_project_root
-                run_dir = Path(get_project_root()) / "var" / "run" / "kws"
-            except Exception:
-                run_dir = Path(os.environ.get("L4_HOME", ".")) / "var" / "run" / "kws"
-            kf = keywords_file_for(
-                words, run_dir / f"keywords_{instance_id[:8]}.txt",
-                tokens_file=model_dir / "tokens.txt")
-            if kf is None:
-                logger.info("standby shadow off: empty wake words (instance=%s)",
-                            instance_id[:8])
-                return
-            from infrastructure.perception.audio_sense.kws import SherpaOnnxKWS
-            self._detector = SherpaOnnxKWS(model_dir, kf, keywords_threshold=0.5)
-            self.available = True
-            logger.info("standby shadow armed: instance=%s words=%s model=%s",
-                        instance_id[:8], words, model_dir.name)
-        except Exception as exc:
-            logger.info("standby shadow off: %s", exc)
-
-    def feed(self, pcm: bytes) -> None:
-        """喂 16k int16 PCM 块。任何异常吞掉并一次性记日志（影子绝不炸主链）。"""
-        if not self.available or not pcm:
-            return
-        try:
-            import numpy as np
-            hit = self._detector.feed(np.frombuffer(pcm, dtype=np.int16))
-            if hit is not None:
-                self.hits += 1
-                logger.info("kws shadow: hit '%s' (instance=%s, hits=%d)",
-                            hit.keyword, self.instance_id[:8], self.hits)
-        except Exception as exc:
-            if not self._err_logged:
-                self._err_logged = True
-                logger.info("standby shadow feed error (suppressed): %s", exc)
-
-
-def build_standby_shadow(instance_id: str) -> "StandbyShadow | None":
-    """env 开关闸（DIGITAL_LIFE_KWS_SHADOW，缺省开；0/false/off 关）。"""
-    if not _env_on():
-        return None
-    try:
-        return StandbyShadow(instance_id)
-    except Exception as exc:
-        logger.debug("standby shadow build failed: %s", exc)
-        return None

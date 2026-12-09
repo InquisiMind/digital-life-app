@@ -137,7 +137,13 @@ def main() -> int:
     sv_on = sv.available()
     print(f"  {'loaded' if sv_on else '模型未装机，跳过 CER'}")
 
-    kws_rows, sv_rows = [], []
+    print("== 热词版 transducer 裁判（2026-12-09 本地热词正解）==")
+    from infrastructure.perception.local_speech import LocalHotwordASR
+    hw = LocalHotwordASR(wake_words=["小满"])
+    hw_on = hw.available()
+    print(f"  {'loaded' if hw_on else '模型未装机，跳过'}")
+
+    kws_rows, sv_rows, hw_rows = [], [], []
     for c in corpus:
         pcm = c["pcm"]
         hit = None
@@ -152,6 +158,13 @@ def main() -> int:
         if sv_on:
             sv_rows.append({"text": c["text"], "cer": round(cer(c["text"], hyp), 3),
                             "hyp": hyp[:40]})
+        if hw_on:
+            import time as _t
+            _t0 = _t.time()
+            hw_hyp = hw.transcribe(pcm, 16000)
+            _dt = _t.time() - _t0
+            hw_rows.append({"text": c["text"], "cer": round(cer(c["text"], hw_hyp), 3),
+                            "hyp": hw_hyp[:40], "sec": round(_dt, 2)})
         flag = "✓" if kws_rows[-1]["ok"] else "✗"
         print(f"  [{flag}] {c['text']}  目标={c['target'] or '—'} KWS命中={hit or '—'}"
               + (f"  CER={sv_rows[-1]['cer']}" if sv_on else ""))
@@ -176,8 +189,19 @@ def main() -> int:
         worst = max(sv_rows, key=lambda r: r["cer"])
         print(f"SenseVoice CER 均值: {avg:.1%}（最差: {worst['text']} → {worst['cer']:.0%}）")
         print(f"  hyp 样例: {json.dumps(sv_rows[:3], ensure_ascii=False)}")
+    if hw_rows:
+        avg = sum(r["cer"] for r in hw_rows) / len(hw_rows)
+        wrote = sum(1 for r, c in zip(hw_rows, kws_rows)
+                    if c["target"] == "小满" and "小满" in r["hyp"])
+        hw_wake_cases = sum(1 for c in kws_rows if c["target"] == "小满")
+        total_t = sum(r["sec"] for r in hw_rows)
+        print(f"热词版 transducer: CER 均值 {avg:.1%}；唤醒句写出「小满」"
+              f" {wrote}/{hw_wake_cases}（热词效果核心指标）")
+        print(f"  转写耗时合计 {total_t:.1f}s；hyp 样例: "
+              f"{json.dumps(hw_rows[:4], ensure_ascii=False)}")
     (WORK / "report.json").write_text(json.dumps(
-        {"kws": kws_rows, "sensevoice": sv_rows}, ensure_ascii=False, indent=1),
+        {"kws": kws_rows, "sensevoice": sv_rows, "hotword": hw_rows},
+        ensure_ascii=False, indent=1),
         encoding="utf-8")
     print(f"明细: {WORK / 'report.json'}")
     return 0

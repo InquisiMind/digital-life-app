@@ -246,6 +246,199 @@ class LocalSenseVoiceASR:
             return ""
 
 
+class LocalHotwordASR:
+    """流式 zipformer transducer（sherpa-onnx int8）+ 热词偏置——值守本地
+    ASR 的热词版（2026-12-09 zhp「本地的模型肯定也需要热词表」）。
+
+    因为：SenseVoice 是 CTC 型模型，sherpa-onnx 热词偏置只支持 transducer
+    解码器（上游 issue #981）——SenseVoice 没有热词注入口。所以=开源标准
+    路：换 transducer 模型，hotwords_file 从唤醒词生成（字符级词表直写
+    汉字；BPE 词表走 sentencepiece 编码），modified_beam_search 解码生效。
+    模型落 models/asr/<dir>/（tokens.txt+encoder/decoder/joiner 四件套），
+    缺一不可；缺失→available() False，调用方回退 SenseVoice（宁降级不聋）。
+
+    已知盲区（诚实列）：modified_beam_search 比 greedy 慢一档；热词偏置
+    会抬升唤醒词的转写占比（「有点小忙」类同音串的误写率待基准观察）。"""
+
+    MODEL_DIR_ENV = "DIGITAL_LIFE_ASR_MODEL_DIR"
+
+    def __init__(self, wake_words: list[str] | None = None) -> None:
+        self._wake_words = [w for w in (wake_words or []) if str(w).strip()]
+        self._asr = None
+        self._broken = False
+        self._hotwords_path: str | None = None
+
+    # ── 模型发现 ─────────────────────────────────────────────────────
+
+    def _model_dir(self) -> str | None:
+        env = (os.environ.get(self.MODEL_DIR_ENV) or "").strip()
+        if env:
+            return env if os.path.exists(os.path.join(env, "tokens.txt")) else None
+        try:
+            from infrastructure.config import get_project_root
+            base = os.path.join(get_project_root(), "models", "asr")
+        except Exception:
+            return None
+        if not os.path.isdir(base):
+            return None
+        for child in sorted(os.listdir(base)):
+            d = os.path.join(base, child)
+            if not os.path.exists(os.path.join(d, "tokens.txt")):
+                continue
+            if (glob.glob(os.path.join(d, "encoder*.onnx"))
+                    and glob.glob(os.path.join(d, "decoder*.onnx"))
+                    and glob.glob(os.path.join(d, "joiner*.onnx"))):
+                return d
+        return None
+
+    # ── 热词文件 ─────────────────────────────────────────────────────
+
+    def _ensure_hotwords(self, d: str) -> str | None:
+        """唤醒词→热词文件（sherpa-onnx piece 空格分隔+`:boost`）。
+
+        词表两形态都接：字符级（字=token 直写）与 BPE（bpe.model 在场时
+        sentencepiece 编码出 piece）。缺字的词剔除，宁缺毋滥；缺编码依赖
+        只告警不炸（模型零偏置可用，但「小马写不出小满」会回来）。"""
+        if not self._wake_words:
+            return None
+        vocab = {}
+        try:
+            with open(os.path.join(d, "tokens.txt"), encoding="utf-8") as f:
+                for ln in f:
+                    parts = ln.rstrip("\n").split()
+                    if parts:
+                        vocab[parts[0]] = True
+        except Exception as exc:
+            logger.info("hotword asr skip: tokens unreadable (%s)", exc)
+            return None
+
+        def _pieces(w: str) -> list[str] | None:
+            chars = [c for c in str(w).strip() if not c.isspace()]
+            if chars and all(c in vocab for c in chars):
+                return chars   # 字符级词表：字即 piece
+            bpe = os.path.join(d, "bpe.model")
+            if not os.path.exists(bpe):
+                return None
+            try:
+                import sentencepiece as spm
+                sp = spm.SentencePieceProcessor(model_file=bpe)
+                ps = sp.encode(str(w).strip(), out_type=str)
+                return ps if ps and all(p in vocab for p in ps) else None
+            except Exception as exc:
+                logger.info("hotword bpe encode failed (%s): %s", w, exc)
+                return None
+
+        lines: list[str] = []
+        for w in self._wake_words:
+            ps = _pieces(w)
+            if not ps:
+                logger.info("hotword drop %r: pieces missing", w)
+                continue
+            try:
+                _boost = os.environ.get("DIGITAL_LIFE_ASR_HOTWORD_BOOST") or "1.0"
+            except Exception:
+                _boost = "1.0"
+            lines.append(" ".join(ps) + " :" + _boost)
+        if not lines:
+            _warn_hotword_off_once("hotwords empty after encode")
+            return None
+        try:
+            from infrastructure.config import get_project_root
+            run_dir = os.path.join(get_project_root(), "var", "run", "asr")
+        except Exception:
+            run_dir = os.path.join(os.environ.get("L4_HOME", "."), "var", "run", "asr")
+        os.makedirs(run_dir, exist_ok=True)
+        path = os.path.join(run_dir, "hotwords.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def available(self) -> bool:
+        if self._broken:
+            return False
+        try:
+            import sherpa_onnx  # noqa: F401
+        except Exception:
+            return False
+        d = self._model_dir()
+        if not d:
+            return False
+        self._hotwords_path = self._ensure_hotwords(d)
+        return True
+
+    def _ensure_model(self):
+        if self._asr is None:
+            import sherpa_onnx
+            d = self._model_dir()
+            enc = sorted(glob.glob(os.path.join(d, "encoder*.onnx")))
+            dec = sorted(glob.glob(os.path.join(d, "decoder*.onnx")))
+            join = sorted(glob.glob(os.path.join(d, "joiner*.onnx")))
+            # int8 优先（体积/速度；无 int8 变体时回落唯一在场文件）
+            enc = [x for x in enc if "int8" in x] or enc
+            join = [x for x in join if "int8" in x] or join
+            self._asr = sherpa_onnx.OnlineRecognizer.from_transducer(
+                tokens=os.path.join(d, "tokens.txt"),
+                encoder=enc[0], decoder=dec[0], joiner=join[0],
+                decoding_method="modified_beam_search",   # 热词偏置要求
+                hotwords_file=self._hotwords_path or "",
+                hotwords_score=2.0,
+            )
+        return self._asr
+
+    def transcribe(self, pcm: bytes | np.ndarray, sr: int) -> str:
+        """整段 PCM（int16 bytes 或 float ndarray）→ 文本。
+
+        坑账（2026-12-09 四轮实测定谳，全组合矩阵见当日会话）：流式
+        transducer 收尾**必须补 0.66s 尾静音**（官方示例同款）——无尾巴
+        尾词重出（「小满满满」）；分块小步 accept 与模型解码 chunk 错位
+        →帧重叠叠字；须 sherpa_onnx>=2.0.3（2.0.1 单数 decode_stream
+        不消费帧会 CHECK 崩）。"""
+        if not self.available():
+            return ""
+        try:
+            if isinstance(pcm, (bytes, bytearray)):
+                x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            else:
+                x = np.asarray(pcm, dtype=np.float32)
+            if sr != 16000:
+                n = int(len(x) * 16000 / sr)
+                idx = np.linspace(0, len(x) - 1, n)
+                x = np.interp(idx, np.arange(len(x)), x).astype(np.float32)
+                sr = 16000
+            asr = self._ensure_model()
+            stream = asr.create_stream()
+            stream.accept_waveform(sr, x)
+            while asr.is_ready(stream):
+                asr.decode_stream(stream)
+            stream.accept_waveform(sr, np.zeros(int(0.66 * 16000), dtype=np.float32))
+            stream.input_finished()
+            while asr.is_ready(stream):
+                asr.decode_stream(stream)
+            return asr.get_result(stream)
+        except Exception as exc:
+            self._broken = True
+            logger.warning("hotword asr transcribe failed: %s", str(exc)[:120])
+            return ""
+
+
+def _warn_hotword_off_once(reason: str) -> None:
+    """热词偏置不可用一次性告警（拦了要告出来；模型本身仍可用）。"""
+    global _hotword_off_warned
+    if _hotword_off_warned:
+        return
+    _hotword_off_warned = True
+    try:
+        logger.warning("local hotword off: %s", reason)
+        from infrastructure.observability.alerts import report_alert
+        report_alert("standby_hotword_off",
+                     f"值守本地热词偏置不可用（{reason}）——转写可能写不出"
+                     "正式唤醒词（小马≠小满），唤醒判定层同音网仍在兜底")
+    except Exception:
+        pass
+
+
+_hotword_off_warned = False
+
 _local_tts = LocalQwen3TTS()
 _local_asr = LocalSenseVoiceASR()
 

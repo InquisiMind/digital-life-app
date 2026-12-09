@@ -173,14 +173,42 @@ def test_gate_not_silent_falls_through():
 
 
 def test_active_false_without_model(monkeypatch):
-    """模型缺失降级：active=False，门回到原链路（云流照开）。"""
+    """模型缺失降级：active=False，门回到原链路（云流照开）。
+    懒构建两级（热词版→SenseVoice）全探明不可用才判 False。"""
     import infrastructure.perception.local_speech as ls
     s = _session()
     s._standby_local_asr = None                     # 触发懒构建
+    monkeypatch.setattr(ls, "LocalHotwordASR",
+                        lambda **kw: (_ for _ in ()).throw(
+                            RuntimeError("no hotword model")))
     monkeypatch.setattr(ls, "LocalSenseVoiceASR",
                         lambda: (_ for _ in ()).throw(RuntimeError("no model")))
     assert s._standby_local_active() is False
     assert s._standby_local_asr is False            # 探明不可用，防每帧重探
+
+
+def test_active_hotword_preferred(monkeypatch):
+    """热词版优先（本地也写得出「小满」），SenseVoice 只是回退——
+    回退级被触达即断言失败（canary）。"""
+    import infrastructure.perception.local_speech as ls
+
+    class _FakeHW:
+        def __init__(self, wake_words=None):
+            self.wake_words = wake_words
+
+        def available(self):
+            return True
+
+    def _canary():
+        raise AssertionError("fallback reached while hotword available")
+
+    monkeypatch.setattr(ls, "LocalHotwordASR", _FakeHW)
+    monkeypatch.setattr(ls, "LocalSenseVoiceASR", _canary)
+    s = _session()
+    s._standby_local_asr = None
+    assert s._standby_local_active() is True
+    assert isinstance(s._standby_local_asr, _FakeHW)
+    assert s._standby_local_asr.wake_words == ["小满"]   # 唤醒词透传进热词表
 
 
 # ── 裁判：文本交接 ────────────────────────────────────────────────────────

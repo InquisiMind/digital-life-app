@@ -1252,21 +1252,38 @@ class WebVoiceSession:
             return False
         if self._standby_local_asr is None:
             try:
-                from infrastructure.perception.local_speech import LocalSenseVoiceASR
-                asr = LocalSenseVoiceASR()
+                # 热词版优先（transducer+hotwords_file，2026-12-09 zhp「本地
+                # 的模型肯定也需要热词表」）；模型缺失回退 SenseVoice
+                # （宁降级不聋）。
+                asr = None
+                try:
+                    from infrastructure.perception.local_speech import LocalHotwordASR
+                    _hw = LocalHotwordASR(
+                        wake_words=list(self._silent_keywords or []))
+                    if _hw.available():
+                        asr = _hw
+                except Exception as _exc:
+                    logger.info("hotword asr build failed, fallback: %s",
+                                str(_exc)[:120])
+                if asr is None:
+                    from infrastructure.perception.local_speech import (
+                        LocalSenseVoiceASR,
+                    )
+                    asr = LocalSenseVoiceASR()
                 if not asr.available():
-                    logger.info("standby local off: sensevoice 模型不可用"
-                                "——值守回退云流（宁可烧钱不能聋）")
+                    logger.info("standby local off: %s 不可用——值守回退云流"
+                                "（宁可烧钱不能聋）", type(asr).__name__)
                     _report_alert("standby_local_asr_off",
-                                  "值守本地转写降级：SenseVoice 模型不可用，"
-                                  "值守期回退云流（宁可烧钱不能聋）",
+                                  f"值守本地转写降级：{type(asr).__name__} "
+                                  "模型不可用，值守期回退云流（宁可烧钱不能聋）",
                                   self.instance_id)
                     self._standby_local_asr = False
                     return False
                 self._standby_local_asr = asr
                 self._standby_seg = StandbySegmenter()
-                logger.info("standby local armed: 值守期人声转本地 SenseVoice"
-                            "（含唤醒词才升级云流）")
+                logger.info("standby local armed: engine=%s 值守期人声转本地"
+                            "（含唤醒词才升级云流）",
+                            type(asr).__name__)
             except Exception as exc:
                 logger.info("standby local off: %s", exc)
                 _report_alert("standby_local_asr_off",
@@ -1483,23 +1500,6 @@ class WebVoiceSession:
             self._asr_heard_abs, self._pcm_dropped + len(self._pcm_ring) - 32000
         )
 
-    def _standby_shadow(self):
-        """值守 KWS 影子（懒构建一次；模型缺失/env 关=None，不再重试）。
-
-        False 标记「构建过但没有」——会话寿命内不重复探模型（缺模型时
-        每帧探盘=自找的 hot loop）。"""
-        sb = getattr(self, "_standby_shadow_obj", None)
-        if sb is None:
-            try:
-                from infrastructure.perception.audio_sense.standby import (
-                    build_standby_shadow,
-                )
-                sb = build_standby_shadow(self.instance_id)
-            except Exception:
-                sb = None
-            self._standby_shadow_obj = sb if sb is not None else False
-        return sb or None
-
     def feed_pcm(self, pcm: bytes) -> None:
         # 声纹切片：先写环缓再喂 RTASR
         self._pcm_ring.extend(pcm)
@@ -1518,12 +1518,6 @@ class WebVoiceSession:
         # 杂音都进不了 ASR；人声后 settings.SPEAK_HOLD_S 内全量放行（含句尾静音，
         # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
         vad_speech = self._vad.feed(pcm)
-        # 值守 KWS 影子（2026-12-08 zhp：ASR 降级第一步）：与云 ASR 并行听同
-        # 一路音频、只记命中日志零行为改变——为「值守期关云流」拍板拿召回
-        # 实数。模型缺失自动 no-op（见 audio_sense/standby.py）。
-        _sb = self._standby_shadow()
-        if _sb is not None:
-            _sb.feed(pcm)
         # ── 降噪剥离判据（zhp 规则：剥离为空不投递）──────────────────
         # 只在睡着期（流缺位）裁决开流；对话中零干预。shadow 只记分歧
         # （原始 VAD 说有人声、剥离后没有=幽灵）；enforce 剥离空不开流。
