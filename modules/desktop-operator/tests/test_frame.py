@@ -241,7 +241,7 @@ def test_helper_failures_are_named(tmp_path) -> None:
     def slow(*args, **kwargs):
         raise __import__("subprocess").TimeoutExpired(cmd="capture", timeout=12)
 
-    with pytest.raises(FrameError, match="12 秒内没有返回"):
+    with pytest.raises(FrameError, match=f"{frame.HELPER_TIMEOUT_S:.0f} 秒内没有返回"):
         frame._capture_window_via_helper("42", helper=helper, runner=slow, lock_path=str(tmp_path / "lock"))
 
 

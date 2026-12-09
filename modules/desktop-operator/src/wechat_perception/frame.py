@@ -44,7 +44,12 @@ HELPER_LOCK_NAME = "helper.lock"
 CAPTURE_WAIT_S = 5.0
 """等别的进程放掉截图的锁，最多等这么久。"""
 
-HELPER_TIMEOUT_S = 12.0
+# 6 秒：16:28 实证（sample 助手）卡死在 SLSWindowListCreateImageProxying 的信号量上——
+# replayd 里这个请求是「卡死」不是「慢」（杀掉重发一次 0.3s 就落地），陪死请求等满 12 秒
+# 纯浪费。卡死概率不低（系统里别的截屏客户端抢路），所以超时从 12 降到 6、轮数 2 加到 3。
+HELPER_TIMEOUT_S = 6.0
+HELPER_ATTEMPTS = 3
+HELPER_RETRY_SETTLE_S = 0.25
 """截图助手这么久还没退出就按失败处理。"""
 
 HELPER_DIR_ENV = "WX_PERCEPTION_HELPER_DIR"
@@ -437,9 +442,9 @@ def _capture_window_via_helper(
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # 偶发超时重试一次：系统截图服务有别的会话在排队时（用户自己的录屏/截图工具），
-    # 助手会整段卡满超时——14:21 FTZ 轮实证（三轮读回各 12.4s，字打好却没发出去）。
-    # 同一帧重试通常立刻就好，别让一记抖动把整条发送判死。
+    # 卡死就杀掉重发：16:28 sample 实证请求卡死在 replayd 代理的信号量上，重发一次
+    # 通常立刻落地（0.3s）——所以超时设短、轮数设多，别陪一个死请求等满全程。
+    # 14:21 FTZ 轮（三轮读回各 12.4s）就是这个病。
     last_timeout: Exception | None = None
     import logging
     import time as _time
@@ -447,7 +452,9 @@ def _capture_window_via_helper(
     _t0 = _time.perf_counter()
     _lock_wait = 0.0
     _runs: list[float] = []
-    for _ in range(2):
+    for attempt in range(HELPER_ATTEMPTS):
+        if attempt:
+            _time.sleep(HELPER_RETRY_SETTLE_S)
         _lock_at = _time.perf_counter()
         with _file_lock(lock_path or str(path.parent / HELPER_LOCK_NAME), wait_s=wait_s, busy="另一个进程正在用截图助手，本进程等不到它"):
             _lock_wait += _time.perf_counter() - _lock_at
