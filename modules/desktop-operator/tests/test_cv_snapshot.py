@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import pytest
 
+import numpy as np
+
 from perception_helpers import (
     COLORS,
     FakeAX,
@@ -103,6 +105,34 @@ def make_screen(img, world):
     target = make_target(W, H, origin=(0.0, 0.0))
     frame = make_frame(img, target)
     return cv_snapshot.open_screen(frame, WorldOCR(world))
+
+
+def test_session_rows_survive_a_widened_list_panel() -> None:
+    """面板被人拖宽（12-09：397→638pt）后，锚点粗滤、名字列、角标界要全部跟得住。
+
+    那次事故：真实时间列落到面板比 0.478，time_col=0.55 把锚点全滤成 0 行——
+    行选死、整条感知变瞎；搜索框比例点也漂到加号上。解析层的界要么贴边界
+    （列表框右缘=面板右），要么用绝对 pt（头像列），要么放宽到只挡明显异物。"""
+    left, top, panel_w, bottom = 424.0, 127.0, 638.0, 952.0
+    names = ["乐刻|官方宠粉福利.", "重度 Agent 用户经验交⋯", "燃卡教练我风",
+             "微信支付", "GPTs 离谱小组", "空军预备役"]
+    times = ["14:09", "14:04", "12:54", "12:22", "12:19", "11:53"]
+    world: list[tuple[str, float, float]] = []
+    for i, (name, tm) in enumerate(zip(names, times)):
+        cy = 239.0 + 65.0 * i
+        world.append((name, left + 0.30 * panel_w, cy - 10.0))   # 名字列：面板比 0.30
+        world.append((tm, left + 0.478 * panel_w, cy))           # 时间列：面板比 0.478
+        world.append((f"预览行文字{i}", left + 0.28 * panel_w, cy + 21.0))
+    world.append(("GenAI学术与理论信息讨论（293）", left + panel_w + 200.0, 155.0))  # 聊天区标题，别当锚
+    img = np.full((1100, 1710, 3), LIST_BG, np.uint8)
+    # 聊天区纯白：检测器按「列白占比」分类，边界画在窗相对 638pt 对应的像素列
+    boundary_px = int(round(panel_w * 1710.0 / 1286.0))
+    img[:, boundary_px:, :] = WHITE
+    target = make_target(1286.0, 825.0, origin=(424.0, 127.0))
+    screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
+    rows = cv_snapshot.session_rows(screen)
+    assert [row.name for row in rows] == names
+    assert all(row.time_text == tm for row, tm in zip(rows, times))
 
 
 # ---- 通用原语 -----------------------------------------------------------------------

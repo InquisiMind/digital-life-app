@@ -672,6 +672,28 @@ class WeChatDriver:
             return False
         return b in a or a in b
 
+    def _search_box_anchor(self, cv: WechatCvBackend) -> Point | None:
+        """搜索框点击点：OCR 找搜索框里的「搜索」占位符，点它的中心。
+
+        比例档（_search_click_point）按面板宽标定，面板被人拖宽/拖窄后含义漂移
+        （12-09 拖宽到 638pt 实证点在搜索框右侧的加号上）。占位符文字本身是特征，
+        面板多宽都跟得住；OCR 没读到就回 None，调用方落回比例档。"""
+        try:
+            screen = cv.screen
+            left, top, right, bottom = screen.win_list
+            strip = (left, top, right, top + 0.09 * (bottom - top))
+            for line in screen.ocr(strip):
+                text = (line.text or "").replace(" ", "")
+                if "搜索" in text and "搜一搜" not in text:
+                    cx = (line.box[0] + line.box[2]) / 2
+                    cy = (line.box[1] + line.box[3]) / 2
+                    if self.tracer is not None:
+                        self.tracer.log("wechat.search-anchor", ok=True, text=mask(text), pt=(round(cx), round(cy)))
+                    return (cx, cy)
+        except Exception:  # noqa: BLE001 - 锚不到就落回比例档
+            pass
+        return None
+
     def _open_by_search_cv(self, name: str) -> tuple[bool, str]:
         """CV 档的搜索定位（识流同款架构，对照 biz-E-send-search-layout）：
         点搜索框 → 认浮层签名才写词 → 剪贴板粘贴 → 候选逐个试点+标题后验。
@@ -694,8 +716,9 @@ class WeChatDriver:
             cv = self._cv(force=True)   # 面板参照要新帧：自检在开帧时做，旧帧的 win_list 可能是挪动前的
             if cv is None:
                 return False, "主窗帧截不到，搜索定位做不了"
-            point = _search_click_point(self.perceiver.target.bounds, cv.screen.win_list,
-                                        DEFAULT_PROFILE.num("panel_fallback_pt", 397.0))
+            point = self._search_box_anchor(cv) or _search_click_point(
+                self.perceiver.target.bounds, cv.screen.win_list,
+                DEFAULT_PROFILE.num("panel_fallback_pt", 397.0))
             l, t, r, b = self.perceiver.target.bounds
             w, h = r - l, b - t
             results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)

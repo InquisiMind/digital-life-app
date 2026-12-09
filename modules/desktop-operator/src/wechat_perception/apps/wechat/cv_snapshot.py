@@ -27,7 +27,9 @@ DEFAULT_PROFILE = LayoutProfile(
         # 不随窗口伸缩，拉伸缩小拖动都不影响。换算：左 ×837/400，右 (×837−400)/437。
         # 自检失败退回整窗参照，即下面的基线数值。
         "nav": (0.105, 0.0, 0.138, 1.0),
-        "list": (0.126, 0.0, 1.0, 1.0),    # 左缘 0.126（50pt）：未读点在头像左上（面板比 0.13–0.20），导航栏仍在框外
+        "list": (0.126, 0.0, 0.874, 1.0),  # 左缘 0.126（50pt），宽 0.874=1-0.126：box 是宽语义，
+                                           # w=1.0 会把右缘推出面板一个左缘（12-09 拖宽面板事故：
+                                           # 右缘超出 85pt，聊天区文字渗进列表框）。右缘=面板右。
         "search": (0.211, 0.018, 0.523, 0.032),
         "chat": (0.0, 0.0, 1.0, 1.0),
         # 标题贴面板缘：窄条只装真标题，右侧浮窗（独立聊天窗/小程序页）抢不走
@@ -43,11 +45,20 @@ DEFAULT_PROFILE = LayoutProfile(
         "panel_fallback_pt": 397,  # 自检失败时列表面板的兜底宽（pt）。面板宽固定、不随窗口
                                    # 伸缩（4.2 实测 397），整窗比例当参照会把搜索框算进工具栏
         "pitch": 0.073,          # 一行会话的高度（占窗高）
-        "name_min_x": 0.293,     # 名字列的最左界（面板比，117pt 基线；时间列在右边）
+        "name_min_pt": 118,      # 名字列的最左界（绝对 pt）。头像列尺寸固定，不随面板宽伸缩——
+                                 # 旧键 name_min_x 是面板比 0.293（400pt 面板≈117pt），面板拖宽到
+                                 # 638pt 后变成 187pt，把短名字（C.LS 134pt）全滤进兜底池（12-09）。
+        "badge_max_pt": 140,     # 未读数字角标的最右界（绝对 pt）：活体实测角标在头像右上
+                                 # （485 面板比 0.268≈130pt），旧键是面板比 0.14，拖宽同理漂移。
         "name_dy": 0.022,        # 名字行与行中心的纵向容差
-        "time_col": 0.55,        # 列表内时间列下界（占列表框宽）。曾经 0.73——12-09 变宽事故
-                                 # 实证：真实时间列在面板比 0.729，门槛 0.73 差半像素就把全列
-                                 # 锚点滤成 0 行。真判据是时间正则（is_time_anchor），这里只是
+        "time_col": 0.30,        # 时间列粗滤下界（占面板宽；只挡头像/名字区，真判据是时间
+                                 # 正则）。曾经 0.55——12-09 用户把面板拖宽到 638pt 后，时间列
+                                 # 落在面板比 0.478，0.55 把全列锚点滤成 0 行（整个感知变瞎）。
+                                 # 粗滤别卡紧：聊天区时间已被框右缘挡住，搜索栏被 strip_top 挡住，
+                                 # 这里只负责不把名字行当锚点。原始事故（0.73 差半像素清零）同理：
+                                 # 这道门槛永远别比真实时间列更紧。原注释留档：真实时间列在
+                                 # 旧 400pt 面板比 0.729，门槛 0.73 差半像素就把全列滤成 0 行，
+                                 # 这里只是
                                  # 预滤，放宽松到 0.55，正则兜底。
         "badge_max_x": 0.293,    # 未读数字角标的最右界（面板比）。4.2.1 活体实测：数字角标
                                  # 圆心距面板左 106pt（比 0.265），名字列从 0.293 起——数字路尽力而为
@@ -63,47 +74,49 @@ DEFAULT_PROFILE = LayoutProfile(
 
 
 def detect_panel_split_pt(screen) -> float | None:
-    """列表面板与聊天面板的边界（单位跟 win 一致）——按「边界」找，不按固定比例。
+    """列表面板与聊天面板的边界——按「灰底列表 → 白底聊天」的列分类找，不按比例、不按最陡跳变。
 
-    两块面板底色不同：列表灰、聊天白，中间是一条真实的分界。取面板中部一条竖带
-    （躲开标题栏和底部工具栏，文字稀疏也不怕——用左右各 20 列的中位数差找阶梯沿，
-    单列文字噪点压不掉也无所谓），在 [0.12W, 0.55W] 里找「灰→白」最陡的上升沿。
-    宽度伸缩、面板挪动都跟着内容走。12-09 变宽事故：旧的白条特征在 2572px 窗上偏了
-    10pt，标题前四个字被切在框外，整条发送链跟着瘸。找不到阶差（单面板窗、异常帧）
-    返回 None，调用方退回整窗参照。"""
+    每列统计白色像素（min(RGB)≥246）的整高占比：列表侧灰底白字占比≈0；聊天侧白底
+    加白气泡，占比 0.68–0.98。判据：从左往右找最小的 x，使 x 窗（40 列中位数）白占比
+    ≥0.40，且一直到 0.90W 每个窗都 ≥0.35——「从这列起右边整片都是白的」。
+    为什么不用别的：12-09 两轮实证——中带列亮度法被聊天内容骗（暗色链接卡的边缘
+    比面板边界更陡，边界被认到窗口一半，整个感知变瞎）；标题栏带法被黑色演示胶囊
+    骑断。白占比是整列统计，气泡多厚、胶囊多黑都只是几行，压不塌整列。
+    找不到（单面板窗、异常帧）返回 None，调用方退回整窗参照。"""
     try:
         import numpy as np
 
-        px = screen.pixels()[:, :, :3].astype(float)
+        px = screen.pixels()[:, :, :3]
     except Exception:
         return None
     h, w = px.shape[:2]
     if w < 300 or h < 200:
         return None
-    y0, y1 = int(h * 0.30), int(h * 0.62)   # 面板中部：躲开标题栏、搜索框和输入区
-    bright = px[y0:y1].mean(axis=(0, 2))
+    frac = (px.min(axis=2) >= 246).mean(axis=0)
+    win = 40
+    run_end = int(w * 0.90)
     lo, hi = int(w * 0.12), int(w * 0.55)
-    pad = 20
-    best_x, best_jump = None, 4.0            # 底色阶差至少 4 个亮度级才算边界
-    for x in range(lo + pad, min(hi, w - pad)):
-        left = float(np.median(bright[x - pad:x]))
-        right = float(np.median(bright[x:x + pad]))
-        if right - left > best_jump:
-            best_jump, best_x = right - left, x
-    if best_x is None:
-        return None
-    # 细化：中位数窗口有 20 列的模糊（阶差在整段平台期都一样大），取第一个越过
-    # 左右中位数中点的列当沿，精度回到单列。
-    left_med = float(np.median(bright[best_x - pad:best_x]))
-    right_med = float(np.median(bright[best_x:best_x + pad]))
-    mid = (left_med + right_med) / 2.0
-    edge_px = best_x
-    for x in range(max(best_x - pad, 0), min(best_x + pad, w)):
-        if bright[x] >= mid:
+
+    def window_frac(a: int) -> float:
+        a = max(0, min(a, w - win))
+        return float(np.median(frac[a:a + win]))
+
+    edge_px = None
+    for x in range(lo, hi):
+        if window_frac(x) < 0.40:
+            continue
+        if all(window_frac(xx) >= 0.35 for xx in range(x, run_end - win, 20)):
             edge_px = x
             break
-    scale = screen.frame.scale_x
-    edge_pt = screen.frame.to_global(edge_px, 0)[0]
+    if edge_px is None:
+        return None
+    # 细化：±60 列内找第一列白占比过半的（分类无窗口模糊，精度回到单列）
+    refined = edge_px
+    for xx in range(max(0, edge_px - 60), min(w - 1, edge_px + 40)):
+        if frac[xx] >= 0.5:
+            refined = xx
+            break
+    edge_pt = screen.frame.to_global(refined, 0)[0]
     width_pt = screen.win[2] - screen.win[0]
     panel_w = edge_pt - screen.win[0]
     if not (0.20 * width_pt <= panel_w <= 0.60 * width_pt):
@@ -235,7 +248,7 @@ def session_rows(screen: CVScreen) -> list[SessionRow]:
         # 名字行是带上最靠上的一行（微信行文：第一行名字，下面才是预览）。
         # 先过 x 过滤：左缘 0.14 以内是头像和未读角标区，角标"3"比名字行还高，会被当成名字。
         # 只在名字线高度内选，预览溢出的碎片和别行的漏网文字进不来
-        min_x = screen.profile.num("name_min_x", 0.14) * width
+        min_x = screen.profile.num("name_min_pt", 100.0)
         on_name_line = [line for line in rest
                         if abs(CVScreen.line_cy(line) - center) < screen.profile.num("name_dy", 0.022) * height
                         and CVScreen.line_cx(line) - left > min_x]
@@ -245,7 +258,7 @@ def session_rows(screen: CVScreen) -> list[SessionRow]:
         # 未读角标：头像右上那片里的短纯数字行就是未读数（微信把数字画在红底上，
         # OCR 读的是白字）。角标比名字行高、比名字列靠左，x 界单独一档（badge_max_x）；
         # 纵向只认行中心上方那一小段——识别带比行距宽，下一行的角标会渗进上一行的带里。
-        badge_max_x = screen.profile.num("badge_max_x", 0.14) * width
+        badge_max_x = screen.profile.num("badge_max_pt", 62.0)
         badge_dy0 = screen.profile.num("badge_red_dy0", 0.032) * height
         badge_dy1 = screen.profile.num("badge_red_dy1", 0.005) * height
         badge_line = next((line for line in band
