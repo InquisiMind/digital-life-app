@@ -328,7 +328,9 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
     y_a, y_b = int(0.845 * h), int(0.93 * h)
     band = px[y_a:y_b]
     bright = (band.min(axis=2) >= 248).mean(axis=0) >= 0.55     # 每列：带内亮像素占比
-    x_start = int(0.32 * w)
+    # 从聊天面板左缘起扫（12-09 变宽事故：写死 0.32 窗宽的起点，窗变宽后越过输入框
+    # 真左缘，草稿开头四个字被切在扫描起点之外——读回逐轮都恰好少 4 字，19 字读 15）
+    x_start = max(0, int((screen.win_chat[0] - left) * sx))   # pt→px：从聊天面板左缘起扫
     runs: list[tuple[int, int]] = []                            # 白段 (起px, 止px)
     run = 0
     for x in range(x_start, w):
@@ -342,8 +344,9 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
         runs.append((w - run, w))
     for left_px, right_px in runs:
         left_pt = left + left_px / sx
-        if not (0.30 * width <= (left_pt - left) <= 0.60 * width):
-            continue
+        chat_left, chat_right = screen.win_chat[0], screen.win_chat[2]
+        if not (chat_left <= left_pt <= chat_left + 0.35 * (chat_right - chat_left)):
+            continue   # 输入框的左缘必须在聊天面板左半（同是 pt，直接比）——再往左就是列表区
         right_edge_pt = left + right_px / sx                    # 白段自身的右缘（发送键/盖住物都是非白，自然断开）
         truncated = (right_edge_pt - left) < 0.75 * width       # 12-08 活体：全宽右缘 ~0.87 窗宽，被面板截到 0.65
         box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
