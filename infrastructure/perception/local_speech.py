@@ -421,6 +421,63 @@ class LocalHotwordASR:
             return ""
 
 
+class LocalHotwordStream:
+    """值守真流式探针：帧进→partial 即出（2026-12-09 zhp「ASR 一秒都不能卡」）。
+
+    因为：LocalHotwordASR 底下本就是 sherpa OnlineRecognizer（流式模型），
+    此前按「攒段→停嘴 0.8s→批量转写」用——说完到上屏 1.8s（20:51 实弹账：
+    收口 0.8+转写 0.3+门链 0.7），唤醒判定被收口节奏拖住。真流式=帧进即解，
+    partial 含唤醒词当下交棒（边说边上屏+提交）；批量 transcribe 只留给
+    SenseVoice 回退档。排干 is_ready 与批量配方同款——分块小步 accept 必须
+    每帧排干，否则与解码 chunk 错位叠字。"""
+
+    def __init__(self, asr: "LocalHotwordASR") -> None:
+        self._asr = asr
+        self._recognizer = None
+        self._stream = None
+
+    def open(self) -> bool:
+        """建流（引擎已在 _standby_local_active 探明可用；失败返回 False）。"""
+        try:
+            self._recognizer = self._asr._ensure_model()
+            self._stream = self._recognizer.create_stream()
+            return True
+        except Exception as exc:
+            logger.info("hotword stream open failed: %s", str(exc)[:120])
+            self._stream = None
+            return False
+
+    @property
+    def active(self) -> bool:
+        return self._stream is not None
+
+    def feed(self, pcm: bytes) -> str:
+        """一帧 int16 PCM 进解码器，返回当前 partial 文本（异常断流返回空串，
+        调用方下次 gate 懒重开）。"""
+        if self._stream is None:
+            return ""
+        try:
+            x = np.frombuffer(pcm[: len(pcm) // 2 * 2],
+                              dtype=np.int16).astype(np.float32) / 32768.0
+            if len(x):
+                self._stream.accept_waveform(16000, x)
+                while self._recognizer.is_ready(self._stream):
+                    self._recognizer.decode_stream(self._stream)
+            return self._recognizer.get_result(self._stream) or ""
+        except Exception as exc:
+            logger.info("hotword stream feed failed: %s", str(exc)[:120])
+            self._stream = None
+            return ""
+
+    def reset(self) -> None:
+        """丢上下文重开（交棒/背景入账后调用：防旧词残留、partial 无界）。"""
+        if self._recognizer is not None:
+            try:
+                self._stream = self._recognizer.create_stream()
+            except Exception:
+                self._stream = None
+
+
 def _warn_hotword_off_once(reason: str) -> None:
     """热词偏置不可用一次性告警（拦了要告出来；模型本身仍可用）。"""
     global _hotword_off_warned

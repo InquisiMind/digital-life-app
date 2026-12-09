@@ -28,6 +28,29 @@ def standby_local_enabled() -> bool:
     return v not in ("0", "false", "off", "no")
 
 
+def standby_quiet_end() -> float:
+    """句尾静音窗（单一来源：批量收口与流式背景入账共用同一常数）。"""
+    try:
+        return float(os.environ.get("DIGITAL_LIFE_STANDBY_QUIET_END") or 0.8)
+    except Exception:
+        return 0.8
+
+
+def standby_min_rms() -> float:
+    """段/句能量地板（单一来源：低于地板=近静音幻觉，喂转写只会出乱码）。"""
+    try:
+        return float(os.environ.get("DIGITAL_LIFE_STANDBY_MIN_RMS") or 120)
+    except Exception:
+        return 120.0
+
+
+def standby_max_utterance_s() -> float:
+    """单句强制入账上限（秒）：电视等连续声源永不出现静音窗时，流式
+    partial 无界增长、背景账永不落账——到点强制按「一句」入账+重开。
+    （与批量档 MAX_SEGMENT_BYTES=30s 同语义，时间制。）"""
+    return StandbySegmenter.MAX_SEGMENT_BYTES / 32000.0
+
+
 class StandbySegmenter:
     """值守本地分段器：人声帧攒段，静音收口（纯逻辑，无 IO）。
 
@@ -55,16 +78,8 @@ class StandbySegmenter:
         self.pre = bytearray()          # 开口回看环（恒滚存最近 0.6s）
         self._open_at: float | None = None
         self.last_voice_window: tuple | None = None  # (声音起点, 收口) 供日志
-        try:
-            self.QUIET_END_S = float(
-                os.environ.get("DIGITAL_LIFE_STANDBY_QUIET_END") or 0.8)
-        except Exception:
-            pass
-        try:
-            self.MIN_SEGMENT_RMS = float(
-                os.environ.get("DIGITAL_LIFE_STANDBY_MIN_RMS") or 120)
-        except Exception:
-            pass
+        self.QUIET_END_S = standby_quiet_end()
+        self.MIN_SEGMENT_RMS = standby_min_rms()
 
     def absorb(self, pcm: bytes, vad_speech: bool, now: float):
         if vad_speech:

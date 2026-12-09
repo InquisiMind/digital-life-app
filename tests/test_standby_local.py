@@ -386,3 +386,155 @@ def test_segmenter_preroll_no_dup_after_close():
     s.absorb(b"\xbb" * 3200, False, 1.2)         # 静默滚存
     s.absorb(b"\x01" * 3200, True, 1.5)          # 开段
     assert s.buf[:3200] == b"\xbb" * 3200        # 只垫本段前的静默帧
+
+
+# ── 真流式道（2026-12-09 zhp「ASR 一秒都不能卡」：命中不等静音收口）────────
+
+class _FakeStream:
+    """流式探针桩：feed 按脚本逐帧吐 partial（脚本耗尽后停在末项）。"""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.i = 0
+        self.active = True
+        self.resets = 0
+
+    def feed(self, pcm):
+        t = self.script[min(self.i, len(self.script) - 1)]
+        self.i += 1
+        return t
+
+    def reset(self):
+        self.resets += 1
+        self.i = 0
+
+
+def _stream_session(script):
+    """流式道桩：生产 __init__/rearm 后的同形字段全数在位。"""
+    import time as _t
+    s = _session()
+    s._standby_stream = _FakeStream(script)
+    s._standby_partial = ""
+    s._standby_last_voice = _t.time()   # 生产 rearm 同形
+    s._standby_peak_rms = 0.0
+    s._standby_hit_at = 0.0
+    s._standby_flush_anchor = _t.time()
+    return s
+
+
+def _wait_sentences(s, n=1, timeout=2.0):
+    import time as _t
+    deadline = _t.time() + timeout
+    while _t.time() < deadline:
+        if len(s.sentences) >= n:
+            return True
+        _t.sleep(0.02)
+    return False
+
+
+def test_stream_hit_delivers_without_quiet_wait():
+    """命中不等收口：partial 含唤醒词当下交棒（攒段档要停嘴 0.8s+转写）。"""
+    import time as _t
+    s = _stream_session(["喂", "喂小满", "喂小满在"])
+    now = _t.time()
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)   # 「喂」
+    assert s.sentences == []
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)   # 「喂小满」
+    assert _wait_sentences(s)
+    assert s.sentences == ["喂小满"]                 # 说「小满」当下交棒
+    assert s.kick_calls == [1]                       # 开流接后续话
+    assert s._standby_stream.resets == 1             # 交棒即重开（丢上下文）
+    assert s._standby_partial == ""
+    assert now <= s._standby_hit_at                  # 哑火带已落
+    assert len(s._standby_seg.buf) == 0              # 流式道不碰攒段器
+
+
+def test_stream_belt_blocks_second_hit():
+    """哑火带：云流开流退避期（budget 挡 kick 不置 creating）partial 变字
+    也不重复交棒。"""
+    s = _stream_session(["喂小满", "喂小满你好"])
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    assert _wait_sentences(s)
+    assert s.sentences == ["喂小满"]
+    s._kick_reopen = lambda: None                    # 模拟 kick 未置 creating
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    assert _wait_sentences(s, timeout=0.3) is False or len(s.sentences) == 1
+    assert s.sentences == ["喂小满"]                 # 5s 哑火带内不再交棒
+
+
+def test_stream_quiet_flush_to_background():
+    """句尾静音收口：未命中 partial 入值守背景账（与批量档同语义）+重开。"""
+    import time as _t
+    s = _stream_session(["你好", "你好在吗"])
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    assert s.sentences == []                         # 未命中不上屏不交棒
+    _t.sleep(0.9)                                    # 静音窗 0.8s 过点
+    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
+    assert len(s._silent_buf) == 1
+    assert "你好在吗" in s._silent_buf[0][1]
+    assert s._standby_stream.resets == 1             # 入账即重开
+    assert s._standby_partial == ""
+    assert s.sentences == []
+
+
+def test_stream_flush_stale_dropped():
+    """幽灵闸·陈旧：partial 有字但语音锚太老（>60s）不入账。"""
+    import time as _t
+    s = _stream_session(["嗯"])
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    s._standby_last_voice = _t.time() - 120          # 两分钟前的话
+    _t.sleep(0.9)
+    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
+    assert s._silent_buf == []                       # 陈旧 partial 不入账
+    assert s._standby_stream.resets == 1
+
+
+def test_stream_flush_phantom_dropped():
+    """幽灵闸·能量：整句峰能量低于地板（近静音乱码）不入账。"""
+    import time as _t
+    s = _stream_session(["ま。"])
+    s._standby_streaming_gate(b"\x00" * 3200, True, s._standby_stream)   # 零振幅
+    _t.sleep(0.9)
+    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
+    assert s._silent_buf == []
+    assert s._standby_stream.resets == 1
+
+
+def test_stream_rearm_clears_state():
+    """值守再入复位：partial/哑火带/能量峰全作废，探针重开。"""
+    import time as _t
+    s = _stream_session(["喂小满"])
+    s._standby_partial = "喂小满"
+    s._standby_hit_at = _t.time()
+    s._standby_peak_rms = 500.0
+    s._standby_stream_rearm()
+    assert s._standby_stream.resets == 1
+    assert s._standby_partial == ""
+    assert s._standby_hit_at == 0.0
+    assert s._standby_peak_rms == 0.0
+
+
+def test_stream_gate_never_touches_segmenter():
+    """派发锁：流式道在场时攒段器零接触（双簿记=漂移源）。"""
+    s = _stream_session(["喂", "喂小满", "喂小满在"])
+    for _ in range(3):
+        s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    _wait_sentences(s)
+    assert len(s._standby_seg.buf) == 0
+    assert s._standby_seg.last_speech is None
+
+
+def test_stream_max_utterance_force_flush():
+    """30s 强制入账：电视等连续声源永不静音，到点按「一句」入账+重开。"""
+    import time as _t
+    s = _stream_session(["新闻联播", "新闻联播正在播报"])
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    assert s.sentences == []
+    s._standby_flush_anchor = _t.time() - 31.0      # 30s 上限过点
+    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
+    assert len(s._silent_buf) == 1                  # 强制入账
+    assert "新闻联播正在播报" in s._silent_buf[0][1]
+    assert s._standby_stream.resets == 1
+    assert s._standby_partial == ""                 # 重开后从头攒
