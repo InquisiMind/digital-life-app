@@ -23,9 +23,10 @@ def _seg():
 def test_segmenter_accumulates_and_closes_on_quiet():
     s = _seg()
     assert s.absorb(b"\x01" * 3200, True, 0.0) is None
-    assert s.absorb(b"\x02" * 3200, True, 0.5) is None     # 段内
+    assert s.absorb(b"\x02" * 3200, True, 0.5) is None     # 段内（未满部分节拍）
     assert s.absorb(b"\x00" * 320, False, 0.8) is None     # 词间短静音
-    assert s.absorb(b"\x00" * 320, False, 2.5) == (b"\x01" * 3200 + b"\x02" * 3200)
+    out = s.absorb(b"\x00" * 320, False, 2.5)
+    assert out == ("final", b"\x01" * 3200 + b"\x02" * 3200)
     assert s.buf == bytearray()
 
 
@@ -36,10 +37,29 @@ def test_segmenter_new_utterance_after_long_quiet_closes_prev():
     assert s.buf == bytearray(b"\x02" * 4000)
 
 
+def test_segmenter_partial_fires_mid_utterance():
+    """边说边判：段内攒满 0.5s 出部分段，之后每 0.8s 新音频再出。"""
+    s = _seg()
+    assert s.absorb(b"\x01" * 8000, True, 0.0) is None          # 0.25s 未达起判线
+    out = s.absorb(b"\x01" * 10000, True, 0.3)                  # 攒到 0.56s
+    assert out == ("partial", b"\x01" * 18000)
+    assert s.absorb(b"\x01" * 1000, True, 0.4) is None          # 节拍未满不再出
+    out = s.absorb(b"\x01" * 25600, True, 1.0)                  # 新音频满 0.8s
+    assert out == ("partial", b"\x01" * 44600)
+    assert s._partial_mark == 44600
+
+
+def test_segmenter_reset_clears_partial_state():
+    s = _seg()
+    s.absorb(b"\x01" * 20000, True, 0.0)
+    s.reset()
+    assert not s.buf and s._partial_mark == 0 and s.last_speech is None
+
+
 def test_segmenter_min_bytes_discard():
     s = _seg()
     s.absorb(b"\x01" * 100, True, 0.0)          # 100B 噪点
-    assert s.absorb(b"\x00" * 16, False, 3.0) == b""   # 收口但弃
+    assert s.absorb(b"\x00" * 16, False, 3.0) is None   # 空收口=噪点弃，不上抛
     assert s.flush() == b""
 
 
@@ -88,6 +108,7 @@ def _session(fake_asr=None, silent=True):
     s._preroll = bytearray()   # 与生产同型（feed/extend 语义一致）
     s._stream_lock = threading.Lock()
     s._silent_keywords = ["小满"]
+    s._silent_buf = []
     s._in_silent = lambda: silent
     s.gate_opened_calls = []
     s._gate_opened = lambda: s.gate_opened_calls.append(1)
@@ -134,7 +155,7 @@ def test_judge_hit_upgrades_via_preroll(monkeypatch):
     s = _session(fake_asr=_FakeASR("小马帮我看看日程"))
     monkeypatch.setattr("infrastructure.perception.voice.stream.preroll_cap",
                         lambda **k: 100000)
-    s._standby_local_judge(b"\x01" * 8000)
+    s._standby_local_judge(b"\x01" * 8000, False)
     assert bytes(s._preroll) == b"\x01" * 8000      # 段塞进预滚
     assert s.gate_opened_calls == [1]               # 复用懒开流升级
     assert s._standby_upgrading is False            # 升级态已清
@@ -144,13 +165,13 @@ def test_judge_homophone_hit_upgrades(monkeypatch):
     s = _session(fake_asr=_FakeASR("喂，小妈，你在吗"))
     monkeypatch.setattr("infrastructure.perception.voice.stream.preroll_cap",
                         lambda **k: 100000)
-    s._standby_local_judge(b"\x01" * 8000)
+    s._standby_local_judge(b"\x01" * 8000, False)
     assert s.gate_opened_calls == [1]               # 同音网（小妈→小满）
 
 
 def test_judge_miss_no_upgrade():
     s = _session(fake_asr=_FakeASR("今天天气真不错"))
-    s._standby_local_judge(b"\x01" * 8000)
+    s._standby_local_judge(b"\x01" * 8000, False)
     assert not s._preroll and s.gate_opened_calls == []
 
 
@@ -160,7 +181,7 @@ def test_judge_no_double_upgrade(monkeypatch):
     monkeypatch.setattr("infrastructure.perception.voice.stream.preroll_cap",
                         lambda **k: 100000)
     s._standby_upgrading = True                     # 别的线程已在升级
-    s._standby_local_judge(b"\x01" * 8000)
+    s._standby_local_judge(b"\x01" * 8000, False)
     assert not s._preroll and s.gate_opened_calls == []
 
 
@@ -185,6 +206,23 @@ def test_judge_budget_blocked_alerts_not_upgrades(monkeypatch):
     import infrastructure.observability.alerts as al
     monkeypatch.setattr(al, "report_alert",
                         lambda kind, msg, instance_id=None: alerts.append(kind))
-    s._standby_local_judge(b"\x01" * 8000)
+    s._standby_local_judge(b"\x01" * 8000, False)
     assert alerts == ["standby_upgrade_blocked"]
     assert not s._preroll and s.gate_opened_calls == []
+
+
+def test_judge_miss_final_collects_background_note():
+    """收口未命中→进 _silent_buf（值守背景收集，语义与云路对齐不再丢弃）。"""
+    s = _session(fake_asr=_FakeASR("今天天气真不错"))
+    s._standby_local_judge(b"\x01" * 8000, False)
+    assert len(s._silent_buf) == 1
+    ts, text = s._silent_buf[0]
+    assert "今天天气真不错" in text and ts > 0
+    assert not s._preroll and s.gate_opened_calls == []
+
+
+def test_judge_miss_partial_keeps_listening():
+    """部分段未命中→不进账（继续听，收口再判）——避免半句误入背景。"""
+    s = _session(fake_asr=_FakeASR("今天"))
+    s._standby_local_judge(b"\x01" * 8000, True)
+    assert s._silent_buf == []

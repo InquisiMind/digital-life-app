@@ -1267,16 +1267,26 @@ class WebVoiceSession:
         return self._standby_local_asr is not False
 
     def _standby_local_gate(self, pcm: bytes, vad: bool) -> None:
-        """值守本地段的帧级处理：攒段/收口（收口段交异步裁判）。"""
+        """值守本地段的帧级处理：攒段/部分判定/收口（段交异步裁判）。"""
         if getattr(self, "floor_active", False):
             return   # 播报期弃权：小满自己的 TTS 不进段（自食防线）
         out = self._standby_seg.absorb(pcm, vad, time.time())
-        if out:
-            threading.Thread(target=self._standby_local_judge, args=(out,),
-                             name="standby-local-judge", daemon=True).start()
+        if not out:
+            return
+        kind, seg = out
+        if not seg:
+            return   # 收口噪点弃
+        threading.Thread(target=self._standby_local_judge,
+                         args=(seg, kind == "partial"),
+                         name="standby-local-judge", daemon=True).start()
 
-    def _standby_local_judge(self, pcm: bytes) -> None:
-        """段裁判：本地转写→唤醒判定→命中则 preroll+升级云流重转写。"""
+    def _standby_local_judge(self, pcm: bytes, partial: bool = False) -> None:
+        """段裁判：本地转写→唤醒判定。
+
+        命中（部分/收口皆可）→ preroll+升级云流重转写（早判=说出一半就
+        升级，不等说完——zhp 延迟纠偏）。收口未命中→文本进 _silent_buf
+        （值守背景收集，与云路语义对齐，唤醒时随四分规格汇总带出）；
+        部分未命中=继续听（收口再判）。"""
         try:
             text = self._standby_local_asr.transcribe(pcm, 16000)
         except Exception as exc:
@@ -1284,7 +1294,8 @@ class WebVoiceSession:
             return
         if not text:
             return
-        logger.info("standby local heard: %r", text[:40])
+        logger.info("standby local heard%s: %r",
+                    "（部分）" if partial else "", text[:40])
         try:
             from infrastructure.perception.voice_router import wake_hit_in_text
             kw = wake_hit_in_text(text, self._silent_keywords)
@@ -1292,6 +1303,12 @@ class WebVoiceSession:
             kw = next((k for k in self._silent_keywords
                        if k and str(k) in text), None)
         if not kw:
+            if not partial and self._in_silent():
+                # 背景收集：与云路同账（_silent_buf 带说话人前缀+墙钟 ts），
+                # 唤醒时随汇总带出/周期 silent_ack 投递——值守语义不再变薄
+                label = (getattr(self, "_pending_speaker_label", "") or "")
+                self._silent_buf.append((time.time(),
+                                         f"{label or _unknown_speaker()}：{text}"))
             return
         # 升级预检（2026-12-09 zhp「拦了要告出来」）：日预算已耗尽时不空喊
         # ——本地听见了、云流升不了级=喊了不理，必须告出（气泡已由
@@ -1306,7 +1323,8 @@ class WebVoiceSession:
             except Exception:
                 pass
             return
-        logger.info("standby local: 唤醒命中 %s → preroll+升级云流", kw)
+        logger.info("standby local: 唤醒命中 %s（%s）→ preroll+升级云流",
+                    kw, "部分早判" if partial else "收口判定")
         cap = voice_stream.preroll_cap(lazy=True, stream_absent=True)
         proceed = False
         with self._stream_lock:
@@ -1320,6 +1338,7 @@ class WebVoiceSession:
                 self._gate_opened()   # 复用懒开流：kick_reopen+就绪补喂 preroll
             finally:
                 self._standby_upgrading = False
+            self._standby_seg.reset()   # 云流接管，段残留清账
 
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
         """睡着期开流判定；流开着/本地档/VAD 不可用一律放行（见上注释）。"""
