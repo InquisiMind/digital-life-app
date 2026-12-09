@@ -71,6 +71,12 @@ class StandbySegmenter:
         if (self.buf and self.last_speech is not None
                 and now - self.last_speech > self.QUIET_END_S):
             return self._close() or None
+        # 段开着且未到收口：非人声帧也续录。VAD 词中掉线会把尾字截走
+        # （18:51 实弹段 0.64s/原声 1.32s 腰斩案），与云路 SPEAK_HOLD
+        # 「人声后句尾静音全量放行」同构；计时锚不刷新（last_speech 仍
+        # 归最后真声帧），收口窗到点照关。
+        if self.buf:
+            self.buf.extend(pcm)
         return None
 
     def _close(self) -> bytes:
@@ -80,13 +86,18 @@ class StandbySegmenter:
         if len(out) < self.MIN_SEGMENT_BYTES:
             return b""
         # 能量地板：低于地板=近静音/幽灵帧攒的段，喂转写只会出幻觉
-        # （'ま。'/'그。' 级乱码+垃圾背景账），宁弃不喂。
+        # （'ま。'/'그。' 级乱码+垃圾背景账），宁弃不喂。弃也要留痕——
+        # 静默丢弃曾是排查盲区（18:49 实弹播放真声被地板吞、零日志零证据）。
         import array as _array
         import math as _math
         _a = _array.array("h")
         _a.frombytes(out[: len(out) // 2 * 2])
-        if _a and _math.sqrt(sum(x * x for x in _a) / len(_a)) < self.MIN_SEGMENT_RMS:
-            return b""
+        if _a:
+            rms = _math.sqrt(sum(x * x for x in _a) / len(_a))
+            if rms < self.MIN_SEGMENT_RMS:
+                logger.info("standby segment dropped: rms=%.0f < floor %.0f (%.1fs)",
+                            rms, self.MIN_SEGMENT_RMS, len(out) / 32000.0)
+                return b""
         return out
 
     def reset(self) -> None:

@@ -22,9 +22,10 @@ def test_segmenter_accumulates_and_closes_on_quiet():
     s = _seg()
     assert s.absorb(b"\x01" * 3200, True, 0.0) is None
     assert s.absorb(b"\x02" * 3200, True, 0.5) is None     # 段内
-    assert s.absorb(b"\x00" * 320, False, 0.8) is None     # 词间短静音
+    assert s.absorb(b"\x00" * 320, False, 0.8) is None     # 词间短静音（续录）
     assert s.absorb(b"\x00" * 320, False, 2.5) == (b"\x01" * 3200
-                                                   + b"\x02" * 3200)
+                                                   + b"\x02" * 3200
+                                                   + b"\x00" * 320)
     assert s.buf == bytearray()
 
 
@@ -47,6 +48,21 @@ def test_segmenter_flush_forces_close():
     s.absorb(b"\x01" * 5000, True, 0.0)
     assert s.flush() == b"\x01" * 5000
     assert s.flush() == b""
+
+
+def test_segmenter_vad_dropout_tail_continued():
+    """VAD 词中掉线：段开着且未到收口窗，非人声帧续录（18:51 实弹
+    0.64s/1.32s 腰斩案——尾字被 VAD 截走转写空）。计时锚不刷新：
+    收口窗仍从最后真声帧起算。"""
+    s = _seg()
+    s.absorb(b"\x01" * 3200, True, 0.0)     # 开段（锚 0.0）
+    assert s.absorb(b"\x00" * 1600, False, 0.4) is None   # 掉线帧续录
+    assert len(s.buf) == 3200 + 1600
+    assert s.absorb(b"\x00" * 1600, False, 0.7) is None   # 0.7<0.8 还开着
+    assert len(s.buf) == 6400
+    out = s.absorb(b"\x00" * 1600, False, 0.9)            # 0.9>0.8 收口
+    assert out == b"\x01" * 3200 + b"\x00" * 3200         # 尾音在段里
+    assert s.buf == bytearray()
 
 
 def test_segmenter_reset_clears():
