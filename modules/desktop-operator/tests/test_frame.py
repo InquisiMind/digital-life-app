@@ -277,7 +277,8 @@ def test_helper_is_built_only_when_the_command_line_tools_exist(tmp_path, monkey
     at = command.index("-framework")
     assert command[at:] == [
         "-framework", "Foundation", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
-        "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-o", command[at + 11], str(source)]
+        "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+        "-framework", "CoreMedia", "-framework", "CoreVideo", "-o", command[at + 15], str(source)]
     staging_at = command.index("-o") + 1
     assert command[staging_at] != str(target) and command[staging_at].endswith(".tmp")  # 先编成半成品，成了才改名，别的进程不会读到半个
     assert not list((tmp_path / "cache").glob(".*.tmp"))

@@ -506,26 +506,27 @@ _DAEMON_SPAWN_GUARD = threading.Lock()
 
 
 def _ensure_daemon(helper: Path, sock: Path) -> bool:
-    """daemon 在就直用；不在就拉起（独立会话，壳退出它也不死，靠空闲自杀回收）。"""
+    """daemon 在就直用；不在就拉起后立刻返回（发完就不管）。
+
+    起流要枚举内容再开流，机器上有别的截屏客户端时这一步会拖十几秒——不值得在
+    取帧的路上等它：本拍先走单发老路，daemon 起来后后续拍自然切到快道。
+    独立会话拉起，壳退出它也不死，靠空闲 180 秒自杀回收。stderr 落日志文件，
+    起不来时能看尸检（svc 根目录 capture-daemon.log）。"""
     if sock.exists() and _daemon_alive(sock):
         return True
     with _DAEMON_SPAWN_GUARD:
         if sock.exists() and _daemon_alive(sock):
             return True
         try:
+            log = open(sock.with_suffix(".log"), "ab")
             subprocess.Popen(
                 [str(helper), "daemon", str(sock)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                 start_new_session=True,
             )
         except OSError:
             return False
-        deadline = time.monotonic() + 9.0   # 枚举 + 开流要数秒
-        while time.monotonic() < deadline:
-            if sock.exists() and _daemon_alive(sock):
-                return True
-            time.sleep(0.25)
-        return False
+        return sock.exists() and _daemon_alive(sock)
 
 
 def _capture_window_via_helper(
@@ -536,12 +537,16 @@ def _capture_window_via_helper(
     path = helper if helper is not None else ensure_helper()
     if path is None:
         raise FrameError(HELPER_UNAVAILABLE)
-    # 常驻流快道：只在真实运行（helper 未显式指定、没被环境关掉）时走；rect 一律
-    # 先问 daemon，daemon 不在就拉起，应答 NOP 或失手再落单发老路
-    if helper is None and spec.startswith("rect:") and not os.environ.get("DESKOP_NO_DAEMON"):
+    # 常驻流快道：rect 一律先问 daemon，应答 NOP 或失手再落单发老路。只在真实
+    # 运行走（helper 在缓存目录下——测试传的临时路径不进快道；没被环境关掉）。
+    if (
+        spec.startswith("rect:")
+        and not os.environ.get("DESKOP_NO_DAEMON")
+        and str(helper).startswith(str(helper_root()))
+    ):
         sock = daemon_socket_path()
         if _ensure_daemon(path, sock):
-            data = _daemon_get(sock, spec)
+            data = _daemon_get(sock, spec, timeout_s=2.0)
             if data is not None:
                 return decode_helper_output(data)
     path.parent.mkdir(parents=True, exist_ok=True)

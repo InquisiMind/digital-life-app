@@ -264,15 +264,21 @@ static const double DAEMON_STALE_WAIT_S = 0.8;  /* 帧太陈就等新帧，等�
 
 static int run_daemon(const char *path) {
     if (@available(macOS 12.3, *)) {
-        /* 1) 枚举在屏显示器，每块屏各起一条流 */
+        /* 1) 枚举在屏显示器，每块屏各起一条流。枚举/开流怕并发（建流都要过窗口服务
+         * 器），一次不行歇 1 秒再来——这条只在进程开头走一次，值得等。 */
         __block SCShareableContent *content = nil;
-        dispatch_semaphore_t got = dispatch_semaphore_create(0);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
-                                                     completionHandler:^(SCShareableContent *c, NSError *error) {
-            if (error == nil) content = c;
-            dispatch_semaphore_signal(got);
-        }];
-        if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || content == nil) {
+        for (int round = 0; round < 8 && content == nil; round++) {
+            if (round) [NSThread sleepForTimeInterval:1.0];
+            dispatch_semaphore_t got = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *c, NSError *error) {
+                if (error == nil) content = c;
+                dispatch_semaphore_signal(got);
+            }];
+            dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC));
+            if (content == nil) fprintf(stderr, "daemon: 枚举第 %d 轮失败，再试\n", round + 1);
+        }
+        if (content == nil) {
             fputs("daemon: 枚举可截内容失败\n", stderr);
             return 4;
         }
@@ -313,7 +319,18 @@ static int run_daemon(const char *path) {
             if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || start_err != nil) {
                 fprintf(stderr, "daemon: 屏 %u 流没起来 %s\n", display.displayID,
                         start_err.localizedDescription.UTF8String ?: "超时");
-                continue;
+                [NSThread sleepForTimeInterval:1.0];
+                /* 开流失败重试一次（建流怕并发，撞上就让路再试） */
+                start_err = nil;
+                dispatch_semaphore_t again = dispatch_semaphore_create(0);
+                [stream startCaptureWithCompletionHandler:^(NSError *error) {
+                    start_err = error;
+                    dispatch_semaphore_signal(again);
+                }];
+                if (dispatch_semaphore_wait(again, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0 || start_err != nil) {
+                    fprintf(stderr, "daemon: 屏 %u 重开也没起来\n", display.displayID);
+                    continue;
+                }
             }
             [streams addObject:stream];
             [stores addObject:store];
