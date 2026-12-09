@@ -72,6 +72,8 @@ class World:
         self.foreground_allowed = True
         self.clicks: list[tuple[float, float, tuple[str, ...] | None]] = []
         self.keys: list[tuple[str, tuple[str, ...]]] = []
+        self.texts: list[str] = []
+        """投给「微信」的字符键（post_text）。发文件路里这是打开面板里键入的路径。"""
         self.activations = 0
         self.give_backs: list[int] = []
 
@@ -275,6 +277,7 @@ class FakeBackend:
 
     def post_text(self, pid: int, text: str) -> None:
         """模拟"微信收到定向投来的字符键"：认就落进输入框，不认就当没收到。"""
+        self.world.texts.append(text)
         if self.world.keystrokes_work and self.world.focused == "input":
             self.world.input += text
 

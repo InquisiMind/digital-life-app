@@ -426,6 +426,65 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
     return None
 
 
+def toolbar_icon_points(screen: "CVScreen") -> list[tuple[float, float]]:
+    """输入面板工具条上的图标中心（全局逻辑点，从左到右）。
+
+    Mac 微信 4.2 的工具条在输入文本区的**下沿**一条横排：表情 / 收藏 / 文件 / 截图(带下拉) /
+    语音 / 听筒切换——「文件」是从左数第三个（2026-12-10 真机像素实测）。图标是白底上的
+    深色描边：在聊天面板底部的一条带（窗高 90%~98.5%、聊天面板左缘起 30% 宽；文本区在
+    0.845~0.93，草稿字不进带）里按深色像素做连通块，块径像图标的留下、按 x 排序。
+    识别不出返回空表，调用方退到几何比例——绝不信裸比例点，点错邻居（✂ 进截图模式）是事故。"""
+    win_l, win_t, win_r, win_b = screen.win
+    win_w = win_r - win_l
+    chat_left = screen.win_chat[0]
+    band = (chat_left, win_t + 0.90 * (win_b - win_t), chat_left + 0.30 * win_w, win_t + 0.985 * (win_b - win_t))
+    try:
+        a_l, a_t, a_r, a_b = screen.frame.to_pixels(band)
+        if a_r - a_l <= 0 or a_b - a_t <= 0:
+            return []
+        px = screen.pixels()[a_t:a_b, a_l:a_r]
+    except Exception:
+        return []
+    sx, sy = screen.frame.scale_x, screen.frame.scale_y
+    dark = px[:, :, :3].mean(axis=2) < 150
+    ys, xs = dark.nonzero()
+    if not len(ys):
+        return []
+    # 连通块：按 2px 格子哈希 + 并查集。图标块就几百个点，够用且零依赖。
+    cells: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        cells.setdefault((y // 2, x // 2), []).append((y, x))
+    parent = {k: k for k in cells}
+
+    def find(k: tuple[int, int]) -> tuple[int, int]:
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    for (cy, cx) in cells:
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                n = (cy + dy, cx + dx)
+                if n != (cy, cx) and n in parent:
+                    ra, rb = find((cy, cx)), find(n)
+                    if ra != rb:
+                        parent[ra] = rb
+    groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for k in cells:
+        groups.setdefault(find(k), []).extend(cells[k])
+    out: list[tuple[float, float]] = []
+    for pts in groups.values():
+        gx = [p[1] for p in pts]
+        gy = [p[0] for p in pts]
+        w_px, h_px = max(gx) - min(gx), max(gy) - min(gy)
+        if not (8 <= w_px / sx <= 60 and 6 <= h_px / sy <= 60):
+            continue   # 不是图标：噪点、草稿残墨、面板压边
+        out.append(screen.frame.to_global((min(gx) + max(gx)) / 2, (min(gy) + max(gy)) / 2))
+    out.sort()
+    return out
+
+
 PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音"}
 
 

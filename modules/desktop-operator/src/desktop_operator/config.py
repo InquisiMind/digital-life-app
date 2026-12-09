@@ -25,6 +25,8 @@ class SendPolicy:
     per_day: int = 200
     fallback_command_return: bool = True
     """回车没发出去时，退一步试 ⌘回车。"""
+    max_file_mb: float = 200.0
+    """send_file 的大小上限（MB）。超了直接拒，不做部分发送。"""
 
 
 @dataclass(frozen=True)

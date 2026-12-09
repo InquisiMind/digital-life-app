@@ -575,3 +575,131 @@ def test_wait_chat_accepts_selected_row_when_title_lags(tmp_path) -> None:
     driver._cv = lambda *a, **k: stub
     driver._row_selected = lambda name: name == FTS
     assert driver._wait_chat(FTS, timeout_s=0.5)
+
+
+# ---- 发文件 ---------------------------------------------------------------------------------
+
+
+def _stub_panels(driver, sequence):
+    """面板出现/消失的替身：按调用次序吐结果（真身查 CGWindowList，测试里没有）。"""
+    it = iter(list(sequence) + [None] * 8)
+    driver._wait_open_panel = lambda before, timeout_s: next(it)
+
+
+def test_send_file_happy_path_goes_through_toolbar_and_panel(tmp_path) -> None:
+    """会话开着、点文件按钮、面板里键入路径、回车发送、聊天气泡里认出文件名。"""
+    world = World(current=FTS)
+    driver, _, send_log, _ = build(world, tmp_path)
+    doc = tmp_path / "季度报告.pdf"
+    doc.write_bytes(b"%PDF-1.4 tiny")
+    world.chats[FTS] = [("left", "在吗"), ("right", f"[文件] {doc.name}")]
+    world.keystrokes_work = False   # 面板是模态的，真机上这些键进的是面板不是聊天框；假人没面板，就让它不认投递键
+    driver._folder_icon_point = lambda: (900.0, 200.0)   # 窗内、不落在任何元素上（真机由图标簇定位兜住）
+    _stub_panels(driver, [("panel", (600.0, 600.0, 1100.0, 900.0)), None, None])
+    result = driver.send_file(FTS, str(doc), client_msg_id="f-1")
+    assert result.state == "sent" and result.replayed is False
+    assert result.steps == ["open", "front", "clear-input", "toolbar", "panel", "pick", "press-return", "verify"]
+    assert len(world.clicks) == 1   # 只点了「文件」按钮这一下
+    keys = [k for k, _ in world.keys]
+    assert keys.count("return") == 2 and "g" in keys and "escape" not in keys
+    assert str(doc) in world.texts   # 路径是键入进面板的，不碰剪贴板
+    entry = [r for r in send_log._log.read() if r.get("mode") == "file"][-1]
+    assert entry["state"] == "sent" and entry["client_msg_id"] == "f-1"
+
+
+def test_send_file_same_id_never_resends(tmp_path) -> None:
+    """同一个 client_msg_id 再发，直接回上一次的结果——文件重发就是重复文件。"""
+    world = World(current=FTS)
+    driver, _, send_log, _ = build(world, tmp_path)
+    doc = tmp_path / "a.txt"
+    doc.write_text("x")
+    world.chats[FTS] = [("right", f"[文件] a.txt")]
+    world.keystrokes_work = False
+    driver._folder_icon_point = lambda: (900.0, 200.0)
+    _stub_panels(driver, [("panel", (600.0, 600.0, 1100.0, 900.0)), None, None])
+    first = driver.send_file(FTS, str(doc), client_msg_id="same")
+    second = driver.send_file(FTS, str(doc), client_msg_id="same")
+    assert first.state == "sent" and second.state == "sent" and second.replayed is True
+    assert len([r for r in send_log._log.read() if r.get("mode") == "file"]) == 1
+
+
+def test_send_file_rejects_missing_and_oversized_before_touching_wechat(tmp_path) -> None:
+    """文件不存在 / 超大小上限：在碰微信之前就拒，一次点击都不发生。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    with pytest.raises(OperatorError) as exc:
+        driver.send_file(FTS, str(tmp_path / "没有.pdf"))
+    assert exc.value.code == "file_missing" and world.clicks == []
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"\0" * 4096)
+    driver2, _, _, _ = build(world, tmp_path, send=SendPolicy(max_file_mb=0.001))
+    with pytest.raises(OperatorError) as exc:
+        driver2.send_file(FTS, str(big))
+    assert exc.value.code == "file_too_large" and world.clicks == []
+
+
+def test_send_file_missing_panel_reports_failed_and_restores_front(tmp_path) -> None:
+    """点了文件按钮面板没出来：不键入路径（键都没碰）、报 failed、还前台。"""
+    world = World(current=FTS)
+    driver, _, send_log, _ = build(world, tmp_path)
+    doc = tmp_path / "x.txt"
+    doc.write_text("x")
+    driver._folder_icon_point = lambda: (900.0, 200.0)
+    _stub_panels(driver, [None])   # 什么时候都等不到面板
+    with pytest.raises(OperatorError) as exc:
+        driver.send_file(FTS, str(doc))
+    assert exc.value.code == "open_panel_missing"
+    assert world.keys == [] and world.texts == []   # 没面板就一个字都不投（路径进错地方是事故）
+    assert world.give_backs   # 前台还了
+    entry = [r for r in send_log._log.read() if r.get("mode") == "file"][-1]
+    assert entry["state"] == "failed" and entry["reason"] == "open_panel_missing"
+
+
+def test_send_file_stuck_panel_gets_dismissed_with_escape(tmp_path) -> None:
+    """选完文件面板还开着：报 failed 之外还要把面板收掉（Esc 是系统面板的标准取消）——
+    弹窗期间系统挡一切截屏，留着它谁都干不了（12-09 三连贴的教训）。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    doc = tmp_path / "z.txt"
+    doc.write_text("z")
+    world.keystrokes_work = False
+    driver._folder_icon_point = lambda: (900.0, 200.0)
+    panel = ("panel", (600.0, 600.0, 1100.0, 900.0))
+    _stub_panels(driver, [panel, panel, panel, panel])   # 出现→提交路径后仍在→选定后仍在（卡死）→收场探察仍在
+    with pytest.raises(OperatorError) as exc:
+        driver.send_file(FTS, str(doc))
+    assert exc.value.code == "open_panel_stuck"
+    assert "escape" in [k for k, _ in world.keys] and world.give_backs
+
+
+def test_send_file_unknown_when_bubble_never_shows(tmp_path) -> None:
+    """回车后聊天区一直读不到文件名：unknown，不盲目重发。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    doc = tmp_path / "y.txt"
+    doc.write_text("y")
+    world.chats[FTS] = [("left", "早")]   # 没有文件气泡
+    world.keystrokes_work = False
+    driver._folder_icon_point = lambda: (900.0, 200.0)
+    _stub_panels(driver, [("panel", (600.0, 600.0, 1100.0, 900.0)), None, None])
+    result = driver.send_file(FTS, str(doc))
+    assert result.state == "unknown" and "文件名" in result.reason
+
+
+def test_send_file_dead_panel_keeps_path_out_of_the_chat(tmp_path) -> None:
+    """面板半路死掉，路径落回聊天输入框：在按任何回车之前拦下、清掉、报 failed——
+    聊天记录里不出现任何东西（真机上那记回车就是把路径当消息发出去）。"""
+    world = World(current=FTS)   # keystrokes_work 默认 True：键焦点回主窗，路径真落进输入框
+    driver, _, send_log, _ = build(world, tmp_path)
+    doc = tmp_path / "w.txt"
+    doc.write_text("w")
+    driver._folder_icon_point = lambda: (900.0, 200.0)
+    _stub_panels(driver, [("panel", (600.0, 600.0, 1100.0, 900.0)), None, None, None])
+    with pytest.raises(OperatorError) as exc:
+        driver.send_file(FTS, str(doc))
+    assert exc.value.code == "open_panel_lost"
+    assert world.input == ""                                   # 清干净了
+    assert all("w.txt" not in text for _, text in world.chats[FTS])   # 聊天记录一根毛都没动
+    assert ("return", ()) not in world.keys                    # 一记回车都没按
+    entry = [r for r in send_log._log.read() if r.get("mode") == "file"][-1]
+    assert entry["state"] == "failed" and entry["reason"] == "open_panel_lost"

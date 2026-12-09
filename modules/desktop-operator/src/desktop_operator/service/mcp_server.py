@@ -22,19 +22,18 @@ logger = logging.getLogger(__name__)
 SERVER_NAME = "deskop"
 
 INSTRUCTIONS = """操作这台 Mac 上的微信。现在能做的：
-- 微信：看会话列表、读消息、发文字。默认只允许对「文件传输助手」动手；别的会话要人在命令行里 `deskop allow` 放行。
+- 微信：看会话列表、读消息、发文字、发文件（图片也走发文件）。默认只允许对「文件传输助手」动手；别的会话要人在命令行里 `deskop allow` 放行。
 规矩：
-- send_message 的结果有三态。unknown 不是失败也不是成功：先 wechat_read_chat 看一眼，不要直接重发。给每条消息带 client_msg_id，同一个编号只发一次。
+- send_message / send_file 的结果有三态。unknown 不是失败也不是成功：先 wechat_read_chat 看一眼，不要直接重发。给每条消息带 client_msg_id，同一个编号只发一次（文件重发就是重复文件）。
 - 切换会话要等用户停手，微信会到前台一两秒。返回 busy 就是用户正在用电脑，过一会儿再试。
 - needs_confirmation / not_allowed 不是故障，是安全策略：把情况告诉用户，由他决定要不要放行。
 - 动微信之前先调 wechat_status 看现状：当前开着哪个会话、输入框里有没有草稿、用户在不在用电脑。
 """
 
-EXPOSED = ("status", "sessions", "read_chat", "send_message", "release")
+EXPOSED = ("status", "sessions", "read_chat", "send_message", "send_file", "release")
 """智能体能调的操作（Operator 那边的名字）。登记在 mcp_tools.py 里；没有 allow、stop 这些只有人能做的。"""
 
-TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_release")
-"""宿主看到的名字。digital-life 里还会再加一层前缀：mcp_<服务名>_<工具名>。"""
+TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_send_file", "wechat_release")
 """宿主看到的名字。digital-life 里还会再加一层前缀：mcp_<服务名>_<工具名>。"""
 
 

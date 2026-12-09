@@ -41,7 +41,7 @@ HUMAN = "human"
 AGENT = "agent"
 """智能体（经 MCP）。只能在名单里动，名单外一律返回"要人放行"，confirm 参数对它不起作用。"""
 
-WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "release", "allow", "disallow"})
+WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "send_file", "release", "allow", "disallow"})
 UNLOCKED = frozenset({"ping"})
 # ping 免锁：它只是探活，掺进操作队列就会排在十几秒的发送后面，把 CLI 的「服务在不在」
 # 探测整个拖死（12-09 实测：CLI 反复报「另一个进程正占着」的真身）
@@ -69,6 +69,10 @@ TOOLS: dict[str, Tool] = {
                          "同一个 client_msg_id 只发一次。切换会话要等用户停手，微信会到前台一两秒。",
                          {"chat": "会话名", "text": "消息全文", "client_msg_id": "调用方生成的去重编号",
                           "keep_open": "兼容保留，已不起作用", "confirm": "只有人（命令行）带它才有用"}),
+    "send_file": Tool("往一个会话发一个本地文件（图片也走这里，微信按内容自己定型）。三态结果同 send_message；"
+                      "同一个 client_msg_id 只发一次——文件重发就是重复文件。路径必须是本机存在的普通文件。",
+                      {"chat": "会话名", "path": "文件的绝对路径", "client_msg_id": "调用方生成的去重编号",
+                       "confirm": "只有人（命令行）带它才有用"}, side_effect=True),
     "release": Tool("把我们切过去的会话切回用户原来开着的那个（要等用户停手）。", {}, side_effect=True),
     "clear_draft": Tool("（只有人）清空当前输入框里的草稿。框里可能是没发出去的话，智能体不能清；只清现在开着的会话的输入框，不切会话。",
                         {}, human_only=True, side_effect=True),
@@ -256,6 +260,12 @@ class Operator:
                      confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
         with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_text(chat, text, client_msg_id=client_msg_id or None, keep_open=bool(keep_open))
+        return result.to_dict()
+
+    def send_file(self, *, chat: str, path: str, client_msg_id: str | None = None,
+                  confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+        with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
+            result = self._require().send_file(chat, path, client_msg_id=client_msg_id or None)
         return result.to_dict()
 
     def release(self, *, caller: str = AGENT) -> dict[str, Any]:

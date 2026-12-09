@@ -54,6 +54,16 @@ def register(mcp, remote: Remote) -> None:
         return remote.call("send_message", {"chat": chat, "text": text, "client_msg_id": client_msg_id, "keep_open": keep_open})
 
     @mcp.tool()
+    def wechat_send_file(
+        chat: Annotated[str, chat],
+        path: Annotated[str, Field(description="文件的绝对路径；必须是本机存在的普通文件。图片也走这里，微信按内容自己定型")],
+        client_msg_id: Annotated[str | None, Field(description="调用方生成的去重编号；同一个编号只发一次——文件重发就是重复文件")] = None,
+    ) -> dict[str, Any]:
+        """往一个会话发一个本地文件。结果 state 三态同 wechat_send_message：sent / failed / unknown。
+        走微信输入条上的「文件」按钮和系统的打开面板，键入路径、不碰剪贴板；默认只放行「文件传输助手」。"""
+        return remote.call("send_file", {"chat": chat, "path": path, "client_msg_id": client_msg_id})
+
+    @mcp.tool()
     def wechat_release() -> dict[str, Any]:
         """把我们切过去的会话切回用户原来开着的那个（要等用户停手）。"""
         return remote.call("release")

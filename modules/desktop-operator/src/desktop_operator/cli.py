@@ -80,6 +80,11 @@ def cmd_send(args, channel) -> dict:
                                          "confirm": bool(args.yes)}, caller=args.caller)
 
 
+def cmd_send_file(args, channel) -> dict:
+    return channel.call("send_file", {"chat": args.chat, "path": args.path, "client_msg_id": args.id,
+                                      "confirm": bool(args.yes)}, caller=args.caller)
+
+
 def cmd_release(args, channel) -> dict:
     return channel.call("release", caller=args.caller)
 
@@ -370,6 +375,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--release", action="store_true", help="发完立刻切回原来的会话")
     p.add_argument("--keep-open", action="store_true", help="不常驻时也让会话开着")
     p.set_defaults(func=cmd_send)
+    p = sub.add_parser("send-file", help="发一个本地文件（图片也走这里）")
+    p.add_argument("chat")
+    p.add_argument("path", help="文件的绝对路径")
+    p.add_argument("--id", dest="id", help="去重编号：同一个编号只发一次")
+    p.add_argument("--yes", action="store_true", help="名单外的会话，这一次我点头")
+    p.set_defaults(func=cmd_send_file)
     sub.add_parser("release", help="切回用户原来开着的会话").set_defaults(func=cmd_release)
     sub.add_parser("clear", help="清空当前输入框里的草稿（只有人能用）").set_defaults(func=cmd_clear)
     sub.add_parser("allow", help="放行一个名单外的会话").add_argument("chat")
