@@ -155,6 +155,18 @@ def _search_click_point(bounds: Box, win_list: Box, panel_fallback_pt: float) ->
     return box_center(DEFAULT_PROFILE.box("search", (pl, pt, pr, pb)))
 
 
+def _paste_landed(text: str | None, name: str) -> bool:
+    """粘贴读回的判据：搜索框识别行里出现目标名（去空白后包含）就是粘上了。
+
+    框里只会有我们粘的内容，不会有人家的话，所以包含即算、不看长度。不能借
+    _read_is_ours——它的 3 字下限是给「打歪进聊天输入条的认领」设计的（2 字读数
+    在别人输入框里多半是杂音），借到粘贴读回就把 2 字名（王雷）永远判假，
+    再贴又不清框，叠成 王雷王雷王雷（19:20 王雷轮实证，帧在案）。"""
+    a = "".join((text or "").split())
+    b = "".join((name or "").split())
+    return bool(a) and bool(b) and b in a
+
+
 def _candidate_line_matches(read: str | None, name: str) -> bool:
     """搜索候选行的认法（纯函数）：严格同名——同长容错一个识别错字。
 
@@ -669,6 +681,29 @@ class WeChatDriver:
             pass
         return None
 
+    def _search_dismiss(self) -> None:
+        """搜索路收场清残留：点回搜索框清掉我们的查询词，再点聊天区标题空白收掉浮层。
+        全程不按 Esc（禁手）。收场不清，浮层就带着残留查询词留在人屏幕上
+        （19:20 王雷轮实证：王雷王雷王雷 摆在框里）。尽力而为，清不掉就算了。"""
+        try:
+            cv = self._cv(force=True)
+            if cv is None:
+                return
+            point = self._search_box_anchor(cv) or _search_click_point(
+                self.perceiver.target.bounds, cv.screen.win_list,
+                DEFAULT_PROFILE.num("panel_fallback_pt", 397.0))
+            ok, _why = self._cv_click(point)
+            if ok:
+                self._sleep(0.2)
+                self.backend.post_key(self.pid, "a", ("cmd",))
+                self.backend.post_key(self.pid, "delete")
+                self._sleep(0.1)
+            l, t, r, b = self.perceiver.target.bounds
+            self._cv_click((l + 0.70 * (r - l), t + 0.025 * (b - t)))   # 聊天区标题空白，收浮层
+            self._sleep(0.2)
+        except Exception:  # noqa: BLE001 - 收场清理尽力而为
+            pass
+
     def _open_by_search_cv(self, name: str) -> tuple[bool, str]:
         """CV 档的搜索定位（识流同款架构，对照 biz-E-send-search-layout）：
         点搜索框 → 认浮层签名才写词 → 剪贴板粘贴 → 候选逐个试点+标题后验。
@@ -678,18 +713,21 @@ class WeChatDriver:
         不吐在屏标记，按窗口找悬浮窗永远找不到。②壳运行时的合成点击必须真移光标+显式
         HID 事件源（post_click 已改）。③搜索词走剪贴板粘贴，整串一次到位，粘完还人家
         剪贴板。④浮层激活认签名（「搜索网络结果/最近在搜」），没等到不写词。⑤候选精确
-        匹配优先、逐个试点，每点一个自己核标题，不对就 Esc 换下一条；一个候选都没有才
+        匹配优先、逐个试点，每点一个自己核标题，不对就试下一条（禁 Esc）；一个候选都没有才
         查「字粘歪进聊天输入条没有」，歪了只清自己粘的。⑥回车不能按——微信搜索的回车
         开的是「搜一搜」全网面板，不是会话。⑦搜索框点位必须按列表面板参照算：比例档
         左侧区域是按面板宽标定的，面板宽固定、不随窗口伸缩；拿整窗比例硬算，宽窗上
         搜索框被算进聊天工具栏（20:4x 王雷轮实证点在 (604,128)），浮层永远出不来。"""
         self._ensure_front()
         why = "没试"
+        overlay_open = False   # 浮层一旦开过，收场就得清（不清就带残留词留在人屏幕上）
         for attempt in range(3):
             self._ensure_front()   # 每轮重新确保前台
             self.perceiver.refresh_target()   # 窗口会被人挪/缩放（实测 20:1x 王雷轮），每轮重取几何
             cv = self._cv(force=True)   # 面板参照要新帧：自检在开帧时做，旧帧的 win_list 可能是挪动前的
             if cv is None:
+                if overlay_open:
+                    self._search_dismiss()
                 return False, "主窗帧截不到，搜索定位做不了"
             point = self._search_box_anchor(cv) or _search_click_point(
                 self.perceiver.target.bounds, cv.screen.win_list,
@@ -699,6 +737,8 @@ class WeChatDriver:
             results_region = (l + 0.03 * w, t + 0.045 * h, l + 0.42 * w, t + 0.48 * h)
             ok, why = self._cv_click(point)
             if not ok:
+                if overlay_open:
+                    self._search_dismiss()
                 return False, f"搜索框没点成：{why}"
             activated = False
             probe_cv = None
@@ -722,6 +762,7 @@ class WeChatDriver:
                 texts = ["".join((x.text or "").split()) for x in cv_probe.screen.ocr(results_region)]
                 if any("网络结果" in s or "最近在搜" in s for s in texts if len(s) >= 4):
                     activated = True
+                    overlay_open = True
                     break
             if self.tracer is not None:
                 self.tracer.log("wechat.search-probe", ok=activated, frames=probe_frames, failed=probe_failed,
@@ -746,17 +787,13 @@ class WeChatDriver:
             pasted = True      # 缺省当贴上了：只有「读回成功且没见名字」才改判
             readback_ok = False
             try:
-                # 贴前先清框：上一轮残留（读回误判会再贴，名字会翻倍）不能带进来
-                self.backend.post_key(self.pid, "a", ("cmd",))
-                self.backend.post_key(self.pid, "delete")
-                self._sleep(0.15)
                 for paste_round in range(3):
-                    if paste_round:
-                        # 再贴的唯一依据：上一轮读回【成功】且确实没见名字。
-                        # 读回失败（截不到）不算数——授权弹窗开着时系统挡一切截屏，
-                        # 把「验证不了」当「没贴上」就是 12-09 三连贴事故的病根。
-                        if not readback_ok or pasted:
-                            break
+                    # 贴前清框，每一轮都清：上一轮残留不能带进来（再贴不清框，
+                    # 读回误判一次名字就翻一倍——19:20 王雷轮 王雷王雷王雷 实证）
+                    self.backend.post_key(self.pid, "a", ("cmd",))
+                    self._sleep(0.1)
+                    self.backend.post_key(self.pid, "delete")
+                    self._sleep(0.15)
                     self.backend.post_key(self.pid, "v", ("cmd",))
                     self._sleep(0.45)
                     try:
@@ -767,7 +804,9 @@ class WeChatDriver:
                         readback_ok = False
                         break
                     readback_ok = True
-                    pasted = any(self._read_is_ours("".join((x.text or "").split()), name)
+                    # 走到第二轮的唯一路径就是「读回成功且没见名字」：授权弹窗开着时
+                    # 系统挡一切截屏，把「验证不了」当「没贴上」就是三连贴的病根
+                    pasted = any(_paste_landed("".join((x.text or "").split()), name)
                                  for x in box_cv.screen.ocr(box_strip))
                     if pasted:
                         break
@@ -796,7 +835,7 @@ class WeChatDriver:
                 if cv_ov is None or cv_ov.screen.frame is not region_frame:
                     cv_ov = WechatCvBackend(region_frame, self.perceiver.ocr_engine)
                 lines_now = ["".join((x.text or "").split()) for x in cv_ov.screen.ocr(results_region)]
-                if any(self._read_is_ours(s, name) for s in lines_now) or tuple(lines_now) != baseline:
+                if any(_paste_landed(s, name) for s in lines_now) or tuple(lines_now) != baseline:
                     break
             if cv_ov is None:
                 why = "下拉结果区截不到"
@@ -828,6 +867,7 @@ class WeChatDriver:
                 if attempt == 0 and why == "没试":
                     # 严格同名（12-09 定调）：首轮就没有同名候选，重搜同词不会变出新的，
                     # 直接带可见列表收场，让调用方改参数
+                    self._search_dismiss()
                     return False, self._no_exact_match_reason(name)
             opened = False
             for line in lines:
@@ -844,6 +884,8 @@ class WeChatDriver:
             if opened:
                 return True, "cv-search"
             self._sleep(1.0)   # 下一轮重点搜索框会重选旧词，粘贴自动覆盖；不按 Esc
+        if overlay_open:
+            self._search_dismiss()
         return False, f"搜索三轮都没找到结果（最后一轮：{why}）"
 
 

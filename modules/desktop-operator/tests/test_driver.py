@@ -198,6 +198,21 @@ def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
     assert not any(key == "return" for key, _ in world.keys) and world.input == "" and world.current == OTHER_CHAT
 
 
+def test_paste_landed_accepts_two_char_names() -> None:
+    """粘贴读回判据：框里出现目标名就算粘上，不看长度。
+
+    回归 19:20 王雷轮：_read_is_ours 的 3 字下限把 2 字名永远判假，
+    再贴不清框，叠成 王雷王雷王雷（帧在案）。"""
+    from desktop_operator.apps.wechat.driver import _paste_landed
+
+    assert _paste_landed("王雷", "王雷")
+    assert _paste_landed("搜索王雷", "王雷")       # 占位符连着读出来也算
+    assert _paste_landed("王雷王雷王雷", "王雷")   # 框里只会有我们粘的内容
+    assert not _paste_landed("", "王雷")
+    assert not _paste_landed("文件传输助手", "王雷")
+    assert not _paste_landed("王雷", "")
+
+
 def test_search_click_point_uses_panel_reference() -> None:
     """搜索框点位按列表面板参照：面板自检成功时落点在真搜索框横带内（面板左半、窗顶）。"""
     from desktop_operator.apps.wechat.driver import _search_click_point
