@@ -1384,13 +1384,12 @@ class WebVoiceSession:
             if self._standby_local_active():
                 if self._stream_creating:
                     return True   # 开流中：帧照走 preroll，云流就绪即接管
-                # ns 判「剥离为空」的帧不进段（zhp 12-03「剥离为空不投递」
-                # 延到本地段器）：壳零音频帧+VAD 误跳会攒出 rms=0 幻觉段
-                # （17:05:12 实弹 'ま。'/'그。' 级乱码）。
-                self._standby_local_gate(
-                    pcm,
-                    bool(vad_speech) and getattr(self, "_ns_last_vad", None) is not False,
-                )
+                # 幽灵段防线=段器能量地板（MIN_SEGMENT_RMS，standby._close），
+                # 不是 ns 判据：ns 影子判「剥离为空」曾把远场真话整窗吃掉
+                # （18:34 实弹喊小满零段=聋；原始 VAD 全程有人声、GTCRN 剥
+                # 空判幽灵）。值守期幻听帧只花本地 CPU 不烧钱——宁误转不漏
+                # 唤醒；rms 低于地板的段收口即弃（'ま。'级乱码同此杀）。
+                self._standby_local_gate(pcm, bool(vad_speech))
                 return False      # 值守期一律不开云流
             # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
             # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋

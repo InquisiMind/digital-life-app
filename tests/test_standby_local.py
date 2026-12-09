@@ -72,15 +72,29 @@ def test_segmenter_quiet_end_env_override(monkeypatch):
     assert _seg().QUIET_END_S == 1.2
 
 
-def test_gate_ghost_frames_not_absorbed():
-    """ns 判「剥离为空」的帧不进段（壳零音频+VAD 误跳=rms=0 幻觉段）。"""
+def test_gate_ns_rejected_frames_still_absorbed():
+    """ns 影子判「剥离为空」的帧照样进段：那道滤曾把远场真话整窗吃掉
+    （18:34 实弹喊小满零段=聋）。防幻听线归还段器能量地板。"""
     s = _session()
     s._ns_last_vad = False
     assert s._wake_gate_permits(b"\x01" * 3200, True) is False
-    assert len(s._standby_seg.buf) == 0             # 幽灵帧弃
+    assert len(s._standby_seg.buf) == 3200          # ns 拒判帧照进段
     s._ns_last_vad = None
     assert s._wake_gate_permits(b"\x02" * 3200, True) is False
-    assert len(s._standby_seg.buf) == 3200          # 未裁决帧直通
+    assert len(s._standby_seg.buf) == 6400          # 未裁决帧直通
+
+
+def test_segmenter_rms_floor_discards_phantom():
+    """能量地板收口杀：近静音段（rms 0~55 幻听，'ま。'级乱码源）收口即弃，
+    真声响度（实测 262~824）过。env DIGITAL_LIFE_STANDBY_MIN_RMS 可调。"""
+    import array as _a
+    s = _seg()
+    s.absorb(b"\x00" * 32000, True, 0.0)            # 1s 零振幅（>字节地板）
+    assert s.flush() == b""                          # rms=0 < 120 地板
+    s2 = _seg()
+    pcm = _a.array("h", [300] * 16000).tobytes()     # 1s 恒幅 300（rms=300）
+    s2.absorb(pcm, True, 0.0)
+    assert s2.flush() == pcm                         # 过地板放行
 
 
 # ── 会话接线（__new__ 最小态） ────────────────────────────────────────────
