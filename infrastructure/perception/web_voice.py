@@ -382,6 +382,7 @@ class WebVoiceSession:
         # 字段=(环绝对位, 记录时刻)，10s 时效防退避重试用旧切点重灌。
         self._handoff_cut_abs: tuple[int, float] | None = None
         self._handoff_baseline = ""     # 命中已投本地文本（剥标点）——回放重转兜底
+        self._handoff_baseline_at = 0.0  # baseline 生效时刻（15s TTL 防旧账吞新话）
         self._closed_onset_ring_pos = None
         # ── 区间账本（2026-12-03 zhp 三原则：投递即消费/只有一条线/没有补丁）──
         # 坐标=环绝对位（_pcm_dropped+环内偏移，跨流死亡连续）。已消费水位
@@ -1383,6 +1384,12 @@ class WebVoiceSession:
         hb = getattr(self, "_handoff_baseline", "")
         if not hb or not (text or "").strip():
             return text
+        if time.time() - getattr(self, "_handoff_baseline_at", 0.0) > 15.0:
+            # TTL：交棒区重听只可能出现在开流后几秒；旧 baseline 继续挂账
+            # 会把下一轮真话（尤其再喊一次「小满」）当重听吞掉=唤醒失效。
+            self._handoff_baseline = ""
+            self._handoff_baseline_at = 0.0
+            return text
         try:
             bt = self._buf.strip_punct(hb)
             ct = self._buf.strip_punct(text)
@@ -1392,6 +1399,7 @@ class WebVoiceSession:
                 return ""                      # 整条落在已投文本内=重听
             if ct.startswith(bt):
                 self._handoff_baseline = ""    # 从唤醒词重头转 → 剥掉已投前缀
+                self._handoff_baseline_at = 0.0
                 return text[self._buf.offset_of(text, len(bt)):]
             # 末字被重听：已投文本的后缀 == 云端文本的前缀（最长重叠）
             for k in range(min(len(bt), len(ct)), 0, -1):
@@ -1400,9 +1408,11 @@ class WebVoiceSession:
                         return ""
                     return text[self._buf.offset_of(text, k):]
             self._handoff_baseline = ""        # 无重叠=已过交棒区
+            self._handoff_baseline_at = 0.0
             return text
         except Exception:
             self._handoff_baseline = ""
+            self._handoff_baseline_at = 0.0
             return text
 
     def _standby_deliver_hit(self, text: str) -> None:
@@ -1430,6 +1440,7 @@ class WebVoiceSession:
         cut = self._handoff_cut_now()
         self._handoff_cut_abs = (cut, time.time())
         self._handoff_baseline = ""   # 清位：baseline 在本地投递完成后才设
+        self._handoff_baseline_at = 0.0
         # （顺序即正确性，22:40 实弹：先设 baseline → 本地『哎小满』进队列时
         #  被自己的判据当云端重转丢掉 → 静默哨兵不触发 → 唤醒失效）
         probe = getattr(self, "_standby_probe", None)
@@ -1451,6 +1462,7 @@ class WebVoiceSession:
             # = 纯重转，丢。顺序倒置=把自己判成重转（22:40 唤醒失效实锤）。
             try:
                 self._handoff_baseline = self._buf.strip_punct(text)
+                self._handoff_baseline_at = time.time()
             except Exception:
                 self._handoff_baseline = ""
         finally:
@@ -4293,6 +4305,7 @@ class WebVoiceSession:
             _probe.rearm()   # 流式探针复位（上一轮状态全作废）
         self._handoff_cut_abs = None
         self._handoff_baseline = ""
+        self._handoff_baseline_at = 0.0
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})

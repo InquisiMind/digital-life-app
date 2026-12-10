@@ -361,15 +361,32 @@ def test_handoff_trim_cloud_cases():
     """交棒裁剪器四态：整条重听丢/末字重叠剥/唤醒词重头剥/无重叠解除。"""
     from infrastructure.perception.web_voice import WebVoiceSession
     s = _session()
+    import time as _t
     s._handoff_baseline = "哎小满"
+    s._handoff_baseline_at = _t.time()
     trim = WebVoiceSession._handoff_trim_cloud
     assert trim(s, "小满") == ""                      # 整条在已投内=重听
     s._handoff_baseline = "哎小满"
+    s._handoff_baseline_at = _t.time()
     assert trim(s, "小满帮我查天气") == "帮我查天气"    # 末字重叠：剥「小满」
     s._handoff_baseline = "哎小满"
+    s._handoff_baseline_at = _t.time()
     assert trim(s, "哎小满帮我查天气") == "帮我查天气"  # 重头转：剥已投全串
     s._handoff_baseline = "哎小满"
+    s._handoff_baseline_at = _t.time()
     assert trim(s, "帮我查天气") == "帮我查天气"        # 无重叠：解除 baseline
+    assert s._handoff_baseline == ""
+
+
+def test_handoff_baseline_ttl_expires():
+    """baseline 15s TTL（防唤醒失效·二）：交棒后很久才到的云端文本不再按
+    重听裁剪——旧 baseline 会把下一轮再喊的「小满」吞掉。"""
+    import time as _t
+    from infrastructure.perception.web_voice import WebVoiceSession
+    s = _session()
+    s._handoff_baseline = "小满"
+    s._handoff_baseline_at = _t.time() - 20.0      # 过期
+    assert WebVoiceSession._handoff_trim_cloud(s, "小满") == "小满"
     assert s._handoff_baseline == ""
 
 
@@ -377,7 +394,9 @@ def test_handoff_trim_cloud_prefix_case():
     """云端从唤醒词起重头转（含语气词）：整串已投前缀剥掉，只留新话。"""
     from infrastructure.perception.web_voice import WebVoiceSession
     s = _session()
+    import time as _t
     s._handoff_baseline = "哎小满"
+    s._handoff_baseline_at = _t.time()
     out = WebVoiceSession._handoff_trim_cloud(s, "哎小满现在的天气如何")
     assert out == "现在的天气如何"
 
