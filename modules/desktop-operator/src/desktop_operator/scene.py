@@ -29,37 +29,58 @@ from desktop_operator.errors import OperatorError
 from desktop_operator.keys import SystemKeys
 
 
-def resolve_frontmost() -> target_module.WindowTarget:
-    """找到前台应用的主窗口（面积最大的在屏窗口），跳过我们自己。"""
+def resolve_frontmost_candidates() -> list[target_module.WindowTarget]:
+    """前台应用层 0 的在屏窗口，面积大的排前。第一扇不一定是真窗：有的应用
+    挂一扇从没画过内容、比真窗还大的假窗（网易云实测），拍出来全黑。"""
     import AppKit
 
     app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
     pid = int(app.processIdentifier()) if app is not None else -1
     if pid in (-1, os.getpid()):
         raise OperatorError("现在没有别的前台应用可操作", code="no_frontmost")
-    infos = target_module._window_infos()
     candidates = []
-    for info in infos:
+    for info in target_module._window_infos():
         if int(info.get("kCGWindowOwnerPID", -1)) != pid or int(info.get("kCGWindowLayer", -1)) != 0:
             continue
         bounds = target_module._bounds(info)
-        if bounds is not None:
-            candidates.append((info, bounds))
+        if bounds is None:
+            continue
+        candidates.append(target_module.WindowTarget(
+            pid=pid,
+            bundle_id=target_module._bundle_id_of(pid),
+            app_name=str(info.get("kCGWindowOwnerName", "")),
+            window_id=int(info.get("kCGWindowNumber", -1)),
+            title=str(info.get("kCGWindowName", "")),
+            bounds=bounds,
+            scale=target_module._screen_scale(bounds),
+            on_screen=bool(info.get("kCGWindowIsOnscreen")),
+        ))
     if not candidates:
         raise OperatorError("前台应用没有可见窗口", code="no_window")
-    on_screen = [c for c in candidates if c[0].get("kCGWindowIsOnscreen")]
-    pool = on_screen or candidates
-    info, bounds = max(pool, key=lambda c: (c[1][2] - c[1][0]) * (c[1][3] - c[1][1]))
-    return target_module.WindowTarget(
-        pid=pid,
-        bundle_id=target_module._bundle_id_of(pid),
-        app_name=str(info.get("kCGWindowOwnerName", "")),
-        window_id=int(info.get("kCGWindowNumber", -1)),
-        title=str(info.get("kCGWindowName", "")),
-        bounds=bounds,
-        scale=target_module._screen_scale(bounds),
-        on_screen=bool(info.get("kCGWindowIsOnscreen")),
-    )
+    pool = [c for c in candidates if c.on_screen] or candidates
+    pool.sort(key=lambda c: (c.bounds[2] - c.bounds[0]) * (c.bounds[3] - c.bounds[1]), reverse=True)
+    return pool
+
+
+def resolve_frontmost() -> target_module.WindowTarget:
+    """找到前台应用的主窗口（面积最大的在屏窗口），跳过我们自己。"""
+    return resolve_frontmost_candidates()[0]
+
+
+def _frontmost_alternates(first: target_module.WindowTarget) -> list[target_module.WindowTarget]:
+    """Scene 缺省的换窗候选：前台应用的其余窗口（first 只用来对 pid）。"""
+    return resolve_frontmost_candidates()
+
+
+def _blank(frame) -> bool:
+    """整窗亮度几乎无波动 ≈ 一扇没画内容的幽灵窗。抽稀采样，成本可忽略。"""
+    import numpy as np
+
+    arr = np.asarray(frame.pixels())
+    if arr.ndim != 3:
+        return False
+    sampled = arr[::16, ::16, :3]
+    return sampled.size > 0 and float(sampled.std()) < 1.0
 
 
 def parse_point(spec: str) -> tuple[int, int]:
@@ -139,6 +160,7 @@ class Scene:
         out_dir: Path,
         *,
         resolver=resolve_frontmost,
+        alternates=_frontmost_alternates,
         capture=None,
         extractor=extract_elements,
         poster=None,
@@ -148,6 +170,7 @@ class Scene:
     ) -> None:
         self._out = Path(out_dir)
         self._resolver = resolver
+        self._alternates = alternates  # first → 同应用其余候选窗（幽灵窗换窗用）；可注入
         self._capture = capture  # target → frame；缺省走截图常驻/助手那套
         self._extract = extractor
         self._poster = poster  # point → 真点击；缺省走编译小助手
@@ -163,6 +186,15 @@ class Scene:
         """拍一帧前台窗口 → 场景包 + 清单。mask_text(text)->str 由调用方给（掩码纪律）。"""
         target = self._resolver()
         frame = self._grab(target)
+        if _blank(frame):
+            # 最大那扇可能是没画内容的幽灵窗（网易云实测：恒黑假窗 1337x1032 比真窗 1057x752 还大）
+            for alt in self._alternates(target):
+                if alt.pid != target.pid or alt.window_id == target.window_id:
+                    continue
+                alt_frame = self._grab(alt)
+                if not _blank(alt_frame):
+                    target, frame = alt, alt_frame
+                    break
         elements = self._extract(frame)
         mouse = self._cursor(target.bounds)
         self._seq += 1

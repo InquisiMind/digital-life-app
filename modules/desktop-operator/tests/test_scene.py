@@ -114,6 +114,31 @@ def test_take_masks_text_for_agent(tmp_path):
     assert Path(out["pack"]).exists()
 
 
+def test_take_skips_phantom_window(tmp_path):
+    """最大的那扇是恒黑假窗时（网易云实测），take 要换到有内容的真窗。"""
+    from wechat_perception.types import WindowTarget
+
+    def _t(window_id, w, h):
+        return WindowTarget(pid=4242, bundle_id="com.test.app", app_name="测试", window_id=window_id,
+                            title="", bounds=(100.0, 100.0, 100.0 + w, 100.0 + h), scale=2.0, on_screen=True)
+
+    phantom, real = _t(2, 800.0, 600.0), _t(1, 400.0, 300.0)  # 假窗比真窗大
+    real_rgba = canvas(400.0, 300.0, (240, 240, 240))
+    rect(real_rgba, (40.0, 40.0, 60.0, 55.0), (20, 20, 20))  # 有内容才不像幽灵
+    frames = {phantom.window_id: _FakeFrame(canvas(800.0, 600.0, (5, 5, 5)), phantom),  # 整窗一色 = 幽灵
+              real.window_id: _FakeFrame(real_rgba, real)}
+
+    def capture(t):
+        return frames[t.window_id]
+
+    scene = Scene(tmp_path, resolver=lambda: phantom, alternates=lambda first: [phantom, real], capture=capture,
+                  extractor=lambda f: [_element(1, (100.0, 100.0, 140.0, 120.0), "按钮")], poster=lambda p: None,
+                  keys=_FakeKeys())
+    out = scene.take()
+    assert out["window"]["w"] == 400.0  # 落在真窗上，不是幽灵窗
+    assert out["count"] == 1
+
+
 def test_click_element_revalidates_and_posts(tmp_path):
     target = _target_at()
     scene, clicks = _make_scene(tmp_path, target)
