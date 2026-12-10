@@ -1,12 +1,14 @@
 """投递判定收口契约（2026-12-01 zhp「判断逻辑收口，不要分开写」）。
 
 voice/gates/deliver.decide 是投递的唯一决策点：全部分支在此，返回
-(是否投递, 触发原因)。本文件按决策表逐格验证，重点锁住 zhp 要的
-那条：声学层被杂音钉死时，ASR 停吐新字单独就能触发投递（锚只在
-新字时刷新，空包/重包不刷，见 _on_partial 的 2026-10-30 保护）。
+(是否投递, 触发原因)。
 
-2026-12-06 语音栈重构 B2：判定自会话类原样迁入 voice/gates/deliver.py，
-会话替身随之不再继承真会话类——判定只读证据字段，替身只需带齐这些字段。
+**两出口模型（2026-12-10 zhp 拍板）**：
+    确定了就提交；没确定但转不出字了，也提交。
+  出口①确定道：全定稿 → 停嘴 0.5s；
+  出口②不清楚道：有未确认内容 → 闭嘴 1.0s 或云字停 1.5s，先到先投。
+章（definite）迟到不再是等待理由（投出即终局，队列对账兜底），旧 2.8s
+深静默档与 10s 长垫底退役。
 """
 from __future__ import annotations
 
@@ -48,8 +50,11 @@ class _DecisionSession:
         self._last_gate_open_at = now
         self._last_asr_activity_at = now
         self._utterance_open = False
-        # 区间账本恢复禁手窗（2026-12-03）：0 = 无禁手窗，ASR 停吐兜底不受限
+        # 区间账本恢复禁手窗（2026-12-03）：0 = 无禁手窗，云字停兜底不受限
         self._retranscribe_until = 0.0
+
+    def _ledger_mode(self) -> str:
+        return "enforce"
 
 
 def test_empty_queue_holds():
@@ -67,8 +72,8 @@ def test_force_fires_regardless_of_evidence():
 
 
 def test_asr_silent_alone_fires_despite_vad_noise():
-    """zhp 场景：VAD 被杂音钉死（刚有人声帧），但 ASR 停吐新字 ≥1.75s
-    → 停顿闸+稳定闸同时过，照常投递。"""
+    """zhp 场景：VAD 被杂音钉死（刚有人声帧），但云字停 ≥1.5s
+    → 出口①照常投递（字停即收口）。"""
     s = _DecisionSession(confirmed=("帮我把这个投出去",))
     s._last_asr_activity_at = time.time() - 3.0
     ok, reason = decide(s, force=False)
@@ -76,37 +81,39 @@ def test_asr_silent_alone_fires_despite_vad_noise():
     assert "ASR停吐" in reason
 
 
-def test_asr_idle_boundary_locks_1_75():
-    """触发线钉在 1.75s（2026-12-01 zhp 拍板）：1.7 不投，1.8 投。"""
+def test_cloud_stall_boundary_locks_1_5():
+    """云字停线钉在 1.5s（2026-12-10 zhp 拍板，原 1.75 只服务全定稿档）：
+    1.4 不投，1.6 投。"""
     def _probe(idle: float) -> bool:
         s = _DecisionSession(confirmed=("字",))
         s._last_asr_activity_at = time.time() - idle
         ok, _ = decide(s, force=False)
         return ok
 
-    assert _probe(1.7) is False
-    assert _probe(1.8) is True
+    assert _probe(1.4) is False
+    assert _probe(1.6) is True
 
 
-def test_unconfirmed_partial_stall_holds_for_definite():
-    """12-10 吞话/重复转写根修事故锁：内容还是 partial（没等来 definite）
-    + ASR 停吐 3s → 不再腰斩交付（旧行为 1.75s 就投，definite 迟到 8s 时
-    碎片先出、尾巴后粘=双症状）。宁可等定稿。"""
+def test_unconfirmed_partial_cloud_stall_delivers():
+    """2026-12-10 zhp 终版契约（翻案 8698fda 的等章）：内容还是 partial
+    （definite 没来）+ 云字停 ≥1.5s → 交草稿。章迟到不是等待理由——
+    投出即终局，迟到 definite 由队列按已投区间对账（已投弃/尾差补）。"""
     s = _DecisionSession(delta="帮我把这个投出去")
-    s._last_asr_activity_at = time.time() - 3.0
-    ok, reason = decide(s, force=False)
-    assert ok is False
-    assert "未满足" in reason   # 停顿闸先拦（停吐档分层后 3s<10s 无 quiet hit）
-
-
-def test_unconfirmed_partial_long_stall_backstop():
-    """真死兜底（2026-11-05 豆包 36s 事故形态）：definite 长期缺席 ≥10s
-    → 未确认内容照样投（半句也比永远不投强）。"""
-    s = _DecisionSession(delta="帮我把这个投出去")
-    s._last_asr_activity_at = time.time() - 11.0
+    s._last_asr_activity_at = time.time() - 2.0
     ok, reason = decide(s, force=False)
     assert ok is True
-    assert "ASR停吐" in reason
+    assert "不清楚道" in reason and "ASR停吐" in reason
+
+
+def test_unconfirmed_mouth_quiet_delivers():
+    """出口②闭嘴线：未确认内容 + 说话人真闭嘴 ≥1.0s → 交（麦克风好使时
+    主导；给人知道"我说完了"就不再等云）。"""
+    s = _DecisionSession(delta="还在转写中的半句")
+    s._last_vad_speech_at = time.time() - 1.2
+    s._last_asr_activity_at = time.time() - 1.0   # 字停未满 1.5，靠闭嘴线
+    ok, reason = decide(s, force=False)
+    assert ok is True
+    assert "闭嘴" in reason
 
 
 def test_confirmed_and_vad_silence_fires():
@@ -115,31 +122,30 @@ def test_confirmed_and_vad_silence_fires():
     s._last_vad_speech_at = time.time() - 0.6
     ok, reason = decide(s, force=False)
     assert ok is True
-    assert "VAD静默" in reason
+    assert "确定道" in reason and "VAD静默" in reason
 
 
-def test_quiet_but_unstable_holds():
-    """VAD 静默已过兜底档（1.0s），但 partial 未定稿且 ASR 未停吐 → 稳定闸拦。"""
-    s = _DecisionSession(delta="还在转写中的半句")
-    s._last_vad_speech_at = time.time() - 1.2
-    s._last_asr_activity_at = time.time() - 1.0
+def test_confirmed_holds_before_0_5():
+    """确定道也要等 0.5s：刚停嘴 0.2s 不投（避免句间抖动拆段）。"""
+    s = _DecisionSession(confirmed=("你好",))
+    s._last_vad_speech_at = time.time() - 0.2
     ok, reason = decide(s, force=False)
     assert ok is False
-    assert "稳定闸" in reason
+    assert "确定道停顿未满足" in reason
 
 
 def test_unstable_and_unquiet_holds():
-    """一切新鲜：停顿闸先拦（短路顺序）。"""
+    """一切新鲜（没闭嘴、没字停）：出口②证据未到，留队。"""
     s = _DecisionSession(delta="还在说话")
     ok, reason = decide(s, force=False)
     assert ok is False
-    assert "停顿闸" in reason
+    assert "不清楚道" in reason
 
 
 def test_short_noise_fragment_holds():
     """<4 字无定稿且话轮未开：杂音抖动不成段，留队等涨（闸全过也拦）。"""
     s = _DecisionSession(delta="嗯")
-    s._last_asr_activity_at = time.time() - 11.0   # 拨过长兜底档：让前面的闸全过
+    s._last_asr_activity_at = time.time() - 11.0   # 字停过线：让前面的闸全过
     ok, reason = decide(s, force=False)
     assert ok is False
     assert "短句" in reason

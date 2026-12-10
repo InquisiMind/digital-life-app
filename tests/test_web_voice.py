@@ -2265,7 +2265,7 @@ def test_buffer_revision_alignment_short_sentence_threshold(cfg):
         + "程序一直在改" * 6
     )
     buf.feed_sentence("因为11月份确实是有这个 bug 我我们也修了，应该12月份应该不会有这东西。")
-    joined = "".join(buf._done)
+    joined = "".join(e.text for e in buf._done)
     assert "因为11月份" not in joined
 
 
@@ -2576,6 +2576,73 @@ def test_growing_partial_of_new_sentence_not_suppressed():
     b.feed_partial("你帮我打开第")
     b.feed_partial("你帮我打开第，你帮我打开就好了")
     assert b.consume(force=True, with_unconfirmed=True) == "你帮我打开第，你帮我打开就好了"
+
+
+# ── 队列权威化（2026-12-10 zhp 契约：延迟可接受，插队/顺序断裂不可接受；
+#    投出即终局，迟到 definite 只有补尾差权、无改写权）──────────────────────
+
+def test_queue_strict_fifo_unconfirmed_head_blocks_confirmed_behind():
+    """插队结构性不可能：未确认条目压着队首时，后面的定稿条目不许先出
+    （旧实现 consume 会跳过头、定稿先投=顺序断裂）。"""
+    b = _raw_buf()
+    b.feed_partial("第一句没说完", key="1")
+    b.feed_partial("第二句开始了", key="2")   # key 切换：第一句带未投增量留队
+    b.feed_sentence("第二句定稿了。")          # 定稿关闭活动条目，排在第一句之后
+    assert b.consume() == ""                  # FIFO 硬界：队首未确认，全队等
+    assert b.pending_content()
+    # 话轮终结意图下按说话顺序整体出队
+    out = b.consume(force=True)
+    assert out.index("第一句没说完") < out.index("第二句"), "顺序断裂"
+
+
+def test_queue_delivered_fragment_tail_continues_in_same_entry():
+    """12-10 16:53 尾差粘句根修锁：兜底投出 fragment 后，迟到 definite 的
+    尾差留在同一条目续投（不粘下一句、不整句重发）。"""
+    b = _raw_buf()
+    b.feed_partial("今天天气真不错呀")
+    assert b.consume(force=True) == "今天天气真不错呀"      # 兜底投出草稿版
+    b.feed_partial("今天天气真不错呀，适合出去玩")           # 同句续流（已投前缀对齐）
+    b.feed_sentence("今天天气真不错呀，适合出去玩")           # 迟到章：同句尾差
+    assert b.consume() == "，适合出去玩"                     # 只补尾差
+    # 下一句独立投递，尾巴不粘句
+    b.feed_partial("帮我看看明天的日程", key="2")
+    b.feed_sentence("帮我看看明天的日程。")
+    assert b.consume() == "帮我看看明天的日程。"
+
+
+def test_queue_late_definite_fully_delivered_zero_redelivery():
+    """投出即终局：兜底已交全文，迟到 definite 整句丢弃——哪怕文本有修订
+    （12-09 哎→买案：结构上到不了重复那一步）。"""
+    b = _raw_buf()
+    b.feed_partial("哎，小满，现在几点了？")
+    b.consume(force=True, with_unconfirmed=True)
+    b.feed_sentence("买小满，现在几点了？")   # 服务端改写后的迟到章
+    assert b.consume(force=True) == "", "已投区间被改写重投=答两遍"
+    b.feed_sentence("哎，小满，现在几点了？")  # 原版章重发（滚动账精确前缀）
+    assert b.consume(force=True) == ""
+
+
+def test_queue_discard_bookkeeps_late_definite_dropped():
+    """清空≠销毁：discard（注册期/静默命中清队）也记账——迟到 definite
+    对账弃掉，不因清理而重投。"""
+    b = _raw_buf()
+    b.feed_partial("注册期被清掉的句子")
+    b.discard()
+    assert not b.pending_content()
+    b.feed_sentence("注册期被清掉的句子")
+    assert b.consume(force=True) == "", "discard 后迟到 definite 重投"
+
+
+def test_queue_key_switch_keeps_speaking_order():
+    """partial key 接线（2026-12-10）：豆包开新句=旧句带未投增量留队，
+    投递顺序=说话顺序（旧实现 key 变了会把旧 live 静默并入/丢弃）。"""
+    b = _raw_buf()
+    b.feed_partial("我想说第一件事", key="1000")
+    b.feed_partial("第二件事也来了", key="9000")
+    b.feed_partial("第二件事也来了，第二件事补充", key="9000")  # 句级全量刷新
+    out = b.consume(force=True, with_unconfirmed=True)
+    assert out.index("我想说第一件事") < out.index("第二件事也来了"), out
+    assert "第二件事也来了，第二件事补充" in out
 
 
 def test_ledger_mode_default_enforce(monkeypatch):

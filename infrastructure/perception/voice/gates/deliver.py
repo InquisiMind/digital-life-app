@@ -1,7 +1,22 @@
-"""交付门（2026-12-06 语音栈重构 B2：自会话类原样迁入，逻辑不动）。
+"""交付门（2026-12-06 语音栈重构 B2：自会话类原样迁入；2026-12-10 两出口收口）。
 
-`_flush_pending` 只消费这里的结论。它读的仍是会话上的时间锚——B3 起判定门
-改读事实层（voice/facts.py），届时锚随事实层一起收敛。
+`_flush_pending` 只消费这里的结论。
+
+**两出口模型（2026-12-10 zhp 拍板）**：
+    确定了就提交；没确定但转不出字了，也提交。
+
+  出口① 确定道：队列全定稿（章到了）→ 停嘴 0.5s 投权威版。
+  出口② 不清楚道：有未确认内容（章没来/草稿还在）→
+         - 麦克风闭嘴 ≥1.0s（耳朵好使时主导），或
+         - 云字停 ≥1.5s（_last_asr_activity_at 锚：partial/definite 都没有）
+         取先到者，投手里的草稿版。
+
+  章迟到不再是等待理由——投出即终局，迟到的 definite 由队列按已投区间
+  对账（已投弃/尾差补），见 transcript.py 队列权威化。旧 2.8s 深静默档与
+  10s 长垫底随之退役（今日实测章 10s 内不来占 38%，等 10s=纯延迟）。
+
+  两把锁保留：区间账本恢复禁手窗（半句不交——坏半句+修正半句各交一遍
+  实锤）；短句闸（<4 字无定稿且话轮未开=杂音抖动不成段）。
 """
 from __future__ import annotations
 
@@ -24,22 +39,12 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     判据一览（按短路顺序）：
       1. 队列空       → 不投（没东西可投）
       2. force        → 投（会话停/说话人切换/收尾，信号强制成立）
-      3. 停顿闸（任一证据成立即过）：
-         - VAD 静默 ≥ 档位（声学层说"停嘴了"）
-         - 声学门静默 ≥ 档位（VAD 不可用时的降级证据）
-         - 停嘴静默 ≥ 档位（无声学层时的最后证据）
-         - ASR 停吐新字：已确认 ≥1.75s（声学层被持续杂音钉死时的唯一活口：
-           声音输入的唯一证据=新字流动，字停即话完。锚只在**新字**时刷新，
-           空包/重包不刷——杂音抖动骗不动，2026-10-30 保护）；未确认
-           ≥UNCONFIRMED_STALL_S=10s（definite 迟到不得腰斩成句，
-           2026-12-10 分层）
-      4. 稳定闸：全部定稿；未确认内容走停吐 ≥10s（definite 长期缺席
-         兜底，2026-11-05 豆包 36s 事故形态）或说话人深静默 ≥2.8s
-         （吵闹环境确认句缺席终断，2026-11-02 链路；definite 迟到期间的
-         句内换气不触达——12-10 腰斩+尾巴重复根修）
+      3. 出口①确定道：队列全定稿 → 停顿闸任一证据 ≥0.5s 即投
+         （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云字停 ≥CLOUD_STALL_S
+         （章已到、声学层被杂音钉死时，字停即收口）
+      4. 出口②不清楚道：有未确认内容 → 闭嘴线（三个静默证据取最深 ≥1.0s）
+         或云字停 ≥CLOUD_STALL_S（1.5s），取先到者；禁手窗内不交半句
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
-    档位：全定稿 0.5s（豆包已判句尾停顿，重复等待减半，2026-11-06）；
-    兜底 1.0s（豆包 36s 事故的防线不动）。返回 (是否投递, 触发原因)。
     """
     buf = session._buf
     if not buf.pending_content():
@@ -63,70 +68,65 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
         if session._last_asr_activity_at > 0
         else None
     )
-    pause_s = (
-        settings.DELIVERY_PAUSE_CONFIRMED_S if buf.is_fully_confirmed()
-        else settings.DELIVERY_PAUSE_S
-    )
-    # 区间账本·兜底禁手（原则3）：恢复禁手窗内（STUCK 滞留/带锚重开后的
-    # 在途补转写期），ASR停吐兜底不交半句——14:05 :56/:58 两次兜底把
-    # 坏半句+修正半句各交一遍实锤。窗口过仍可兜底（半句也比丢字强）。
-    # 停吐兜底按内容确认度分层（2026-12-10 吞话/重复转写根修）：
-    # 已确认（definite）1.75s——杂音钉死声学层时唯一活口（1203 案正解）；
-    # 未确认（partial）只认定稿、深静默或 UNCONFIRMED_STALL_S 长兜底——
-    # definite 迟到期间 1.75s 兜底=腰斩成句+尾巴重复的双症状之源，
-    # 句内换气（0.25~2s）不等，说话人明确停嘴才交尾巴。
-    _confirmed = buf.is_fully_confirmed()
-    _stall_hit = (
-        _asr_idle is not None
-        and _asr_idle >= (settings.ASR_IDLE_FLUSH_S if _confirmed
-                          else settings.UNCONFIRMED_STALL_S)
-    )
-    # 深静默证据（与停顿闸同源的三个静默信号取最深；停嘴静默是二者皆无
-    # 时的降级）：未确认内容在说话人明确停嘴后可交付（11-02 终断链路）。
+    # 闭嘴线证据链（三个静默信号取最深；停嘴静默是二者皆无时的降级）
     _voice_silence = silence
     if _voice_silence is None:
         _voice_silence = _gate_silence
     if _voice_silence is None and silence is None and _gate_silence is None:
         _voice_silence = _idle
-    _deep_quiet = (
-        _voice_silence is not None
-        and _voice_silence >= settings.DEEP_VOICE_QUIET_S
+    _stall_hit = (
+        _asr_idle is not None and _asr_idle >= settings.CLOUD_STALL_S
     )
-    if (
-        _stall_hit
-        and time.time() < session._retranscribe_until
-        and not buf.is_fully_confirmed()
-    ):
+    confirmed = buf.is_fully_confirmed()
+    if confirmed:
+        # 出口①确定道：章到了，停嘴 0.5s 投权威版；声学层全瞎时字停兜底
+        pause_s = settings.DELIVERY_PAUSE_CONFIRMED_S
+        quiet_hits = [
+            name for name, hit in (
+                ("VAD静默", silence is not None and silence >= pause_s),
+                ("声学门静默", _gate_silence is not None
+                    and _gate_silence >= pause_s),
+                ("停嘴静默", silence is None and _gate_silence is None
+                    and _idle >= pause_s),
+                ("ASR停吐", _stall_hit),
+            ) if hit
+        ]
+        if not quiet_hits:
+            return False, "确定道停顿未满足"
+        if (
+            not buf.has_confirmed()
+            and len(buf.live_delta()) < 4
+            and not session._utterance_open
+        ):
+            return False, "短句留队(<4字无定稿)"
+        return True, "确定道(触发=" + "+".join(quiet_hits) + ")"
+    # 出口②不清楚道：未确认内容——闭嘴线 1.0s 或云字停 1.5s，先到先投。
+    # 区间账本恢复禁手窗（原则3）：STUCK 滞留/带锚重开后，半句不交——
+    # 14:05 :56/:58 两次兜底把坏半句+修正半句各交一遍实锤；窗口过仍可兜底。
+    if _stall_hit and time.time() < session._retranscribe_until:
         if session._ledger_mode() == "enforce":
             logger.info(
-                "ledger retranscribe-window: 停吐兜底禁手 (余%.1fs tail=%r)",
+                "ledger retranscribe-window: 云字停兜底禁手 (余%.1fs tail=%r)",
                 session._retranscribe_until - time.time(),
                 buf.pending_preview()[-24:],
             )
             _stall_hit = False
         else:
             logger.info(
-                "ledger shadow: would 禁手 停吐兜底 (恢复窗内 tail=%r)",
+                "ledger shadow: would 禁手 云字停兜底 (恢复窗内 tail=%r)",
                 buf.pending_preview()[-24:],
             )
-    quiet_hits = [
-        name for name, hit in (
-            ("VAD静默", silence is not None and silence >= pause_s),
-            ("声学门静默", _gate_silence is not None
-                and _gate_silence >= pause_s),
-            ("停嘴静默", silence is None and _gate_silence is None
-                and _idle >= pause_s),
-            ("ASR停吐", _stall_hit),
-        ) if hit
-    ]
-    if not quiet_hits:
-        return False, "停顿闸未满足"
-    if not (_confirmed or _stall_hit or _deep_quiet):
-        return False, "稳定闸未满足(有 partial 未定稿)"
+    _quiet_hit = (_voice_silence is not None
+                  and _voice_silence >= settings.DELIVERY_PAUSE_S)
+    if not (_quiet_hit or _stall_hit):
+        return False, "不清楚道等证据(闭嘴未满/字未停)"
     if (
         not buf.has_confirmed()
         and len(buf.live_delta()) < 4
         and not session._utterance_open
     ):
         return False, "短句留队(<4字无定稿)"
-    return True, "触发=" + "+".join(quiet_hits)
+    reason = "不清楚道(触发=" + "+".join(
+        n for n, h in (("闭嘴", _quiet_hit), ("ASR停吐", _stall_hit)) if h
+    ) + ")"
+    return True, reason

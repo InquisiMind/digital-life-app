@@ -2149,7 +2149,7 @@ class WebVoiceSession:
 
     # ── RTASR 回调（接收线程）──────────────────────────────────────────────
 
-    def _on_partial(self, text: str) -> None:
+    def _on_partial(self, text: str, key: int | None = None) -> None:
         if self._enroll_left > 0:
             return   # 注册模式：转写只入档，草稿/打断链路全部不走
         # ── 播报中回声残段入口闸（2026-12-05 自打断+回声明显实证）──────
@@ -2227,7 +2227,9 @@ class WebVoiceSession:
         # partial 话轮**每 0.1s 全部拦下，直到 definite 到达才放行——豆包
         # 持续流 definite 憋 36s，事件就挂 36s。有草稿入队=话轮开着。
         self._utterance_open = True
-        self._buf.feed_partial(t)   # 活动句草稿入转写队列
+        # key=句区间起点（适配层 volc_sauc 已传，2026-12-10 接线）：队列按
+        # key 识别"豆包开新句"，旧句条目带未投增量归位（FIFO 顺位=说话顺序）
+        self._buf.feed_partial(t, key=str(key) if key is not None else "")
         # 胶囊推队列视图而非 ASR 原始全量：已投递内容出队即从现场消失
         #（zhp 2026-11-06 "形成事件出去时，删除掉已投递的"）
         self._push({"type": "partial", "text": self._buf.pending_preview()})
@@ -3609,8 +3611,9 @@ class WebVoiceSession:
             self._last_dialogue_voice_at = time.time()
             self._silent_flush(f"{self._current_speaker_label or _unknown_speaker()}：{text}")
             # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
-            # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）
-            self._buf.consume(force=True)
+            # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）。
+            # discard 而非 consume：扔也记账，迟到 definite 对账弃掉（2026-12-10）
+            self._buf.discard()
             self._core_event("other_done")   # 判定门核心（B3）：话轮出队
         # 静默期本人开口不退静默（2026-11-12 zhp 澄清：从未设计过「本人开口
         # 转对话」——此前注释属错误归属，分支已拔除）：静默期收集不分人，
@@ -3639,7 +3642,7 @@ class WebVoiceSession:
         self._vad_speech_started_at = 0.0   # 注册前开口计时作废（10:13 实证：残留开口令录制后 flush 断句账 61.42s+STUCK）
         self._enroll_have = 0.0
         self._enroll_started_at = time.time()
-        self._buf.consume(force=True)          # 入口清残句：注册期零投递
+        self._buf.discard()                    # 入口清残句：注册期零投递（扔也记账）
         self._core_event("other_done")
         try:
             from infrastructure.perception.voice_output import stop_playback
@@ -3666,7 +3669,7 @@ class WebVoiceSession:
         self._enroll_left = 0
         self._core_event("other_done")
         try:
-            self._buf.consume(force=True)
+            self._buf.discard()   # 扔也记账：注册期残句不进对话且不因清理而重投
         except Exception:
             pass
 
@@ -3811,7 +3814,9 @@ class WebVoiceSession:
         _flush_label = self._pending_speaker_label or _unknown_speaker()
         # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
         logger.info("web-voice flush as %r (id=%r)", _flush_label, _flush_speaker)
-        # 信号成立：全部出队、清空队列（zhp：投递所有消息，清空队列）
+        # 信号成立：从队首按 FIFO 全部出队（zhp：投递所有消息，清空队列）。
+        # 两出口模型下 flush 只做"投出去"这一动作（drain），不漏不重不乱序
+        # 由队列记账保证：投讫条目入滚动账，迟到 definite 对它精确对账。
         text = buf.consume(force=True)
         self._core_event("other_done")   # 判定门核心（B3）：对方的话出队，发言权归还
         self._pending_speaker = None
@@ -3963,14 +3968,14 @@ class WebVoiceSession:
             else None
         )
         logger.warning(
-            "web-voice STUCK %.1fs: pending=%r tail=%r sent=%d conf=%d age=%.1f "
+            "web-voice STUCK %.1fs: pending=%r tail=%r book=%d conf=%d age=%.1f "
             "silence=%s window=%.2f last_speech=%.1fs_ago hold=%.1f "
             "partial_new=%.1fs_ago vad=%s tts_suspect=%s "
             "gate_silence=%.1f gate_open=%.1f",
             now - buf.first_pending_at,
             buf.pending_content(),
             buf.pending_preview()[-60:],
-            len(buf._sent_consumed), len(buf._done),
+            len(buf._delivered_book), len(buf._done),
             now - buf.first_pending_at if buf.first_pending_at else 0,
             f"{silence:.2f}" if silence is not None else "N/A",
             voice_settings.DELIVERY_PAUSE_S,
