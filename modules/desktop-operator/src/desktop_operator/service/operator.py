@@ -111,8 +111,6 @@ TOOLS: dict[str, Tool] = {
                    {"clicks": "滚几格", "at": "可选，滚动位置 x·y（0–200）"}, side_effect=True),
     "drag": Tool("按住从起点拖到终点（拖滑块、拖窗、框选）：两个 spec 都按 click 的规矩填（e编号 或 x·y）。",
                  {"fr": "起点 e12 或 62·88", "to": "终点 e13 或 120·88"}, side_effect=True),
-    "clear_draft": Tool("（只有人）清空当前输入框里的草稿。框里可能是没发出去的话，智能体不能清；只清现在开着的会话的输入框，不切会话。",
-                        {}, human_only=True, side_effect=True),
     "debug_red": Tool("（只有人）诊断：看一个布局区域里红色连通块在哪，排角标探针用的。", {"region": "布局区域名；省略=整窗"}, human_only=True),
     "debug_ocr": Tool("（只有人）诊断：截一帧，读一个布局区域的原始识别行（每行的文字、位置比例）。排 CV 版式用的，只读。",
                       {"region": "布局区域名（list/search/chat/title/input…）；省略=整窗",
@@ -393,9 +391,6 @@ class Operator:
 
     def drag(self, *, caller: str = AGENT, fr: str, to: str) -> dict[str, Any]:
         return self._scene_tool().drag(fr, to)
-
-    def clear_draft(self, *, caller: str = HUMAN) -> dict[str, Any]:
-        return self._require().clear_draft()
 
     def debug_red(self, *, region: str | None = None, caller: str = HUMAN) -> dict[str, Any]:
         return self._require().perceiver.cv_backend().debug_red(region)

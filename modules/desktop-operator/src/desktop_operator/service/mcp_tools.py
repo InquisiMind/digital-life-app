@@ -121,3 +121,11 @@ def register(mcp, remote: Remote) -> None:
     ) -> dict[str, Any]:
         """在前台窗口里滚轮滚动。"""
         return remote.call("scroll", {"clicks": clicks, "at": at})
+
+    @mcp.tool()
+    def screen_drag(
+        fr: Annotated[str, Field(description="起点：e12（场景包清单里的元素编号）或 62·88（0–200 坐标）")],
+        to: Annotated[str, Field(description="终点：同 fr 的写法")],
+    ) -> dict[str, Any]:
+        """按住从起点拖到终点（拖滑块、拖窗、框选）。先用 screen_scene 拿场景包。"""
+        return remote.call("drag", {"fr": fr, "to": to})

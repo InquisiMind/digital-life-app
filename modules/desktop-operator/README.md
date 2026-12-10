@@ -123,7 +123,7 @@ deskop tools / config show|init|path
 
 **监控（事件叫醒）是 2026-12-10 接回来的**：事件名单默认只有文件传输助手；引擎托管启动（模块中心开关打开）自带凭据就监控，人也可以 `deskop monitor on` 自己开、服务重启后还在。2026-12-09 收窄拍板的其余部分不变：通用应用操作（`app_*`）、系统音量仍收着，等有真实场景再按需接回（`appops.py` 底座还在）。
 
-放行、急停、清草稿这些只有人能做的操作**没有**做成 MCP 工具（`allow`/`disallow`/`stop`/`resume`/`clear_draft`/诊断的 `debug_ocr`/`debug_red` 都是 human_only）：智能体那一侧根本没有这个口子。
+放行、急停这些只有人能做的操作**没有**做成 MCP 工具（`allow`/`disallow`/`stop`/`resume`/诊断的 `debug_ocr`/`debug_red` 都是 human_only）：智能体那一侧根本没有这个口子。独立的清框工具已删（12-10 定案）：发送流程自己无条件清框（先清再发），智能体平时要清框用原子动作（`screen_key` 的 cmd+a、delete）就够了。
 
 怎么用写在操作手册里：`skills/mac_desktop_operator/SKILL.md` 总册 + `references/wechat.md`。
 

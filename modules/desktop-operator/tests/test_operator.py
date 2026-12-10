@@ -256,15 +256,15 @@ def test_bad_calls_are_structured_too(tmp_path) -> None:
 def test_the_mcp_tools_are_a_subset_that_an_agent_may_call() -> None:
     for name in mcp_server.EXPOSED:
         assert name in TOOLS and not TOOLS[name].human_only, name
-    assert not {"allow", "stop", "resume", "clear_draft"} & set(mcp_server.EXPOSED)
+    assert not {"allow", "stop", "resume"} & set(mcp_server.EXPOSED)
 
 
-def test_only_a_human_may_clear_a_draft(tmp_path) -> None:
-    operator, world, _, _ = make(tmp_path, world=World(current=FTS, input_value="打了一半没发的话"))
-    denied = operator.dispatch("clear_draft", caller=AGENT)
-    assert not denied["ok"] and denied["error"]["code"] == "not_allowed"
-    assert world.input == "打了一半没发的话"  # 拒绝时草稿原样留着
-    done = operator.dispatch("clear_draft", caller=HUMAN)
-    assert done["ok"], done
-    assert done["result"]["cleared"] is True and done["result"]["had_draft"] is True
-    assert world.input == ""
+def test_clear_draft_tool_is_gone() -> None:
+    """独立的清框工具是冗余：发送流程自己无条件清框（_clear_input_box），agent 用原子
+    动作（cmd+a + delete）一样能清——12-10 用户定案删掉，工具面不再有这一条。"""
+    from desktop_operator.apps.wechat.driver import WeChatDriver
+    from desktop_operator.service.operator import Operator
+
+    assert "clear_draft" not in TOOLS
+    assert not hasattr(Operator, "clear_draft")
+    assert not hasattr(WeChatDriver, "clear_draft")

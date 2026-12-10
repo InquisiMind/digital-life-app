@@ -1635,34 +1635,6 @@ class WeChatDriver:
             else:
                 self.writes.set_value(idx.get(SELECTORS["input"]), "")
 
-    def clear_draft(self) -> dict[str, Any]:
-        """人授权的清空：当前输入框里不管是什么都清掉。
-
-        与 _clear_input 的区别：那个只清"整段对得上我们自己打的字"，来路不明的草稿故意不动；
-        这个只给人用（见 Operator.clear_draft），人说了算，清前框里有什么只回掩码信息不回原文。
-        """
-        idx, state = self._observe()
-        before = bool((state.value or "").strip())
-        if self._cv_mode:
-            self._ensure_front()
-            ok, why = self._cv_click(self._cv_input_point())
-            if not ok:
-                raise OperatorError(f"点输入框没点成：{why}", code="input_click_failed")
-            self._sleep(0.15)
-            self.backend.post_key(self.pid, "a", ("cmd",))
-            self._sleep(0.1)
-            self.backend.post_key(self.pid, "delete")
-        else:
-            self.writes.set_value(idx.get(SELECTORS["input"]), "")
-        self._sleep(0.15)
-        after = self._observe()[1]
-        blocked = self._chat_blocked()
-        cleared = not (after.value or "").strip()
-        return {"chat": mask(state.chat_name or ""),
-                "cleared": None if blocked else cleared,
-                "had_draft": before,
-                **({"note": "内嵌面板盖着聊天区，清没清干净读不可信；输入框点击已落在可见段左侧"} if blocked else {})}
-
     def _type_like_human(self, element: Any, text: str, chat: str, alt: str | None = None) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
 

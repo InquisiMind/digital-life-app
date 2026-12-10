@@ -125,10 +125,6 @@ def cmd_monitor(args, channel) -> dict:
     return channel.call("status", caller=args.caller)
 
 
-def cmd_clear(args, channel) -> dict:
-    return channel.call("clear_draft", caller=args.caller)
-
-
 def cmd_allow(args, channel) -> dict:
     return channel.call("allow", {"chat": args.chat}, caller=args.caller)
 
@@ -350,10 +346,6 @@ def render(command: str, args, r: dict) -> str:
         return "\n".join(f"{name:<18} {tool['description']}" for name, tool in r["tools"].items())
     if command == "release":
         return "已切回用户原来开着的会话。" if r.get("restored") else f"不用切回：{r.get('reason')}"
-    if command == "clear":
-        if r.get("cleared"):
-            return f"已清空「{r['chat']}」输入框里的草稿。"
-        return "输入框本来就是空的，没动。"
     if command == "stop":
         return f"已急停（{r['reason'] or '没写原因'}）：所有会动应用的操作都被拒绝，只读的照常。解除：deskop resume"
     if command == "resume":
@@ -545,7 +537,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("clicks", type=int, nargs="?", default=3)
     p.add_argument("--at", default=None, help="滚动位置 x·y（0–200）；省略滚窗口中部")
     p.set_defaults(func=cmd_scroll)
-    sub.add_parser("clear", help="清空当前输入框里的草稿（只有人能用）").set_defaults(func=cmd_clear)
     sub.add_parser("allow", help="放行一个名单外的会话").add_argument("chat")
     sub.choices["allow"].set_defaults(func=cmd_allow)
     sub.add_parser("disallow", help="收回放行").add_argument("chat")
