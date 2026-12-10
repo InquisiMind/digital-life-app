@@ -220,6 +220,8 @@ def test_type_key_scroll(tmp_path):
     assert keys.typed == [(4242, "你好")]
     scene.press("return")
     assert keys.pressed == [(4242, "return", ())]
+    scene.press("cmd+a")  # 组合键要拆开投：post 只吃单键名（12-10 微信实弹抓出）
+    assert keys.pressed[-1] == (4242, "a", ("cmd",))
     res = scene.scroll(-3)
     assert res["scrolled"] == -3
 

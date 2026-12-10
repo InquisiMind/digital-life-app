@@ -25,7 +25,7 @@ from wechat_perception.ocr_provider import OCRProvider
 from wechat_perception.scene_pack import N, inventory, render_pack
 
 from desktop_operator.click import post_click, post_scroll
-from desktop_operator.errors import OperatorError
+from desktop_operator.errors import OperatorError, Unsupported
 from desktop_operator.keys import SystemKeys
 
 
@@ -237,7 +237,11 @@ class Scene:
 
     def press(self, spec: str) -> dict:
         target, _ = self._require_same_app()
-        self._keys.post(target.pid, spec, ())
+        # "cmd+a" 这类组合键拆开投：post 只吃单键名 + 修饰键名，标志位它自己算
+        parts = [part for part in spec.lower().split("+") if part]
+        if not parts:
+            raise Unsupported("按键不能为空")
+        self._keys.post(target.pid, parts[-1], tuple(parts[:-1]))
         return {"ok": True, "app": target.app_name, "key": spec}
 
     def scroll(self, clicks: int, at: str | None = None) -> dict:
