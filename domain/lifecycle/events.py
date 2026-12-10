@@ -704,8 +704,8 @@ def _wake_or_inject(triggering_event_id: int) -> None:
         _captured_aid = life_aid
         _captured_reason = reason
         _captured_events = events
-        # force_new_session（/new）已改为 session 实体状态（user_reset 终态），
-        # 不再走 ContextVar 透传——旧捕获/重放块已删（链路伪状态，跨事件即丢）。
+        # force_new_session（/new）已整体退役（2026-12-10：实体 user_reset
+        # 机制也删了，接续只看时间窗）——旧捕获/重放块已删（链路伪状态，跨事件即丢）。
 
         def _bg_wake() -> None:
             import os as _os

@@ -469,7 +469,7 @@ class FeishuAdapter(IngressAdapter):
             if reply_to:
                 # ⚠ SDK 1.6.5 的 Request 类在 lark.im.v1 顶层（不在 .message 子命名空间）
                 # ——旧引用 lark.im.v1.message.ReplyMessageRequest 一直 AttributeError，
-                # 所有"引用回复"（/new 确认、reply_to 消息）静默失败。
+                # 所有"引用回复"（reply_to 消息）静默失败。
                 # Body 构造也必须走 builder（构造函数只接受 dict）。
                 from lark_oapi.api.im.v1.model.reply_message_request import ReplyMessageRequest
                 from lark_oapi.api.im.v1.model.reply_message_request_body import ReplyMessageRequestBodyBuilder

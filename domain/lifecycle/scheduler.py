@@ -63,16 +63,15 @@ FIRST_CALL_DEPTH = "quick"
 _last_session_end: dict[str, dict] = {}  # instance_id → {"session_id": str, "at": datetime}
 CONTINUATION_WINDOW_S = 15 * 60
 
-# 强制不接续标志（/new 指令）。handler 检测到 /new 时 set True，
-# （force_new 的 ContextVar 机制已删除——/new 现在是 session 实体操作，
-# 见 close_session_user_reset + _check_continuation 的终态判定。）
-
-# 接续轮次长度闸已退役（2026-12-10 zhp「C 端 session 不设上限闸」）——
-# SESSION_CONTEXT_HARD_LIMIT 常量仍归经历流渲染器（其自身原文条数熔断用），
-# 接续判定不再消费它：上下文预算由压缩层管（CMP 后判定/T-w 纪要单行道）。
-# 旧的「gap>30min 折叠 + 30min 硬窗丢弃 + recap 总量窗」已退役（2026-11-30
-# 系统性重构）：经历按时间保真度分档渲染（T0 原文/T1 个体折叠/T1.5 当前时段
-# slot 行/T2 已封时段/T3 昨天日块），见 domain/memory/memory/experience/renderer.py。
+# 接续只看时间窗（2026-12-10 zhp 两连拍板）：轮次长度闸已退役（「C 端
+# session 不设上限闸」）；/new 翻篇指令已整体退役（「/new 这个逻辑也可以
+# 退役了」——user_reset 终态与 handler 解析块全删，"翻篇"语义交还给对话
+# 本身）。SESSION_CONTEXT_HARD_LIMIT 常量仍归经历流渲染器（其自身原文
+# 条数熔断用）：上下文预算由压缩层管（CMP 后判定/T-w 纪要单行道），轮次
+# 与指令都不是上下文的边界。旧的「gap>30min 折叠 + 30min 硬窗丢弃 +
+# recap 总量窗」已退役（2026-11-30 系统性重构）：经历按时间保真度分档
+# 渲染（T0 原文/T1 个体折叠/T1.5 当前时段 slot 行/T2 已封时段/T3 昨天日块），
+# 见 domain/memory/memory/experience/renderer.py。
 
 # 实例级连续 wake 失败计数 —— 偶发超时是常态（GLM 偶尔抽风），不报健康异常；
 # 持续失败到阈值才写 flow_event error 事件，让健康检查（system_routes 的
@@ -143,33 +142,23 @@ def _is_wake_in_progress(instance_id: str) -> bool:
 def _check_continuation(instance_id: str):
     """上轮 session 结束 <15min → 返回可复用的 session_id，否则 None。
 
-    接续是 session **实体状态**的判定，与触发唤醒的事件类型无关：
+    接续资格 = 上轮结束距 now < 窗口（2026-12-10 起唯一判据）。
 
-      接续资格 = 上一个终态 session 的 end_reason **可接续** 且距 now < 窗口。
+    ⚠ 两个旧判据均已退役（zhp 拍板）：轮次长度闸（「C 端 session 不设
+    上限闸」——当年防上下文膨胀的职责已由压缩层接管，CMP 后判定/T-w
+    纪要/价值密度梯度，b680367…5a23a21——预算才是上下文的边界，轮次
+    不是）；user_reset 翻篇终态（/new 指令整体退役）。end_reason 仅存
+    留档不再参与判定。
 
-    不可接续的终态：
-      - user_reset（用户 /new 明确翻篇——对实体做的关闭操作，不是链路标志）
-      - 后续如需扩展（如某些 error 类）在此列表追加。
-
-    先查内存 _last_session_end（含 end_reason），丢失时（进程重启）回退
-    DB 查询 sessions 表。
-
-    ⚠ 轮次长度闸退役（2026-12-10 zhp 拍板「C 端 session 不设上限闸」）：
-    11-01 曾按消息数（SESSION_CONTEXT_HARD_LIMIT=160）砍断延续——当日实
-    账 12 个 session 里 10 个超闸，几乎每次对话突发都被开新 session
-    （「session 跳」）；其防上下文膨胀的职责已由压缩层接管（CMP 后判定/
-    T-w 纪要/价值密度梯度，b680367…5a23a21——预算才是上下文的边界，轮次
-    不是）。接续判定只看时间窗与终态。
+    先查内存 _last_session_end，丢失时（进程重启）回退 DB 查询 sessions 表。
     """
     from domain.lifecycle.clock import now_dt
-    _NON_CONTINUABLE_REASONS = ("user_reset",)
 
     prev = _last_session_end.get(instance_id or "")
     if prev:
         try:
             in_window = (now_dt() - prev["at"]).total_seconds() <= CONTINUATION_WINDOW_S
-            reason = str(prev.get("end_reason") or "")
-            if in_window and not reason.startswith(_NON_CONTINUABLE_REASONS):
+            if in_window:
                 return prev["session_id"]
         except Exception:
             pass
@@ -186,8 +175,7 @@ def _check_continuation(instance_id: str):
             from datetime import datetime, timezone
             ended_dt = datetime.fromtimestamp(row["ended_at"], tz=timezone.utc)
             reason = str(row["end_reason"] or "")
-            if ((now_dt() - ended_dt).total_seconds() <= CONTINUATION_WINDOW_S
-                    and not reason.startswith(_NON_CONTINUABLE_REASONS)):
+            if (now_dt() - ended_dt).total_seconds() <= CONTINUATION_WINDOW_S:
                 logger.debug("Continuation session recovered from DB: %s", row["id"])
                 _last_session_end[instance_id or ""] = {
                     "session_id": row["id"], "at": ended_dt,
@@ -197,40 +185,6 @@ def _check_continuation(instance_id: str):
     except Exception:
         pass
     return None
-
-
-def close_session_user_reset(instance_id: str) -> str:
-    """/new 的实体操作：把实例当前 session 置为终态 user_reset。
-
-    语义：对 session 实体本身做"翻篇"关闭——此后接续判定（任何事件来源
-    的下一次唤醒）看到 user_reset 终态即开新 session。取代旧的
-    ContextVar force_new 标志（链路伪状态：事件一换线程就丢，/new 实际
-    从未对跨事件生效）。
-
-    返回被关闭的 session_id（无可关的活跃 session 返回空串——此时
-    天然无接续对象，效果等价）。
-    """
-    prev = _last_session_end.get(instance_id or "")
-    sid = (prev or {}).get("session_id") or ""
-    try:
-        from infrastructure.ai.session_db import SessionDB
-        db = SessionDB()
-        row = db._conn.execute(
-            "SELECT id, ended_at FROM sessions "
-            "WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1"
-        ).fetchone()
-        if row:
-            sid = sid or row["id"]
-        if sid:
-            db.end_session(sid, "user_reset")
-            _last_session_end[instance_id or ""] = {
-                "session_id": sid,
-                "at": __import__("domain.lifecycle.clock", fromlist=["now_dt"]).now_dt(),
-                "end_reason": "user_reset",
-            }
-    except Exception as exc:
-        logger.warning("close_session_user_reset failed: %s", exc)
-    return sid
 
 
 def _enabled_toolsets_for_reason(reason: str) -> list[str]:
