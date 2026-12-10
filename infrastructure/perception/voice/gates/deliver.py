@@ -7,9 +7,12 @@
 
   出口① 确定道：队列全定稿（章到了）→ 停嘴 0.5s 投权威版。
   出口② 不清楚道：有未确认内容（章没来/草稿还在）→
-         - 麦克风闭嘴 ≥1.0s（耳朵好使时主导），或
          - 云字停 ≥1.5s（_last_asr_activity_at 锚：partial/definite 都没有）
-         取先到者，投手里的草稿版。
+         投手里的草稿版。
+         **闭嘴 1.0s 线退役（2026-12-11 zhp）**：它由声学证据驱动，视频/
+         回声/背景声都会误触发它，是本轮「一句话拆成两个事件」的直接来源
+         （00:30:16「静默……一下」：闭嘴线先到投半句，定稿到再投尾差）。
+         未定稿内容的最坏延迟本来就该是 1.5s 字停——这不是新增代价。
 
   章迟到不再是等待理由——投出即终局，迟到的 definite 由队列按已投区间
   对账（已投弃/尾差补），见 transcript.py 队列权威化。旧 2.8s 深静默档与
@@ -42,8 +45,8 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
       3. 出口①确定道：队列全定稿 → 停顿闸任一证据 ≥0.5s 即投
          （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云字停 ≥CLOUD_STALL_S
          （章已到、声学层被杂音钉死时，字停即收口）
-      4. 出口②不清楚道：有未确认内容 → 闭嘴线（三个静默证据取最深 ≥1.0s）
-         或云字停 ≥CLOUD_STALL_S（1.5s），取先到者；禁手窗内不交半句
+      4. 出口②不清楚道：有未确认内容 → 云字停 ≥CLOUD_STALL_S（1.5s）；
+         禁手窗内不交半句
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
     """
     buf = session._buf
@@ -68,12 +71,6 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
         if session._last_asr_activity_at > 0
         else None
     )
-    # 闭嘴线证据链（三个静默信号取最深；停嘴静默是二者皆无时的降级）
-    _voice_silence = silence
-    if _voice_silence is None:
-        _voice_silence = _gate_silence
-    if _voice_silence is None and silence is None and _gate_silence is None:
-        _voice_silence = _idle
     _stall_hit = (
         _asr_idle is not None and _asr_idle >= settings.CLOUD_STALL_S
     )
@@ -116,17 +113,12 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
                 "ledger shadow: would 禁手 云字停兜底 (恢复窗内 tail=%r)",
                 buf.pending_preview()[-24:],
             )
-    _quiet_hit = (_voice_silence is not None
-                  and _voice_silence >= settings.DELIVERY_PAUSE_S)
-    if not (_quiet_hit or _stall_hit):
-        return False, "不清楚道等证据(闭嘴未满/字未停)"
+    if not _stall_hit:
+        return False, "不清楚道等证据(字未停)"
     if (
         not buf.has_confirmed()
         and len(buf.live_delta()) < 4
         and not session._utterance_open
     ):
         return False, "短句留队(<4字无定稿)"
-    reason = "不清楚道(触发=" + "+".join(
-        n for n, h in (("闭嘴", _quiet_hit), ("ASR停吐", _stall_hit)) if h
-    ) + ")"
-    return True, reason
+    return True, "不清楚道(触发=ASR停吐)"

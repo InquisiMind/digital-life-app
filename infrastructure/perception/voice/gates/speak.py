@@ -1,13 +1,11 @@
 """插话失败门（2026-12-06 语音栈重构 B3）——小满想说话时：这段语音播不播。
 
-一段语音要起播的那一刻看一眼发言权：
-  在对方手里   不播（YIELD）——标"未播放"，文本随对方下一句话交给小满，
-               这条回复其余段作废。不排队、不补播、不设时长上限。
-  在小满手里   播（PLAY）——自己的话轮在继续。
-  没人拿       听到声音但还没转出字：最多等一会（WAIT）再判；等不到字就播。
-
-WAIT 不是"扣住"：它有硬上限（起播等待），到期一定出 PLAY 或 YIELD，
-不会无限期滞留。关掉起播等待（wait_s=0）= 听到声音也直接播。
+一段语音要起播的那一刻看一眼发言权（2026-12-11 zhp 定稿）：
+  在对方手里   不播（YIELD）——有转写、未提交就舍弃：标"未播放"，文本
+               随对方下一句话交给小满，这条回复其余段作废。
+  其余         播（PLAY）——包括"只听到声音、还没转出字"：不等。
+               WAIT（起播前最多等 1s 听有没有字）已退役——那是纯延迟，
+               环境声/电视声都会把它灌成一秒白等，体感就是"该响没响"。
 """
 from __future__ import annotations
 
@@ -19,19 +17,10 @@ from infrastructure.perception.voice.floor import Holder
 class Decision(str, Enum):
     PLAY = "play"
     YIELD = "yield"
-    WAIT = "wait"
 
 
-def decide(*, holder: Holder, voice_active: bool, since_voice_end: float | None,
-           wait_s: float, heard_grace_s: float) -> Decision:
-    """since_voice_end = 最近一次人声结束至今的秒数（人声进行中/从未有过 = None）。"""
+def decide(*, holder: Holder) -> Decision:
+    """发言权在对方（有字未提交）→ YIELD；其余一律 PLAY（不等）。"""
     if holder is Holder.OTHER:
         return Decision.YIELD
-    if holder is Holder.AGENT:
-        return Decision.PLAY
-    heard = voice_active or (
-        since_voice_end is not None and since_voice_end <= heard_grace_s
-    )
-    if heard and wait_s > 0:
-        return Decision.WAIT
     return Decision.PLAY

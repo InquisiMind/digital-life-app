@@ -36,8 +36,6 @@ class CoreParams:
     keywords: tuple[str, ...] = ()
     barge_in: bool = True
     echo_tail_s: float = settings.ECHO_TAIL_S
-    play_wait_s: float = settings.PLAY_WAIT_S
-    heard_grace_s: float = settings.HEARD_GRACE_S
     stale_s: float = settings.FLOOR_STALE_S
     stream_idle_s: float = settings.STREAM_IDLE_CLOSE_S
 
@@ -195,29 +193,9 @@ class VoiceCore:
                     or self.facts.pending_segments > 0)
 
     def speak_decision(self) -> speak.Decision:
-        """插话失败门：这段语音现在播不播。"""
+        """插话失败门：这段语音现在播不播（2026-12-11：不再等待，见 speak.py）。"""
         with self._lock:
-            return speak.decide(
-                holder=self.floor.holder,
-                voice_active=self.facts.voice_active,
-                since_voice_end=self.facts.since_voice_end(),
-                wait_s=self.params.play_wait_s,
-                heard_grace_s=self.params.heard_grace_s,
-            )
-
-    def wait_for_other(self, timeout_s: float) -> bool:
-        """起播等待：最多等 timeout_s 秒，看对方会不会拿到发言权。
-
-        返回此刻发言权是否在对方手里。等待用单调钟，不受墙钟调整影响。
-        """
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        with self._changed:
-            while self.floor.holder is not Holder.OTHER:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._changed.wait(remaining)
-            return True
+            return speak.decide(holder=self.floor.holder)
 
     def stream_decision(self) -> stream.Verdict:
         """云端流开合门：现在能不能关流。"""

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -313,48 +312,26 @@ def test_floor_tts_keeps_playing_between_agent_segments(cfg):
     assert hub.push_tts_audio(IID, b"w", "第二段", 1, 0.0, time.time()) is True
 
 
-def test_floor_tts_waits_for_the_transcript_then_yields(cfg, stops):
-    """听到声音但还没转出字 → 等；等到字 → 不播。"""
+def test_floor_voice_without_transcript_plays_immediately(cfg):
+    """只听到声音、还没转出字 → 立即播（2026-12-11：起播等待已退役）。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     hub = _hub(s)
     s._core_event("frame", 3200, True)           # 对方开口，还没出字
-
-    def _speak() -> None:
-        time.sleep(0.3)
-        s._on_partial("我想问一下")
-
-    t = threading.Thread(target=_speak)
-    t.start()
-    t0 = time.monotonic()
-    assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is False
-    assert time.monotonic() - t0 >= 0.25         # 确实等到了那句转写
-    t.join()
-    assert s.drain_interrupted_tts() == "回复段"
-
-
-def test_floor_tts_wait_expires_into_play(cfg):
-    """等不到字就播：起播等待有硬上限，不是扣住。"""
-    pushed: list[dict] = []
-    s = _make(cfg, pushed)
-    hub = _hub(s)
-    s._core.configure(play_wait_s=0.2)
-    s._core_event("frame", 3200, True)
-    t0 = time.monotonic()
-    assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is True
-    assert time.monotonic() - t0 >= 0.2
-    assert s.drain_interrupted_tts() == ""
-
-
-def test_floor_wait_off_plays_immediately(cfg):
-    pushed: list[dict] = []
-    s = _make(cfg, pushed)
-    hub = _hub(s)
-    s._core.configure(play_wait_s=0.0)
-    s._core_event("frame", 3200, True)
     t0 = time.monotonic()
     assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is True
     assert time.monotonic() - t0 < 0.1
+    assert s.drain_interrupted_tts() == ""
+
+
+def test_floor_transcript_before_play_yields(cfg):
+    """有转写、未提交（对方持发言权）→ 舍弃并记账。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    hub = _hub(s)
+    s._on_partial("我想问一下")                    # 字先到
+    assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is False
+    assert s.drain_interrupted_tts() == "回复段"
 
 
 def test_floor_yield_arms_cut_and_voids_reply(cfg, stops):
@@ -797,18 +774,6 @@ def test_floor_handovers_are_not_logged_outside_floor_mode(cfg, stops, caplog):
         s._core_event("other_done")
     assert s._core.holder is Holder.NOBODY       # 核心确实跟到了交接
     assert not [r for r in caplog.records if r.getMessage().startswith("voice floor:")]
-
-
-def test_floor_play_wait_outcome_is_logged(cfg, caplog):
-    """起播等待的结果留痕：等到了字让位 / 等不到就播。"""
-    pushed: list[dict] = []
-    s = _make(cfg, pushed)
-    hub = _hub(s)
-    s._core.configure(play_wait_s=0.2)
-    s._core_event("frame", 3200, True)            # 听到声音，没出字
-    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
-        assert hub.push_tts_audio(IID, b"w", "回复段", 1, 0.0, time.time()) is True
-    assert "web tts wait (voice without transcript) seq=1 -> PLAY" in caplog.text
 
 
 def test_idle_stream_close_is_logged_with_its_rule(cfg, monkeypatch, caplog):

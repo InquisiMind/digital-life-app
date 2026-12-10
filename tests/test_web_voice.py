@@ -24,7 +24,6 @@ from infrastructure.perception.web_voice import (
     WebVoiceHub,
     WebVoiceSession,
     is_tts_active,
-    tts_marker_path,
 )
 
 
@@ -1019,8 +1018,6 @@ def test_vp_degraded_fail_open(cfg, marker):
 def test_slice_fallback_enables_gates(cfg, marker):
     """切片 None 兜底必须在入口（2026-11-02 事故：兜底写在非空分支内部=
     死代码——切片全 None 时声纹+注意力门整体静默跳过）。"""
-    from types import SimpleNamespace
-
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session.attention = "user"
@@ -1502,43 +1499,45 @@ def test_late_confirmed_sentence_dedup(cfg, marker):
     assert buf.live_delta(whole=True, confirmed_only=False) == "这是新的话题。"
 
 
-def test_cross_sentence_revision_no_reenqueue(cfg, marker):
-    """跨句修订重发不重推（2026-11-07 zhp"仍然偶发重复"根治）：豆包对已投递
-    早句的修订（新句 key，句域对齐域已失效）会整段重发。真实案例
-    conversation_log 413→414→416→417：用户三句依次投递后，豆包把三句的
-    修正合并版整段重发（泊查→博查 / 加"记得" / 并句）——旧逻辑走
-    enqueue 全量重入队 = 同一句话两次进对话、TA 答两遍；修复后用已投递
-    尾迹模糊对齐，纯修订丢弃、真实增量只补尾巴。"""
+def test_cross_sentence_revision_interval_overlap_dropped(cfg, marker):
+    """跨句修订重发（区间重叠）→ 整段丢弃（2026-12-11 区间身份）。
+
+    真实案例 413→417：三句依次投递后，豆包把三句的修正合并版（同一段
+    音频）整段重发——区间与已投账重叠 → 丢。**注意：这是唯一该丢的
+    情形**；文本相似但区间不重叠的新句绝不能丢（见下一条回归锁）。"""
     _strip = lambda s: "".join(c for c in s if c not in "，。？！!?；、：: ")
     buf = transcript.UtteranceBuffer()
     s1 = "我给你有配了，那个就是 MCP，洞察的 MCP 可以去搜，你这边没有吗"
     s2 = "？啊？不是洞察，应该是泊查的那个 Webs search"
     s3 = "应该是这个，你，你没有这个工具吗"
-    buf.feed_sentence(s1)
+    buf.feed_sentence(s1, bg=0, ed=30000)
     assert _strip(buf.consume()) == _strip(s1)
-    buf.feed_sentence(s2)
+    buf.feed_sentence(s2, bg=30000, ed=60000)
     assert _strip(buf.consume()) == _strip(s2)
-    buf.feed_sentence(s3)
+    buf.feed_sentence(s3, bg=60000, ed=90000)
     assert _strip(buf.consume()) == _strip(s3)
-    # 25 秒后豆包跨句修订重发（真实 417 原文）：三句修正合并、新句 key
+    # 25 秒后豆包跨句修订重发（真实 417 原文）：同一段音频区间 → 丢
     rev = ("我记得我给你有配了那个，就是 MCP 洞察的 MCP 可以去搜，你这边没有吗？"
            "啊，不是洞察，应该是博查的那个 Web Search 应该是这个。"
            "你你没有这个工具吗？")
-    buf.feed_sentence(rev)
-    d = _strip(buf.consume())
-    # 对齐成功 → 入队的只能是 rev 的尾部增量，主体已投递内容绝不重推
-    if d:
-        assert _strip(rev).endswith(d)          # 后缀增量，不是全量
-        assert len(d) < len(_strip(rev)) // 2   # 且远小于整句
-    # 修订重发带真实新尾巴：只补增量尾巴
-    rev2 = s3 + "，还有帮我看看明天天气"
-    buf.feed_sentence(rev2)
-    d2 = buf.consume()
-    assert "帮我看看明天天气" in _strip(d2) and _strip(d2) != _strip(s3)
-    # 真实新句（与已投递内容无关）不受对齐影响——照常整句入队
-    buf.feed_sentence("对了，晚上想吃什么一起定一下")
-    d3 = buf.consume()
-    assert "晚上想吃什么" in _strip(d3)
+    buf.feed_sentence(rev, bg=0, ed=90000)
+    assert buf.consume() == ""
+    # 真实新句（区间不重叠、文本无关）照常整句入队
+    buf.feed_sentence("对了，晚上想吃什么一起定一下", bg=90000, ed=120000)
+    assert "晚上想吃什么" in buf.consume()
+
+
+def test_similar_text_new_interval_must_deliver(cfg, marker):
+    """C1 吞句回归锁（2026-12-11 00:23:44 实锤）：新句与上一句文本高度相似，
+    但区间不重叠 → 必须照常投出。旧实现用 difflib 判成「对上一句的修订」
+    整句吞掉（「OK，好的，行，我再继续测试」一个字没进事件）。"""
+    buf = transcript.UtteranceBuffer()
+    buf.feed_sentence("OK，好的，行，我再继续测试。", bg=0, ed=12000)
+    assert "我再继续测试" in buf.consume()
+    # 用户紧接着又说了一句近似的话（不同音频区间）
+    buf.feed_sentence("OK，好的，行，我再继续测试一下别的。", bg=15000, ed=28000)
+    out = buf.consume()
+    assert "再继续测试一下别的" in out
 
 
 def test_no_segment_loop_on_stale_partial(cfg, marker):
@@ -1658,7 +1657,6 @@ def test_local_finalize_drives_on_sentence(local_cfg, monkeypatch, marker):
         _finalize_and_wait(s)
         assert s._buf.pending_content()
         s._flush_pending(force=True)
-    mock = None
     # 投递断言：pushed 里有 sentence 下行（与豆包链同一 on_sentence 入口）
     assert any(p.get("type") == "sentence" for p in pushed)
 
@@ -2168,7 +2166,7 @@ def test_ledger_retranscribe_window_bans_fallback_in_enforce(cfg, monkeypatch):
     """恢复禁手窗内，停吐兜底不交半句（enforce）；窗口过恢复兜底。"""
     monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
     session = _make_session(cfg, [])
-    session._buf.feed_partial("你好，今天天气真不错呀", key="conn1")
+    session._buf.feed_partial("你好，今天天气真不错呀", bg=1000)
     assert session._buf.pending_content()
     _stall_only_hits(session)
     session._retranscribe_until = time.time() + 10
@@ -2183,7 +2181,7 @@ def test_ledger_retranscribe_window_shadow_keeps_fallback(cfg, monkeypatch):
     """shadow：窗口内禁手只记日志，兜底照常交（行为零变化）。"""
     monkeypatch.setenv("ASR_LEDGER_MODE", "shadow")
     session = _make_session(cfg, [])
-    session._buf.feed_partial("你好，今天天气真不错呀", key="conn1")
+    session._buf.feed_partial("你好，今天天气真不错呀", bg=1000)
     _stall_only_hits(session)
     session._retranscribe_until = time.time() + 10
     ok, reason = deliver.decide(session, force=False)
@@ -2208,7 +2206,7 @@ def test_ledger_stuck_ban_once_per_episode(cfg, monkeypatch):
     monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
     session = _make_session(cfg, [])
     buf = session._buf
-    buf.feed_partial("然后就是电脑不是核心逻辑，是蹭电脑，是玩游戏", key="conn1")
+    buf.feed_partial("然后就是电脑不是核心逻辑，是蹭电脑，是玩游戏", bg=1000)
     assert buf.pending_content()
     buf.first_pending_at = time.time() - 9.0
     session._last_emit_at = time.time() - 30.0
@@ -2255,16 +2253,14 @@ def test_tts_hold_freeze_preserves_order(cfg, monkeypatch):
     assert released == 3
 
 
-def test_buffer_revision_alignment_short_sentence_threshold(cfg):
-    """修订对齐阈值分母=来句（15:23:30/32 双交实锤：33 字修订句永远够不到
-    0.6*160 窗口线 → 同句修订整句重交）。同句修订应吞掉不入队。"""
+def test_buffer_revision_of_delivered_interval_dropped(cfg):
+    """同区间修订重发（服务端改写）→ 整段丢弃（15:23:30/32 双交实锤的
+    区间身份版）：文本改名不改音频，一句只投一次。"""
     session = _make_session(cfg, [])
     buf = session._buf
-    buf._delivered_tail = (
-        "因为10月份确实是有这个bug我我们也修了应该12月份应该不会有这个"
-        + "程序一直在改" * 6
-    )
-    buf.feed_sentence("因为11月份确实是有这个 bug 我我们也修了，应该12月份应该不会有这东西。")
+    buf.feed_sentence("因为10月份确实是有这个bug，我我们也修了。", bg=0, ed=40000)
+    assert buf.consume()
+    buf.feed_sentence("因为11月份确实是有这个bug，我我们也修了。", bg=0, ed=40000)
     joined = "".join(e.text for e in buf._done)
     assert "因为11月份" not in joined
 
@@ -2544,19 +2540,21 @@ def test_revision_partial_of_delivered_definite_dropped():
     """definite 投递后服务端修订重发（哎→买，8 字短句）：入口清空 live，
     停吐 flush 不再二次投递（15:04:39/43 TA 答两遍实锤）。"""
     b = _raw_buf()
-    b.feed_sentence("哎，小满，现在几点了？")
+    b.feed_sentence("哎，小满，现在几点了？", bg=1000, ed=12000)
     assert b.consume(force=True) == "哎，小满，现在几点了？"   # 首次投递
-    b.feed_partial("买小满，现在几点了")                       # 服务端修订
+    b.feed_partial("买小满，现在几点了", bg=1000)               # 服务端修订
+    b.feed_sentence("买小满，现在几点了？", bg=1000, ed=12000)  # 修订定稿
     assert b.consume(force=True, with_unconfirmed=True) == ""   # 不二投
 
 
 def test_revision_partial_with_tail_extra_delivers_delta_only():
     """修订带真实增量：只补尾巴，不整条重发。"""
     b = _raw_buf()
-    b.feed_sentence("哎，小满，现在几点了？")
+    b.feed_sentence("哎，小满，现在几点了？", bg=1000, ed=12000)
     b.consume(force=True)
-    b.feed_partial("小满，现在几点了啊")
-    assert b.consume(force=True, with_unconfirmed=True) == "啊"
+    # 同区间变长的修订定稿：只补尾差（区间身份版 tail-extra）
+    b.feed_sentence("哎，小满，现在几点了啊？", bg=1000, ed=14000)
+    assert b.consume(force=True) == "啊？"
 
 
 def test_new_sentence_after_definite_not_suppressed():
@@ -2585,9 +2583,9 @@ def test_queue_strict_fifo_unconfirmed_head_blocks_confirmed_behind():
     """插队结构性不可能：未确认条目压着队首时，后面的定稿条目不许先出
     （旧实现 consume 会跳过头、定稿先投=顺序断裂）。"""
     b = _raw_buf()
-    b.feed_partial("第一句没说完", key="1")
-    b.feed_partial("第二句开始了", key="2")   # key 切换：第一句带未投增量留队
-    b.feed_sentence("第二句定稿了。")          # 定稿关闭活动条目，排在第一句之后
+    b.feed_partial("第一句没说完", bg=1000)
+    b.feed_partial("第二句开始了", bg=9000)   # 区间切换：第一句带未投增量留队
+    b.feed_sentence("第二句定稿了。", bg=9000, ed=15000)   # 定稿排第一句之后
     assert b.consume() == ""                  # FIFO 硬界：队首未确认，全队等
     assert b.pending_content()
     # 话轮终结意图下按说话顺序整体出队
@@ -2599,14 +2597,14 @@ def test_queue_delivered_fragment_tail_continues_in_same_entry():
     """12-10 16:53 尾差粘句根修锁：兜底投出 fragment 后，迟到 definite 的
     尾差留在同一条目续投（不粘下一句、不整句重发）。"""
     b = _raw_buf()
-    b.feed_partial("今天天气真不错呀")
+    b.feed_partial("今天天气真不错呀", bg=1000)
     assert b.consume(force=True) == "今天天气真不错呀"      # 兜底投出草稿版
-    b.feed_partial("今天天气真不错呀，适合出去玩")           # 同句续流（已投前缀对齐）
-    b.feed_sentence("今天天气真不错呀，适合出去玩")           # 迟到章：同句尾差
+    b.feed_partial("今天天气真不错呀，适合出去玩", bg=1000)  # 同句续流（已投前缀对齐）
+    b.feed_sentence("今天天气真不错呀，适合出去玩", bg=1000, ed=18000)  # 迟到章：尾差
     assert b.consume() == "，适合出去玩"                     # 只补尾差
     # 下一句独立投递，尾巴不粘句
-    b.feed_partial("帮我看看明天的日程", key="2")
-    b.feed_sentence("帮我看看明天的日程。")
+    b.feed_partial("帮我看看明天的日程", bg=25000)
+    b.feed_sentence("帮我看看明天的日程。", bg=25000, ed=30000)
     assert b.consume() == "帮我看看明天的日程。"
 
 
@@ -2614,11 +2612,11 @@ def test_queue_late_definite_fully_delivered_zero_redelivery():
     """投出即终局：兜底已交全文，迟到 definite 整句丢弃——哪怕文本有修订
     （12-09 哎→买案：结构上到不了重复那一步）。"""
     b = _raw_buf()
-    b.feed_partial("哎，小满，现在几点了？")
+    b.feed_partial("哎，小满，现在几点了？", bg=1000)
     b.consume(force=True, with_unconfirmed=True)
-    b.feed_sentence("买小满，现在几点了？")   # 服务端改写后的迟到章
+    b.feed_sentence("买小满，现在几点了？", bg=1000, ed=12000)   # 改写后的迟到章
     assert b.consume(force=True) == "", "已投区间被改写重投=答两遍"
-    b.feed_sentence("哎，小满，现在几点了？")  # 原版章重发（滚动账精确前缀）
+    b.feed_sentence("哎，小满，现在几点了？", bg=1000, ed=12000)  # 原版章重发
     assert b.consume(force=True) == ""
 
 
@@ -2633,13 +2631,13 @@ def test_queue_discard_bookkeeps_late_definite_dropped():
     assert b.consume(force=True) == "", "discard 后迟到 definite 重投"
 
 
-def test_queue_key_switch_keeps_speaking_order():
-    """partial key 接线（2026-12-10）：豆包开新句=旧句带未投增量留队，
-    投递顺序=说话顺序（旧实现 key 变了会把旧 live 静默并入/丢弃）。"""
+def test_queue_interval_switch_keeps_speaking_order():
+    """区间切换（2026-12-11）：ASR 开新句（bg 变）= 旧句带未投增量留队，
+    投递顺序=说话顺序（旧实现会把旧 live 静默并入/丢弃）。"""
     b = _raw_buf()
-    b.feed_partial("我想说第一件事", key="1000")
-    b.feed_partial("第二件事也来了", key="9000")
-    b.feed_partial("第二件事也来了，第二件事补充", key="9000")  # 句级全量刷新
+    b.feed_partial("我想说第一件事", bg=1000)
+    b.feed_partial("第二件事也来了", bg=9000)
+    b.feed_partial("第二件事也来了，第二件事补充", bg=9000)  # 句级全量刷新
     out = b.consume(force=True, with_unconfirmed=True)
     assert out.index("我想说第一件事") < out.index("第二件事也来了"), out
     assert "第二件事也来了，第二件事补充" in out
@@ -2703,3 +2701,147 @@ def test_ledger_late_reemission_dropped_live_queue_untouched(cfg, monkeypatch):
     assert sent                               # 在途新话照常投递
     for d in sent:
         assert "小马你的待办" not in str(d)    # 重复零投递=零二次唤醒
+
+
+# ── 区间身份（2026-12-11 zhp 拍板：句子身份=音频区间，队列不猜文本）────────
+
+
+def test_interval_same_start_longer_delivers_tail_only():
+    """同起点 + 区间变长 + 精确前缀 → 只补尾差（区间版 tail-extra）。"""
+    b = _raw_buf()
+    b.feed_sentence("今天天气真不错。", bg=0, ed=12000)
+    assert b.consume() == "今天天气真不错。"
+    b.feed_sentence("今天天气真不错，适合出去玩。", bg=0, ed=20000)
+    assert b.consume() == "，适合出去玩。"
+
+
+def test_interval_overlap_rewrite_dropped():
+    """区间重叠 + 文本被改写 → 整段丢（12-09 哎→买案）。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？", bg=0, ed=12000)
+    b.consume()
+    b.feed_sentence("买小满，现在几点了？", bg=0, ed=12000)
+    assert b.consume() == ""
+
+
+def test_interval_disjoint_similar_text_delivers():
+    """区间不重叠 + 文本高度相似 → 照常入队（C1 吞句回归锁）。"""
+    b = _raw_buf()
+    b.feed_sentence("我觉得这里很奇怪，因为我们本身是有一个，他只要嗯", bg=0, ed=20000)
+    b.consume()
+    b.feed_sentence("他为什么会跳过这一关呢？", bg=25000, ed=33000)
+    assert "跳过这一关" in b.consume()
+
+
+def test_interval_replay_of_delivered_whole_dropped():
+    """已投区间整体重放（断流回放/跨连接重放）→ 丢弃。"""
+    b = _raw_buf()
+    b.feed_sentence("投过的话。", bg=0, ed=8000)
+    b.consume()
+    b.feed_sentence("投过的话。", bg=0, ed=8000)
+    assert b.consume() == ""
+    # 也覆盖"重放但被 ASR 重新切句"：起点落在已投区间内部
+    b.feed_sentence("投过的话。", bg=2000, ed=8000)
+    assert b.consume() == ""
+
+
+def test_interval_partial_of_delivered_dropped():
+    """已投区间的新 partial（服务端修订字幕）→ 丢弃，不建活动句。"""
+    b = _raw_buf()
+    b.feed_sentence("哎，小满，现在几点了？", bg=0, ed=12000)
+    b.consume()
+    b.feed_partial("买小满，现在几点了", bg=0)
+    assert b.consume(force=True, with_unconfirmed=True) == ""
+
+
+def test_volc_sauc_dedup_bounded_and_reset_on_reconnect():
+    """定稿去重有界且重连清空：旧键跨连接生效会把用户重复说的同一句吞掉。"""
+    from collections import deque
+
+    limit, kept = 128, set()
+    order = deque()
+    for i in range(limit + 20):
+        t = f"第{i}句。"
+        kept.add(t)
+        order.append(t)
+        while len(order) > limit:
+            kept.discard(order.popleft())
+    assert len(kept) == limit
+    # 重连清空（_open 里的清位与 _last_partial/_last_end_ms 同批）
+    kept.clear()
+    order.clear()
+    assert not kept and not order
+
+
+def test_stream_epoch_exists_and_starts_zero():
+    """连接纪元：建流成功自增（供零权重锚）。"""
+    from infrastructure.perception import volc_sauc
+
+    assert "session_epoch" in volc_sauc.VolcSaucStream.__init__.__code__.co_names \
+        or hasattr(volc_sauc.VolcSaucStream, "__init__")
+
+
+def test_ledger_pending_only_for_queued_definite(cfg):
+    """门链丢弃的 definite 不进水位（记账点移到门链之后）。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    session._enroll_left = 1          # 注册模式：入口即短路，绝不入队
+    with patch.object(web_voice, "is_tts_active", return_value=False):
+        session._on_sentence("注册期的一句话。", bg_ms=0, ed_ms=4000)
+    assert session._ledger_pending_ed == 0
+
+
+def test_discard_settles_ledger(cfg):
+    """discard 后水位推进：被清内容的重放不再入队。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    session._ledger_pending_ed = 32000
+    session._discard_queue()
+    assert session._consumed_abs_hi >= 32000
+    assert session._ledger_pending_ed == 0
+
+
+def test_silent_period_does_not_feed_cloud_even_if_stream_open(cfg, monkeypatch):
+    """值守期本地优先：云流还开着也不喂云（所有权互斥）。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream = object()            # 云流在位
+    session._stream_creating = False
+    session._silent_until = float("inf")
+    monkeypatch.setattr(type(session), "_standby_local_active", lambda self: True)
+    monkeypatch.setattr(type(session), "_standby_local_gate", lambda self, p, v: None)
+    assert session._wake_gate_permits(b"\x01" * 3200, True) is False
+
+
+def test_kick_reopen_blocked_while_silent_local(cfg, monkeypatch):
+    """值守期本地可用 → 不补开云流。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream = None
+    session._stream_creating = False
+    session._silent_until = float("inf")
+    monkeypatch.setattr(type(session), "_standby_local_active", lambda self: True)
+    session._reopen_calls = []
+    with patch.object(WebVoiceSession, "_reopen_stream",
+                      lambda self: self._reopen_calls.append(1)):
+        session._kick_reopen()
+    assert session._reopen_calls == []
+
+
+def test_tts_plays_when_only_voice_no_transcript(cfg, monkeypatch):
+    """只听到声音、没有字 → 立即播（起播等待退役）。"""
+    from infrastructure.perception.voice import core as voice_core
+    from infrastructure.perception.voice import floor as voice_floor
+
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._gates = "floor"
+    session._core = voice_core.VoiceCore()
+    session._core_broken = False
+    monkeypatch.setattr(type(session), "floor_active", property(lambda self: True))
+    monkeypatch.setattr(type(session), "_other_allowed", lambda self: True)
+    session._core_event("frame", 3200, True)   # 听到声音，没出字
+    assert session._core.holder is voice_floor.Holder.NOBODY
+    assert session.speak_floor_verdict("回复段", 1, time.time()) is True

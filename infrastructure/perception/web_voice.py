@@ -351,6 +351,7 @@ class WebVoiceSession:
         # 按锚对账（2026-11-14 声纹两头抖根修）
         self._stream_zero_ring_byte: int | None = None
         self._stream_zero_conn: object | None = None   # 零点归属的连接（换连接重锚）
+        self._stream_zero_epoch: int | None = None     # 零点归属的连接纪元（内部重连重锚）
         # 预滚缓冲（2026-11-01 zhp ⑤：首句"喂小满"→"这张"= VAD 门开延迟导致
         # 音频前截断）。门控关闭期间攒最近 ~400ms PCM，门开瞬间先补喂——
         # ASR 从句首听到句尾，专名不再丢头字。
@@ -734,8 +735,8 @@ class WebVoiceSession:
 
         对方拿着发言权 → 不播（YIELD）：文本记进"没播出去的话"，随对方
         下一句话提交带给小满；这条回复其余段作废。不排队、不补播。
-        听到声音但还没转出字 → 最多等 play_wait_s：等到字按规则判，
-        等不到就播（WAIT 不是扣住，有硬上限）。
+        2026-12-11 zhp：只有「有转写、未提交」才舍弃；只听到声音、还没
+        转出字 → 直接播（原 play_wait_s 起播等待已退役）。
 
         返回 None = 核心出错，调用方落回旧门的收货裁决。
         """
@@ -761,17 +762,8 @@ class WebVoiceSession:
             self._yield_tts(text, "stale reply tail", seq)
             return False
         decision = self._core_event("speak_decision")
-        waited = decision is speak_gate.Decision.WAIT
-        if waited:
-            self._core_event("wait_for_other", self._core.params.play_wait_s)
-            decision = self._core_event("speak_decision")
-            # 等满了还是"听到声音没出字"：等不到就播（起播等待的上限就在这里）
         if decision is None:
             return None
-        if waited:
-            # 留痕记实际结果：等到了字且对方拿着发言权=让位，其余=播
-            logger.info("web tts wait (voice without transcript) seq=%s -> %s",
-                        seq, "YIELD" if decision is speak_gate.Decision.YIELD else "PLAY")
         if decision is speak_gate.Decision.YIELD:
             self._yield_tts(text, "other holds the floor", seq)
             self._void_reply_ts = max(self._void_reply_ts, time.time())
@@ -1522,36 +1514,32 @@ class WebVoiceSession:
             _cut = None   # 最小态无环账（测试桩）：退回收口时刻环尾
         self._standby_handoff_close(text, cut_abs=_cut)
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
-        """睡着期开流判定；流开着/本地档/VAD 不可用一律放行（见上注释）。"""
-        if self._stream is not None:
-            return True   # 对话中：门旁路（醒着全听）
+        """睡着期开流判定（2026-12-11 所有权互斥改版）。
+
+        所有权只由模式决定，不由「流对象在不在」推断：值守/唤醒收口中且
+        本地可用 → 本地听（哪怕云流还开着也不喂帧——00:23:34 实锤值守期
+        点聆听后走的是云端，唤醒因此慢 1~2s）；否则对话态 → 云听。
+        """
         if getattr(self, "_local_asr_stream", None) is not None:
             return True   # 本地 ASR 档零计费，不分流
+        # 值守本地闸（2026-12-09 zhp 拍板切流）：值守/交棒等收口中，本地
+        # 可用 → 无条件走本地（先于「流在位旁路」，所有权互斥）
+        if (self._in_silent() or self._handoff_waiting) \
+                and self._standby_local_active():
+            if self._stream_creating:
+                return True   # 开流中：帧照走 preroll，云流就绪即接管
+            self._standby_local_gate(pcm, bool(vad_speech))
+            # 值守期断流锚不做账：本档换云只认交棒切点（收口时刻环尾）。
+            self._closed_onset_ring_pos = None
+            return False      # 值守期一律不开云流
+        if self._stream is not None:
+            return True   # 对话中：门旁路（醒着全听）
         if vad_speech is None:
             return True   # VAD 不可用走能量门老路，不叠加判定
-        # 值守本地闸（2026-12-09 zhp 拍板切流，DIGITAL_LIFE_STANDBY_LOCAL）：
-        # 值守期人声不上云——真流式探针帧进即解（12-10 收口内聚为
-        # StandbyStreamProbe），partial 含唤醒词→当下交棒+开流接后续话；
-        # 未命中收口→进值守背景账。模型缺失/开关关自动回退现行为
-        # （宁可烧钱不能聋）。播报期弃权（TTS 自食防线）。
+        # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
+        # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋
+        # （2026-12-09 实弹：模型探明失败静默降级，说三句零转写）。
         if self._in_silent() or self._handoff_waiting:
-            if self._standby_local_active():
-                if self._stream_creating:
-                    return True   # 开流中：帧照走 preroll，云流就绪即接管
-                # 幽灵段防线=段器能量地板（MIN_SEGMENT_RMS，standby._close），
-                # 不是 ns 判据：ns 影子判「剥离为空」曾把远场真话整窗吃掉
-                # （18:34 实弹喊小满零段=聋；原始 VAD 全程有人声、GTCRN 剥
-                # 空判幽灵）。值守期幻听帧只花本地 CPU 不烧钱——宁误转不漏
-                # 唤醒；rms 低于地板的段收口即弃（'ま。'级乱码同此杀）。
-                self._standby_local_gate(pcm, bool(vad_speech))
-                # 值守期断流锚不做账：本档换云只认交棒切点（收口时刻环尾），
-                # 锚若留在值守期首个人声帧=陈旧几分钟，预算/退避挡下后重试
-                # 会从旧锚整环回放（唤醒句重灌云端=重复投递）。
-                self._closed_onset_ring_pos = None
-                return False      # 值守期一律不开云流
-            # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
-            # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋
-            # （2026-12-09 实弹：模型探明失败静默降级，说三句零转写）。
             return True
         mode = (os.getenv("ASR_GATE_MODE") or "shadow").strip().lower()
         if mode == "off":
@@ -1636,6 +1624,14 @@ class WebVoiceSession:
         return True   # 本轮已判放行
 
     # ── 区间账本助手（2026-12-03，字段定义见 __init__ 账本块）──────────
+
+    def _settle_ledger(self) -> None:
+        """水位转正（2026-12-11 单点）：在途 definite 的最高区间末位 → 水位，
+        清零。调用点=内容确实交出去的三个地方（常规 flush / 静默汇总 /
+        discard），不再散在 flush 的各个分支里——此前回声闸/静默跳过等早退
+        会让水位停摆，重放音频又可能被重新入队。"""
+        self._consumed_abs_hi = max(self._consumed_abs_hi, self._ledger_pending_ed)
+        self._ledger_pending_ed = 0
 
     def _ledger_mode(self) -> str:
         """区间账本模式：enforce 真剪/真丢/真禁手（缺省，2026-12-10 转正），
@@ -1796,7 +1792,14 @@ class WebVoiceSession:
                 # （声纹两头抖根因之一：回放 100-200KB 网络发送期间活帧插队）
                 with self._stream_lock:
                     if self._stream is not None:   # 锁内复查：恰逢关流则转预滚
-                        # 活喂锚（首个未锚连接的首批）：与回放/预滚喂入共用零点
+                        # 活喂锚（首个未锚连接的首批）：与回放/预滚喂入共用零点。
+                        # 连接纪元变化（volc_sauc 内部重连：云端时间轴从 0 重来）
+                        # → 强制重锚（2026-12-11 区间身份；旧实现只在对象换新
+                        # 时锚，内部重连后 bg/ed 全错位）。
+                        _ep = getattr(self._stream, "session_epoch", None)
+                        if _ep is not None and _ep != getattr(self, "_stream_zero_epoch", None):
+                            self._stream_zero_conn = None
+                            self._stream_zero_epoch = _ep
                         self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(pcm))
                         self._stream.feed(pcm)
                     else:
@@ -1877,6 +1880,8 @@ class WebVoiceSession:
     def _kick_reopen(self) -> None:
         if self._handoff_waiting:
             return   # 唤醒句收口中：云端从收口点接管（见 _standby_handoff_close）
+        if self._in_silent() and self._standby_local_active():
+            return   # 值守期本地就是听众（所有权互斥）：云流不开、不补开
         if self._stream is not None:
             return   # 流已在位（重开线程抢先/对话态）：没有要补开的东西
         if self._stream_creating:
@@ -2350,9 +2355,14 @@ class WebVoiceSession:
         # partial 话轮**每 0.1s 全部拦下，直到 definite 到达才放行——豆包
         # 持续流 definite 憋 36s，事件就挂 36s。有草稿入队=话轮开着。
         self._utterance_open = True
-        # key=句区间起点（适配层 volc_sauc 已传，2026-12-10 接线）：队列按
-        # key 识别"豆包开新句"，旧句条目带未投增量归位（FIFO 顺位=说话顺序）
-        self._buf.feed_partial(t, key=str(key) if key is not None else "")
+        # 句子身份=音频区间（2026-12-11）：ASR 的 start_time（相对连接零点）
+        # 换算成环绝对字节就是这句话的身份证。无零点（本地档/交棒期）传
+        # None——那条路同一时刻唯一写者，队列退化为纯前缀续写。
+        _bg_p = None
+        _zero_p = self._stream_zero_ring_byte
+        if key is not None and _zero_p is not None:
+            _bg_p = _zero_p + int(key * 32)
+        self._buf.feed_partial(t, bg=_bg_p)
         # 胶囊推队列视图而非 ASR 原始全量：已投递内容出队即从现场消失
         #（zhp 2026-11-06 "形成事件出去时，删除掉已投递的"）
         self._push({"type": "partial", "text": self._buf.pending_preview()})
@@ -3236,10 +3246,12 @@ class WebVoiceSession:
                     "ledger note: definite partially-overlaps consumed bg=%d ed=%d hi=%d",
                     _bg_abs, _ed_abs, self._consumed_abs_hi,
                 )
-            # 在途记账（12-10 漏话根修）：只有真的会入队投递的 definite 才进
-            # pending（判旧丢弃的不记）；投出那一刻由 _flush_pending 转正为
-            # 水位——水位语义=「已投递内容的区间末位」，与听位无关。
-            self._ledger_pending_ed = max(self._ledger_pending_ed, _ed_abs)
+        # 区间身份透传（2026-12-11）：入队口按区间对账（重叠丢弃/同起点补
+        # 尾差）。在途记账点必须在所有门链 return 之后——见下方 feed_sentence。
+        _feed_bg, _feed_ed = None, None
+        if _ledger_zero is not None and (bg_ms or ed_ms):
+            _feed_bg = _ledger_zero + int(bg_ms * 32)
+            _feed_ed = _ledger_zero + int(ed_ms * 32)
 
         # ── 渐进式声纹识别（2026-10-30 zhp：自动注册，不需要提前录）──
         # 安全容器：声纹模型不可用/崩溃 → 直接跳过，绝不阻塞成句链路
@@ -3570,7 +3582,11 @@ class WebVoiceSession:
         # _buf.feed_sentence(text) 挪进 feed_sentence 却漏了接线——确认句
         # 从此不进队列，定稿锁/硬隔断/终断升级/静默哨兵全链路失效，12 个
         # 存量测试红灯的根因）。开话轮判据取在入队之后（见下）。
-        self.feed_sentence(text)
+        # 在途记账（12-10 漏话根修；12-11 移到门链之后）：只有真的会入队
+        # 投递的 definite 才进 pending——被声纹/注意力门丢弃的不占水位。
+        if _feed_ed is not None:
+            self._ledger_pending_ed = max(self._ledger_pending_ed, _feed_ed)
+        self.feed_sentence(text, bg=_feed_bg, ed=_feed_ed)
         # 空 definite 不重开话轮（2026-11-05 zhp 实测"明明有新内容却说他说
         # 完了"）：终断已把 partial 尾巴带走后，迟到的确认句只是补录定稿
         # （入队后队列仍空）——此时置 _utterance_open=True 会让空队列+话轮
@@ -3710,14 +3726,18 @@ class WebVoiceSession:
               instance_id=self.instance_id)
 
 
-    def feed_sentence(self, text: str) -> None:
+    def feed_sentence(self, text: str, bg: int | None = None,
+                      ed: int | None = None) -> None:
         """确认句后处理：定稿入队 + [asr-perf] 成句耗时日志 + 静默期句级哨兵。
+
+        bg/ed = 环绝对字节区间（句子身份，2026-12-11）；None=无区间路径
+        （本地 ASR / 值守交棒，唯一写者不需要对账）。
 
         2026-11-05 回归修复：8afc9e0 perf 重构把 _buf.feed_sentence(text)
         从 _on_sentence 挪进本方法做耗时统计，但漏了接线（无人调用、
         definite 不进队列）——恢复 _on_sentence 尾部调用并补回入队首行。
         """
-        self._buf.feed_sentence(text)   # 写入转写队列（重复由队列结构消灭）
+        self._buf.feed_sentence(text, bg=bg, ed=ed)   # 写入转写队列（区间身份对账）
         self._last_definite_at = time.time()   # 投递延迟打点：definite 到达时刻
         dt_total = (time.time() - self._first_partial_perf_at) if self._first_partial_perf_at else 0.0
         logger.info(
@@ -3736,7 +3756,7 @@ class WebVoiceSession:
             # 触发句已随汇总一次性投递：清空队列（zhp 模型第 3 步"投递所有
             # 消息清空队列"）——否则常规出口稍后把同一句再发一遍（双投递）。
             # discard 而非 consume：扔也记账，迟到 definite 对账弃掉（2026-12-10）
-            self._buf.discard()
+            self._discard_queue()
             self._core_event("other_done")   # 判定门核心（B3）：话轮出队
         # 静默期本人开口不退静默（2026-11-12 zhp 澄清：从未设计过「本人开口
         # 转对话」——此前注释属错误归属，分支已拔除）：静默期收集不分人，
@@ -3765,7 +3785,7 @@ class WebVoiceSession:
         self._vad_speech_started_at = 0.0   # 注册前开口计时作废（10:13 实证：残留开口令录制后 flush 断句账 61.42s+STUCK）
         self._enroll_have = 0.0
         self._enroll_started_at = time.time()
-        self._buf.discard()                    # 入口清残句：注册期零投递（扔也记账）
+        self._discard_queue()                  # 入口清残句：注册期零投递（扔也记账）
         self._core_event("other_done")
         try:
             from infrastructure.perception.voice_output import stop_playback
@@ -3785,6 +3805,14 @@ class WebVoiceSession:
             return
         self._finish_enrollment_common()
 
+    def _discard_queue(self) -> None:
+        """清队列（扔也记账）+ 水位转正（2026-12-11）：discard 本身不碰账本，
+        被清掉内容的区间必须转正，否则同一段音频的重放会再入队一次。"""
+        try:
+            self._buf.discard()
+        finally:
+            self._settle_ledger()
+
     def _end_enrollment_state(self) -> None:
         """注册终态清理（完成/取消/中止/超时共用）：哨兵归零，注册期残留句
         不泄漏给对话链（10:13 实证：录制一终止，注册前滞留的 utterance 连同
@@ -3792,7 +3820,7 @@ class WebVoiceSession:
         self._enroll_left = 0
         self._core_event("other_done")
         try:
-            self._buf.discard()   # 扔也记账：注册期残句不进对话且不因清理而重投
+            self._discard_queue()   # 扔也记账：注册期残句不进对话且不因清理而重投
         except Exception:
             pass
 
@@ -4049,14 +4077,11 @@ class WebVoiceSession:
                                playback_stopped_at=_cut_pos)
         # emit 返回 = 事件已落库（锚点②完成）
         self._last_emit_at = time.time()
-        # 区间账本（原则1）：交付即消费——水位推进到本次投递内容自身的区间
+        # 区间账本（原则1）：交付即消费——水位推进到已投递内容自身的区间
         # 末位（在途 definite 的 pending_ed），投出即转正清零。12-10 漏话
         # 根修：旧实现推到 heard（听位）——「投递上一句时下一句已在说」的
         # 连续对话把下一句区间标死成已消费，definite 到达即连环判旧丢弃。
-        # partial-only 投递（pending_ed=0）不推水位：宁重复不丢失，重出
-        # definite 仍有文本级对齐网兜底。
-        self._consumed_abs_hi = max(self._consumed_abs_hi, self._ledger_pending_ed)
-        self._ledger_pending_ed = 0
+        self._settle_ledger()
         if self._turn_timing is not None and "flush" in self._turn_timing:
             self._turn_timing["event"] = time.time()
 
@@ -4239,6 +4264,12 @@ class WebVoiceSession:
             _probe.rearm()   # 流式探针复位（上一轮状态全作废）
         self._handoff_cut_abs = None
         self._handoff_waiting = False
+        self._closed_onset_ring_pos = None   # 值守期断流锚不做账（见门）
+        # 所有权移交（2026-12-11）：进值守=本地听，云流异步关掉（不阻塞
+        # 事件循环）。本地不可用时门会放行、下一帧自动重开，自愈。
+        if self._standby_local_active() and self._stream is not None \
+                and not self._stream_creating:
+            self._kick_idle_close()
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})
@@ -4403,8 +4434,7 @@ class WebVoiceSession:
                                from_silent_flush=True)
         # 静默汇总投出同样消费在途区间（对称于常规 flush 的水位转正：
         # 12-10 漏话根修——水位只由已投递 definite 自身区间推进）
-        self._consumed_abs_hi = max(self._consumed_abs_hi, self._ledger_pending_ed)
-        self._ledger_pending_ed = 0
+        self._settle_ledger()
 
     def _wake_keywords(self) -> list[str]:
         """唤醒词（自愈版）：出生快照可能为空——重启窗恰是实例 app.yaml 被

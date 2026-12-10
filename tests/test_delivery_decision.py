@@ -105,15 +105,16 @@ def test_unconfirmed_partial_cloud_stall_delivers():
     assert "不清楚道" in reason and "ASR停吐" in reason
 
 
-def test_unconfirmed_mouth_quiet_delivers():
-    """出口②闭嘴线：未确认内容 + 说话人真闭嘴 ≥1.0s → 交（麦克风好使时
-    主导；给人知道"我说完了"就不再等云）。"""
+def test_unconfirmed_mouth_quiet_no_longer_delivers():
+    """闭嘴线已退役（2026-12-11 zhp）：说话人闭嘴 1.2s 但字停未满 1.5s
+    → 不投。声学证据会被背景声/回声喂饱，它是「一句拆两笔」的来源；
+    未定稿内容只认字停 1.5s。"""
     s = _DecisionSession(delta="还在转写中的半句")
     s._last_vad_speech_at = time.time() - 1.2
-    s._last_asr_activity_at = time.time() - 1.0   # 字停未满 1.5，靠闭嘴线
+    s._last_asr_activity_at = time.time() - 1.0   # 字停未满 1.5
     ok, reason = decide(s, force=False)
-    assert ok is True
-    assert "闭嘴" in reason
+    assert ok is False
+    assert "字未停" in reason
 
 
 def test_confirmed_and_vad_silence_fires():

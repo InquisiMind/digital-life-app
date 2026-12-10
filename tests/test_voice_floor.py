@@ -192,30 +192,20 @@ def test_stop_command_has_zero_threshold():
 
 
 def test_speak_gate_yield_when_other_holds_floor():
-    assert speak.decide(holder=Holder.OTHER, voice_active=False, since_voice_end=5.0,
-                        wait_s=1.0, heard_grace_s=0.5) is speak.Decision.YIELD
+    """有转写、未提交（对方持发言权）→ 舍弃（zhp 2026-12-11 定稿）。"""
+    assert speak.decide(holder=Holder.OTHER) is speak.Decision.YIELD
 
 
 def test_speak_gate_play_when_agent_holds_floor():
     """小满自己的话轮在继续：后续段照播，哪怕麦克风里有声音。"""
-    assert speak.decide(holder=Holder.AGENT, voice_active=True, since_voice_end=None,
-                        wait_s=1.0, heard_grace_s=0.5) is speak.Decision.PLAY
+    assert speak.decide(holder=Holder.AGENT) is speak.Decision.PLAY
 
 
-@pytest.mark.parametrize(
-    ("voice_active", "since_voice_end", "wait_s", "expected"),
-    [
-        (True, None, 1.0, speak.Decision.WAIT),     # 听到声音没出字：等一会
-        (False, 0.3, 1.0, speak.Decision.WAIT),     # 刚停嘴 0.3s：转写可能还在路上
-        (False, 2.0, 1.0, speak.Decision.PLAY),     # 早停嘴了：直接播
-        (False, None, 1.0, speak.Decision.PLAY),    # 从来没声音：直接播
-        (True, None, 0.0, speak.Decision.PLAY),     # 关掉起播等待：听到声音也播
-    ],
-)
-def test_speak_gate_nobody_holds_floor(voice_active, since_voice_end, wait_s, expected):
-    assert speak.decide(holder=Holder.NOBODY, voice_active=voice_active,
-                        since_voice_end=since_voice_end, wait_s=wait_s,
-                        heard_grace_s=0.5) is expected
+@pytest.mark.parametrize("holder", [Holder.NOBODY, Holder.AGENT])
+def test_speak_gate_rest_always_play_no_wait(holder):
+    """其余一律立即播——"听到声音没出字先等 1s"（WAIT）已退役（纯延迟）。"""
+    assert speak.decide(holder=holder) is speak.Decision.PLAY
+    assert not hasattr(speak.Decision, "WAIT")
 
 
 # ── 云端流开合门 ────────────────────────────────────────────────────────────

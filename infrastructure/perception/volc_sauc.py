@@ -32,7 +32,7 @@ import queue
 import struct
 import threading
 import time
-from pathlib import Path
+from collections import deque
 from typing import Any, Callable
 
 import websocket
@@ -234,11 +234,19 @@ class VolcSaucStream:
         self._pace_last = 0.0
         self._pace_dropped = 0
         self._pace_dropped_total = 0
-        # 成句去重（同句会在后续响应里重复出现）+ 时间戳回退链
-        self._emitted: set[tuple[int, int]] = set()
+        # 成句去重（同句会在后续响应里重复出现）+ 时间戳回退链。
+        # 2026-12-11：去重键有界（deque+set 同滚，防长会话无界增长），且
+        # 重连时清空——旧键跨连接继续生效会把用户重复说的同一句吞掉
+        # （「再念一遍」类）。重复携带只在同一连接内发生。
         self._sent_sentences: set[str] = set()  # 定稿句内容去重（每帧重复携带）
+        self._sent_order: deque[str] = deque()
+        self._SENT_DEDUP_MAX = 128
         self._last_end_ms = 0
         self._last_partial = ""
+        # 连接纪元（2026-12-11 区间身份）：云端时间轴随连接从 0 起算，本地
+        # 零点必须跟着重锚（web_voice 每帧比较本值）。increment 只发生在
+        # 建流成功后，等价于"这一刻起 bg/ed 的零点 = 连接首字节"。
+        self.session_epoch = 0
         # 上行留底（排障用）：开关文件在才开，一条云端流一份；见 asr_tap 模块头
         self._tap: asr_tap.AsrTap | None = None
 
@@ -324,9 +332,11 @@ class VolcSaucStream:
         self._closed.clear()  # 重连成功：finish 的等待语义重新生效
         # 新会话时间戳从头计——旧会话的成句去重键/时间戳回退链必须清，
         # 否则新会话开头几句会被旧键误吞
-        self._emitted.clear()
+        self._sent_sentences.clear()
+        self._sent_order.clear()
         self._last_end_ms = 0
         self._last_partial = ""
+        self.session_epoch += 1
         return True
 
     def _reconnect(self) -> bool:
@@ -553,6 +563,9 @@ class VolcSaucStream:
             if text in self._sent_sentences:
                 continue  # 每帧重复携带的已定稿句
             self._sent_sentences.add(text)
+            self._sent_order.append(text)
+            while len(self._sent_order) > self._SENT_DEDUP_MAX:
+                self._sent_sentences.discard(self._sent_order.popleft())
             bg = _ms(u.get("start_time"))
             if bg is None:
                 bg = self._last_end_ms

@@ -6,8 +6,6 @@ test_voice_gates_adapter.py。
 """
 from __future__ import annotations
 
-import threading
-import time
 
 from infrastructure.perception.voice.core import CoreParams, VoiceCore
 from infrastructure.perception.voice.floor import Holder
@@ -242,55 +240,15 @@ def test_manual_stop_releases_agent_floor():
 # ── 插话失败门 ──────────────────────────────────────────────────────────────
 
 
-def test_speak_wait_then_yield_when_transcript_arrives():
-    """听到声音没出字 → 等；等到字 → 不播。"""
+def test_speak_plays_immediately_when_voice_has_no_transcript():
+    """只听到声音、还没转出字 → 直接播（2026-12-11：起播等待已退役，
+    环境声灌满一秒=纯延迟）。"""
     clock = _Clock()
     core = VoiceCore(clock=clock)
     core.frame(FRAME, True)                                  # 对方开口
-    assert core.speak_decision() is speak.Decision.WAIT
-    core.transcript("我想问你", final=False)
-    assert core.speak_decision() is speak.Decision.YIELD
-
-
-def test_speak_wait_expires_into_play():
-    """等不到字就播：WAIT 不是扣住，到期一定出结论。"""
-    clock = _Clock()
-    core = VoiceCore(CoreParams(play_wait_s=1.0, heard_grace_s=0.5), clock=clock)
-    core.frame(FRAME, True)
-    assert core.speak_decision() is speak.Decision.WAIT
-    core.frame(FRAME, False)                                 # 停嘴 1.2s，没转出字
-    clock.advance(1.2)
     assert core.speak_decision() is speak.Decision.PLAY
-
-
-def test_wait_for_other_returns_when_other_takes_floor():
-    core = VoiceCore(clock=_Clock())
-    got = {}
-
-    def _take():
-        time.sleep(0.15)
-        got["verdict"] = core.transcript("我想问你", final=False)
-
-    t = threading.Thread(target=_take)
-    t.start()
-    assert core.wait_for_other(2.0) is True                  # 被对方的转写唤醒
-    t.join()
-    assert got["verdict"].took_floor is True
-
-
-def test_wait_for_other_times_out():
-    core = VoiceCore(clock=_Clock())
-    t0 = time.monotonic()
-    assert core.wait_for_other(0.1) is False
-    assert time.monotonic() - t0 >= 0.1
-
-
-def test_wait_for_other_is_immediate_when_other_already_holds_floor():
-    core = VoiceCore(clock=_Clock())
-    core.transcript("我想问一下", final=False)
-    t0 = time.monotonic()
-    assert core.wait_for_other(5.0) is True
-    assert time.monotonic() - t0 < 0.05
+    core.transcript("我想问你", final=False)                  # 有字未提交
+    assert core.speak_decision() is speak.Decision.YIELD
 
 
 # ── 云端流 ──────────────────────────────────────────────────────────────────
@@ -333,11 +291,11 @@ def test_stream_waits_for_transcript_to_settle():
 
 
 def test_configure_changes_params_for_every_gate():
-    core = VoiceCore(CoreParams(play_wait_s=1.0), clock=_Clock())
+    core = VoiceCore(clock=_Clock())
     core.frame(FRAME, True)
-    assert core.speak_decision() is speak.Decision.WAIT
-    core.configure(play_wait_s=0.0, min_chars=5)
-    assert core.params.play_wait_s == 0.0
+    assert core.speak_decision() is speak.Decision.PLAY
+    core.configure(min_chars=5)
+    assert core.params.min_chars == 5
     assert core.speak_decision() is speak.Decision.PLAY
     assert core.transcript("小满在吗", final=False).took_floor is False   # 4 字 < 5
 
