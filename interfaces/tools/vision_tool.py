@@ -420,6 +420,10 @@ registry.register(
                 "path": {
                     "type": "string",
                     "description": "本地图片绝对路径（apps/<id>/workspace/...）",
+                    # 参数语义声明（2026-12-08 守卫消费）：path=读取源（真正落盘
+                    # 在引擎内部 attachments/ 按 sha 去重）——loose 档路径守卫
+                    # 跳过读源参数，不再弹「工作区外写入」授权卡。
+                    "x-role": "source",
                 },
                 "description": {
                     "type": "string",

@@ -167,6 +167,9 @@ def test_agent_auto_recall_issues_turn_queries_concurrently(monkeypatch: pytest.
     agent._last_scanned_msg_count = 0
     agent._injected_memory_ids = set()
     agent._prefetched_entities = None
+    agent._pending_semantic_recall = None      # 2026-12-10 两道拆分字段
+    agent._semantic_recall_inflight = False
+    agent._kick_semantic_recall = lambda *a, **k: None  # 本测试只锁同步道
     agent.audit_ctx = None
     agent.session_id = "sess-recall"
     persisted: list[tuple] = []
@@ -186,5 +189,119 @@ def test_agent_auto_recall_issues_turn_queries_concurrently(monkeypatch: pytest.
     assert sorted(seen) == sorted(["发到群里。", "确认格式。"]), "最近一轮的话 + 上一轮的思考各查一次"
     assert [m["role"] for m in messages[2:]] == ["assistant", "tool"]
     assert "规则甲" in messages[-1]["content"] and messages[-1]["name"] == "entity_recall"
-    assert agent._injected_memory_ids == {"77"}
+    # Route A 兜底退役（2026-12-09）：面包屑只来自统一检索命中，实体索引的
+    # "概念"块（🎯 前缀、无 #id）不得混入；query_entities_ranked 不再被调用，
+    # 也就不再有"排序了但没注入"的记忆被错误标记为已注入
+    assert "🎯 [" not in messages[-1]["content"]
+    assert agent._injected_memory_ids == set()
     assert SimpleNamespace(ok=True) and len(persisted) == 2, "面包屑连同配对的 assistant 占位一起落库"
+
+
+# ── 联想门槛 V1.2 + 负证据出口（2026-12-08，设计稿§2.3 第5步）──────────────────
+# 实弹依据：15 字的"帮我用微信给文件传输助手发消息"在旧 30 字闸下要么整轮漏检、
+# 要么靠唤醒信封垫字数带着样板进 query；预检放行但检索无货时静默，被模型读成
+# "没这回事"——无答案误报的一半根源。
+
+
+def _bare_recall_agent(session_id: str) -> Any:
+    """只装配 _inject_entity_recall 这条路径用到的最小状态（仿上方并发测试）。"""
+    from infrastructure.ai.agent import AIAgent
+
+    agent = object.__new__(AIAgent)
+    agent._last_scanned_msg_count = 0
+    agent._injected_memory_ids = set()
+    agent._prefetched_entities = None
+    agent._pending_semantic_recall = None      # 2026-12-10 两道拆分字段
+    agent._semantic_recall_inflight = False
+    agent._kick_semantic_recall = lambda *a, **k: None  # 本测试只锁同步道
+    agent.audit_ctx = None
+    agent.session_id = session_id
+    agent._append_message = lambda *a, **k: None  # type: ignore[method-assign]
+    agent._sys_tool_call = lambda name, content: (  # type: ignore[method-assign]
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "sys_1", "type": "function", "function": {"name": name, "arguments": "{}"}}]},
+        {"role": "tool", "name": name, "tool_call_id": "sys_1", "content": content},
+    )
+    return agent
+
+
+def test_short_user_request_passes_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """≥8 字的短指令必须进入联想检索（V1.2：字数闸只滤噪音，守门归词法预检）。"""
+    from domain.memory.memory.consciousness import entity_index
+    from domain.memory.memory.recall.unified import facade
+    from domain.memory.memory.recall.unified import fts as fts_mod
+
+    seen: list[str] = []
+    monkeypatch.setattr(fts_mod, "fts_search", lambda text, limit=5: [(1, 3.0)])
+    monkeypatch.setattr(entity_index, "extract_entities_from_context", lambda text: [])
+    monkeypatch.setattr(facade, "unified_recall", lambda q, **k: (
+        seen.append(q[-5:]),
+        [{"chunk_id": 9, "final_score": 0.5, "source": "rule",
+          "text": "规则乙：微信发消息只承诺发消息/读消息/切会话"}],
+    )[1])
+
+    agent = _bare_recall_agent("sess-short")
+    messages = [{"role": "user", "content": "帮我用微信给文件传输助手发消息"}]
+    agent._inject_entity_recall(messages)
+
+    assert seen == ["助手发消息"], "15 字短指令必须真进了检索，不许被字数闸吞掉"
+    assert len(messages) == 3 and "规则乙" in messages[-1]["content"], "命中要正常注入"
+
+
+def test_searched_but_empty_emits_negative_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """预检放行（有词面线索）但检索无货 → 必须明说"已查记忆库，未找到"，不许静默。"""
+    from domain.memory.memory.consciousness import entity_index
+    from domain.memory.memory.recall.unified import facade
+    from domain.memory.memory.recall.unified import fts as fts_mod
+
+    monkeypatch.setattr(fts_mod, "fts_search", lambda text, limit=5: [(2, 2.0)])
+    monkeypatch.setattr(entity_index, "extract_entities_from_context", lambda text: [])
+    monkeypatch.setattr(facade, "unified_recall", lambda q, **k: [])
+
+    agent = _bare_recall_agent("sess-negative")
+    messages = [{"role": "user", "content": "上次聊到的那个托管端口是多少来着"}]
+    agent._inject_entity_recall(messages)
+
+    assert [m["role"] for m in messages[1:]] == ["assistant", "tool"], "负证据也要走配对注入"
+    assert "已查记忆库" in messages[-1]["content"], "空手回来说明查过了，模型才敢答'应该没有'"
+    assert messages[-1]["name"] == "entity_recall"
+
+
+def test_gate_blocked_turn_stays_silent_and_claims_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无实体、无词法交集 → 零成本跳过；没跑检索就不许冒充"已查"。"""
+    from domain.memory.memory.consciousness import entity_index
+    from domain.memory.memory.recall.unified import facade
+    from domain.memory.memory.recall.unified import fts as fts_mod
+
+    called: list[str] = []
+    monkeypatch.setattr(fts_mod, "fts_search", lambda text, limit=5: [])
+    monkeypatch.setattr(entity_index, "extract_entities_from_context", lambda text: [])
+    monkeypatch.setattr(facade, "unified_recall", lambda q, **k: called.append(q))
+
+    agent = _bare_recall_agent("sess-gateblocked")
+    messages = [{"role": "user", "content": "上次聊到的那个托管端口是多少来着"}]
+    agent._inject_entity_recall(messages)
+
+    assert len(messages) == 1, "预检不过的轮次静默，不注入任何东西"
+    assert called == [], "检索不该发生，更不该出现'已查未找到'的假负证据"
+
+
+def test_degraded_recall_does_not_claim_searched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """检索整体失败（接口宕机级）→ 静默降级，不冒充"已查未找到"。"""
+    import domain.memory.memory.recall.unified as unified_pkg
+    from domain.memory.memory.consciousness import entity_index
+    from domain.memory.memory.recall.unified import fts as fts_mod
+
+    monkeypatch.setattr(fts_mod, "fts_search", lambda text, limit=5: [(1, 3.0)])
+    monkeypatch.setattr(entity_index, "extract_entities_from_context", lambda text: [])
+
+    def _boom(*a, **k):
+        raise RuntimeError("向量接口整体宕机")
+
+    monkeypatch.setattr(unified_pkg, "unified_recall_many", _boom)
+
+    agent = _bare_recall_agent("sess-degraded")
+    messages = [{"role": "user", "content": "上次聊到的那个托管端口是多少来着"}]
+    agent._inject_entity_recall(messages)
+
+    assert len(messages) == 1, "检索没跑成的不许说'已查'"

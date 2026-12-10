@@ -848,7 +848,7 @@ def add_cognition_direct(
     from domain.memory.memory.recall.unified.slice import Slice
     from domain.memory.memory.recall.vector import (
         _get_db, _blob_to_embedding, _embedding_to_blob,
-        _cosine_sim,
+        _cosine_sim, _cosine_scan,
     )
 
     entity_links = entity_links or []
@@ -1051,11 +1051,16 @@ def add_cognition_direct(
         derived_ids = []
         narrative_overlap_candidates: list[dict] = []  # V3 #4: 叙述类冲突候选
 
+        # 批量余弦（_cosine_scan）：2000 行逐对 Python 版 ≈ 800ms/条 的 GIL 长占，
+        # 每写一条认知都烧一次，12-10 起批量矩阵算完
+        _decoded: list = []
         for r in rows:
             r_emb = _blob_to_embedding(r[5]) if len(r) > 5 else None
             if not r_emb:
                 continue
-            cos = _cosine_sim(emb, r_emb)
+            _decoded.append((r, r_emb))
+        _sims = _cosine_scan(emb, [e for _r, e in _decoded]) if emb else []
+        for (r, _r_emb), cos in zip(_decoded, _sims):
             if cos < 0.55:
                 continue
             # entity_links 交集

@@ -661,3 +661,66 @@ def test_consolidation_timeouts_match_where_they_run() -> None:
 
     assert cons._SEGMENT_NARRATIVE_LLM_TIMEOUT_S >= 60
     assert cons._ASSESS_LLM_TIMEOUT_S <= 60
+
+
+def test_fts_drift_self_heals_on_cleanup(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """chunks 与 chunks_fts 行数漂移 → 夜间清理尾部对账并 rebuild（2026-12-08）。
+
+    实弹（dev 库）：索引里留有 chunks 已删的孤儿行，MATCH 扫到即抛
+    "missing row N"，fts_search 吞错返回 []——词法路整路报废，被动闸的词法
+    预检被毒化成"无证据"，且最相关的查询最先撞死。这里复现"触发器缺席的
+    脏删"这一漂移成因，锁定清理尾部的对账自愈。
+    """
+    import domain.memory.memory.recall.unified.fts as fts_mod
+    from domain.memory.memory.recall.vector import _get_db
+    from domain.memory.memory.summaries import consolidation_runtime as cons
+
+    db = _get_db()
+    fts_mod.ensure_fts5_schema(db)  # 先补全插入/删除触发器：切片必须真进索引
+    now = time.time()
+    db.execute(
+        "INSERT INTO chunks (source, chunk_hash, text, file_mtime, created_at) "
+        "VALUES ('conversation', 'drift-h1', '微信发消息链路联调', ?, ?)",
+        (now, now),
+    )
+    db.execute(
+        "INSERT INTO chunks (source, chunk_hash, text, file_mtime, created_at) "
+        "VALUES ('conversation', 'drift-h2', '别的切片', ?, ?)",
+        (now, now),
+    )
+    db.commit()
+
+    # 复现漂移成因：触发器缺席时脏删 chunks（历史 schema 演进期发生过）
+    db.executescript("DROP TRIGGER IF EXISTS chunks_fts_ad;")
+    db.execute("DELETE FROM chunks WHERE chunk_hash='drift-h2'")
+    db.commit()
+    fts_mod.ensure_fts5_schema(db)  # 触发器恢复（幂等），但孤儿已留在索引里
+    assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+    import sqlite3
+
+    with pytest.raises(sqlite3.DatabaseError):  # OperationalError 是其子类，这里抛的是父类
+        # 漂移期内 MATCH 撞孤儿行报错（取正文列才触发；rowid-only 与 COUNT 都
+        # 会被优化器顺着 content 表走，看不见漂移——三种结构化探测法全部
+        # 不可信，这正是清理尾部选择无条件 rebuild 的原因）
+        db.execute(
+            "SELECT rowid, text FROM chunks_fts WHERE chunks_fts MATCH ?",
+            (fts_mod.tokenize_for_fts("别的切片"),),
+        ).fetchone()
+
+    stats = cons._cleanup_vector_index()
+
+    assert "fts_rebuild" in stats, "夜间清理必须无条件重建索引"
+    assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+    # rebuild 后词法路复活：幸存行按 trigram 可命中，孤儿不再是地雷
+    expr = fts_mod.tokenize_for_fts("微信发消息")
+    assert db.execute(
+        "SELECT c.chunk_hash FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+        "WHERE chunks_fts MATCH ?",
+        (expr,),
+    ).fetchone()[0] == "drift-h1"
+    assert db.execute(
+        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?",
+        (fts_mod.tokenize_for_fts("别的切片"),),
+    ).fetchall() == []

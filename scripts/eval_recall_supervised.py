@@ -52,8 +52,8 @@ from pathlib import Path
 
 THEME_NAMES = {"A": "抽取", "B": "多会话", "C": "知识更新", "D": "时间", "E": "弃答"}
 # 与 infrastructure.ai.agent 的同名常数保持一致（不 import agent：那会拉起一整串重依赖）
-_PASSIVE_MIN_WEIGHTED = 0.18
-_PASSIVE_TOP_N = 6
+# 2026-12-09 V3：agent 名次分闸已删，准入=各路线绝对线；注入上限 6→3
+_PASSIVE_TOP_N = 3
 
 
 def pin_to_copy(instance_id: str, instance_dir: Path, workdir: Path) -> None:
@@ -127,9 +127,10 @@ def run_path(query: str, path: str, topk: int, now: float, oracle: tuple[list[in
         if not fts_search(query, limit=5):
             return [], True
     hits = unified_recall(query, attention_tokens=entities, budget_kind="passive", cognition_only=True, center_time=now)
-    # agent 侧的注入门槛（infrastructure.ai.agent._PASSIVE_MIN_WEIGHTED / _PASSIVE_TOP_N）：
-    # 最新一轮权重 1.0，加权分 ≥ 0.18 才注入，至多 6 条。这里的「命中」= 真被注入的那几条里有没有金标。
-    return [h for h in hits if float(h.get("final_score", 0.0)) >= _PASSIVE_MIN_WEIGHTED][:_PASSIVE_TOP_N], False
+    # agent 侧的注入上限（infrastructure.ai.agent._PASSIVE_TOP_N）：
+    # 2026-12-09 V3 起 agent 无名次分闸（准入=各路线绝对线），至多 3 条。
+    # 这里的「命中」= 真被注入的那几条里有没有金标。
+    return hits[:_PASSIVE_TOP_N], False
 
 
 def score_case(case: dict, results: list[dict], topk: int, gated: bool) -> dict:

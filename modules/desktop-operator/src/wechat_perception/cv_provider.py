@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +27,28 @@ from wechat_perception.types import Box
 
 PixelPredicate = Callable[[np.ndarray], np.ndarray]
 """输入 (H,W,3) 的 RGB 数组，输出同尺寸的 bool 数组。"""
+
+@dataclass
+class AnchorCandidate:
+    """合取定位的一个候选：框（全局逻辑点）+ 应用层附带的判读信息。"""
+
+    box: Box
+    meta: dict = field(default_factory=dict)
+
+
+def conjunctive_pick(candidates, conditions, *, require: int = 2):
+    """合取定位（2026-12-10 zhp 定调：任何定位不许靠单一元素——单个文字/色块
+    被杂窗、同名、深色模式骗到就全盘皆错）。每个候选跑一遍全部命名条件，
+    成立数 ≥ require 才采信；判定表无论采信与否都交回调用方留痕。
+
+    conditions = [(名字, 候选→bool)]，名字要能直接进日志给人读；
+    返回 (候选, 判定表) 或 None。通用层不认识应用，条件由适配器给。"""
+    for cand in candidates:
+        verdicts = {name: bool(fn(cand)) for name, fn in conditions}
+        if sum(verdicts.values()) >= require:
+            return cand, verdicts
+    return None
+
 
 
 def _touches_two_edges(x0: int, x1: int, y0: int, y1: int, gh: int, gw: int) -> bool:

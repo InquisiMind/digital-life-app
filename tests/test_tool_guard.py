@@ -98,7 +98,7 @@ class TestPathGuard:
 
     def test_outside_workspace_needs_auth(self, guard_env):
         from infrastructure.security.guard import check_path_write
-        r = check_path_write("/tmp/somewhere/outside.txt", "vt")
+        r = check_path_write("/Users/x/somewhere/outside.txt", "vt")
         assert not r["ok"] and r["level"] == "needs_auth"
         assert "授权" in r["reason"]
 
@@ -143,3 +143,82 @@ class TestGuardToolCall:
         )
         out = reg.dispatch("terminal", {"command": "echo ok"})
         assert "RAN_FINE" in out
+
+
+class TestTmpExemption:
+    """tmp 豁免（2026-12-08 zhp 拍板「业界这样做」）：系统临时目录=进程自由地。"""
+
+    def test_tmp_write_allowed(self, guard_env):
+        from infrastructure.security.guard import check_path_write
+        chk = check_path_write("/private/tmp/screenshot_x.png", "iid-x")
+        assert chk["ok"] is True and chk["reason"] == "tmp"
+
+    def test_tmp_alias_normalized(self, guard_env):
+        from infrastructure.security.guard import check_path_write
+        assert check_path_write("/tmp/alias_case.png", "iid-x")["ok"] is True
+
+    def test_tmp_exempt_kill_switch(self, guard_env):
+        os.environ["GUARD_TMP_EXEMPT"] = "off"
+        try:
+            from infrastructure.security.guard import check_path_write
+            chk = check_path_write("/private/tmp/off_case.png", "iid-x")
+            assert chk["ok"] is False  # 关闸后回到 needs_auth（该 iid 无工作区/授权目录）
+        finally:
+            os.environ.pop("GUARD_TMP_EXEMPT", None)
+
+
+class TestWorkspaceMultiRoot:
+    """刀①：守卫工作区世界观对齐 get_workspace_dir（人用工作台 workspaces/{name}/）。"""
+
+    def test_data_root_apps_dir_allowed(self, guard_env):
+        from infrastructure.security.guard import workspace_roots
+        roots = workspace_roots("iid-x")
+        assert any(str(r).endswith("apps/iid-x") for r in roots)
+
+    def test_workspace_resolver_included(self, guard_env, monkeypatch):
+        import infrastructure.config as cfg
+        monkeypatch.setattr(cfg, "is_registered_instance", lambda iid: True)
+        monkeypatch.setattr(cfg, "get_workspace_dir",
+                            lambda iid, only_probe=False: Path(guard_env) / "workspaces" / "小满")
+        from infrastructure.security.guard import workspace_roots
+        roots = workspace_roots("iid-x")
+        assert any("workspaces" in str(r) and "小满" in str(r) for r in roots)
+
+    def test_unregistered_fallback_repo_root_not_trusted(self, guard_env):
+        """未注册 id 的工作区回落=仓库根（warn_repo_root）——守卫绝不能收。"""
+        import infrastructure.security.guard as g
+        roots = g.workspace_roots("unregistered-test-id")
+        assert not any(str(r) == str(Path(__file__).resolve().parents[1]) for r in roots)
+
+
+class TestSourceParamSkip:
+    """刀②：schema 标 x-role=source 的读源参数，loose 档跳过路径闸。"""
+
+    def test_loose_skips_source_param(self, guard_env):
+        from infrastructure.security.guard import guard_tool_call
+        schema = {"parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "x-role": "source"}}}}
+        chk = guard_tool_call(
+            "register_attachment", {"path": "/Users/x/outsider.png"}, "iid-x",
+            schema=schema,
+        )
+        # loose 档无档位 floor；读源参数被跳过 → 不得产生 needs_auth
+        assert chk["level"] != "needs_auth"
+
+    def test_ask_still_gates_source_param(self, guard_env, monkeypatch):
+        import infrastructure.security.guard as g
+        monkeypatch.setattr(g, "policy_of", lambda iid: "ask")
+        from infrastructure.security.guard import guard_tool_call
+        schema = {"parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "x-role": "source"}}}}
+        chk = guard_tool_call(
+            "register_attachment", {"path": "/Users/x/outsider.png"}, "iid-x",
+            schema=schema,
+        )
+        # ask 档读源仍被拦（L4 工具先撞档位 floor → needs_confirm，不会静默放行）
+        assert chk["level"] == "needs_confirm"
+
+    def test_no_schema_keeps_gating(self, guard_env):
+        from infrastructure.security.guard import guard_tool_call
+        chk = guard_tool_call("register_attachment", {"path": "/Users/x/y.png"}, "iid-x")
+        assert chk["level"] == "needs_auth"

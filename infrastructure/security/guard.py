@@ -13,6 +13,7 @@ OS 层（seatbelt 沙箱）在 M3 落地；提示词层是模型自觉（软）�
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -190,14 +191,56 @@ def allowed_paths(instance_id: str) -> list[Path]:
         return []
 
 
-def workspace_root(instance_id: str) -> Path | None:
-    """实例工作区根 apps/{iid}/（resolve 后）。"""
+def _tmp_roots() -> list[Path]:
+    """系统临时目录根（进程自由地，业界惯例豁免）。/tmp 与 macOS /private/tmp
+    同一目录（symlink），resolve 后去重；gettempdir() 兜 Windows %TEMP% 与
+    每用户 temp。GUARD_TMP_EXEMPT=off 整体关闭（缺省开，2026-12-08 zhp 拍板
+    「业界这样做」）。"""
+    if os.environ.get("GUARD_TMP_EXEMPT", "").strip().lower() == "off":
+        return []
+    cands = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
+    try:
+        import tempfile
+        cands.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    out: list[Path] = []
+    for c in cands:
+        try:
+            p = Path(c).resolve()
+            if p not in out:
+                out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def workspace_roots(instance_id: str) -> list[Path]:
+    """实例可写工作区根（多根，resolve 后）：
+
+    - apps/{iid}/：引擎数据区（记忆/账本/上传件）
+    - get_workspace_dir()：人用工作台——与壳工作区功能走**同一个解析器**
+      （缺省 {data_root}/workspaces/{display_name}/；模板/显式配置/回落全链
+      在 config 侧，单一来源）。2026-12-08 前守卫只认前者，TA 在自己的
+      工作台里登记文件被判「工作区外」连环弹授权卡（实案 wx_check2.png）。
+    """
+    roots: list[Path] = []
     try:
         from infrastructure.config import get_project_root
-        root = Path(get_project_root()).resolve() / "apps" / instance_id
-        return root
+        roots.append((Path(get_project_root()).resolve() / "apps" / instance_id).resolve())
     except Exception:
-        return None
+        pass
+    # 只信已注册实例的解析结果：未注册 id 的回落（warn_repo_root=仓库根）
+    # 会把整个仓库标成可写工作区，守卫绝不能收（2026-12-08 测试 vt 实锤）。
+    try:
+        from infrastructure.config import get_workspace_dir, is_registered_instance
+        if is_registered_instance(instance_id):
+            ws = Path(get_workspace_dir(instance_id, only_probe=True)).resolve()
+            if ws not in roots:
+                roots.append(ws)
+    except Exception:
+        pass
+    return roots
 
 
 def _deny_roots() -> list[Path]:
@@ -216,7 +259,7 @@ def check_path_write(raw_path: str, instance_id: str) -> dict[str, Any]:
     """写路径守卫。返回 {ok, level, reason}。
 
     - ok=False, level="deny"：引擎代码目录/解析失败——永不放行
-    - ok=False, level="needs_auth"：工作区+授权目录之外——需用户授权
+    - ok=False, level="needs_auth"：工作区+授权目录+系统临时目录之外——需用户授权
       （M1 直接拒绝并带指引文案；M2 授权卡落地后改为挂起等待用户决定）
     """
     try:
@@ -233,13 +276,20 @@ def check_path_write(raw_path: str, instance_id: str) -> dict[str, Any]:
         except Exception:
             continue
 
-    wr = workspace_root(instance_id)
-    if wr is not None:
+    for tr in _tmp_roots():
+        try:
+            if target == tr or target.is_relative_to(tr):
+                logger.info("[guard] tmp 豁免放行 %s", target)
+                return {"ok": True, "level": "ok", "reason": "tmp"}
+        except Exception:
+            continue
+
+    for wr in workspace_roots(instance_id):
         try:
             if target == wr or target.is_relative_to(wr):
                 return {"ok": True, "level": "ok", "reason": ""}
         except Exception:
-            pass
+            continue
 
     for ap in allowed_paths(instance_id):
         try:
@@ -295,7 +345,8 @@ _PATH_TOOLS = {"terminal", "execute_code", "process"}   # args.command 黑名单
 
 
 def guard_tool_call(name: str, args: dict[str, Any] | None,
-                    instance_id: str) -> dict[str, Any]:
+                    instance_id: str,
+                    schema: dict[str, Any] | None = None) -> dict[str, Any]:
     """registry.dispatch 咽喉调用的统一守卫。返回 {ok, level, reason, risk}。
 
     硬规则（任何档位）：
@@ -348,16 +399,32 @@ def guard_tool_call(name: str, args: dict[str, Any] | None,
             ),
         }
 
-    # 路径参数守卫（L1+ 且带路径参数）
+    # 路径参数守卫（L1+ 且带路径参数）。schema 可给参数标 "x-role": "source"
+    # （读取源，如 register_attachment 的 path=源图，真正落盘在引擎内部
+    # attachments/）——loose 档跳过（自主档连读源都弹卡=12-08 实案连环弹）；
+    # ask/strict 保持拦（收紧档连读也要过目）。
     if risk >= RISK_WORKSPACE_WRITE:
+        _props = {}
+        if schema:
+            try:
+                _fn = schema.get("function") or {}
+                _params = (_fn.get("parameters") if _fn else None) or schema.get("parameters") or {}
+                _props = _params.get("properties") or {}
+            except Exception:
+                _props = {}
         for key in _PATH_ARG_KEYS:
             v = args.get(key)
-            if v:
-                chk = check_path_write(str(v), instance_id)
-                if not chk["ok"]:
-                    logger.warning("[guard] %s 路径守卫拦截 %s=%s（%s）",
-                                   name, key, str(v)[:80], chk["level"])
-                    return {**chk, "risk": risk}
+            if not v:
+                continue
+            if (policy == "loose"
+                    and isinstance(_props.get(key), dict)
+                    and _props[key].get("x-role") == "source"):
+                continue
+            chk = check_path_write(str(v), instance_id)
+            if not chk["ok"]:
+                logger.warning("[guard] %s 路径守卫拦截 %s=%s（%s）",
+                               name, key, str(v)[:80], chk["level"])
+                return {**chk, "risk": risk}
 
     logger.info("[guard] pass %s risk=%d policy=%s", name, risk, policy)
     return {"ok": True, "level": "ok", "reason": "", "risk": risk}

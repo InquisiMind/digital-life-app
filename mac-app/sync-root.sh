@@ -24,6 +24,8 @@ rsync -a --delete \
   --exclude '/mac-app' \
   --exclude 'VERSION' --exclude '.installed_version' \
   --exclude '*.db' --exclude '*.db-journal' --exclude '/experiments' --exclude 'logs' \
+  --exclude '/pypinyin' --exclude '/sherpa_onnx' \
+  --exclude '/sherpa_onnx-2.0.3.dist-info' --exclude '/sherpa_onnx_core-2.0.3.dist-info' \
   "$REPO/" "$ROOT/"
 echo "  ✓ synced → $ROOT"
 
@@ -38,6 +40,8 @@ if [[ -d "$BUNDLE_RES/engine" ]]; then
     --exclude '/projects' --exclude '/models' --exclude '/data' \
     --exclude '/specs' --exclude '/docs' --exclude '/tests' \
     --exclude '/experiments' --exclude '*.db-journal' --exclude '*.db' \
+    --exclude '/pypinyin' --exclude '/sherpa_onnx' \
+    --exclude '/sherpa_onnx-2.0.3.dist-info' --exclude '/sherpa_onnx_core-2.0.3.dist-info' \
     "$REPO/" "$BUNDLE_RES/engine/"
   echo "  ✓ synced → $BUNDLE_RES/engine（防壳回滚）"
 fi

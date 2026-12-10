@@ -282,7 +282,7 @@ def fetch_semantic_neighbors(
     """
     try:
         from domain.memory.memory.recall.vector import (
-            _get_db, _blob_to_embedding, _embed_single, _cosine_sim,
+            _get_db, _blob_to_embedding, _embed_single, _cosine_scan,
         )
         db = _get_db()
         try:
@@ -317,18 +317,22 @@ def fetch_semantic_neighbors(
             ).fetchall()
 
             neighbors = []
+            # 批量余弦（_cosine_scan）：500 行逐对 Python 版 ≈ 200ms/seed 的 GIL
+            # 长占，12-10 线上 assemble recall 秒级元凶之一
+            scanned: list = []
             for r in rows:
-                cid = r["id"]
-                if cid in exclude:
+                if r["id"] in exclude:
                     continue
                 r_emb = _blob_to_embedding(r["embedding"])
                 if not r_emb:
                     continue
-                cos = _cosine_sim(seed_emb, r_emb)
+                scanned.append((r, r_emb))
+            cos_list = _cosine_scan(seed_emb, [e for _r, e in scanned])
+            for (r, _r_emb), cos in zip(scanned, cos_list):
                 if cos < _SEMANTIC_NEIGHBOR_THRESHOLD:
                     continue
                 neighbors.append({
-                    "chunk_id": cid,
+                    "chunk_id": r["id"],
                     "source": r["source"],
                     "text": (r["text"] or "")[:200],
                     "raw_cos": round(cos, 4),

@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from domain.lifecycle.clock import now_dt as _default_now_dt
 from infrastructure.config import get_runtime_memories_dir, get_runtime_state_db_path
 from infrastructure.persistence import sqlite
+# P1 信封剥离（2026-12-09）：signal 模块级只依赖 stdlib，顶层 import 无环
+from domain.memory.memory.recall.unified.signal import strip_envelope
 from domain.memory.memory.summaries import (  # noqa: E402
     IGNORE_TOOLS,
     dedup_tool_summaries,
@@ -652,7 +654,12 @@ def _build_segment_conversation_text(messages: list) -> str:
         if content:
             ts = datetime.fromtimestamp(m["timestamp"], tz=timezone.utc).astimezone().strftime("%H:%M")
             if m["role"] == "user":
-                content = content[:120]
+                # P1 信封剥离（2026-12-09）：唤醒样板不进段叙事原料；剥完为空
+                # （纯元数据信封如 initiative/birth）整行跳过
+                net, _etype = strip_envelope(content)
+                if not net:
+                    continue
+                content = net[:120]
             parts.append(f"[{ts}] {role}: {content}")
     return "\n".join(parts)
 
@@ -2080,17 +2087,31 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
             if not rows:
                 return 0
 
+            # 写入侧漏斗账（2026-12-10 评审定案：丢话必须可见——此前写入侧
+            # 无声过滤无计数，<80 闸烂了一周没人察觉。每轮索引一条 INFO 可查）
+            funnel = {"read": 0, "strip": 0, "drop_lt5": 0, "drop_env80": 0,
+                      "drop_noise": 0, "drop_proc": 0}
             # 批量 embedding（减少 API 调用）
             texts_to_index = []
             for row in rows:
+                funnel["read"] += 1
                 content = row["content"]
                 if not content or len(content.strip()) < 5:
+                    funnel["drop_lt5"] += 1
                     continue
-                text = content.strip()[:300]
+                # P1 信封剥离（2026-12-09）：净文本进库，先剥再截 [:300]；
+                # _is_noise_content 保留作双保险（未匹配模板的历史信封仍拦）
+                net, _etype = strip_envelope(content)
+                if net.strip() and net.strip() != content.strip():
+                    funnel["strip"] += 1
+                    logger.debug("conversation index: envelope stripped (type=%s)", _etype)
+                text = net.strip()[:300]
                 if text.startswith("{") or text.startswith("[") or len(text) < 80:
-                    continue  # <80 字不索引(自言自语/碎片拦截)
+                    funnel["drop_env80"] += 1
+                    continue  # <80 字不索引(自言自语/碎片拦截)——去留待拍板（漏斗账可见）
                 # B 治源(2026-07-17): skip wake_template 等垃圾内容
                 if _is_noise_content(text):
+                    funnel["drop_noise"] += 1
                     continue
                 # 准入门槛: assistant 自言自语(状态汇报/中间思维)不索引
                 # 有价值的 conversation 是: user 的提问/指令 + assistant 的实质结论
@@ -2109,13 +2130,18 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                         "修复方案清晰", "Alpha 回复确认",
                     ))
                     if is_process and not has_conclusion:
+                        funnel["drop_proc"] += 1
                         continue
-                # B 治源(2026-07-17): skip wake_template 等垃圾内容 -
-                # 否则 system 注入的 wake prompt 会被当 user 对话喂进 chunks,
-                # 跑 audit 时再清效率低。前置过滤更优。
-                if _is_noise_content(text):
-                    continue
                 texts_to_index.append((row["session_id"], row["role"], text, row["timestamp"]))
+
+            # 第二道 _is_noise_content 为纯重复调用（同一 text 同一结果，
+            # 2026-12-10 评审 :2105/:2128 项）——删除，行为不变。
+
+            logger.info(
+                "conversation index funnel: read=%(read)d stripped=%(strip)d "
+                "drop_lt5=%(drop_lt5)d drop_env80=%(drop_env80)d drop_noise=%(drop_noise)d "
+                "drop_assist_process=%(drop_proc)d written=%(written)d",
+                {**funnel, "written": len(texts_to_index)})
 
             if not texts_to_index:
                 return 0
@@ -2424,6 +2450,28 @@ def _cleanup_vector_index() -> dict:
         if any(v > 0 for v in stats.values()):
             vec_db.commit()
             logger.info("Cleaned up vector index: %s", stats)
+
+        # ── FTS 外部内容索引自愈：夜间无条件 rebuild（2026-12-08）──
+        # chunks 与 chunks_fts 必须逐行一一对应（触发器维护）。一旦漂移——索引里
+        # 留有 chunks 已删的孤儿行、或 content 行没进索引——MATCH 取正文列时抛
+        # "missing row N"，fts_search 吞错返回 []，词法路整路报废，被动闸的词法
+        # 预检也被毒化成"无证据"。dev 库与生产小满库双双实锤（后者 1430 行里
+        # 1007 孤儿 + 1416 未入索引，词法路名存实亡，报错全被吞成 debug）。
+        # 为什么不"检测到漂移再修"：COUNT(*)、rowid 扫描、fts5vocab 在
+        # external-content 上全部不可信——优化器会顺着 content 表走或漏列文档，
+        # 三种探测法都在活库上被实证骗过（详见 tests/test_memory_consolidation_
+        # repair.py::test_fts_drift_self_heals_on_cleanup 的注释）。所以夜间
+        # 清理尾部直接无条件 rebuild：从 content 表重读全部行，双向漂移一次修平，
+        # 幂等、不依赖触发器历史是否完整；夜间批量时段全量重写一次索引可接受。
+        try:
+            n_before = vec_db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            vec_db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+            vec_db.commit()
+            stats["fts_rebuild"] = n_before
+            logger.info("chunks_fts rebuilt from content table (%s rows)", n_before)
+        except Exception:
+            # 重建失败不阻断清理流程（非阻断点 FR-001），留痕下次夜间再试
+            logger.warning("chunks_fts rebuild failed (left untouched)", exc_info=True)
     finally:
         vec_db.close()
 

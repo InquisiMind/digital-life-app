@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 from wechat_perception.apps.wechat import snapshot
 from wechat_perception.apps.wechat.selectors import SELECTORS
 from wechat_perception.ax_provider import AXIndex
+from wechat_perception.cv_provider import AnchorCandidate, conjunctive_pick
 from wechat_perception.apps.wechat.cv_snapshot import (
     DEFAULT_PROFILE,
     InputState,
@@ -762,25 +763,55 @@ class WeChatDriver:
         return b in a or a in b
 
     def _search_box_anchor(self, cv: WechatCvBackend) -> Point | None:
-        """搜索框点击点：OCR 找搜索框里的「搜索」占位符，点它的中心。
+        """搜索框点击点：合取定位（12-10 zhp 定调——不许单元素定位，条件要清晰稳定）。
 
-        比例档（_search_click_point）按面板宽标定，面板被人拖宽/拖窄后含义漂移
-        （12-09 拖宽到 638pt 实证点在搜索框右侧的加号上）。占位符文字本身是特征，
-        面板多宽都跟得住；OCR 没读到就回 None，调用方落回比例档。"""
+        候选=顶部带里 OCR 到「搜索」的行（排除「搜一搜」），每个候选跑三条命名条件：
+          文字  行文本含「搜索」；
+          白框  候选框外扩一圈以白底为主（min(RGB)≥246 占比）——列表灰底(~237)
+                过不了这条，杂窗/别家像素多半也不是这个白框；
+          右邻  候选右侧近旁有小暗块（加号图标）——纯文字假阳性没有这个邻居。
+        采信=≥2 条成立（文字+至少一条结构佐证）；单文字不采信，落比例档，
+        浮层签名门仍在下游兜底。深色模式白框条件会失真，靠右邻补位。"""
         try:
             screen = cv.screen
             left, top, right, bottom = screen.win_list
             strip = (left, top, right, top + 0.09 * (bottom - top))
-            for line in screen.ocr(strip):
-                text = (line.text or "").replace(" ", "")
-                if "搜索" in text and "搜一搜" not in text:
-                    cx = (line.box[0] + line.box[2]) / 2
-                    cy = (line.box[1] + line.box[3]) / 2
-                    if self.tracer is not None:
-                        self.tracer.log("wechat.search-anchor", ok=True, text=mask(text), pt=(round(cx), round(cy)))
-                    return (cx, cy)
-        except Exception:  # noqa: BLE001 - 锚不到就落回比例档
-            pass
+            lines = screen.ocr(strip)
+        except Exception:  # noqa: BLE001 - 顶部带读不了就没有候选
+            return None
+        candidates = [AnchorCandidate(box=line.box, meta={"text": (line.text or "").replace(" ", "")})
+                      for line in lines
+                      if "搜索" in (line.text or "").replace(" ", "")
+                      and "搜一搜" not in (line.text or "").replace(" ", "")]
+        if not candidates:
+
+            def _white(cand: AnchorCandidate) -> bool:
+                l, t, r, b = cand.box
+                h = max(b - t, 8.0)
+                probe = (l - 6, t - 6, min(r + 3.0 * h, right - 8), b + 6)
+                area = max(1.0, (probe[2] - probe[0]) * (probe[3] - probe[1]))
+                return screen.count_where(probe, lambda px: px.min(axis=2) >= 246) / area >= 0.45
+
+            def _plus(cand: AnchorCandidate) -> bool:
+                l, t, r, b = cand.box
+                h = max(b - t, 8.0)
+                box_r = min(r + 3.0 * h, right - 8)  # 与白框探测同一右缘
+                zone = (box_r + 4, t - h * 0.5, box_r + 4 + h * 1.2, b + h * 0.5)
+                return screen.count_where(zone, lambda px: px.min(axis=2) < 170) >= 24
+
+            picked = conjunctive_pick(candidates,
+                                      [("文字", lambda c: "搜索" in c.meta["text"]),
+                                       ("白框", _white), ("右邻", _plus)], require=2)
+            if picked is None:
+                if self.tracer is not None:
+                    self.tracer.log("wechat.search-anchor", ok=False, why="conditions_short", n=len(candidates))
+                return None
+            cand, verdicts = picked
+            cx = (cand.box[0] + cand.box[2]) / 2
+            cy = (cand.box[1] + cand.box[3]) / 2
+            if self.tracer is not None:
+                self.tracer.log("wechat.search-anchor", ok=True, conds=verdicts, pt=(round(cx), round(cy)))
+            return (cx, cy)
         return None
 
     def _search_dismiss(self) -> None:

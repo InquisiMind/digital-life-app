@@ -43,18 +43,35 @@ def _force_close_client(client: "httpx.Client") -> None:
     except Exception:
         pass
 
-# ── 联想注入(统一召回)门槛参数 V1 (2026-10-20, zhp 授权"联想门槛你们可以帮忙研究") ──
-# 设计: 推荐≠检索, 噪音是唯一成本 → 相关性门槛 + 同文去重 + 醒段级冷却 + 归因标识
-_PASSIVE_MIN_WEIGHTED = 0.18      # 注入最低加权分(unified_recall final_score × turn_weight)
-_PASSIVE_TOP_N = 6                # 单次注入条数上限(原 10)
-_RECALL_COOLDOWN_MSGS = 2         # 距上次注入至少间隔的消息条数
-_RECALL_ESCALATE_RATIO = 1.5      # 冷却期内仅当最高分 ≥ 阈值×此倍数才放行(升级注入)
+# ── 联想注入(统一召回)参数 V3 (2026-12-09 zhp 拍板"删名次分闸、上限 top3") ──
+# 设计: 推荐≠检索, 噪音是唯一成本 → 准入 + 同文去重 + 醒段级冷却 + 归因标识
+# 准入在哪: 每条路自己的绝对线——向量余弦 per-source 0.50~0.60(vector.py
+# _ALL_SOURCES threshold)/词法被动 BM25≥3(facade _LEXICAL_PASSIVE_MIN_SCORE);
+# facade 0.10 地板只截输出不判相关。agent 层不再设第三道线。
+# 为什么删名次分闸(V2 的 0.15/更早的 0.18): final_score 主体是 RRF 名次分
+# (排第几, 非多相关)——拿它设绝对线是尺子错配, 数值全靠试; 相对门槛(≥最高分
+# ×0.7)又恒有准入, 均被 zhp 否。线上实锤: 网易云总账 0.163 被杀("该召回而
+# 没召回")。信号路径基准(37题, 零401): route_only/abs0.18/abs0.15 hit@6 全
+# 24.3%——谁也挤不掉谁; 0.18 唯一好处 hit@1 +1 题; route_only 零误抓零挤掉,
+# 代价每轮注入 1.78→3.95 条 → 上限收到 top3(zhp 同日拍板"太多了"); 量的
+# 长效控制靠跨会话去重+时效(zhp 决策项, 待做), 不用准入闸管。
+_PASSIVE_TOP_N = 3                # 单次注入条数上限(6→3, 2026-12-09)
+_RECALL_COOLDOWN_MSGS = 2         # 距上次注入至少间隔的消息条数(纯节流)
 
 # 逐句提交（B5b，2026-12-07）：语音回复的 send_message text 边生成边按句
 # 提交合成（经 master 合成路，豆包流式逐句点亮）。_EARLY_SPEAK_CHAR_CAP
 # 与 _send_voice_local 尾部长文守卫的 800 字同源——这里封的是「已提交」
 # 累计，长文守卫封的是「剩余尾巴」，两层各守一段，规则不搬家。
 _EARLY_SPEAK_CHAR_CAP = 800
+
+
+def _refiner_enabled() -> bool:
+    """后台联想小进程开关（DL_RECALL_REFINER=1）；默认关=零行为。"""
+    try:
+        from domain.memory.memory.recall.unified.refiner import refiner_enabled
+        return refiner_enabled()
+    except Exception:
+        return False
 
 
 def _early_speak_enabled() -> bool:
@@ -290,6 +307,11 @@ class AIAgent:
         # 预查的实体列表——由 tool dispatch 并行预查阶段产出，_inject_entity_recall 复用
         self._prefetched_entities: list[str] | None = None
         self._injected_memory_ids: set[str] = set()
+        # 被动联想向量道的后台产物（2026-12-10 zhp 契约：同步召回零点几秒、
+        # 带 LLM/网络的异步）。后台线程算好挂这里，下一轮 _inject_entity_recall
+        # 头部消费并入主注入。崩溃丢失可接受（联想宁缺毋滥）。
+        self._pending_semantic_recall: list[dict] | None = None
+        self._semantic_recall_inflight: bool = False
         # Track recall injection message indices so we only keep the LAST round
         self._recall_injection_indices: list[int] = []
         # Mid-session event injection tracking
@@ -737,6 +759,13 @@ class AIAgent:
                             pass
                     continue
 
+                # ── 后台联想小进程触发（2026-12-10 zhp 定形「快的先行、慢的后行」）：
+                # 本轮应答完成后异步跑，不阻塞当前轮；产出供下一轮消费。失败=基线。
+                self._spawn_refiner_if_needed(messages, content)
+                # ── 复述写入小进程（2026-12-10 zhp 原则「记忆=Agent 自己的思绪」）：
+                # 同一时序位的写路慢半边；DL_RESTATE=1 才启用，默认关。
+                from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
+                spawn_restater_if_enabled(self, messages, content)
                 return {"final_response": content, "tool_calls": tool_calls_seen, "status": "completed"}
 
             # 防瞎忙：检查本轮所有 tool_call 是否都是 sense-only 类
@@ -958,6 +987,13 @@ class AIAgent:
                         # _inject_signalled_events 会把事件注入给模型
                         continue
                 final = content or "已进入休息。"
+                # ── 后台联想小进程触发（rest 出口，2026-12-10 补）：小满正常收工
+                # 都走 rest 工具，此出口原先绕过钩子 → 线上零触发。语义与 completed
+                # 出口一致：应答完成后异步跑，不阻塞本轮。
+                self._spawn_refiner_if_needed(messages, content)
+                # ── 复述写入小进程（同款时序位；DL_RESTATE=1 才启用，默认关）。
+                from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
+                spawn_restater_if_enabled(self, messages, content)
                 return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
         # for 循环结束（理论上走不到这里——硬截断已经 return）
         logger.warning("run_conversation: loop exhausted unexpectedly (max_iters=%d)", max_iters)
@@ -1353,7 +1389,7 @@ class AIAgent:
             # 甄别到就止损。多通道单调用（channels 数组含 voice）不受影响。
             import re as _re
 
-            from domain.lifecycle.conversation_log import is_voice_channel
+            from domain.messages import is_voice_channel
 
             m = _re.search(r'"(?:chat_id|channel)"\s*:\s*"([^"]{0,64})', stream.raw_args)
             # 判据走 is_voice_channel 单一来源（2026-12-08 实锤修正）：旧内联
@@ -2345,6 +2381,7 @@ class AIAgent:
                 payload["messages"].append(msg)
         except Exception:
             logger.debug("follow frame inject failed", exc_info=True)
+
     def _apply_inline_images(self, payload: dict[str, Any]) -> None:
         """⑤图片直传（2026-11-06）：wake prompt 的图升级为多模态 content。
 
@@ -4040,13 +4077,12 @@ class AIAgent:
         return failed
 
     def _inject_entity_recall(self, messages: list[dict[str, Any]]) -> None:
-        """Scan new messages for known entities and inject relevant memories.
+        """Scan new messages for recall signals and inject relevant memories.
 
-        Assistant thinking content (the model's own reasoning) is the primary
-        signal — it reveals what the model is focusing on. Tool results and
-        user messages are secondary.
+        Query 构造在 signal.build_recall_signals（净事实/思考/工具意图/工具返回
+        四路加权）；实体在此只做 attention 提权。2026-12-09 起 Route A
+        entity_index 兜底面包屑退役（线上审计：占注入量 50%、直接有效率 0%）。
 
-        Entity-level dedup: same entity only injected once per session.
         Memory-level dedup: same memory_id only injected once per session.
 
         **旧 entity_recall 清理**：每次注入新的 entity_recall 前，先从 messages
@@ -4068,83 +4104,24 @@ class AIAgent:
             if _nm.get("role") == "tool" and _nm.get("name") in _RECALL_QUIET_TOOLS:
                 return
 
-        # Separate: assistant thinking (primary) vs other messages (secondary)
-        # reasoning_content 是 GLM 推理过程，经常比 content（"打完话后的输出"）长得多，
-        # 包含模型的关注点——是 entity 匹配最强信号。现在 reasoning_content 直接在
-        # assistant msg 里（_strip_old_reasoning 保留最近 N 轮），只要它还没被 strip
-        # 就纳入扫描。
-        # **重要**: 必须剥离 self-injected breadcrumbs ("🎯[...]", "[联想命中]", "命中:",
-        # "[命中:" 等),否则下一轮 query 会因为轮上下文含上一轮的 breadcrumbs,
-        # 提取到 "rest"/"闹钟"/"止损" 等被自身注入的"实体" → 回音污染召回结果。
-        # review 2026-07-23 用户反馈"召回内容场景略有偏差"的真根因。
-        _BREADCRUMB_MARKERS = (
-            "🎯[", "[联想命中", "[命中:", "命中:", "score=", "[统一召回]", "框架自动注入",
-            "[自动联想",  # 2026-12-01 新统一头（旧标记保留：DB 回灌的历史库存仍是旧格式）
-            "[Route A", "如需更多调 sense_entity", "如需更多调 recall_memory",
-        )
-
-        def _strip_breadcrumbs(text: str) -> str:
-            """从 text 里抽出纯净的对话内容, 去掉 breadcrumb 注入的面包屑。"""
-            if not text:
-                return ""
-            # 直接抽行级: 任何包含 markers 的行整行删
-            out_lines = []
-            for ln in text.split("\n"):
-                if any(m in ln for m in _BREADCRUMB_MARKERS):
-                    continue
-                out_lines.append(ln)
-            return "\n".join(out_lines).strip()
-
-        thinking_texts: list[str] = []
-        other_texts: list[str] = []
-        for m in new_messages:
-            role = m.get("role")
-            # tool 返回是 JSON/terminal 噪声, 不参与联想 query 文本构造
-            if role == "tool":
-                continue
-            if role == "assistant":
-                # 优先 reasoning_content（模型真实的推理过程），fallback 到 content
-                content = (m.get("reasoning_content") or m.get("content") or "")
-            else:
-                content = m.get("content", "")
-            if not isinstance(content, str):
-                continue
-            # 剥离已注入的 breadcrumbs → 防回音污染
-            content = _strip_breadcrumbs(content)
-            if len(content.strip()) >= 30:
-                if role == "assistant":
-                    thinking_texts.append(content)
-                else:
-                    other_texts.append(content)
-
-        # 三轮分权重联想: 从最近 3 轮对话(user+assistant, 不含 tool 返回)分别 recall
-        # 早一轮权重更低, 让近期焦点真正相关的认知优先浮出
-        # tool 返回含大量 JSON/terminal 输出噪声, 不纳入联想 query
-        turn_queries: list[tuple[str, float]] = []  # (query_text, weight)
-        if other_texts:
-            # other_texts 含 user 消息 + assistant 文本 (不含 tool_result)
-            for i in range(1, min(4, len(other_texts) + 1)):
-                text_chunk = other_texts[-i]
-                if len(text_chunk.strip()) >= 20:
-                    weight = 1.0 if i == 1 else (0.7 if i == 2 else 0.5)
-                    turn_queries.append((text_chunk[-500:], weight))
-        if thinking_texts and len(thinking_texts) >= 1:
-            t = thinking_texts[-1]
-            if len(t.strip()) >= 20:
-                turn_queries.append((t[-500:], 0.8))
+        # 信号装配收敛到独立模块（2026-12-09 P1/P1.5 落地）：role 白名单
+        # （system 不再落 else 分支混进 query）、唤醒信封反向剥离（8 字闸量的
+        # 是人话不是信封）、面包屑剥离、工具净意图(0.7)/净返回(0.5) 新信号，
+        # 全部集中在 domain.memory.memory.recall.unified.signal（含 INFO 观测日志）。
+        from domain.memory.memory.recall.unified.signal import build_recall_signals
+        turn_queries = build_recall_signals(new_messages, quiet_tools=_RECALL_QUIET_TOOLS)
 
         if not turn_queries:
             return
 
         # 合并 entities 用于 attention boost
         combined_all = " ".join(q for q, _ in turn_queries)
-        if len(combined_all) < 30:
-            return
+        if len(combined_all.strip()) < 8:
+            return  # 纯噪音兜底；真正的"值不值得查"由下面的词法预检判定
 
         try:
             from domain.memory.memory.consciousness.entity_index import (
                 extract_entities_from_context,
-                query_entities_ranked,
             )
         except ImportError:
             return
@@ -4167,19 +4144,8 @@ class AIAgent:
         # 不做 entity 级去重——每轮都基于当前上下文重新召回。
         # 旧设计 new_entities = [e for e in entities if e not in self._injected_entities]
         # 导致前 3 轮注入后后续全部跳过（实体没变但上下文变了，该召回的新记忆被漏掉）。
-        # memory 级去重仍然保留（exclude_ids），避免同一条记忆重复注入。
-        # Route A 只负责兜底面包屑与 attention 提权，不再做「实体索引无记忆 → 放弃」
-        # 的第二道硬门（2026-11-30）：统一检索才是主路径，实体命中但索引为空也放行。
-        memories = (
-            query_entities_ranked(
-                entities,
-                current_context=combined_all,
-                exclude_ids=self._injected_memory_ids,
-                limit=3,
-            )
-            if entities
-            else []
-        )
+        # memory 级去重仍然保留（exclude_chunk_ids），避免同一条记忆重复注入。
+        # 实体在此的唯一职责 = attention 提权（Route A 面包屑已退役，见下方注释）。
 
         # 旧 entity_recall 只保留最近 3 轮（省 token 且保留近期联想脉络）。
         # 3 轮以外的旧召回基于过时上下文，对新决策价值低，删掉。
@@ -4232,17 +4198,24 @@ class AIAgent:
         # Route A 本身的 entity_index 片段(_matched_entity)继续作为 attention_tokens
         # 喂给 facade,提高语义/词法命中的可提权性。
         entity_breadcrumbs = ""
+        searched_empty = False  # 词法预检放行但统一检索没货 → 尾部负证据出口
         try:
             from domain.memory.memory.recall.unified import (
                 unified_recall_many, render_breadcrumbs,
             )
             import time as _time
             _now = _time.time()  # P4 时序感知: 启用 valid_at/invalid_at 过滤
-            # 三轮分权重联想: 各轮的话并发检索 + 综合评分。
-            # 此前逐轮串行——每轮都要等一次"把这句话发给向量接口"的往返，
-            # 语音里 2 轮就是 0.74s（2026-11-27 实测）；并发后约等于一次。
+            # 三轮分权重联想（2026-12-10 按契约拆两道：zhp「同步召回应该就零点几
+            # 秒，带 LLM/网络认知服务的异步」）：
+            # · 同步道=本地词法路（FTS5，零网络毫秒级）——当轮注入，assemble 不再
+            #   等 embedding HTTP（此前同步等全量，12-10 实测单轮 3.5~12s，36s
+            #   回合三轮 LLM 每轮 assemble 都中招）。
+            # · 向量语义道=后台线程跑（_kick_semantic_recall），结果挂
+            #   _pending_semantic_recall，下一轮此处并入。联想注入本来就是背景
+            #   浮现，一轮陈旧无伤。
             per_turn_hits = unified_recall_many(
                 [turn_text for turn_text, _ in turn_queries],
+                routes={"lexical"},
                 attention_tokens=entities,
                 exclude_chunk_ids=self._injected_memory_ids_as_chunk_ids(),
                 budget_kind="passive",
@@ -4251,35 +4224,60 @@ class AIAgent:
             )
             # 近期 turn 权重更高, 让真正相关的认知优先浮出
             all_results_map = _merge_turn_hits(turn_queries, per_turn_hits)
+            # 上一轮后台语义道的产物就绪即并入（同键 chunk_id：当轮命中优先）。
+            # 消费一次性；慢路被预检拦死的口语轮不影响后台道继续算。
+            _pending = self._pending_semantic_recall
+            self._pending_semantic_recall = None
+            for r in _pending or []:
+                _cid = r.get("chunk_id", -1)
+                if _cid not in all_results_map:
+                    # 上一轮的语义命中：给半档权重（同 _merge_turn_hits 的末轮档），
+                    # 排序让位给当轮词法命中
+                    r.setdefault("_weighted", r.get("final_score", 0.0) * 0.5)
+                    all_results_map[_cid] = r
+            self._kick_semantic_recall(turn_queries, entities, _now)
             # 排序取 top
             sorted_results = sorted(all_results_map.values(),
                                     key=lambda x: x.get("_weighted", 0), reverse=True)
-            # ── 联想门槛 V1: 相关性阈值过滤 ──
-            gated = [r for r in sorted_results
-                     if r.get("_weighted", 0) >= _PASSIVE_MIN_WEIGHTED]
+            # ── 联想注入 V3 (2026-12-09): 无 agent 闸, sorted_results 即候选池 ──
+            # 每条候选已过各自路线的相关度及格线（向量余弦 0.50~0.60 / 词法被动
+            # BM25≥3, 见模块头注释); 名次分与信号权重只排序不拦人——zhp 原则
+            # "权重是先验不是硬闸"。
             # 同文去重: 认知库里同文多条(不同 chunk_id)只注一条 — zero 10/20 实锤 #23765/#23767
             seen_hashes = getattr(self, "_injected_text_hashes", None)
             if seen_hashes is None:
                 seen_hashes = set()
                 self._injected_text_hashes = seen_hashes  # 尽早持久化引用(静默分支也不丢)
             deduped = []
-            for r in gated:
+            for r in sorted_results:
                 th = hashlib.md5("".join((r.get("text") or "").split()).encode()).hexdigest()
                 if th not in seen_hashes:
                     deduped.append(r)
                     seen_hashes.add(th)  # 本轮内同文也要去重(回归场景3实锤)
             if not deduped:
-                return  # 本轮无足够相关且未注入过的联想 → 静默, 不打扰
-            # 醒段级冷却: 距上次注入不满 N 条消息时, 仅当最高分显著超阈值才放行
-            _now_len = len(messages)
-            if _now_len < getattr(self, "_recall_cooldown_until", 0):
-                if deduped[0].get("_weighted", 0) < _PASSIVE_MIN_WEIGHTED * _RECALL_ESCALATE_RATIO:
+                # 两条静默路径分家（2026-12-08 负证据出口，设计稿《基于认知的外挂
+                # 记忆体系》§2.3 第5步）：
+                # · 候选池全空 = 词法预检放行了（库里明明有词面线索）但各路线
+                #   及格线一个都没放行——这不是"没得查"，是"查了没找到"。静默会被模型
+                #   读成"没这回事"（无答案误报 54% 的一半根源），落到函数尾部的
+                #   [已查记忆库] 出口明说。
+                # · 池里有货但本轮都已注入过（去重清空）→ 真静默，不打扰。
+                if not sorted_results:
+                    searched_empty = True
+                else:
                     return
-            self._recall_cooldown_until = _now_len + _RECALL_COOLDOWN_MSGS
-            self._injected_text_hashes = seen_hashes  # 已在循环内逐条 add
-            entity_breadcrumbs = render_breadcrumbs(
-                deduped[:_PASSIVE_TOP_N], new_entities=entities
-            )
+            else:
+                # 醒段级冷却: 纯节流（2026-12-09 改）——距上次注入不满 N 条消息
+                # 则本轮不注。旧"升级注入"判据挂在名次分阈值上, 闸删后无判据可挂;
+                # 紧急取记忆走主动 recall_memory 路线(无冷却)。
+                _now_len = len(messages)
+                if _now_len < getattr(self, "_recall_cooldown_until", 0):
+                    return
+                self._recall_cooldown_until = _now_len + _RECALL_COOLDOWN_MSGS
+                self._injected_text_hashes = seen_hashes  # 已在循环内逐条 add
+                entity_breadcrumbs = render_breadcrumbs(
+                    deduped[:_PASSIVE_TOP_N], new_entities=entities
+                )
         except Exception as ue:
             logger.warning(
                 "unified_recall failed, will fallback to entity_index-only breadcrumb; %s",
@@ -4287,25 +4285,46 @@ class AIAgent:
                 exc_info=True,
             )
 
-        # 兜底:fallback 仍保留 Route A entity_index 片段(行为严格不退化)。
-        # memories 为空时不注入空壳（"实体触发/0 条"没有信息量，白占上下文）。
-        if not entity_breadcrumbs and memories:
-            lines = ["[自动联想 · 框架注入]"]
-            for mem in memories:
-                mtype = str(mem.get("memory_type", "")).upper()
-                entity = str(mem.get("_matched_entity", ""))
-                tag = f"[实体:{entity}]" if entity else ""
-                snippet = str(mem.get("snippet", "")).strip().replace("\n", " ")
-                if len(snippet) > 200:
-                    snippet = snippet[:100] + "…" + snippet[-100:]
-                if mtype == "PROFILE":
-                    lines.append(f"🎯 [{entity} · 概念] {snippet}")
-                else:
-                    lines.append(f"🎯 [{mtype}]{tag} {snippet}")
-            lines.append("(如需更多调 recall_memory('实体名'))")
-            entity_breadcrumbs = "\n".join(lines)
-        if not entity_breadcrumbs:
-            return  # 统一检索与 Route A 都没货 → 静默
+        # ── Route A 兜底注入退役（2026-12-09，zhp"精简"原则 + 线上审计实锤）──
+        # 旧设计：统一检索没货时，实体索引的"概念"块直接顶上注入（待办快照/
+        # 段叙事元数据/API 笔记），无任何分闸。线上审计（12-07 起真实实例，
+        # experiments/memory-lab/results/live_recall_audit_by_kind.json）：
+        # 实体兜底占注入量 50%（599/1209），DS 裁判 25 条抽样直接有效率 0%、
+        # 无关 24%；统一检索路（有分闸）直接有效率 24%。此路径的实体价值
+        # 已由 extract_entities_from_context → attention_tokens 提权完整保留。
+        # 统一检索没货就走下方负证据出口/静默——不再用无闸噪音填上下文。
+        # ── 后台联想消费（2026-12-10 小进程集成）：上一轮应答后异步小进程的终审
+        # 注入在此并入。放在静默 return 之前——快路被预检拦死的口语轮恰恰是慢路
+        # 的价值所在；同文去重后为空即弃（消费一次性）。DL_RECALL_REFINER=1 才启用。
+        pending_block = ""
+        if _refiner_enabled():
+            try:
+                from domain.memory.memory.recall.unified.refiner import (
+                    consume_pending, render_pending_block,
+                )
+                pending = consume_pending()
+                if pending:
+                    seen = getattr(self, "_injected_text_hashes", None)
+                    if seen is None:
+                        seen = set()
+                        self._injected_text_hashes = seen
+                    pending_block = render_pending_block(pending, seen)
+            except Exception:
+                logger.debug("refiner consume failed", exc_info=True)
+        if pending_block:
+            entity_breadcrumbs = (entity_breadcrumbs + "\n" + pending_block
+                                  if entity_breadcrumbs else pending_block)
+        elif not entity_breadcrumbs:
+            if not searched_empty:
+                return  # 统一检索与 Route A 都没货且没跑出负证据 → 静默
+            # 负证据出口：预检有词面证据、检索真跑了但没找到——明说，模型才敢答
+            # "应该没有"（措辞与 recall_memory 空结果对齐：已查，未找到）。
+            # 注意降级分支（unified_recall 抛异常）searched_empty 恒为 False，
+            # 检索没跑成的不冒充"已查"。
+            entity_breadcrumbs = (
+                "[自动联想 · 框架注入] 已查记忆库，本轮没有找到相关记忆。"
+                "若确信记过相关的事，可调 recall_memory('关键词') 换词再查。"
+            )
 
         # 归因已并入首行头「自动联想 · 框架注入」（2026-12-01 合并两行重复头；
         # 归因语义保留——明示框架注入非模型发起，zhp 2026-10-20）
@@ -4329,14 +4348,101 @@ class AIAgent:
             except Exception:
                 logger.debug("Failed to dual-write entity_recall", exc_info=True)
 
-        # 不再做 entity 级去重——每轮都召回
-        # memory 级去重保留：防止同一条记忆重复注入
-        self._injected_memory_ids.update(
-            str(m.get("memory_id", "")) for m in memories if m.get("memory_id")
-        )
+        # memory 级去重由统一检索的 exclude_chunk_ids 承担（unified 命中才标记，
+        # _merge_turn_hits 之后逐条加入 _injected_text_hashes / exclude——Route A
+        # 退役后这里不再有"排序了但没注入"的实体记忆需要标记）
+
+    def _kick_semantic_recall(self, turn_queries, entities, center_time) -> None:
+        """被动联想向量道的后台化（2026-12-10 zhp 契约：带网络的召回异步）。
+
+        每轮注入后 kick 一次 daemon 线程跑 routes={"vector"}，产物挂
+        _pending_semantic_recall，下一轮 _inject_entity_recall 头部并入主注入
+        （同键 chunk_id、当轮命中优先）。在飞不叠加——上一轮没算完就丢弃本轮
+        的语义查询，联想宁缺毋滥，下一轮信号自然会再触发。异常只降级，
+        与注入主链零牵连。"""
+        if self._semantic_recall_inflight:
+            return
+        texts = [t for t, _ in turn_queries]
+        if not texts:
+            return
+        exclude = set(self._injected_memory_ids_as_chunk_ids())
+        attention = list(entities or [])
+        self._semantic_recall_inflight = True
+
+        def _run() -> None:
+            try:
+                from domain.memory.memory.recall.unified import unified_recall_many
+                per_turn = unified_recall_many(
+                    texts,
+                    routes={"vector"},
+                    attention_tokens=attention,
+                    exclude_chunk_ids=exclude,
+                    budget_kind="passive",
+                    cognition_only=True,
+                    center_time=center_time,
+                )
+                merged: list[dict] = []
+                seen_cids: set[int] = set()
+                for hits in per_turn:
+                    for r in hits or []:
+                        cid = r.get("chunk_id", -1)
+                        if cid in seen_cids:
+                            continue
+                        seen_cids.add(cid)
+                        merged.append(r)
+                self._pending_semantic_recall = merged or None
+            except Exception as exc:
+                logger.warning("passive semantic recall (async lane) failed: %s", exc)
+            finally:
+                self._semantic_recall_inflight = False
+
+        import threading as _threading
+        _threading.Thread(target=_run, name="passive-semantic-recall",
+                          daemon=True).start()
+
+    def _spawn_refiner_if_needed(self, messages: list[dict[str, Any]], reply: str) -> None:
+        """应答完成后触发后台联想小进程（DL_RECALL_REFINER=1 才启用；失败=基线）。
+
+        上下文=本轮最近的真实用户发言（滤掉警告/注入块）+ 本轮应答。纯工具/
+        系统唤醒轮（无用户发言）不联想；一次会话只触发一次。
+        """
+        try:
+            from domain.memory.memory.recall.unified.refiner import spawn_refiner
+
+            _enabled = _refiner_enabled()
+            _already = getattr(self, "_refiner_spawned", False)
+            if not _enabled or _already:
+                # 静默跳过（诊断期曾用 info 探针定位零触发，机制修复后降回 debug）
+                logger.debug("refiner hook: enabled=%s already_spawned=%s (skip)",
+                             _enabled, _already)
+                return
+            user_lines: list[str] = []
+            for m in reversed(messages):
+                if m.get("role") != "user":
+                    continue
+                text = (m.get("content") or "").strip()
+                if text and not text.startswith(("⚠️", "[自动联想", "## ──", "🧠")):
+                    user_lines.append(text[:400])
+                if len(user_lines) >= 2:
+                    break
+            if not user_lines:
+                logger.debug("refiner hook: enabled=%s but 0 user lines after filter (skip)",
+                             _enabled)
+                return
+            context = "\n".join(f"用户：{line}" for line in reversed(user_lines))
+            context += f"\n小满：{(reply or '').strip()[:400]}"
+            self._refiner_spawned = True
+            spawn_refiner(context)
+            logger.info("refiner: spawned (context %d chars)", len(context))
+        except Exception:
+            logger.warning("refiner spawn skipped", exc_info=True)
 
     def _prune_orphan_recalls(self, messages: list[dict[str, Any]]) -> None:
-        """每次调用前裁剪孤儿 entity_recall（保留最近 3 组）。
+        """每次调用前裁剪 entity_recall 注入——滚动保留最近 3 轮（zhp 2026-12-10
+        定案：联想不需要长活，快路慢路一视同仁；最近 3 个用户轮内注入的保留，
+        更早的连 pair 整对弹出。DB 落库不受影响（认知评估读 DB）。此前只管
+        孤儿（保留最近 3 组孤儿），正常配对块在注入稀疏的会话里可以滞留
+        几十轮——26 连调用在场即实证）。
 
         孤儿 = 无配对 assistant pair 的 recall tool result（历史落库
         不对称遗留，接续回灌产生）。inject 内的裁剪只在新注入触发时跑，
@@ -4349,9 +4455,18 @@ class AIAgent:
                 fn = tc.get("function") or {}
                 return str(tc.get("id") or "").startswith("sys_") and fn.get("name") == "entity_recall"
 
+            def _is_recall_row(m: dict[str, Any]) -> bool:
+                if m.get("role") == "assistant" and any(
+                        _is_recall_call(tc) for tc in (m.get("tool_calls") or [])):
+                    return True
+                return (m.get("role") == "tool"
+                        and str(m.get("tool_call_id") or "").startswith("sys_")
+                        and m.get("name") == "entity_recall")
+
             positions: list[int] = []
             for i, m in enumerate(messages):
-                if m.get("role") == "assistant" and any(_is_recall_call(tc) for tc in (m.get("tool_calls") or [])):
+                if m.get("role") == "assistant" and any(
+                        _is_recall_call(tc) for tc in (m.get("tool_calls") or [])):
                     positions.append(i)
                 elif (m.get("role") == "tool"
                       and str(m.get("tool_call_id") or "").startswith("sys_")
@@ -4359,28 +4474,23 @@ class AIAgent:
                     prev = messages[i - 1] if i > 0 else {}
                     if not any(_is_recall_call(tc) for tc in (prev.get("tool_calls") or [])):
                         positions.append(i)
-            if len(positions) <= 3:
+            if not positions:
                 return
-            cutoff = sorted(positions)[-3]
+            # 组数窗：保留最近 3 组（沿用原规则）
+            cutoff = sorted(positions)[-3] if len(positions) > 3 else 0
+            # 轮次窗：滚动最近 3 个用户轮；更早注入的出局。用户轮不足 3 个时
+            # 本窗不生效（不足"3 轮"谈不上过期）。
+            user_positions = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+            if len(user_positions) >= 3:
+                cutoff = max(cutoff, user_positions[-3])
+            if cutoff <= 0:
+                return
             messages[:] = [
                 m for i, m in enumerate(messages)
-                if not (
-                    i < cutoff
-                    and (
-                        (str(m.get("tool_call_id") or "").startswith("sys_") and m.get("name") == "entity_recall")
-                        or (m.get("role") == "assistant" and any(_is_recall_call(tc) for tc in (m.get("tool_calls") or [])))
-                    )
-                )
+                if not (i < cutoff and _is_recall_row(m))
             ]
         except Exception:
             logger.debug("orphan recall prune failed", exc_info=True)
-
-    def _prune_recall_injections(self, messages: list[dict[str, Any]]) -> None:
-        """Remove previous recall injection pairs (assistant tool_call + tool result)."""
-        for idx in sorted(self._recall_injection_indices, reverse=True):
-            if idx < len(messages):
-                messages.pop(idx)
-        self._recall_injection_indices = []
 
     def mark_memories_presented(self, memory_ids: set[str]) -> None:
         """Mark memory IDs as already presented (e.g. from wake prompt).

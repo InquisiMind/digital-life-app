@@ -184,3 +184,41 @@ def test_async_semantic_lane_kicks_and_consumes_next_round(
     stub._inject(messages3)
     tool_contents3 = [m.get("content", "") for m in messages3 if m.get("role") == "tool"]
     assert not any("上轮语义命中" in c for c in tool_contents3)
+
+
+# ── 锁4：sync 快径跳过扩散（2026-12-10 zhp「0.3s 不可接受」）─────────────
+
+def test_sync_lane_skips_spread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """扩散（尤其 semantic 邻居=全库纯 Python 余弦）不许进同步道：线上
+    worker 抢 GIL 时 assemble recall 被拖到 0.2~2.5s（cProfile：单条 60ms
+    里扩散占 ~55ms）。锁：routes={"lexical"} 时 spread_with_semantics 零
+    触碰；缺省双路时照常跑（语义扩散归后台向量道）。"""
+    from domain.memory.memory.recall.unified import facade
+    from domain.memory.memory.recall.unified import spread as spread_mod
+
+    spread_calls: list[list[int]] = []
+
+    def _canary_spread(seed_ids: list[int], **kwargs: Any) -> list[dict]:
+        spread_calls.append(list(seed_ids))
+        return []
+
+    def _fake_lexical(query: str, *, limit: int, passive: bool = False) -> list[dict]:
+        return [{"chunk_id": 7, "text": "词法命中", "source": "rule",
+                 "_route": "lexical", "final_score": 0.9}]
+
+    monkeypatch.setattr(spread_mod, "spread_with_semantics", _canary_spread)
+    monkeypatch.setattr(facade, "_route_lexical", _fake_lexical)
+    monkeypatch.setattr(facade, "_route_vector", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "domain.memory.memory.recall.unified.migration.backfill_slice_fields_if_needed",
+        lambda: None)
+
+    # sync 快径：扩散不得被触碰
+    out = facade.unified_recall("同步道扩散跳过验证查询", routes={"lexical"},
+                                cognition_only=True)
+    assert out and out[0]["chunk_id"] == 7
+    assert spread_calls == [], "sync 快径（routes={'lexical'}）不得跑扩散"
+
+    # 缺省双路（后台向量道形态）：扩散照常跑
+    facade.unified_recall("后台道扩散照常验证查询", cognition_only=True)
+    assert spread_calls and spread_calls[0] == [7], "双路形态扩散必须照常执行"

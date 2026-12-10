@@ -707,11 +707,15 @@ def unified_recall(
     # seed_ids 取召回阶段 top 5 作 seed(避免全 fused 都扩散,性能 + 噪音管理)
     seed_top = seed_ids[:5]
     spread_candidates: list[dict] = []
-    if seed_top:
+    if seed_top and _selected != {"lexical"}:
         try:
-            # v2 (2026-07-24): spread_with_semantics — 加 semantic 邻居路径
-            # 用 top 3 seeds 做语义扩展 (cost: 3 次 lookup_scan ≈ 60ms, 不需新 embedding
-            # — 直接用 cog chunks 已存的 embedding 做对比).
+            # 语义扩散按道分离（2026-12-10 zhp「0.3s 不可接受，同步更快」）：
+            # sync 快径（routes={"lexical"}）整体跳过扩散。扩散里的 semantic
+            # 邻居是全库纯 Python 余弦（cProfile 实测：单条 60ms 里占 ~55ms、
+            # 500 万次浮点/条），线上 worker 与 ASR/后台道抢 GIL 时把同步联想
+            # 拖到秒级（assemble recall=0.2~2.5s 实录）；结构扩散也是每条 130
+            # 次 SQLite 往返。语义+邻居本来就该由后台向量道承担，下一轮并入——
+            # 联想注入一轮陈旧无伤（agent.py 既有契约）。
             from domain.memory.memory.recall.unified.spread import spread_with_semantics
             spread_candidates = spread_with_semantics(seed_top, depth=2, semantic_top_k=3)
         except Exception as e:

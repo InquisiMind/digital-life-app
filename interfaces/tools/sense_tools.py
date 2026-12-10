@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any, Dict, List
 
@@ -406,7 +407,7 @@ def _handle_sense_conversation(args: Dict[str, Any], **kwargs) -> str:
             pass
 
     try:
-        from domain.lifecycle.conversation_log import read_conversation
+        from domain.messages import read_conversation
 
         kwargs_filter: dict = {"limit": n, "offset": offset}
         if conversation_id:
@@ -873,9 +874,14 @@ def _handle_recall_memory(args: Dict[str, Any], **_) -> str:
             query,
             budget_kind="on_demand",
             horizon=horizon if horizon in ("short", "long") else None,
+            # P4 时序感知（2026-12-09 补齐，与被动注入路对齐）：此前缺省 None
+            # 导致被 supersede 的旧认知照样召回（valid_at/invalid_at 过滤不生效）
+            center_time=time.time(),
         )
         breadcrumb = render_breadcrumbs(results, new_entities=None, max_total_chars=max(800, limit * 200), max_items=limit)
-        return breadcrumb or "(没有找到相关记忆)"
+        # 负证据出口（2026-12-08，设计稿§2.3 第5步）：明说"已查"而非含糊的"没有找到"，
+        # 模型才敢对用户答"应该没有"——静默/含糊会被读成"没查过"或"没这回事"。
+        return breadcrumb or "(已查记忆库，未找到相关记忆；可换关键词再试)"
     except Exception as e:
         # 严格降级:fallback 到旧的 recall_memories(保留行为兼容)
         try:
@@ -891,7 +897,7 @@ registry.register(
     toolset="senses",
     schema={
         "name": "recall_memory",
-        "description": "检索历史记忆。按语义搜索过去的经历、学习笔记、对话内容。depth='digest' 查摘要经历，depth='original' 查原始消息。horizon 可按存续层过滤：'long'=长期记忆(知识/规则/教训)，'short'=短期记忆(现场事实/临时状态)。",
+        "description": "检索历史记忆。按语义搜索过去的经历、学习笔记、对话内容。depth='digest' 查摘要经历，depth='original' 查原始消息。horizon 可按存续层过滤：'long'=长期记忆(知识/规则/教训)，'short'=短期记忆(现场事实/临时状态)。查不到时结果会明说'已查记忆库，未找到'——此时对用户可以回答'记忆里应该没有'，但不要断言'肯定没有'。",
         "parameters": {
             "type": "object",
             "properties": {

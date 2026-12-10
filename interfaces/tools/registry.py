@@ -173,7 +173,11 @@ class ToolRegistry:
         try:
             from infrastructure.security.guard import guard_tool_call
 
-            _guard_result = guard_tool_call(name, args if isinstance(args, dict) else {}, _observer_iid)
+            _entry_for_guard = self._tools.get(name)
+            _guard_result = guard_tool_call(
+                name, args if isinstance(args, dict) else {}, _observer_iid,
+                schema=(_entry_for_guard.schema if _entry_for_guard else None),
+            )
             if _guard_result and not _guard_result.get("ok"):
                 result = (
                     f"[安全守卫·已拦截] {_guard_result.get('reason', '未经授权')}\n"

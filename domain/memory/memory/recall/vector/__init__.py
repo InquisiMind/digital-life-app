@@ -505,10 +505,21 @@ def embed_pending_embeddings(limit: int = 32) -> int:
 
 # ──────────────────── SQLite 存储 ────────────────────
 
+# 进程内已完成 DDL 初始化的 db 路径（2026-12-10 同步道提速）：此前每次连接
+# 都重跑全套建表脚本 + 二十来个幂等 ALTER，一条召回开 2~4 次连接；忙时
+# 线程互抢 schema 写锁，把 assemble recall 段顶到几百 ms。键=库路径；
+# 文件被删（测试 tmp 清理）时存在性检查兜底重初始化。
+_SCHEMA_READY: set[str] = set()
+
+
 def _get_db() -> sqlite.Connection:
-    db = sqlite.connect(str(_get_db_path()))
+    db_path = str(_get_db_path())
+    db = sqlite.connect(db_path)
     db.row_factory = sqlite.Row
     db.execute("PRAGMA journal_mode=WAL")
+    if db_path in _SCHEMA_READY and os.path.exists(db_path):
+        return db
+    _SCHEMA_READY.discard(db_path)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS chunks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -635,6 +646,7 @@ def _get_db() -> sqlite.Connection:
     except Exception:
         pass  # FTS5 不可用或 import 失败 — facade 走 vector+entity 兜底
 
+    _SCHEMA_READY.add(db_path)
     return db
 
 
@@ -817,6 +829,37 @@ def _cosine_sim(a: List[float], b: List[float]) -> float:
     return dot / (na * nb)
 
 
+def _cosine_scan(query_emb: List[float], embs: List[Optional[List[float]]]) -> List[float]:
+    """批量余弦（numpy 矩阵乘，一次算完）。返回顺序与输入一一对应。
+
+    纯 Python 逐对 _cosine_sim 在数百~数千行时是秒级 GIL 长占（12-10 线上
+    assemble recall=0.2~2.5s、写入去重 ~800ms/条 的元凶）；numpy matvec
+    单次 ~1ms，且大矩阵运算释放 GIL，不再卡死同进程的 ASR/流式/同步联想。
+    口径与 _cosine_sim 一致：None/空/维度不符（换模型）记 0，零向量记 0；
+    float32 精度差 ~1e-6，远小于所有业务阈值。numpy 不可用或异常时回退
+    逐对 Python 版。
+    """
+    n = len(embs)
+    if n == 0:
+        return []
+    try:
+        import numpy as np
+
+        seed = np.asarray(query_emb, dtype=np.float32)
+        if seed.size == 0:
+            return [0.0] * n
+        scores = np.zeros(n, dtype=np.float32)
+        ok = [i for i, e in enumerate(embs) if e is not None and len(e) == seed.size]
+        if ok:
+            mat = np.asarray([embs[i] for i in ok], dtype=np.float32)
+            denom = np.linalg.norm(mat, axis=1) * max(float(np.linalg.norm(seed)), 1e-12)
+            cos = np.where(denom > 0.0, (mat @ seed) / np.maximum(denom, 1e-12), 0.0)
+            scores[ok] = cos
+        return scores.tolist()
+    except Exception:
+        return [_cosine_sim(query_emb, e) for e in embs]
+
+
 # ──────────────────── V3 raw cosine dedup helper ────────────────────
 
 
@@ -868,9 +911,10 @@ def lookup_cognition_similarities(
                 "ORDER BY id DESC LIMIT 300"  # 限扫 300 行 (避免大库全扫)
             ).fetchall()
         results: list[dict] = []
-        for r in rows:
-            chunk_emb = _blob_to_embedding(r["embedding"])
-            cos = _cosine_sim(query_emb, chunk_emb)
+        # 批量余弦（_cosine_scan）：300 行逐对 Python 版 ≈ 120ms GIL 长占
+        embs = [_blob_to_embedding(r["embedding"]) for r in rows]
+        sims = _cosine_scan(query_emb, embs)
+        for r, cos in zip(rows, sims):
             text = r["text"] or ""
             is_ca = _is_catch_all_chunk(text)
             payload = None
@@ -1082,13 +1126,23 @@ def recall(
         base_scores: Dict[int, float] = {}
         now = time.time()
 
+        # 批量余弦（_cosine_scan）：全库逐对 Python 版在几千行时是秒级 GIL 长占，
+        # 12-10 线上后台向量道锁 GIL 拖死下一轮同步联想的元凶
+        scan_rows: list = []
+        scan_embs: list = []
+        scan_cfgs: list = []
         for row in rows:
-            source = row["source"]
-            cfg = _ALL_SOURCES.get(source)
+            cfg = _ALL_SOURCES.get(row["source"])
             if not cfg:
                 continue
-            chunk_emb = _blob_to_embedding(row["embedding"])
-            sim = _cosine_sim(query_emb, chunk_emb)
+            scan_rows.append(row)
+            scan_embs.append(_blob_to_embedding(row["embedding"]))
+            scan_cfgs.append(cfg)
+        sims = _cosine_scan(query_emb, scan_embs)
+
+        for idx, (row, sim, cfg) in enumerate(zip(scan_rows, sims, scan_cfgs)):
+            source = row["source"]
+            chunk_emb = scan_embs[idx]
             weighted = sim
 
             # 时间衰减（仅动态源）
@@ -1273,13 +1327,24 @@ def recall_structured(
         chunk_data: Dict[int, Tuple[str, str, List[float], str]] = {}
         final_scores: Dict[int, float] = {}
 
+        # 批量余弦（_cosine_scan）：后台向量道每轮的全库扫描，逐对 Python 版
+        # 是秒级 GIL 长占（12-10 线上 assemble recall=0.2~2.5s 的主犯）
+        scan_rows: list = []
+        scan_embs: list = []
+        scan_cfgs: list = []
         for row in rows:
-            source = row["source"]
-            cfg = _ALL_SOURCES.get(source)
+            cfg = _ALL_SOURCES.get(row["source"])
             if not cfg:
                 continue
-            chunk_emb = _blob_to_embedding(row["embedding"])
-            sim = _cosine_sim(query_emb, chunk_emb)
+            scan_rows.append(row)
+            scan_embs.append(_blob_to_embedding(row["embedding"]))
+            scan_cfgs.append(cfg)
+        sims = _cosine_scan(query_emb, scan_embs)
+
+        for idx, (row, cfg) in enumerate(zip(scan_rows, scan_cfgs)):
+            source = row["source"]
+            chunk_emb = scan_embs[idx]
+            sim = sims[idx]
             decay_hours = cfg.get("decay_hours")
             if decay_hours and row["created_at"]:
                 age_hours = (now - row["created_at"]) / 3600

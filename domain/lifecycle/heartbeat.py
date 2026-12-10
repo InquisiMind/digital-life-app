@@ -432,6 +432,15 @@ def _resolve_event_template(reason: str, attr: str) -> str:
                 template = _inst_ov
         except Exception:
             pass
+        # P1 信封剥离钩子（2026-12-09）：实例级覆写模板不在出厂注册表里，
+        # 渲染处注册给召回信号模块（domain.memory...unified.signal），
+        # 反向剥离才匹配得到覆写后的信封。幂等，失败不影响渲染。
+        if template:
+            try:
+                from domain.memory.memory.recall.unified.signal import register_template
+                register_template(template, reason)
+            except Exception:
+                pass
     return template
 
 
