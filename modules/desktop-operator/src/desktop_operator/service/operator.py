@@ -457,6 +457,7 @@ class Operator:
         if effective_mode not in ("sync", "async"):
             raise OperatorError("mode 只能是 sync 或 async", code="bad_params")
         trace = (trace_id or "").strip() or _trace_id()
+        self.send_queue.start()  # 幂等：常驻服务在 start() 里已经起过；一次性的命令行进程在这里起
         job, replayed = self.send_queue.submit(chat=name, text=text, kind=kind, path=path, agent=who.id,
                                                session=(session or "").strip(), mode=effective_mode,
                                                client_msg_id=(client_msg_id or "").strip(), trace_id=trace,
@@ -524,9 +525,12 @@ class Operator:
         event_id = answer.get("event_id")
         if isinstance(event_id, (int, float)) and not isinstance(event_id, bool) and event_id == 0:
             delivered = False
+        detail: dict[str, Any] = {"answer": {key: answer.get(key) for key in ("ok", "error", "event_id", "instance")}}
+        if not delivered and str(answer.get("error") or "") == "no_active_instance":
+            # 投递按实例 id 定向：agent id 得是引擎里那个实例的 id（或它的唯一前缀），随便起个名字送不到
+            detail["hint"] = "agent id 要对上引擎里的实例 id（或其唯一前缀）才收得到；对不上就用 wechat_send_result 查结果"
         self.auditor.record("notify" if delivered else "notify_undelivered", trace_id=job.trace_id, msg_id=job.msg_id,
-                          agent=job.agent, chat=job.chat, state=job.state,
-                          detail={"answer": {key: answer.get(key) for key in ("ok", "error", "event_id", "instance")}})
+                            agent=job.agent, chat=job.chat, state=job.state, detail=detail)
 
     def send_result(self, *, msg_id: str, wait_s: float = 0.0, caller: str = AGENT) -> dict[str, Any]:
         """按 msg_id 查一条发送的现状；wait_s > 0 时等到终态或超时。"""
