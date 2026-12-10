@@ -371,18 +371,22 @@ class WebVoiceSession:
         # （2026-12-03 实证：打断/STUCK 会在说话中拆流，上述前提不成立——
         #   14:05 一秒三气泡=回放重转写已投递音频。以下区间账本补上账。）
         self._closed_onset_ring_pos: int | None = None  # 断流期首次人声环内字节位（None=未记录）
-        # ── 唤醒交棒（2026-12-10 终稿：命中即切、命中即开流）─────────────
-        # 值守本地命中唤醒词的那一刻：①本地文本投递给队列（第 1 句本地
-        # 质量）；②同步算切点=环尾回退「未转写余量」（解码器已喂时长−末字
-        # 时间戳−0.3s，下限 0.6s；宁重叠勿丢）；③rearm 探针；④开云流从
-        # 切点回放——云端接管之后的音频，重叠部分由转写队列前缀对账剥掉。
-        # 为什么不在句尾静音收口切（前一版，22:14 实弹翻案）：命中→静默
-        # 关键词哨兵退出静默期→值守本地闸被旁路→探针停收帧→收口永不发生
-        # →云流永不开、对话态 ASR 全哑。命中即切没有这个耦合。
-        # 字段=(环绝对位, 记录时刻)，10s 时效防退避重试用旧切点重灌。
+        # ── 唤醒交棒（2026-12-10 zhp 定稿：这就是一个「换 ASR」）──────────
+        # 唯一队列：本地 ASR 与云端 ASR 先后向同一个转写队列写字——绝不
+        # 并行、绝不做文本过滤。时序（zhp「输入唤醒词，然后去进行断句；
+        # 等他下一次投递完之后，你再切更好的 ASR」）：
+        #   ① 值守期本地命中唤醒词 = 命中标记（不投递、不开云）；
+        #   ② 本地解码器继续转，句尾静音收口（0.8s）= 断句——唤醒句**整句**
+        #      在这一刻投进唯一队列（一次投递，不拆不裁）；
+        #   ③ 投完即换 ASR：切点=环尾、探针 rearm、开云流——云端只收收口
+        #      点之后的音频，唤醒句一个字节不给云（零重叠零重复），第二句
+        #      起全部走云端（更好的 ASR）。值守 persist 档不换（应完继续
+        #      值守，本地就是它的 ASR）。
+        # 不做任何文本过滤（zhp「你不应该做任何过滤」）：重叠在结构上不
+        # 存在，就不需要前缀裁剪/重转判重这类补丁。
+        # waiting=命中后等收口；cut_abs=(环绝对位, 时刻)，10s 时效。
+        self._handoff_waiting = False
         self._handoff_cut_abs: tuple[int, float] | None = None
-        self._handoff_baseline = ""     # 命中已投本地文本（剥标点）——回放重转兜底
-        self._handoff_baseline_at = 0.0  # baseline 生效时刻（15s TTL 防旧账吞新话）
         self._closed_onset_ring_pos = None
         # ── 区间账本（2026-12-03 zhp 三原则：投递即消费/只有一条线/没有补丁）──
         # 坐标=环绝对位（_pcm_dropped+环内偏移，跨流死亡连续）。已消费水位
@@ -1320,12 +1324,13 @@ class WebVoiceSession:
                             st,
                             rms_fn=self._pcm_rms,
                             keywords_fn=self._wake_keywords,
-                            on_hit=self._standby_deliver_hit,
+                            on_hit=self._standby_handoff_hit,
                             on_background=self._standby_collect_background,
+                            on_close=self._standby_handoff_close,
                         )
                         self._standby_seg = None
                         logger.info("standby local armed: engine=%s mode=streaming"
-                                    " 帧进即解（含唤醒词当下交棒，不等收口）",
+                                    " 帧进即解（命中只标记，断句收口整句投递+换云）",
                                     type(asr).__name__)
                     else:
                         self._standby_seg = StandbySegmenter()
@@ -1363,6 +1368,12 @@ class WebVoiceSession:
         probe = getattr(self, "_standby_probe", None)
         if probe is not None:
             probe.feed(pcm, vad)   # 断流自愈在 probe.feed 内
+            if self._handoff_waiting and not probe.active:
+                # 唤醒句等到一半本地流死了又开不回来：换云不能再等（等
+                # 下去=喊了唤醒词永久哑）。手里的 partial 就是唤醒句，
+                # 立即按收口处理——投递+换云，剩余音频由云端从切点回放。
+                logger.info("standby handoff: 本地流死且未愈，提前换云")
+                self._standby_handoff_close(probe.partial or "")
             return
         if getattr(self, "_standby_seg", None) is None:
             return   # 无探针无攒段档：本帧无处安放
@@ -1373,124 +1384,69 @@ class WebVoiceSession:
         threading.Thread(target=self._standby_local_judge, args=(out, win),
                          name="standby-local-judge", daemon=True).start()
 
-    def _handoff_trim_cloud(self, text: str) -> str:
-        """交棒区裁剪（partial/definite 共用，2026-12-10）。
+    def _standby_handoff_hit(self, text: str) -> None:
+        """唤醒命中＝命中标记：唤醒句继续本地转，**收口才投递、才换云**。
 
-        云端开流回放和本地已转写内容必有 ≤末字级重叠：positive 重叠全剥、
-        纯重听整条丢、无重叠=已过交棒区（解除 baseline）。返回裁剪后文本，
-        ""=整条是重听。裁剪在**队列之前**做——重听内容不进队列，就谈不上
-        二次投递/二次字幕（22:24『小满/饱满』双投的根修层）。
-        """
-        hb = getattr(self, "_handoff_baseline", "")
-        if not hb or not (text or "").strip():
-            return text
-        if time.time() - getattr(self, "_handoff_baseline_at", 0.0) > 15.0:
-            # TTL：交棒区重听只可能出现在开流后几秒；旧 baseline 继续挂账
-            # 会把下一轮真话（尤其再喊一次「小满」）当重听吞掉=唤醒失效。
-            self._handoff_baseline = ""
-            self._handoff_baseline_at = 0.0
-            return text
-        try:
-            bt = self._buf.strip_punct(hb)
-            ct = self._buf.strip_punct(text)
-            if not bt or not ct:
-                return text
-            if ct in bt:
-                return ""                      # 整条落在已投文本内=重听
-            if ct.startswith(bt):
-                self._handoff_baseline = ""    # 从唤醒词重头转 → 剥掉已投前缀
-                self._handoff_baseline_at = 0.0
-                return text[self._buf.offset_of(text, len(bt)):]
-            # 末字被重听：已投文本的后缀 == 云端文本的前缀（最长重叠）
-            for k in range(min(len(bt), len(ct)), 0, -1):
-                if bt.endswith(ct[:k]):
-                    if k == len(ct):
-                        return ""
-                    return text[self._buf.offset_of(text, k):]
-            self._handoff_baseline = ""        # 无重叠=已过交棒区
-            self._handoff_baseline_at = 0.0
-            return text
-        except Exception:
-            self._handoff_baseline = ""
-            self._handoff_baseline_at = 0.0
-            return text
-
-    def _standby_deliver_hit(self, text: str) -> None:
-        """命中交棒唯一出口（流式探针与批量裁判共用）：_on_sentence 全链
-        +开流接后续话。投递走线程——声纹/门链毫秒~百毫秒级，不占音频帧道。"""
-        threading.Thread(target=self._standby_deliver_hit_inner, args=(text,),
-                         name="standby-hit-deliver", daemon=True).start()
-
-    def _standby_deliver_hit(self, text: str) -> None:
-        """命中交棒唯一出口（2026-12-10 终版：**命中即切、命中即开流**）。
-
-        为什么不等句尾收口：命中唤醒词 → 静默关键词哨兵立刻退出静默期 →
-        值守本地闸被旁路 → 探针停止收帧 → 句尾收口永远不会发生（22:14
-        实弹死锁：云流永不开、对话态 ASR 全哑）。命中点开流才是结构正确。
-
-        切点同步计算（本方法由探针在 feed 内同步调用，此刻环尾=命中帧末位）：
-        本地已转写到哪、云端从哪接——重叠部分由转写队列前缀对账剥掉。
-
-        探针 rearm：持久值守（persist）模式下本地继续值守，重置解码器防
-        与云端重复转写同段音频；一次性静默下探针本就被旁路，rearm 无害。
+        命中点不投递也不开云（zhp 2026-12-10「这就是一个换 ASR」）：命中
+        点切会让同一句音频同时被本地+云端转写（重复的唯一来源），命中点
+        投递会把一句话拆成两笔（唤醒词一笔、尾巴一笔）。正常逻辑=值守期
+        听到唤醒词，等这句话断句收口，整句投一次，再切更好的 ASR。
         """
         if self._stream is not None:
-            logger.info("standby deliver skip（云端流已开，转写主权在云）: %r", text[:24])
+            logger.info("standby hit skip（云端流已开，转写主权在云）: %r", text[:24])
             return
-        cut = self._handoff_cut_now()
-        self._handoff_cut_abs = (cut, time.time())
-        self._handoff_baseline = ""   # 清位：baseline 在本地投递完成后才设
-        self._handoff_baseline_at = 0.0
-        # （顺序即正确性，22:40 实弹：先设 baseline → 本地『哎小满』进队列时
-        #  被自己的判据当云端重转丢掉 → 静默哨兵不触发 → 唤醒失效）
-        probe = getattr(self, "_standby_probe", None)
-        if probe is not None:
-            probe.rearm()
-        logger.info(
-            "standby deliver: %r → 命中即切（切点=环尾−%.1fs），开云流接后续",
-            text[:40], (self._pcm_dropped + len(self._pcm_ring) - cut) / 32000.0,
-        )
-        threading.Thread(target=self._standby_deliver_hit_inner, args=(text,),
-                         name="standby-hit-deliver", daemon=True).start()
+        if self._handoff_waiting:
+            logger.info("standby hit skip（唤醒句在收口中，同句重复命中）: %r", text[:24])
+            return
+        self._handoff_waiting = True
+        self._handoff_cut_abs = None
+        logger.info("standby hit: %r → 唤醒句本地转完整句，收口即投递+换云", text[:40])
 
-    def _standby_deliver_hit_inner(self, text: str) -> None:
-        try:
-            self._on_sentence(text)   # 本地文本先入队（静默哨兵/投递全链）
-            # 回放重转兜底（22:24 实弹）：切点再精确也可能残留末字尾音，
-            # 云端重转成单独一句 → 二次投递。baseline=本地已投串；**本地
-            # 投递之后**才设，交棒后第一条云端 definite 整体包含于 baseline
-            # = 纯重转，丢。顺序倒置=把自己判成重转（22:40 唤醒失效实锤）。
-            try:
-                self._handoff_baseline = self._buf.strip_punct(text)
-                self._handoff_baseline_at = time.time()
-            except Exception:
-                self._handoff_baseline = ""
-        finally:
-            self._kick_reopen()   # 命中即开流（切点由 _reopen_stream 消费）
+    def _standby_handoff_close(self, text: str, cut_abs: int | None = None) -> None:
+        """唤醒句断句收口＝唯一投递点＋换 ASR 切点（流式/批量两档共用）。
 
-    def _handoff_cut_now(self) -> int:
-        """命中时刻的切点（环绝对字节位）：本地已转写内容之后、云端接管之前。
-
-        本地流式解码有 chunk 延迟——partial 出来时最后一段音频还没转写，
-        本地之后也不会再转（命中即切），必须交给云端。切点 = 已喂时长 −
-        末字起点 − 末字时长估计(0.5s)。**不设强制下限**：旧版 0.6s 下限
-        = 每次交棒都回放 0.6s 已投音频，云端重转成「小满/饱满」二次投递
-        （22:24 实弹连发两次）。上限 1.2s 防解码滞后异常时大段重灌；残余
-        重叠由 _handoff_baseline 整体包含判据兜底（见 feed_sentence）。
+        切点=唤醒句音频的**终点**：流式档收口回调就在音频帧道里，环尾即
+        句尾（唤醒句零重叠进云）；批量档收口后还走了转写耗时，按段尾时刻
+        反推环位（cut_abs 参数）。云端从切点接过之后的一切音频（静音/
+        第二句），唤醒句一个字节不给云。投递走线程（声纹/门链毫秒~百
+        毫秒级，不占音频帧道）；投完（一次性静默的唤醒哨兵已退静默）才
+        开云流——顺序即正确性：先投（哨兵退静默）再判对话态，persist
+        值守档仍在静默=不换（本地继续值守）。
         """
-        ring_tail = self._pcm_dropped + len(self._pcm_ring)
-        probe = getattr(self, "_standby_probe", None)
-        st = getattr(probe, "_stream", None) if probe is not None else None
-        fed = int(getattr(st, "fed_samples", 0) or 0)
-        tok = float(getattr(st, "last_token_end_s", 0.0) or 0.0)
-        back_s = 0.0
-        if fed > 0:
-            back_s = max(0.0, min(fed / 16000.0 - (tok + 0.5), 2.0))
-        back_b = min(len(self._pcm_ring), int(back_s * 32000))
-        return ring_tail - back_b
+        self._handoff_waiting = False
+        if cut_abs is None:
+            cut_abs = self._pcm_dropped + len(self._pcm_ring)
+        self._handoff_cut_abs = (cut_abs, time.time())
+        logger.info("standby handoff: 唤醒句收口（%r）→ 整句投递，随后换云",
+                    (text or "")[:24])
+        threading.Thread(target=self._standby_handoff_close_inner, args=(text,),
+                         name="standby-handoff-deliver", daemon=True).start()
+
+    def _standby_handoff_close_inner(self, text: str) -> None:
+        try:
+            if text and self._stream is None:
+                # 云端流已开（在飞重开恰好先到）= 这句音频云也在听：交给
+                # 云端投（主权在云），本地不再投，重复结构性不可能。
+                self._on_sentence(text)
+        finally:
+            # 一次性静默：命中已成立即唤醒——投递哨兵正常路径已退静默；
+            # 空文本（噪声句）哨兵不会触发，这里补退，唤醒不漏。
+            if self._in_silent() and not self._silent_persist:
+                self.end_silent_period(trigger="唤醒词")
+            # 仍静默=persist 值守档：本地就是它的 ASR，云流不开（开了也
+            # 没帧喂）。非静默=对话态，换云接后续话。
+            if not self._in_silent():
+                self._kick_reopen()
 
     def _standby_collect_background(self, text: str) -> None:
-        """流式道未命中收口：入值守背景账（与云路 _silent_collect 同账）。"""
+        """流式道未命中收口：入值守背景账（与云路 _silent_collect 同账）。
+
+        只在值守期收集：交棒后（对话态）本地不再是 ASR，这段音频归云端
+        转写，本地若照收一笔=同句两处记账（背景账 + 云事件）。"""
+        if not self._in_silent():
+            logger.info("standby probe flush ignore (非值守期，归云端): %r",
+                        text[:30])
+            return
         self._silent_buf.append((time.time(), f"{_unknown_speaker()}：{text}"))
         logger.info("standby probe flush (silent bg): %r", text[:30])
 
@@ -1498,10 +1454,10 @@ class WebVoiceSession:
                              voice_window: tuple | None = None) -> None:
         """段裁判：本地转写→唤醒判定→**文本交接**（2026-12-09 zhp 定）。
 
-        命中→本地文本直接投递（走 _on_sentence 全链=声纹/回声闸/队列/
-        值守哨兵复用，本地 CER 误差不进正账的承诺由「正账只有云文本」
-        调整为「本地 1.6% 上界够用，zhp 拍板直接投」），随后懒开云流
-        接后续话——零重转写零 preroll 截头零重复投递。
+        命中→走收口交棒（_standby_handoff_close：整段投递一次 + 换云）。
+        投递走 _on_sentence 全链=声纹/回声闸/队列/值守哨兵复用，本地 CER
+        误差不进正账的承诺由「正账只有云文本」调整为「本地 1.6% 上界够用，
+        zhp 拍板直接投」。
         收口未命中→文本进 _silent_buf（值守背景收集，与云路同账）。"""
         try:
             text = self._standby_local_asr.transcribe(pcm, 16000)
@@ -1549,32 +1505,22 @@ class WebVoiceSession:
                 self._silent_buf.append((time.time(),
                                          f"{_unknown_speaker()}：{text}"))
             return
-        logger.info("standby local: 唤醒命中 %s → 本地文本直接投递+开流接后续", kw)
-        # 切点（2026-12-10 命中即切同构）：批量档段已收口 0.8s+转写耗时，
-        # 环尾距段尾 = 那段时间——切点放回段尾前 0.3s（重叠由队列前缀对账
-        # 剥掉），防开流回放落到陈旧断流锚上重灌整环。
+        logger.info("standby local: 唤醒命中 %s → 整段投递，随后换云", kw)
+        # 批量档（SenseVoice）语义上已是「段收口后才裁判」：与流式档的
+        # 句尾收口同构——整段投一次，投完换云。切点=段尾时刻反推的环位
+        # （收口→裁判之间隔了转写耗时；用环尾会把这段新话也跳过=丢第二
+        # 句开头）。投递走 _on_sentence 全链（wrapper 自带串行闸，裁判
+        # 线程与外层锁的二次加锁死锁史见 2026-12-09 定位）。
+        _cut = None
         try:
             _t_close = (voice_window[1] if voice_window and voice_window[1]
                         else time.time())
-            _back_s = max(0.6, (time.time() - _t_close) + 0.3)
-            _ring_tail = self._pcm_dropped + len(self._pcm_ring)
-            self._handoff_cut_abs = (
-                max(self._pcm_dropped, _ring_tail - int(_back_s * 32000)),
-                time.time(),
-            )
+            _back_b = int(max(0.0, time.time() - _t_close) * 32000)
+            _cut = max(self._pcm_dropped,
+                       self._pcm_dropped + len(self._pcm_ring) - _back_b)
         except Exception:
-            self._handoff_cut_abs = None   # 最小态无环账（测试桩）：退回旧锚路
-        # 直调 _on_sentence：wrapper 自带 _sentence_gate_lock 串行闸（值守
-        # 投递线程 vs 云 reader 线程毫秒互斥）。此前裁判自持外层锁再进
-        # wrapper=同线程二次加锁，threading.Lock 非重入 → 裁判线程死锁
-        # 持锁，云路全部堵死（2026-12-09 定位）。单点加锁即串行，无需外层。
-        self._on_sentence(text)
-        try:
-            self._handoff_baseline = self._buf.strip_punct(text)   # 投递后设（同序教训）
-        except Exception:
-            self._handoff_baseline = ""
-        self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
-
+            _cut = None   # 最小态无环账（测试桩）：退回收口时刻环尾
+        self._standby_handoff_close(text, cut_abs=_cut)
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
         """睡着期开流判定；流开着/本地档/VAD 不可用一律放行（见上注释）。"""
         if self._stream is not None:
@@ -1588,7 +1534,7 @@ class WebVoiceSession:
         # StandbyStreamProbe），partial 含唤醒词→当下交棒+开流接后续话；
         # 未命中收口→进值守背景账。模型缺失/开关关自动回退现行为
         # （宁可烧钱不能聋）。播报期弃权（TTS 自食防线）。
-        if self._in_silent():
+        if self._in_silent() or self._handoff_waiting:
             if self._standby_local_active():
                 if self._stream_creating:
                     return True   # 开流中：帧照走 preroll，云流就绪即接管
@@ -1598,6 +1544,10 @@ class WebVoiceSession:
                 # 空判幽灵）。值守期幻听帧只花本地 CPU 不烧钱——宁误转不漏
                 # 唤醒；rms 低于地板的段收口即弃（'ま。'级乱码同此杀）。
                 self._standby_local_gate(pcm, bool(vad_speech))
+                # 值守期断流锚不做账：本档换云只认交棒切点（收口时刻环尾），
+                # 锚若留在值守期首个人声帧=陈旧几分钟，预算/退避挡下后重试
+                # 会从旧锚整环回放（唤醒句重灌云端=重复投递）。
+                self._closed_onset_ring_pos = None
                 return False      # 值守期一律不开云流
             # 本地层不可用（模型缺失/构建失败）：真回退云流——帧放行走原开流
             # 链（门开即懒开流）。此前落进旧 ASR_GATE 门+关流=值守期整段聋
@@ -1925,6 +1875,10 @@ class WebVoiceSession:
         self._kick_idle_close()
 
     def _kick_reopen(self) -> None:
+        if self._handoff_waiting:
+            return   # 唤醒句收口中：云端从收口点接管（见 _standby_handoff_close）
+        if self._stream is not None:
+            return   # 流已在位（重开线程抢先/对话态）：没有要补开的东西
         if self._stream_creating:
             return
         # 日预算闸（2026-12-03）：当日云端流累计超预算 → 拒开（当日休眠，
@@ -1986,8 +1940,8 @@ class WebVoiceSession:
                     _handoff_cut: int | None = None
                     _hc = getattr(self, "_handoff_cut_abs", None)
                     if onset is None and _hc and time.time() - _hc[1] < 10.0:
-                        # 值守命中交棒开流：切点=命中时刻算好的绝对位。
-                        # 10s 时效：预算/退避挡下后重试不能用旧切点。
+                        # 唤醒句收口切点（=收口时刻环尾）。10s 时效：预算/
+                        # 退避挡下后重试不再补喂旧音频（直接活喂即可）。
                         self._handoff_cut_abs = None
                         _handoff_cut = max(self._pcm_dropped,
                                            min(_hc[0], self._pcm_dropped + len(self._pcm_ring)))
@@ -2000,7 +1954,7 @@ class WebVoiceSession:
                             stream.feed(data)
                             zero_abs = self._pcm_dropped + start_b
                             logger.info(
-                                "voice-asr handoff replay: %.1fs（停顿切点，零重叠）",
+                                "voice-asr handoff replay: %.1fs（唤醒句收口切点）",
                                 len(data) / 32000.0,
                             )
                         if self._preroll:
@@ -2329,16 +2283,6 @@ class WebVoiceSession:
         # 11:48 实弹改制：裸 coverage（≥0.5）对虚词中文系统性虚高——真人
         # 短句「我想看一」对任意播报文本都撞 0.75 被误杀，播报中字幕开不
         # 出来（「无法正常转写」主诉）；逐字包含才是残段的无歧义签名。
-        _trimmed0 = self._handoff_trim_cloud(text or "")
-        if _trimmed0 != (text or ""):
-            # 交棒区云端重听：只留增量；整条重听=刷新活性后丢弃（不显字幕、
-            # 不进队列——与 definite 侧同一判据，22:24 双投根修层之二）
-            self._last_asr_activity_at = time.time()
-            self._last_partial_new_at = time.time()
-            if not (_trimmed0 or "").strip():
-                logger.info("handoff trim drop (partial): %r", (text or "")[:24])
-                return
-            text = _trimmed0
         _t0 = (text or "").strip()
         _t0_is_echo = bool(_t0) and echo.residue_hit(
             _t0, self._recent_echo_window(), min_len=6
@@ -3773,15 +3717,6 @@ class WebVoiceSession:
         从 _on_sentence 挪进本方法做耗时统计，但漏了接线（无人调用、
         definite 不进队列）——恢复 _on_sentence 尾部调用并补回入队首行。
         """
-        # 交棒回放重转兜底：云端 definite 与本地已投文本的重叠部分剥掉
-        # （纯重听整条丢、末字重叠/唤醒词重头剥前缀）。22:24『小满/饱满』
-        # 双投的根修层；裁剪逻辑见 _handoff_trim_cloud。
-        _trimmed = self._handoff_trim_cloud(text or "")
-        if _trimmed != (text or ""):
-            logger.info("handoff trim (definite): %r -> %r", (text or "")[:24], _trimmed[:24])
-        if not (_trimmed or "").strip():
-            return
-        text = _trimmed
         self._buf.feed_sentence(text)   # 写入转写队列（重复由队列结构消灭）
         self._last_definite_at = time.time()   # 投递延迟打点：definite 到达时刻
         dt_total = (time.time() - self._first_partial_perf_at) if self._first_partial_perf_at else 0.0
@@ -3997,7 +3932,6 @@ class WebVoiceSession:
         if not ok:
             return
         self._flush_fire_reason = reason
-        final = True
         _flush_speaker = self._pending_speaker  # 组装出队文本前捕获（下面清空）
         _flush_label = self._pending_speaker_label or _unknown_speaker()
         # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
@@ -4304,8 +4238,7 @@ class WebVoiceSession:
         if _probe is not None:
             _probe.rearm()   # 流式探针复位（上一轮状态全作废）
         self._handoff_cut_abs = None
-        self._handoff_baseline = ""
-        self._handoff_baseline_at = 0.0
+        self._handoff_waiting = False
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})

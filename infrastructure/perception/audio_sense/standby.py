@@ -84,6 +84,7 @@ class StandbyStreamProbe:
     STALE_S = 60.0              # partial 陈旧界：语音锚太老不入账
 
     def __init__(self, stream, *, rms_fn, keywords_fn, on_hit, on_background,
+                 on_close=None,
                  quiet_fn=standby_quiet_end, min_rms_fn=standby_min_rms,
                  max_s_fn=standby_max_utterance_s):
         self._stream = stream
@@ -91,6 +92,10 @@ class StandbyStreamProbe:
         self._keywords_fn = keywords_fn
         self._on_hit = on_hit
         self._on_background = on_background
+        # 命中句收口回调（2026-12-10 换 ASR 终稿）：命中只投递本地文本、
+        # 解码器继续转同一句；句尾静音收口时回调——会话此刻开云流、rearm
+        # 本探针。唤醒句音频整句归本地，云端一句不同时听（零重叠）。
+        self._on_close = on_close
         self._quiet_s = quiet_fn
         self._min_rms = min_rms_fn
         self._max_s = max_s_fn
@@ -132,12 +137,10 @@ class StandbyStreamProbe:
                 if kw:
                     self.hit_at = now
                     hit_text = text
-                    # 命中即交棒（2026-12-10 终版）：会话侧同步算切点、开云流、
-                    # rearm 本探针。**不在这里 reset**——reset 由 on_hit 侧
-                    # 统一做（切点需要读取本帧解码状态：fed 采样+末字时间戳，
-                    # 先 reset 会把这些清零，切点退化成固定余量）。
+                    # 命中＝唤醒句归本地：投递本地文本，**解码器不重置**，
+                    # 同一句继续本地转（尾巴不能丢），收口时才换云端。
                     logger.info(
-                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 命中即切",
+                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 唤醒句归本地",
                         kw, hit_text[:20])
                     self._on_hit(hit_text)
                     return
@@ -147,15 +150,22 @@ class StandbyStreamProbe:
             flushed = self.partial
             stale = now - self.last_voice > self.STALE_S
             phantom = self.peak_rms < self._min_rms()
-            if stale or phantom:
+            if self.hit_at and self._on_close is not None:
+                # 命中句收口＝换 ASR 的切点，**无条件通知且原样交回**：它
+                # 承载「换 ASR」（投递+开云流）与唤醒句本身，都不能挂噪声
+                # 判据——phantom 判丢弃=喊了唤醒词没人应（宁误转不漏唤醒；
+                # 交空串=会话永远停在等收口态、唤醒永不生效）。
+                # stale/phantom 只留痕供取证。
+                logger.info("standby probe: 唤醒句收口（%r）→ 交回会话"
+                            "（stale=%s phantom=%s）",
+                            flushed[:24], stale, phantom)
+                self._on_close(flushed)
+            elif stale or phantom:
                 logger.info(
                     "standby probe flush dropped: stale=%s phantom=%s "
                     "peak_rms=%.0f text=%r",
                     stale, phantom, self.peak_rms, flushed[:20])
             else:
-                # 命中后探针已被会话 rearm（hit_at 归零、解码器重置）——此处
-                # 到达的 partial 都是交棒后的新声音，按背景账处理（与云路同
-                # 账；是否唤醒由云端转写撞关键词决定，本地不再二次裁判）。
                 self._on_background(flushed)
             self._stream.reset()
             self.partial = ""
