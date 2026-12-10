@@ -221,3 +221,6 @@ config/module_event_types.yaml
 config/module_data/
 # 内部商业化 rollout 方案（定价/收入线），不出公开仓
 specs/mac-product-commercial-rollout.md
+
+# experiments/：本地实验与活钥匙，永不入库
+eperiments/
