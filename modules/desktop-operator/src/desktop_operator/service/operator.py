@@ -28,6 +28,7 @@ from desktop_operator.events.pusher import EventPusher
 from desktop_operator.events.watcher import Poll, SessionWatcher
 from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask, text_hash
 from desktop_operator.safety.state import ExclusiveLock, SendLog, StopToken, Tracer
+from desktop_operator.scene import Scene
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,17 @@ TOOLS: dict[str, Tool] = {
                    "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
                    {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
     "release": Tool("把我们切过去的会话切回用户原来开着的那个（要等用户停手）。", {}, side_effect=True),
+    "scene": Tool("把前台应用的窗口拍成「场景包」：一张带 0–200 标尺的图（上半全窗口、下半鼠标周边放大）+ 元素清单。"
+                  "通用兜底：微信专用工具做不了的界面操作，先 scene 看一眼再动手；它不认识应用，任何窗口都能用。",
+                  {"raw": "只有人带它才有用：元素文字给原文"}),
+    "click": Tool("按场景包点一下前台应用：spec 填 e编号（清单里的元素，模块点它的精确中心）或 x·y（0–200 坐标，场景图边缘的标尺）。"
+                  "点之前会重验界面没变，变了就拒点，要重新 scene。",
+                  {"spec": "e12 或 62·88"}, side_effect=True),
+    "type": Tool("往前台应用的输入焦点打字（真实按键逐字投给前台进程）。先用 click 点中输入框再打。",
+                 {"text": "要打的字"}, side_effect=True),
+    "key": Tool("给前台应用按一个键：return、escape、tab、cmd+a 这种写法。", {"spec": "键名，可带修饰键"}, side_effect=True),
+    "scroll": Tool("在前台窗口滚轮滚动：正数向下、负数向上，一格约三行。不需要抢前台。",
+                   {"clicks": "滚几格", "at": "可选，滚动位置 x·y（0–200）"}, side_effect=True),
     "clear_draft": Tool("（只有人）清空当前输入框里的草稿。框里可能是没发出去的话，智能体不能清；只清现在开着的会话的输入框，不切会话。",
                         {}, human_only=True, side_effect=True),
     "debug_red": Tool("（只有人）诊断：看一个布局区域里红色连通块在哪，排角标探针用的。", {"region": "布局区域名；省略=整窗"}, human_only=True),
@@ -351,6 +363,30 @@ class Operator:
 
     def release(self, *, caller: str = AGENT) -> dict[str, Any]:
         return self._require().release()
+
+    # ---- 通用场景兜底（不认识应用：对前台窗口出场景包、按模型的话动手） ----------
+
+    def _scene_tool(self) -> "Scene":
+        scene = getattr(self, "_scene", None)
+        if scene is None:
+            scene = self._scene = Scene(self.home / "scene")
+        return scene
+
+    def scene(self, *, caller: str = AGENT, raw: bool = False) -> dict[str, Any]:
+        want_raw = bool(raw) and caller == HUMAN
+        return self._scene_tool().take(mask_text=None if want_raw else (lambda t: mask(t) if t else ""))
+
+    def click(self, *, caller: str = AGENT, spec: str) -> dict[str, Any]:
+        return self._scene_tool().click(spec)
+
+    def type(self, *, caller: str = AGENT, text: str) -> dict[str, Any]:
+        return self._scene_tool().type_text(text)
+
+    def key(self, *, caller: str = AGENT, spec: str) -> dict[str, Any]:
+        return self._scene_tool().press(spec)
+
+    def scroll(self, *, caller: str = AGENT, clicks: int = 3, at: str | None = None) -> dict[str, Any]:
+        return self._scene_tool().scroll(int(clicks), at)
 
     def clear_draft(self, *, caller: str = HUMAN) -> dict[str, Any]:
         return self._require().clear_draft()

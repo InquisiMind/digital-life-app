@@ -1,0 +1,182 @@
+"""通用场景兜底的单元测试：解析、换算、指纹重验、渲染冒烟。不碰真机。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from desktop_operator.errors import OperatorError
+from desktop_operator.scene import Scene, parse_point, parse_spec, sig_similar
+from tests.perception_helpers import canvas, make_frame, make_target, rect
+from wechat_perception.elements import Element
+from wechat_perception.scene_pack import inventory, render_pack
+
+
+class _FakeFrame:
+    """最小 Frame：够 extract/inventory/render_pack 用。"""
+
+    def __init__(self, rgba, target):
+        self._rgba = rgba
+        self.target = target
+
+    @property
+    def scale_x(self):
+        return float(self.target.scale)
+
+    @property
+    def scale_y(self):
+        return float(self.target.scale)
+
+    def pixels(self):
+        return self._rgba
+
+    def to_pixels(self, box):
+        l, t, r, b = box
+        s = self.target.scale
+        ox, oy = self.target.bounds[0], self.target.bounds[1]
+        return (int(round((l - ox) * s)), int(round((t - oy) * s)), int(round((r - ox) * s)), int(round((b - oy) * s)))
+
+
+def _element(idx, box, text="", sig="", kind="text", source="ocr"):
+    return Element(id=f"e{idx}", box=box, kind=kind, text=text, source=source, confidence=1.0, sig=sig)
+
+
+def _sig_value(v: float) -> str:
+    return "[" + ",".join(str(v) for _ in range(64)) + "]"
+
+
+def test_parse_point_and_spec():
+    assert parse_point("62·88") == (62, 88)
+    assert parse_point("63,45") == (63, 45)
+    assert parse_point(" 123，45 ") == (123, 45)
+    assert parse_spec("e12") == ("element", "e12")
+    assert parse_spec("62·88") == ("point", "62·88")
+    with pytest.raises(OperatorError):
+        parse_point("abc")
+    with pytest.raises(OperatorError):
+        parse_point("300·10")
+    with pytest.raises(OperatorError):
+        parse_spec("12")
+
+
+def test_sig_similar():
+    assert sig_similar(_sig_value(10), _sig_value(15))
+    assert not sig_similar(_sig_value(10), _sig_value(80))
+    assert not sig_similar("", _sig_value(10))
+    assert not sig_similar("[1,2]", "[1,2,3]")
+
+
+def _target_at(width=400.0, height=300.0, origin=(100.0, 100.0), pid=4242):
+    from wechat_perception.types import WindowTarget
+
+    return WindowTarget(pid=pid, bundle_id="com.test.app", app_name="微信", window_id=1, title="测试",
+                        bounds=(origin[0], origin[1], origin[0] + width, origin[1] + height), scale=2.0, on_screen=True)
+
+
+def _make_scene(tmp_path, target, extractor=None, pid=4242):
+    def resolver():
+        return _target_at(width=target.bounds[2] - target.bounds[0], height=target.bounds[3] - target.bounds[1],
+                          origin=(target.bounds[0], target.bounds[1]), pid=pid)
+
+    frame = _FakeFrame(canvas(target.bounds[2] - target.bounds[0], target.bounds[3] - target.bounds[1], (240, 240, 240)), target)
+    clicks: list[tuple] = []
+
+    def capture(t):
+        return frame
+
+    scene = Scene(tmp_path, resolver=resolver, capture=capture,
+                  extractor=extractor or (lambda f: [_element(1, (100.0, 100.0, 140.0, 120.0), "按钮", sig=_sig_value(20.0))]),
+                  poster=clicks.append, keys=_FakeKeys())
+    return scene, clicks
+
+
+class _FakeKeys:
+    def __init__(self):
+        self.typed = []
+        self.pressed = []
+
+    def post_text(self, pid, text, **kwargs):
+        self.typed.append((pid, text))
+
+    def post(self, pid, key, mods=(), **kwargs):
+        self.pressed.append((pid, key, tuple(mods)))
+
+
+def test_take_masks_text_for_agent(tmp_path):
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    out = scene.take(mask_text=lambda t: "S(2#abcd)" if t else "")
+    assert out["app"] == "微信"
+    assert out["elements"][0]["text"] == "S(2#abcd)"
+    assert out["count"] == 1
+    assert Path(out["pack"]).exists()
+
+
+def test_click_element_revalidates_and_posts(tmp_path):
+    target = _target_at()
+    scene, clicks = _make_scene(tmp_path, target)
+    scene.take()
+    res = scene.click("e1")
+    assert res["ok"] is True
+    # 元素中心 (120,110) 是全局点，直接点它
+    assert clicks == [(120.0, 110.0)]
+    # 0–200 坐标路：窗口 400x300 @ (100,100)，(100,150) → 全局 (100+200, 100+225)
+    scene.click("100·150")
+    assert clicks[-1] == (300.0, 325.0)
+
+
+def test_click_refuses_when_element_gone(tmp_path):
+    target = _target_at()
+    scene, clicks = _make_scene(tmp_path, target)
+    scene.take()  # 清单里有 e1
+    scene._extract = lambda f: []  # 下一次抽取什么都没有了
+    with pytest.raises(OperatorError) as exc:
+        scene.click("e1")
+    assert exc.value.code == "scene_changed"
+    assert clicks == []
+
+
+def test_click_refuses_when_app_changed(tmp_path):
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    scene.take()
+    scene._resolver = lambda: _target_at(pid=9999)
+    with pytest.raises(OperatorError) as exc:
+        scene.click("e1")
+    assert exc.value.code == "app_changed"
+
+
+def test_click_needs_scene_first(tmp_path):
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    with pytest.raises(OperatorError) as exc:
+        scene.click("e1")
+    assert exc.value.code == "no_scene"
+
+
+def test_type_key_scroll(tmp_path):
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    scene.take()
+    keys = scene._keys
+    scene.type_text("你好")
+    assert keys.typed == [(4242, "你好")]
+    scene.press("return")
+    assert keys.pressed == [(4242, "return", ())]
+    res = scene.scroll(-3)
+    assert res["scrolled"] == -3
+
+
+def test_render_pack_smoke(tmp_path):
+    target = _target_at()
+    rgba = canvas(400.0, 300.0, (240, 240, 240))
+    rect(rgba, (40.0, 40.0, 60.0, 55.0), (20, 20, 20))
+    frame = _FakeFrame(rgba, target)
+    els = [_element(1, (140.0, 140.0, 160.0, 155.0), "发送")]
+    pack = render_pack(frame, els, mouse_frac=(0.5, 0.5), out_dir=tmp_path, stem="t1")
+    assert pack.exists()
+    inv = inventory(frame, els, mouse_frac=(0.5, 0.5))
+    assert inv["elements"][0]["coord"] == [25, 32]  # 中心 (150,147.5) → (50/400*200, 47.5/300*200)
+    assert inv["mouse"]["coord"] == [100, 100]

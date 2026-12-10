@@ -77,3 +77,47 @@ def register(mcp, remote: Remote) -> None:
     def wechat_release() -> dict[str, Any]:
         """把我们切过去的会话切回用户原来开着的那个（要等用户停手）。"""
         return remote.call("release")
+
+    # ---- 通用场景兜底（不认识应用；微信收发请用上面的 wechat_* 专用工具） ----
+
+    @mcp.tool()
+    def screen_scene() -> dict[str, Any]:
+        """【通用兜底】把当前前台应用的窗口拍成「场景包」，专用工具做不了的界面操作用它。
+
+        返回一张图（上半=窗口全图，下半=鼠标周边放大查看窗）+ 元素清单。
+        图上只有一套坐标系：全局 0–200 的整数标尺，数字写在图的上边缘和左边缘，
+        查看窗边缘的数字也是同一套全局坐标；黑签「鼠标 x·y」是当前鼠标位置。
+        决定点哪里：优先 点 e编号（清单里的元素，模块点它的精确中心）；
+        清单里没有合适的元素就 点 x·y（0–200 的整数，对照边缘标尺估）。
+        元素文字按隐私纪律是掩码，位置和编号是全的，够你决定点哪个。"""
+        return remote.call("scene")
+
+    @mcp.tool()
+    def screen_click(
+        spec: Annotated[str, Field(description="点哪里：e12（场景包清单里的元素编号）或 62·88（0–200 坐标，x 在前 y 在后）")],
+    ) -> dict[str, Any]:
+        """按 screen_scene 的场景包点一下前台应用。模块负责换算成真实点击，
+        点之前会重验界面没变（变了会拒点并要求重新 scene，不要硬点）。"""
+        return remote.call("click", {"spec": spec})
+
+    @mcp.tool()
+    def screen_type(
+        text: Annotated[str, Field(description="要打的字，一整段")],
+    ) -> dict[str, Any]:
+        """往前台应用的输入焦点打字（真实按键逐字投给前台进程）。先用 screen_click 点中输入框再打。"""
+        return remote.call("type", {"text": text})
+
+    @mcp.tool()
+    def screen_key(
+        spec: Annotated[str, Field(description="键名，可带修饰键：return、escape、tab、delete、cmd+a、cmd+v 这种写法")],
+    ) -> dict[str, Any]:
+        """给前台应用按一个键或组合键。"""
+        return remote.call("key", {"spec": spec})
+
+    @mcp.tool()
+    def screen_scroll(
+        clicks: Annotated[int, Field(description="滚几格：正数向下、负数向上，一格约三行")],
+        at: Annotated[str | None, Field(description="可选，滚动位置 x·y（0–200）；省略滚窗口中部")] = None,
+    ) -> dict[str, Any]:
+        """在前台窗口里滚轮滚动。"""
+        return remote.call("scroll", {"clicks": clicks, "at": at})

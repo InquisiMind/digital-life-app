@@ -92,6 +92,26 @@ def cmd_release(args, channel) -> dict:
     return channel.call("release", caller=args.caller)
 
 
+def cmd_scene(args, channel) -> dict:
+    return channel.call("scene", {"raw": bool(args.raw)}, caller=args.caller)
+
+
+def cmd_click(args, channel) -> dict:
+    return channel.call("click", {"spec": args.spec}, caller=args.caller)
+
+
+def cmd_type(args, channel) -> dict:
+    return channel.call("type", {"text": args.text}, caller=args.caller)
+
+
+def cmd_key(args, channel) -> dict:
+    return channel.call("key", {"spec": args.spec}, caller=args.caller)
+
+
+def cmd_scroll(args, channel) -> dict:
+    return channel.call("scroll", {"clicks": args.clicks, "at": args.at}, caller=args.caller)
+
+
 def cmd_events(args, channel) -> dict:
     return channel.call("events", {"since": args.since, "wait_s": args.wait, "limit": args.limit}, caller=args.caller)
 
@@ -509,6 +529,22 @@ def build_parser() -> argparse.ArgumentParser:
     inner.add_parser("off", help="停止监控，服务接着待命")
     inner.add_parser("status", help="看监控现状")
     sub.add_parser("release", help="切回用户原来开着的会话").set_defaults(func=cmd_release)
+    p = sub.add_parser("scene", help="把前台应用拍成场景包（0–200 标尺的图 + 元素清单；通用兜底）")
+    p.add_argument("--raw", action="store_true", help="元素文字给原文（默认掩码）")
+    p.set_defaults(func=cmd_scene)
+    p = sub.add_parser("click", help="按场景包点一下：e12 或 62·88（0–200 坐标）")
+    p.add_argument("spec", help="e12 或 62·88")
+    p.set_defaults(func=cmd_click)
+    p = sub.add_parser("type", help="往前台应用的输入焦点打字")
+    p.add_argument("text")
+    p.set_defaults(func=cmd_type)
+    p = sub.add_parser("key", help="给前台应用按一个键：return / escape / cmd+a")
+    p.add_argument("spec", help="键名，可带修饰键")
+    p.set_defaults(func=cmd_key)
+    p = sub.add_parser("scroll", help="在前台窗口滚轮滚动（正数向下）")
+    p.add_argument("clicks", type=int, nargs="?", default=3)
+    p.add_argument("--at", default=None, help="滚动位置 x·y（0–200）；省略滚窗口中部")
+    p.set_defaults(func=cmd_scroll)
     sub.add_parser("clear", help="清空当前输入框里的草稿（只有人能用）").set_defaults(func=cmd_clear)
     sub.add_parser("allow", help="放行一个名单外的会话").add_argument("chat")
     sub.choices["allow"].set_defaults(func=cmd_allow)
