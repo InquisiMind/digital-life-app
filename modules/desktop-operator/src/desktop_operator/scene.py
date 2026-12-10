@@ -148,6 +148,7 @@ class _Last:
     """上一次 scene 的现场：点击/打字都以它为参照。"""
 
     pid: int
+    window_id: int
     bounds: tuple[float, float, float, float]
     by_id: dict[str, Element]
 
@@ -199,7 +200,8 @@ class Scene:
         mouse = self._cursor(target.bounds)
         self._seq += 1
         pack = render_pack(frame, elements, mouse_frac=mouse, out_dir=self._out, stem=f"scene-{self._seq:03d}")
-        self._last = _Last(pid=target.pid, bounds=tuple(float(v) for v in target.bounds), by_id={el.id: el for el in elements})
+        self._last = _Last(pid=target.pid, window_id=target.window_id, bounds=tuple(float(v) for v in target.bounds),
+                           by_id={el.id: el for el in elements})
         inv = inventory(frame, elements, mouse_frac=mouse)
         if mask_text is not None:
             for el in inv["elements"]:
@@ -268,6 +270,13 @@ class Scene:
             raise OperatorError("还没有场景：先 scene 看一眼再动手", code="no_scene")
         if target.pid != self._last.pid:
             raise OperatorError("前台应用不是刚才 scene 时的那个：重新 scene 再动手", code="app_changed")
+        if target.window_id != self._last.window_id:
+            # scene 当时的参照系是它实际选中的那扇窗（幽灵窗换窗后的真窗，网易云实测
+            # 解析器永远先给更大的恒黑假窗）。操作和回读都得钉在那扇上，坐标才对得上。
+            for cand in self._alternates(target):
+                if cand.pid == target.pid and cand.window_id == self._last.window_id:
+                    return cand, self._last
+            raise OperatorError("scene 时那扇窗不在了：重新 scene 再动手", code="app_changed")
         return target, self._last
 
     def _to_global(self, target, x: int, y: int):

@@ -181,6 +181,36 @@ def test_click_needs_scene_first(tmp_path):
     assert exc.value.code == "no_scene"
 
 
+def test_click_pins_to_scene_window_not_phantom(tmp_path):
+    """scene 换到真窗后，click 的回读和坐标也得钉在真窗上（网易云实测：解析器永远先给幽灵窗）。"""
+    from wechat_perception.types import WindowTarget
+
+    def _t(window_id, w, h):
+        return WindowTarget(pid=4242, bundle_id="com.test.app", app_name="测试", window_id=window_id,
+                            title="", bounds=(100.0, 100.0, 100.0 + w, 100.0 + h), scale=2.0, on_screen=True)
+
+    phantom, real = _t(2, 800.0, 600.0), _t(1, 400.0, 300.0)  # 假窗比真窗大
+    real_rgba = canvas(400.0, 300.0, (240, 240, 240))
+    rect(real_rgba, (40.0, 40.0, 60.0, 55.0), (20, 20, 20))  # 有内容才不像幽灵
+    frames = {phantom.window_id: _FakeFrame(canvas(800.0, 600.0, (5, 5, 5)), phantom),
+              real.window_id: _FakeFrame(real_rgba, real)}
+    grabbed: list[int] = []
+    clicks: list[tuple] = []
+
+    def capture(t):
+        grabbed.append(t.window_id)
+        return frames[t.window_id]
+
+    scene = Scene(tmp_path, resolver=lambda: phantom, alternates=lambda first: [phantom, real], capture=capture,
+                  extractor=lambda f: [_element(1, (100.0, 100.0, 140.0, 120.0), "按钮")], poster=clicks.append,
+                  keys=_FakeKeys())
+    scene.take()  # 主候选是幽灵窗，take 换到真窗 window_id=1
+    grabbed.clear()
+    scene.click("e1")  # 回读不许再抓幽灵窗（空帧会让守卫误喊「界面变了」）
+    assert grabbed == [1]
+    assert clicks == [(120.0, 110.0)]  # 元素中心按真窗坐标落点
+
+
 def test_type_key_scroll(tmp_path):
     target = _target_at()
     scene, _ = _make_scene(tmp_path, target)
