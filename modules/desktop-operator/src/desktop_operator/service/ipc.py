@@ -17,6 +17,7 @@ from typing import Any
 
 from desktop_operator.errors import OperatorError
 from desktop_operator.service.operator import AGENT, HUMAN
+from wechat_perception.objc_pool import autorelease
 
 logger = logging.getLogger(__name__)
 
@@ -75,18 +76,21 @@ class Server:
         with conn:
             conn.settimeout(30.0)
             try:
-                raw = _read_line(conn)
-                request = json.loads(raw.decode("utf-8")) if raw else {}
-                if not isinstance(request, dict):
-                    raise ValueError("请求不是对象")
-                method = str(request.get("method") or "")
-                caller = str(request.get("caller") or HUMAN)
-                if method == "shutdown" and caller == HUMAN:
-                    response: dict[str, Any] = {"ok": True, "result": {"shutting_down": True}}
-                    self.exit_code = self._shutdown_code
-                    self._stop.set()
-                else:
-                    response = self.operator.dispatch(method, request.get("params") or {}, caller=caller)
+                # 工单线程没有主线程自带的释放池：一次发送要拍好几帧、识别好几次，
+                # 不包池这些 ObjC 对象就得等线程退出才放（12-10 footprint 事故同源）。
+                with autorelease():
+                    raw = _read_line(conn)
+                    request = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(request, dict):
+                        raise ValueError("请求不是对象")
+                    method = str(request.get("method") or "")
+                    caller = str(request.get("caller") or HUMAN)
+                    if method == "shutdown" and caller == HUMAN:
+                        response: dict[str, Any] = {"ok": True, "result": {"shutting_down": True}}
+                        self.exit_code = self._shutdown_code
+                        self._stop.set()
+                    else:
+                        response = self.operator.dispatch(method, request.get("params") or {}, caller=caller)
             except (ValueError, OSError) as exc:
                 response = {"ok": False, "error": {"code": "bad_request", "message": str(exc)}}
             except Exception:  # noqa: BLE001 - 一个连接出问题不能拖垮服务

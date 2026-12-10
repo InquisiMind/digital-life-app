@@ -27,6 +27,7 @@ from typing import Any
 
 from desktop_operator.config import EventPolicy
 from desktop_operator.events.inbox import MESSAGE, PREVIEW, InboundEvent, Inbox
+from wechat_perception.objc_pool import autorelease
 
 logger = logging.getLogger(__name__)
 
@@ -440,7 +441,10 @@ class SessionWatcher:
         while not self._stop.is_set():
             started = self._clock()
             try:
-                with self._guard:  # 和会动应用的操作排成一队，不在切换到一半的时候读
+                # 每轮一个 ObjC 自动释放池：监听线程长活，pyobjc 对象（CGImage/
+                # Vision 请求）没有池就压到线程结束才放，footprint 一路涨
+                # （12-10 事故：0.5s 一轮，10 分钟 2.9GB）。池和操作锁在同一层。
+                with autorelease(), self._guard:  # 和会动应用的操作排成一队，不在切换到一半的时候读
                     self.tick()
                     if self._after_tick is not None:
                         self._after_tick()
