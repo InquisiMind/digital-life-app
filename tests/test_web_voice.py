@@ -2089,7 +2089,8 @@ def test_ledger_consumed_definite_dropped_in_enforce(cfg, monkeypatch):
 
 
 def test_ledger_shadow_keeps_behavior_unchanged(cfg, monkeypatch):
-    """shadow（缺省）：判定只进日志，已消费定稿照旧入队——行为零变化。"""
+    """shadow（env 显式降档用，12-10 起缺省 enforce）：判定只进日志，
+    已消费定稿照旧入队。"""
     monkeypatch.setenv("ASR_LEDGER_MODE", "shadow")
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
@@ -2538,3 +2539,29 @@ def test_ledger_mode_default_enforce(monkeypatch):
     assert s._ledger_mode() == "shadow"      # env 覆盖仍在（观察/止血用）
     monkeypatch.setenv("ASR_LEDGER_MODE", "off")
     assert s._ledger_mode() == "off"
+
+
+def test_ledger_late_reemission_dropped_live_queue_untouched(cfg, monkeypatch):
+    """迟到重出稿案锁（12-10 上午实弹 5387）：云端同区间坐标 74s 后重吐已
+    投递内容（断句/标点还变了、且含唤醒词）→ enforce 入口即弃；在途新话
+    不受牵连，重复文本不得二次上屏/二次唤醒。"""
+    monkeypatch.setenv("ASR_LEDGER_MODE", "enforce")
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    session._consumed_abs_hi = 40000          # [0, 40k) 已投递消费
+    session._buf.feed_sentence("在途新话。")   # 队列里占位的新内容
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        # 迟到重出稿：同已消费区间（ed=1000*32 ≤ 水位），断句与原版不同
+        session._on_sentence(
+            "小马你的待办太多了我觉得你每天晚上总结要重新调整一下",
+            bg_ms=0, ed_ms=1000)
+        session._flush_pending(force=True)
+    assert "小马你的待办" not in (session._buf.pending_content() or "")
+    sent = [d for d in pushed if d.get("type") == "event_sent"]
+    assert sent                               # 在途新话照常投递
+    for d in sent:
+        assert "小马你的待办" not in str(d)    # 重复零投递=零二次唤醒
