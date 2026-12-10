@@ -10,7 +10,10 @@
   Route E: attention_tokens 提权(从 entity_index 抽 entity + 给 chunks 加权)
 + 时序邻居候选(P3 才完整启用 session_id/segment_index,P2 暂不产)
 + RRF 融合打分 = Σ 1/(k + rank_in_route),k=_RRF_K
-+ 硬时间上限 5s(ThreadPoolExecutor + wait(timeout=5)) 超时返回已完成部分
++ 硬时间上限(wait(timeout)) 超时返回已完成部分;掉队路由不再被 with-exit
+  join 拖尾(2026-12-10 超时修真——超时的真实含义=等待上限本身)
++ routes 子集选择(2026-12-10): 同步道 {"lexical"} 毫秒级零网络;向量道
+  {"vector"} 后台异步道专用(zhp 契约「召回零点几秒,带 LLM 的异步」)
 
 任一路失败 → 降级到下一路;全部失败 → 返回 [] 让常驻层兜底(FR-001)。
 消费侧:
@@ -37,6 +40,9 @@ logger = logging.getLogger("domain.memory.recall.unified")
 # sin valor 0.08 压到很低 → 用户看到的"经历摘要 score=0.08"真的是低相关的
 _RRF_K = 5
 _DEFAULT_TIMEOUT = 12.0  # vector embedding 冷启动需 ~8s, 留足空间避免向量路永远 silent fail
+# （该上限只影响显式全量调用方: 主动 recall_memory / refiner 等;被动注入
+#   同步道已按 routes={"lexical"} 零网络,向量道在后台线程不赶时间——
+#   12-10 zhp 契约「同步召回零点几秒,带 LLM/网络的异步」）
 _MAX_ROUTES = 3  # 向量 / 词法 / 注意力
 _MAX_PARALLEL_QUERIES = 4  # 多条查询并发检索的并发上限（对话里的自动联想至多 4 条）
 
@@ -537,6 +543,7 @@ def unified_recall(
     cognition_only: bool = False,
     center_time: float | None = None,
     horizon: str | None = None,
+    routes: set[str] | None = None,
 ) -> list[dict]:
     """统一记忆检索入口。详见模块 docstring。
 
@@ -544,6 +551,11 @@ def unified_recall(
       不召回经历(digest/conversation) → 联想注入的是精华不是噪音。
     cognition_only=False (recall_memory 工具): 全局检索,包括经历 + 认知 →
       模型有明确检索意图时深挖。
+
+    routes (2026-12-10 zhp 契约「召回不阻塞,带 LLM 的异步」): 路由子集选择,
+      {"vector","lexical"} 缺省=双路;{"lexical"}=本地词法快径(零网络,毫秒级,
+      被动注入同步道专用);{"vector"}=纯语义道(后台异步道专用)。单路直跑
+      不过池——快径没有超时戏可演。
 
     center_time (P4 时序感知): 给定一个时间戳,只召回该时刻有效的认知切片。
       过滤逻辑: valid_at <= center_time 且 (invalid_at IS NULL 或 invalid_at > center_time)。
@@ -592,7 +604,7 @@ def unified_recall(
                 if c.get("source", "") in _COGNITION_SOURCES
                 or c.get("meta_phase", "") == "cognition"]
 
-    # 1. 三路并发,各在未来里跑;超时返回已完成部分(检索非阻断点 FR-001/FR-104)
+    # 1. 双路并发,各在未来里跑;超时返回已完成部分(检索非阻断点 FR-001/FR-104)
     routes_raw: dict[str, list[dict]] = {}
 
     _is_passive = budget_kind == "passive"
@@ -604,26 +616,49 @@ def unified_recall(
     def _run_lexical():
         return _filter_cognition(_route_lexical(query, limit=_ROUTE_DEPTH, passive=_is_passive))
 
-    with ThreadPoolExecutor(max_workers=_MAX_ROUTES) as pool:
-        futures = {
-            "vector": _submit_with_context(pool, _run_vector),
-            "lexical": _submit_with_context(pool, _run_lexical),
-        }
-        done, not_done = wait(futures.values(), timeout=timeout_seconds)
-        # 把 done 的对应结果取出
-        for name, fut in futures.items():
-            if fut in done:
-                try:
-                    routes_raw[name] = fut.result()
-                except Exception as e:
-                    logger.warning("route %s raised (will skip): %s", name, e)
+    route_defs: dict[str, Any] = {}
+    _selected = routes or {"vector", "lexical"}
+    if "vector" in _selected:
+        route_defs["vector"] = _run_vector
+    if "lexical" in _selected:
+        route_defs["lexical"] = _run_lexical
+    if not route_defs:
+        return []
+
+    if len(route_defs) == 1:
+        # 单路直跑（零池零超时开销）。快径=纯本地词法毫秒级;纯向量道专用在
+        # 后台线程（调用方自己不赶时间,超时戏免演——失败/慢都是后台自担）。
+        (_name, _fn), = route_defs.items()
+        try:
+            routes_raw[_name] = _fn()
+        except Exception as e:
+            logger.warning("route %s raised (will skip): %s", _name, e)
+            routes_raw[_name] = []
+    else:
+        pool = ThreadPoolExecutor(max_workers=_MAX_ROUTES, thread_name_prefix="recall-route")
+        futures = {name: _submit_with_context(pool, fn) for name, fn in route_defs.items()}
+        try:
+            done, not_done = wait(futures.values(), timeout=timeout_seconds)
+            # 把 done 的对应结果取出
+            for name, fut in futures.items():
+                if fut in done:
+                    try:
+                        routes_raw[name] = fut.result()
+                    except Exception as e:
+                        logger.warning("route %s raised (will skip): %s", name, e)
+                        routes_raw[name] = []
+                else:
+                    logger.warning(
+                        "route %s timed out after %.1fs (degraded)", name, timeout_seconds
+                    )
+                    fut.cancel()
                     routes_raw[name] = []
-            else:
-                logger.warning(
-                    "route %s timed out after %.1fs (degraded)", name, timeout_seconds
-                )
-                fut.cancel()
-                routes_raw[name] = []
+        finally:
+            # 真超时：不 join 掉队路由。旧 `with pool` 退出会 join——「N 秒上限」
+            # 名存实亡,12s 超时的真实含义变成「先等 12s 再等 embedding HTTP 自己
+            # 结束」（12-10 实测被动注入被向量路拖到 3.5~12s,违反 zhp「召回零点几秒」
+            # 契约）。掉队线程后台自毙（embed HTTP 自带 8s timeout）,结果丢弃。
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # 2. 合并池 + Route E 提权
     pool_candidates: list[dict] = []
@@ -773,7 +808,13 @@ def unified_recall(
                 "scene_mult": weight_multiplier(cand_source, scene),
             }
 
-    # 排序:final_score 为主
+    # 排序:final_score 为主。
+    # ⚠ 2026-12-10 曾试「余弦主序」（v2.1，LME 实验室 18.2→79.5 同款）并在
+    # 认知轴基准（eval_signal_path 37 题）复测：hit@6 24.3→21.6、金标"语音链路
+    # 结论"被挤出 top6——经历轴（金标=语义最近片段）大赚、认知轴（金标常为措辞
+    # 不同的总账）回退，两轴打架；产线被动注入 90% 流量走认知池，故撤回。
+    # 证据留档 results/signal_path_run4_post_facade_fix.log；按问题类型选主序
+    # （行为问题余弦先/字面证据先）为后续机制议题，勿再无对照上线。
     sorted_pool = sorted(
         final_pool.values(),
         key=lambda x: x.get("final_score", 0.0),
