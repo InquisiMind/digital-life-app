@@ -51,6 +51,8 @@ digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操
 | 同一条消息不重发 | ✅ 实测通过 | 带同一个 `client_msg_id` 再发，直接返回上次的结果 |
 | 名单外拒绝、急停 | ✅ 实测通过 | 智能体带 `confirm` 也没用；急停后只读的照常 |
 | 发送后的前台还原 | ✅ 实测通过 | 发送成功 2 秒后把前台还给原来的应用（失败发送也立刻还） |
+| 排队发送（agent 身份，async/sync） | ✅ 部分实测 | 2026-12-10 实弹：async 入队 0.001s 回执，10.0s 发出核实；sync 7.99s 回三态；审计链 submit→start→finish 完整。**完成事件投递与否取决于 agent id 能否对上引擎里的实例**（实测本机 engine 回 `no_active_instance`，审计记 `notify_undelivered`） |
+| 按绑定定向投递 | ✅ 单测覆盖，待真机多 agent | 本地隐私规则：引擎里 agent 实例 id 与模块里的 agent id 要对得上才收得到 event |
 
 微信 4.2.1 / macOS 26.4 / 2 倍屏上验的。识别靠系统 Vision（本机、离线、零调用费），不走云端。
 
@@ -92,6 +94,13 @@ deskop release                      切回用户原来开着的会话
 deskop clear                        清空当前输入框里的草稿（只有人能用）
 deskop allow 会话 / disallow 会话     放行、收回（可以写掩码 S(长度#哈希)）
 deskop stop [原因] / resume          急停、解除（状态目录里放一个 STOP 文件）
+deskop bind add 会话 --to agent [--session id] [--mode sync|async]
+deskop bind rm 绑定编号|会话 / bind list
+deskop agents add 名字 [--chats 会话...] [--mode async] [--per-minute N] [--per-day N]
+deskop agents rotate 名字 / rm 名字 / set 名字 [--enable|--disable] / list
+deskop queue [--limit N]            发送队列现状
+deskop result msg_id [--wait 秒]    查一条排队消息的现状
+deskop audit [--trace 编号] [--msg-id 编号] [--since N] [--limit N]
 deskop start / stop-service / serve  常驻服务（后台 / 停 / 就在这个终端里跑）
 deskop mcp                          当 MCP 服务（stdio），给宿主接
 deskop tools / config show|init|path
@@ -109,17 +118,41 @@ deskop tools / config show|init|path
 
 ## 给智能体的那一面
 
-装进引擎后智能体看到 6 个工具：
+装进引擎后智能体看到 9 个工具：
 
 | 工具 | 做什么 |
 |---|---|
 | `mcp_deskop_status` | 看现状：微信在不在、当前打开的是哪个会话、名单、配额。动微信之前先调它 |
 | `mcp_deskop_sessions` | 会话列表（名单外是掩码） |
 | `mcp_deskop_read_chat` | 读末尾的消息 |
-| `mcp_deskop_send_message` | 发文字（三态结果）。模拟人打字：逐段出现，偶尔退回重打；不能带换行 |
+| `mcp_deskop_send_message` | 发文字（三态结果）。模拟人打字：逐段出现，偶尔退回重打；不能带换行。带 `agent`+`agent_key` 时进发送队列 |
 | `mcp_deskop_send_file` | 发一个本地文件（图片也走这里）：文件引用进剪贴板，聊天框 ⌘V、回车；剪贴板发完还原。三态结果同发文字 |
 | `mcp_deskop_events` | 取入站事件：事件名单里的会话来了新消息。`wait_s` 可以长等，不要空转轮询；引擎开着监控时来消息会直接叫醒实例 |
+| `mcp_deskop_send_result` | 查一条排队消息发到哪了（`queued`/`running`/`sent`/`failed`/`unknown`） |
+| `mcp_deskop_audit` | 按 `trace_id` 或 `msg_id` 拉一条链路的记录 |
 | `mcp_deskop_release` | 切回用户原来开着的会话 |
+
+## 订阅、队列与审计（0.8.0）
+
+三样东西解决「多个 agent 各管各的会话」：
+
+**收件路由。** `deskop bind add 张三 --to xiaoman --session s-1` 之后，张三的消息只投给 `xiaoman`
+（payload 里带 `agent_id`/`session_id`，收件方不用自己猜）；没绑定的会话照旧广播。一个会话可以绑多个
+agent，各收一份；绑定的会话自动进事件名单。每条目标各自记投递进度（`deliveries.json`），一个 agent
+掉线不堵别人的；引擎回「实例在线但没订阅」时留游标等它订阅，回「实例不在线」才翻篇。
+
+**发送队列。** `deskop agents add xiaoman --chats 张三` 发一把钥匙（只显示一次，盘上只存哈希）。
+agent 带 `agent`+`agent_key` 调 `send_message`/`send_file`：`mode=async` 立刻回 `{state:"queued", msg_id, position}`，
+单 worker 按提交顺序一条条发（不会两个 agent 抢微信），发完推 `deskop.send_finished` 事件给提交者；
+`mode=sync` 等发完再回。同一个 `client_msg_id` 只入队一次。agent 能发的会话是**额外收紧**（仍然过全局名单/放行）
+并可设每分钟/每天配额。服务重启时没发完的标 `unknown`、绝不自动重发。队列日志只记长度和哈希，正文不落盘。
+
+**审计。** `audit.jsonl` 一行一个动作：`deliver`（消息投给了谁）、`submit`/`start`/`finish`（谁交的、发成没成）、
+`notify`/`notify_undelivered`（完成事件送没送到）。同一个 `trace_id` 从入队串到通知。查询：
+`deskop audit --trace 编号`、`wechat_audit` 工具。
+
+**这层身份是什么、不是什么。** 钥匙解决归属、配额、路由，不是防同机恶意进程的硬边界（同一个用户下的进程
+能伪造参数）。要硬隔离得把 MCP 从 stdio 换成 HTTP——引擎对 HTTP 会注入 `X-DL-Instance` 头，身份不用调用方自报。
 
 **监控（事件叫醒）是 2026-12-10 接回来的**：事件名单默认只有文件传输助手；引擎托管启动（模块中心开关打开）自带凭据就监控，人也可以 `deskop monitor on` 自己开、服务重启后还在。2026-12-09 收窄拍板的其余部分不变：通用应用操作（`app_*`）、系统音量仍收着，等有真实场景再按需接回（`appops.py` 底座还在）。
 
