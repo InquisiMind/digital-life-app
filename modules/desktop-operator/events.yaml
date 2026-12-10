@@ -3,7 +3,7 @@
 event_types:
   deskop.wechat_message:
     display_name: 微信来消息
-    description: 事件名单里的会话（默认只有文件传输助手）来了新消息
+    description: 监控名单（含已绑定会话）里的会话来了新消息；配了绑定就定向投给绑定的那个 agent
     payload_schema:
       kind: string        # preview=某个会话来了新消息，带开头一段；message=当前打开的会话里的新消息，带全文
       chat: string        # 会话名
@@ -12,6 +12,27 @@ event_types:
       preview: string     # 会话行预览的原文（群消息是「发送者： 内容」）
       seq: integer        # 模块内的事件序号
       ts: number          # 事件时间，Unix 秒
+      agent_id: string?   # 投给哪个 agent（占位符：配了绑定才有；没绑定是广播，没有这个字段）
+      session_id: string? # 投给哪个 session（同上）
+      account: string?    # 哪个微信账号（今天只有一个账号，先占位不填）
     wake_prompt: "微信「{chat}」来消息了：{text}"
-    note: "这是事件名单里的会话发来的。先判断要不要回、该不该由你来回；要回就用 wechat_send_message，拿不准就告诉用户。"
+    note: "这是监控名单里的会话发来的。先判断要不要回、该不该由你来回；要回就用 wechat_send_message，拿不准就告诉用户。"
+    trigger_type: condition
+
+  deskop.send_finished:
+    display_name: 微信消息发完
+    description: 通过发送队列提交的一条消息发完了（或确定没发成），通知提交它的那个 agent
+    payload_schema:
+      msg_id: string      # 排队编号（提交时拿到的那个）
+      agent_id: string    # 提交者
+      session_id: string  # 提交时带的 session（没带是空串）
+      chat: string        # 发到哪个会话
+      state: string       # sent / failed / unknown（unknown 先 read_chat 看一眼，不要直接重发）
+      result_state: string # 驱动报的原始三态
+      kind: string        # text / file
+      chars: integer
+      seconds: number
+      ts: number
+    wake_prompt: "你提交的微信消息{state}：{chat}（{chars} 字，{seconds} 秒）"
+    note: "state=sent 就是发出并核实了；failed 确定没发出去，可以用同一个 client_msg_id 重试；unknown 先 wechat_read_chat 看一眼。"
     trigger_type: condition

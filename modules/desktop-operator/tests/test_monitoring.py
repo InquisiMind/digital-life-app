@@ -151,8 +151,8 @@ def test_self_managed_monitoring_registers_when_the_engine_does_not_know_the_mod
                                      ("/api/modules", 201, {"ok": True, "token": "first"})])
     assert gateway.register("http://127.0.0.1:9000").token == "first"
     body = seen[1]["body"]
-    assert body["name"] == "deskop" and body["rate_limit"] == 120 and "Mac 微信操作" in body["description"]
-    assert [event["id"] for event in body["events"]] == ["deskop.wechat_message"]
+    assert body["name"] == "deskop" and body["rate_limit"] == 240 and "Mac 微信操作" in body["description"]
+    assert [event["id"] for event in body["events"]] == ["deskop.wechat_message", "deskop.send_finished"]
     assert body["events"][0]["wake_prompt"] == "微信「{chat}」来消息了：{text}"  # 和模块目录里的 events.yaml 是同一份
 
 
@@ -170,7 +170,9 @@ def test_when_the_engine_cannot_register_the_reason_comes_back(monkeypatch) -> N
 def test_the_declaration_comes_from_the_module_files(monkeypatch) -> None:
     declaration = gateway.declaration()
     assert declaration["name"] == "deskop" and declaration["version"] and declaration["author"]
-    assert set(declaration["events"][0]["payload_schema"]) == {"kind", "chat", "sender", "text", "preview", "seq", "ts"}
+    assert set(declaration["events"][0]["payload_schema"]) == {"kind", "chat", "sender", "text", "preview", "seq", "ts",
+                                                            "agent_id", "session_id", "account"}
+    assert declaration["events"][1]["id"] == "deskop.send_finished"
     monkeypatch.setattr(gateway, "_yaml", lambda path: {})
     assert gateway.declaration()["events"] == [gateway.FALLBACK_EVENT]  # 找不到模块目录时退到内置的那一份
 

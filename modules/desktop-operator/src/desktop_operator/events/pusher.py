@@ -29,13 +29,19 @@ MAX_BACKOFF_S = 30.0
 BATCH = 100
 
 
-def payload_of(event: InboundEvent) -> dict[str, Any]:
-    """推给引擎的内容。字段和 events.yaml 的 payload_schema 一一对应。"""
-    return {
+def payload_of(event: InboundEvent, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """推给引擎的内容。字段和 events.yaml 的 payload_schema 一一对应。
+
+    extra 是定向投递时附的占位符（agent_id / session_id / account）：收件方靠它知道这条投给谁。
+    """
+    payload = {
         "kind": event.kind, "chat": event.chat, "sender": event.sender,
         "text": (event.text or "")[:TEXT_LIMIT], "preview": (event.preview or "")[:TEXT_LIMIT],
         "seq": event.seq, "ts": round(float(event.ts), 3),
     }
+    if extra:
+        payload.update({key: value for key, value in extra.items() if value not in (None, "")})
+    return payload
 
 
 class EventPusher:

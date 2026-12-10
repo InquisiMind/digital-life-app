@@ -141,6 +141,30 @@ def cmd_resume(args, channel) -> dict:
     return channel.call("resume", caller=args.caller)
 
 
+def cmd_bind(args, channel) -> dict:
+    return channel.call("bind", {"action": args.bind_command or "list", "chat": args.chat, "agent": args.to,
+                                 "session": args.session, "mode": args.mode, "ref": args.ref}, caller=args.caller)
+
+
+def cmd_agents(args, channel) -> dict:
+    return channel.call("agents", {"action": args.agents_command or "list", "agent": args.name, "chats": args.chats,
+                                   "mode": args.mode, "per_minute": args.per_minute, "per_day": args.per_day,
+                                   "enabled": args.enabled}, caller=args.caller)
+
+
+def cmd_queue(args, channel) -> dict:
+    return channel.call("queue", {"limit": args.limit}, caller=args.caller)
+
+
+def cmd_audit(args, channel) -> dict:
+    return channel.call("audit", {"trace_id": args.trace, "msg_id": args.msg_id, "since": args.since,
+                                  "limit": args.limit}, caller=args.caller)
+
+
+def cmd_send_result(args, channel) -> dict:
+    return channel.call("send_result", {"msg_id": args.msg_id, "wait_s": args.wait}, caller=args.caller)
+
+
 def cmd_tools(args, channel) -> dict:
     return {"ok": True, "result": {"tools": {name: {"description": tool.description, "params": tool.params, "human_only": tool.human_only}
                                              for name, tool in TOOLS.items()}}}
@@ -356,7 +380,76 @@ def render(command: str, args, r: dict) -> str:
         return f"已收回「{r['chat']}」的放行。" + ("它还在配置的发送名单里，所以照样可以发。" if r.get("still_in_config_allowlist") else "")
     if command == "monitor":
         return _monitor(args.monitor_command, r)
+    if command == "bind":
+        return _bind(args.bind_command, r)
+    if command == "agents":
+        return _agents(args.agents_command, r)
+    if command == "queue":
+        return _queue(r)
+    if command == "result":
+        return _result(r)
+    if command == "audit":
+        return _audit(r)
     return json.dumps(r, ensure_ascii=False, indent=2)
+
+
+def _bind(action: str | None, r: dict) -> str:
+    if action == "add" and r.get("binding"):
+        item = r["binding"]
+        return (f"已绑定：{item['chat']} → {item['agent']}" + (f"（session {item['session']}）" if item["session"] else "")
+                + f"，编号 {item['id']}。这个会话的消息会投给它；删：deskop bind rm {item['id']}")
+    if action == "rm":
+        names = "、".join(item["chat"] for item in r.get("removed") or [])
+        return f"已删绑定：{names or '（无）'}"
+    rows = r.get("bindings") or []
+    if not rows:
+        return "还没有绑定：事件按老样子广播给所有订阅的实例。"
+    return "\n".join(f"{item['id']:<10} {item['chat']} → {item['agent']}"
+                     + (f"（session {item['session']}）" if item["session"] else "")
+                     + (f" [默认 {item['mode']}]" if item["mode"] else "") for item in rows)
+
+
+def _agents(action: str | None, r: dict) -> str:
+    if action in ("add", "rotate") and r.get("agent"):
+        item = r["agent"]
+        scope = "、".join(item.get("chats") or []) or "（只能发全局名单里的）"
+        return (f"agent {item['id']}：默认 {item['mode']}，可发：{scope}\n钥匙（只显示这一次，收好）：{r['key']}")
+    if action == "rm":
+        return f"已删 agent：{(r.get('removed') or {}).get('id', '')}"
+    if action == "set" and r.get("agent"):
+        item = r["agent"]
+        return (f"已更新 {item['id']}：默认 {item['mode']}，可发：{'、'.join(item.get('chats') or []) or '（全局名单）'}，"
+                f"{'启用' if item.get('enabled') else '停用'}")
+    rows = r.get("agents") or []
+    if not rows:
+        return "还没有 agent：不带 agent 调发送口就是同步直发（老行为）。"
+    return "\n".join(f"{item['id']:<16} {item['mode']:<5} {'启用' if item.get('enabled') else '停用'}  "
+                     f"可发：{'、'.join(item.get('chats') or []) or '（全局名单）'}" for item in rows)
+
+
+def _queue(r: dict) -> str:
+    stats = r.get("stats") or {}
+    lines = [f"队列：{r.get('pending', 0)} 条在等；累计收下 {stats.get('submitted', 0)}，发出 {stats.get('sent', 0)}，"
+             f"没发出 {stats.get('failed', 0)}，结果不明 {stats.get('unknown', 0)}"]
+    for item in r.get("recent") or []:
+        lines.append(f"{item['msg_id']:<14} {item['state']:<8} {item.get('agent') or '-':<12} {item['chat']}  "
+                     f"{item.get('chars', 0)} 字" + (f"  {item.get('reason')}" if item.get("reason") else ""))
+    return "\n".join(lines)
+
+
+def _result(r: dict) -> str:
+    return (f"{r['msg_id']}：{r['state']}" + ("（还在队列里）" if r.get("pending") else "")
+            + f"，{r.get('agent') or '无 agent'} → {r.get('chat')}，{r.get('chars', 0)} 字"
+            + (f"，{r['seconds']}s" if r.get("seconds") else "")
+            + (f"\n{r.get('reason')}" if r.get("reason") else ""))
+
+
+def _audit(r: dict) -> str:
+    rows = r.get("records") or []
+    if not rows:
+        return "没有记录。"
+    return "\n".join(f"#{item.get('seq')} {item.get('action')} {item.get('msg_id') or item.get('trace_id') or '-'} "
+                     f"{item.get('agent') or '-'} {item.get('chat') or '-'} {item.get('state') or ''}".rstrip() for item in rows)
 
 
 def _dur(seconds: float) -> str:
@@ -521,6 +614,52 @@ def build_parser() -> argparse.ArgumentParser:
     inner.add_parser("off", help="停止监控，服务接着待命")
     inner.add_parser("status", help="看监控现状")
     sub.add_parser("release", help="切回用户原来开着的会话").set_defaults(func=cmd_release)
+    p = sub.add_parser("result", help="查一条排队消息的现状（msg_id 从 send 的排队回执里拿）")
+    p.add_argument("msg_id")
+    p.add_argument("--wait", type=float, default=0.0, help="最长等几秒到终态（0 到 120）")
+    p.set_defaults(func=cmd_send_result)
+    p = sub.add_parser("queue", help="发送队列现状")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_queue)
+    p = sub.add_parser("audit", help="审计：按链路编号或 msg_id 拉整条链")
+    p.add_argument("--trace", default="", help="链路编号 trace_id")
+    p.add_argument("--msg-id", dest="msg_id", default="", help="排队消息的编号")
+    p.add_argument("--since", type=int, default=0)
+    p.add_argument("--limit", type=int, default=100)
+    p.set_defaults(func=cmd_audit)
+    p = sub.add_parser("bind", help="订阅绑定：哪个会话的消息投给哪个 agent 的哪个 session（只有人）")
+    inner = p.add_subparsers(dest="bind_command")
+    q = inner.add_parser("add", help="加一条绑定")
+    q.add_argument("chat", help="会话名（全匹配）")
+    q.add_argument("--to", required=True, help="agent id")
+    q.add_argument("--session", default="", help="session id（投递时会带上）")
+    q.add_argument("--mode", default="", choices=("", "sync", "async"), help="这个会话投过来后走同步还是异步发送")
+    q = inner.add_parser("rm", help="删绑定：给绑定编号，或给会话名删它的全部绑定")
+    q.add_argument("ref", help="绑定编号，或会话名")
+    inner.add_parser("list", help="列出全部绑定")
+    p.set_defaults(func=cmd_bind, chat="", ref="", session="", to="", mode="")
+    p = sub.add_parser("agents", help="发消息的 agent 名单和钥匙（只有人）")
+    inner = p.add_subparsers(dest="agents_command")
+    q = inner.add_parser("add", help="加一个 agent；key 只显示这一次")
+    q.add_argument("name", help="agent id：字母数字和 . _ : -")
+    q.add_argument("--chats", nargs="*", default=None, help="允许发的会话（空=只能发全局名单里的）")
+    q.add_argument("--mode", default="async", choices=("sync", "async"), help="默认同步还是异步")
+    q.add_argument("--per-minute", dest="per_minute", type=int, default=None)
+    q.add_argument("--per-day", dest="per_day", type=int, default=None)
+    q = inner.add_parser("rotate", help="换一把钥匙（旧的立刻失效）")
+    q.add_argument("name")
+    q = inner.add_parser("rm", help="删一个 agent")
+    q.add_argument("name")
+    q = inner.add_parser("set", help="改 agent 的配置")
+    q.add_argument("name")
+    q.add_argument("--chats", nargs="*", default=None)
+    q.add_argument("--mode", default="", choices=("", "sync", "async"))
+    q.add_argument("--per-minute", dest="per_minute", type=int, default=None)
+    q.add_argument("--per-day", dest="per_day", type=int, default=None)
+    q.add_argument("--enable", dest="enabled", action="store_true", default=None)
+    q.add_argument("--disable", dest="enabled", action="store_false")
+    inner.add_parser("list", help="列出全部 agent")
+    p.set_defaults(func=cmd_agents, name="", chats=None, mode="", per_minute=None, per_day=None, enabled=None)
     p = sub.add_parser("scene", help="把前台应用拍成场景包（0–200 标尺的图 + 元素清单；通用兜底）")
     p.add_argument("--raw", action="store_true", help="元素文字给原文（默认掩码）")
     p.set_defaults(func=cmd_scene)

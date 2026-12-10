@@ -13,6 +13,11 @@ from desktop_operator.service.mcp_server import Remote
 __all__ = ["register"]
 
 
+def _with_identity(params: dict[str, Any], **identity: Any) -> dict[str, Any]:
+    """只有调用方真带了身份才把 agent* 这几个键放进去：不带的时候请求形状和从前一模一样。"""
+    return {**params, **{key: value for key, value in identity.items() if value is not None}}
+
+
 def register(mcp, remote: Remote) -> None:
     chat = Field(description="会话名。默认只有「文件传输助手」在发送名单里")
 
@@ -47,21 +52,34 @@ def register(mcp, remote: Remote) -> None:
         text: Annotated[str, Field(description="消息全文，一条完整消息；不能带换行（发送是模拟人打字，换行会被当成发送键）")],
         client_msg_id: Annotated[str | None, Field(description="调用方生成的去重编号；同一个编号只发一次")] = None,
         keep_open: Annotated[bool, Field(description="发完是否让这个会话开着")] = True,
+        agent: Annotated[str | None, Field(description="提交者的 agent id（人用 deskop agents add 登记过）；带上就走发送队列")] = None,
+        agent_key: Annotated[str | None, Field(description="agent 的钥匙，和 agent 一起带")] = None,
+        session: Annotated[str | None, Field(description="这条消息属于哪个 session；会跟着完成事件回去")] = None,
+        mode: Annotated[str | None, Field(description="sync 等发完再回；async 立刻回「排队中」和 msg_id。省略跟 agent 配置")] = None,
     ) -> dict[str, Any]:
         """往一个会话发一条文字。结果 state 三态：sent 发出并核实了；failed 确定没发出去，可以重试；
         unknown 做了动作但核实不了，先 wechat_read_chat 看一眼，不要直接重发。
-        发送前自动清空输入框（残留草稿、识别噪声一并了结，是工具自己的内务）。切换会话要等用户停手，返回 busy 就过一会儿再试。"""
-        return remote.call("send_message", {"chat": chat, "text": text, "client_msg_id": client_msg_id, "keep_open": keep_open})
+        不带 agent 时是同步直发（会占着微信，等用户停手）。带 agent + agent_key 时进发送队列：
+        async 立刻返回 state=queued 和 msg_id，之后用 wechat_send_result 取结果，或者等宿主收到 deskop.send_finished 事件。"""
+        return remote.call("send_message", _with_identity({"chat": chat, "text": text, "client_msg_id": client_msg_id,
+                                                          "keep_open": keep_open},
+                                                         agent=agent, agent_key=agent_key, session=session, mode=mode))
 
     @mcp.tool()
     def wechat_send_file(
         chat: Annotated[str, chat],
         path: Annotated[str, Field(description="文件的绝对路径；必须是本机存在的普通文件。图片也走这里，微信按内容自己定型")],
         client_msg_id: Annotated[str | None, Field(description="调用方生成的去重编号；同一个编号只发一次——文件重发就是重复文件")] = None,
+        agent: Annotated[str | None, Field(description="提交者的 agent id；带上就走发送队列")] = None,
+        agent_key: Annotated[str | None, Field(description="agent 的钥匙，和 agent 一起带")] = None,
+        session: Annotated[str | None, Field(description="这条消息属于哪个 session")] = None,
+        mode: Annotated[str | None, Field(description="sync 或 async；省略跟 agent 配置")] = None,
     ) -> dict[str, Any]:
         """往一个会话发一个本地文件。结果 state 三态同 wechat_send_message：sent / failed / unknown。
-        文件引用写进剪贴板，聊天框里 ⌘V 成文件卡片、回车发送；剪贴板发完立刻还原。默认只放行「文件传输助手」。"""
-        return remote.call("send_file", {"chat": chat, "path": path, "client_msg_id": client_msg_id})
+        文件引用写进剪贴板，聊天框里 ⌘V 成文件卡片、回车发送；剪贴板发完立刻还原。默认只放行「文件传输助手」。
+        带 agent 身份时同样进发送队列，规则同 wechat_send_message。"""
+        return remote.call("send_file", _with_identity({"chat": chat, "path": path, "client_msg_id": client_msg_id},
+                                                       agent=agent, agent_key=agent_key, session=session, mode=mode))
 
     @mcp.tool()
     def wechat_events(
@@ -77,3 +95,23 @@ def register(mcp, remote: Remote) -> None:
     def wechat_release() -> dict[str, Any]:
         """把我们切过去的会话切回用户原来开着的那个（要等用户停手）。"""
         return remote.call("release")
+
+    @mcp.tool()
+    def wechat_send_result(
+        msg_id: Annotated[str, Field(description="入队时拿到的 msg_id")],
+        wait_s: Annotated[float, Field(description="最长等几秒到终态（0 到 120）；0 = 只看现状")] = 0.0,
+    ) -> dict[str, Any]:
+        """查一条排队消息的现状：queued 还在排、running 正在发、sent 发出了、failed 确定没发出去、unknown 结果不明。
+        pending 为 false 就是终态。unknown 先 wechat_read_chat 看一眼，不要直接重发。"""
+        return remote.call("send_result", {"msg_id": msg_id, "wait_s": wait_s}, extra_timeout_s=125.0)
+
+    @mcp.tool()
+    def wechat_audit(
+        trace_id: Annotated[str | None, Field(description="按链路编号拉（入队时返回的 trace_id，或你传进去的那个）")] = None,
+        msg_id: Annotated[str | None, Field(description="按排队消息的 msg_id 拉整条链")] = None,
+        since: Annotated[int, Field(description="只要序号大于它的；0 = 从头")] = 0,
+        limit: Annotated[int, Field(description="最多几条")] = 100,
+    ) -> dict[str, Any]:
+        """审计：一条链路上发生了什么——收到消息投给了谁（deliver）、谁提交了发送（submit）、开始（start）、
+        完成（finish）、通知发没发出去（notify）。名单外的会话名是掩码。"""
+        return remote.call("audit", {"trace_id": trace_id, "msg_id": msg_id, "since": since, "limit": limit})

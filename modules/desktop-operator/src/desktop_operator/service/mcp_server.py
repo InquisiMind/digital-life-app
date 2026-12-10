@@ -30,13 +30,16 @@ INSTRUCTIONS = """操作这台 Mac 上的微信。现在能做的：
 - 入站事件用 wechat_events 的 since 序号接着取；wait_s 可以长等，不要空转轮询。
 - 微信来消息时，宿主开着监控的话会直接叫醒你（事件 deskop.wechat_message），不用为了等消息一直轮询。
 - 动微信之前先调 wechat_status 看现状：当前开着哪个会话、输入框里有没有草稿、用户在不在用电脑。
+- 多条消息要发时带上 agent + agent_key（人用 `deskop agents add` 发过钥匙）：mode=async 立刻拿回 msg_id
+  去干别的，发完宿主会收到 deskop.send_finished 事件；也可以用 wechat_send_result 查。不带 agent 就是同步直发。
 """
 
-EXPOSED = ("status", "sessions", "read_chat", "send_message", "send_file", "events", "release")
+EXPOSED = ("status", "sessions", "read_chat", "send_message", "send_file", "events", "release", "send_result", "audit")
 """智能体能调的操作（Operator 那边的名字）。登记在 mcp_tools.py 里；没有 allow、stop 这些只有人能做的。
 screen_* 通用兜底七件暂剔（2026-12-10 zhp：视觉跟随路暂停，分享包只留微信收发+监控事件；CLI 里人还能用）。"""
 
-TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_send_file", "wechat_events", "wechat_release")
+TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_send_file", "wechat_events",
+              "wechat_release", "wechat_send_result", "wechat_audit")
 """宿主看到的名字。digital-life 里还会再加一层前缀：mcp_<服务名>_<工具名>。"""
 
 

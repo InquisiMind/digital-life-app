@@ -19,16 +19,22 @@ from typing import Any
 
 from desktop_operator import __version__
 from desktop_operator.apps.wechat.driver import WeChatDriver
+from desktop_operator.audit import Audit
 from desktop_operator.config import Config
 from desktop_operator.errors import NotAllowed, OperatorError
-from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, ORIGINS, Gateway, GatewayError, clear_gateway,
-                                             normalize_url, push_event, register, save_gateway)
+from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, EVENT_TYPE_SEND, ORIGINS, Gateway, GatewayError,
+                                             clear_gateway, normalize_url, push_event, push_event_to, register, save_gateway)
 from desktop_operator.events.inbox import Inbox
 from desktop_operator.events.pusher import EventPusher
 from desktop_operator.events.watcher import Poll, SessionWatcher
+from desktop_operator.queue.agents import Agent, AgentStore
+from desktop_operator.queue.send_queue import QUEUED, TERMINAL, SendQueue
+from desktop_operator.routing.bindings import BindingStore
+from desktop_operator.routing.delivery import RoutedPusher
 from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask, text_hash
 from desktop_operator.safety.state import ExclusiveLock, SendLog, StopToken, Tracer
 from desktop_operator.scene import Scene
+from wechat_perception.objc_pool import autorelease
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,13 @@ def _float(value: Any, default: float = 0.0) -> float:
     return float(value)
 
 
+def _trace_id() -> str:
+    """一条链路的编号：提交、排队、执行、通知都用它串起来。"""
+    import secrets
+
+    return "t" + secrets.token_hex(6)
+
+
 VERSION = __version__
 HUMAN = "human"
 """命令行里敲命令的人。名单外的会话，他带 confirm 才能动；放行（allow）也只有他能做。"""
@@ -54,11 +67,19 @@ AGENT = "agent"
 """智能体（经 MCP）。只能在名单里动，名单外一律返回"要人放行"，confirm 参数对它不起作用。"""
 
 WECHAT_METHODS = frozenset({"sessions", "read_chat", "send_message", "send_file", "release", "allow", "disallow"})
-UNLOCKED = frozenset({"ping", "events", "monitor_on", "monitor_off"})
+UNLOCKED = frozenset({"ping", "events", "monitor_on", "monitor_off", "send_result", "audit", "bind", "agents", "queue",
+                      "send_message", "send_file"})
 # ping 免锁：它只是探活，掺进操作队列就会排在十几秒的发送后面，把 CLI 的「服务在不在」
 # 探测整个拖死（12-09 实测：CLI 反复报「另一个进程正占着」的真身）。
 # events 长等、监控开关要停线程，同理不能被一次正在进行的发送堵住。
+# send_result/audit/bind/agents/queue 都不碰微信窗口：只读小文件和队列的内存账。
+# send_message/send_file 自己决定要不要占锁：不带 agent 的直发占（和老行为一样），
+# 带 agent 的入队不占（队列 worker 去占）。见 QUEUE_METHODS。
 """不碰微信的操作不用占微信的锁。"""
+
+QUEUE_METHODS = frozenset({"send_message", "send_file"})
+"""带 agent 身份调的两个发送口：交给发送队列，入队就回话。它们不能占着微信的大锁——
+占了之后队列 worker 永远拿不到锁，同步模式会自己等自己（死锁）。不带 agent 时照旧走锁。"""
 
 PROBE_BACKOFF_S = 5.0
 QUIET_POLL_S = 2.0
@@ -87,13 +108,36 @@ TOOLS: dict[str, Tool] = {
                       {"chat": "会话名", "limit": "几条，默认 10"}, required=()),
     "send_message": Tool("往一个会话发一条文字。结果三态：sent 发出并核实；failed 确定没发出去（重试用同编号）；"
                          "unknown 做了动作但核实不了，先 read_chat 看一眼，不要直接重发。"
-                         "同一个 client_msg_id 只发一次。切换会话要等用户停手，微信会到前台一两秒。",
+                         "同一个 client_msg_id 只发一次。切换会话要等用户停手，微信会到前台一两秒。"
+                         "带 agent + agent_key 时走发送队列：mode=async 立刻回「排队中」和 msg_id，发完有事件通知；"
+                         "mode=sync 等发完再回。不带 agent 时是直发（同步，占着微信）。",
                          {"chat": "会话名", "text": "消息全文", "client_msg_id": "调用方生成的去重编号",
-                          "keep_open": "兼容保留，已不起作用", "confirm": "只有人（命令行）带它才有用"}),
+                          "keep_open": "兼容保留，已不起作用", "confirm": "只有人（命令行）带它才有用",
+                          "agent": "提交者的 agent id（在 agents.json 里登记的）", "agent_key": "agent 的钥匙",
+                          "session": "这条消息属于哪个 session（会塞进事件占位符）", "mode": "sync 或 async；省略跟 agent 配置",
+                          "trace_id": "调用方自己的链路编号；省略由模块生成"}),
     "send_file": Tool("往一个会话发一个本地文件（图片也走这里，微信按内容自己定型）。三态结果同 send_message；"
-                      "同一个 client_msg_id 只发一次——文件重发就是重复文件。路径必须是本机存在的普通文件。",
+                      "同一个 client_msg_id 只发一次——文件重发就是重复文件。路径必须是本机存在的普通文件。"
+                      "带 agent 身份时同样进发送队列，规则同 send_message。",
                       {"chat": "会话名", "path": "文件的绝对路径", "client_msg_id": "调用方生成的去重编号",
-                       "confirm": "只有人（命令行）带它才有用"}, side_effect=True),
+                       "confirm": "只有人（命令行）带它才有用",
+                       "agent": "提交者的 agent id", "agent_key": "agent 的钥匙", "session": "属于哪个 session",
+                       "mode": "sync 或 async", "trace_id": "链路编号"}, side_effect=True),
+    "send_result": Tool("查一条排队消息的现状：queued/running/sent/failed/unknown。wait_s 大于 0 时等到终态或超时。",
+                        {"msg_id": "排队时拿到的编号", "wait_s": "最长等几秒，0 到 120"}),
+    "queue": Tool("发送队列现状：几条在等、最近进出过哪些。", {"limit": "看最近几条"}),
+    "audit": Tool("审计：按 trace_id 或 msg_id 拉一条链路的全部记录（入队、开始、完成、通知）。",
+                  {"trace_id": "链路的统一编号", "msg_id": "排队消息的编号", "since": "只要序号大于它的",
+                   "limit": "最多几条"}),
+    "bind": Tool("（只有人）订阅绑定：哪个会话的消息投给哪个 agent 的哪个 session。action=add/rm/list。",
+                 {"action": "add / rm / list", "chat": "会话名", "agent": "agent id", "session": "session id（可选）",
+                  "mode": "投递后发消息的默认方式 sync/async（可选）", "ref": "要删的绑定编号；rm 时也可用 chat"},
+                 human_only=True),
+    "agents": Tool("（只有人）发消息的 agent 名单和钥匙。action=add/rotate/rm/set/list。key 只在 add/rotate 时显示一次。",
+                   {"action": "add / rotate / rm / set / list", "agent": "agent id",
+                    "chats": "允许发的会话列表（空=只能发全局名单里的）", "mode": "默认 sync/async",
+                    "per_minute": "每分钟上限，0=不限", "per_day": "每天上限，0=不限", "enabled": "停用/启用"},
+                   human_only=True),
     "events": Tool("取入站事件：kind=preview 是某个会话来了新消息（带发送者和开头一段），kind=message 是当前打开的会话里的新消息（带全文）。"
                    "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
                    {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
@@ -153,6 +197,11 @@ class Operator:
         self.tracer = Tracer(config.trace_path, include_text=config.privacy.trace_text, clock=clock)
         self.inbox = Inbox(config.inbox_path, max_pending=config.events.max_pending, clock=clock)
         self.lock = ExclusiveLock(config.lock_path)
+        self.bindings = BindingStore(config.bindings_path)
+        self.agent_store = AgentStore(config.agents_path)
+        self.auditor = Audit(config.audit_path, include_text=config.privacy.trace_text, clock=clock)
+        self.send_queue = SendQueue(config.queue_path, executor=self._execute_job, clock=clock,
+                                    on_finished=self._notify_send_finished, on_state=self._audit_job_state)
         self._driver: WeChatDriver | None = None
         self._driver_failures = 0
         self._next_probe = 0.0
@@ -170,9 +219,11 @@ class Operator:
             # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
             wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
         )
+        self._sync_event_allowlist()  # 盘上已有的绑定：启动时就把它们的会话并进事件名单
         # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。
         self._watching = watching
         self._send_event, self._registrar = send_event, registrar
+        self._send_to = push_event_to
         self._gateway: Gateway | None = None
         self._pusher: EventPusher | None = None
         self._monitor_origin = ""
@@ -287,11 +338,14 @@ class Operator:
             "stop_reason": self.stop_token.reason() if self.stop_token.requested() else "",
             "mode": conf.send.mode,
             "allowlist": list(conf.send.allowlist),
-            "events_allowlist": list(conf.events.allowlist),
+            "events_allowlist": self._event_chats(),
             "events": {"latest_seq": self.inbox.latest_seq, "poll_interval_s": round(self._poll_interval(), 2),
                        "debounce_s": conf.events.debounce_s, "watching": self._watching, "watcher": watcher_stats},
             "monitor": self._monitor_facts(),
             "granted": sorted(self.policy.granted),
+            "routing": {"bindings": len(self.bindings.all()), "chats": len(self.bindings.chats()),
+                        "agents": len(self.agent_store.all())},
+            "queue": {"pending": self.send_queue.pending(), "stats": dict(self.send_queue.stats)},
             "quota": {"used": self.quota.snapshot(), "per_minute": conf.send.per_minute, "per_hour": conf.send.per_hour,
                       "per_day": conf.send.per_day, "per_chat_min_interval_s": conf.send.per_chat_min_interval_s},
             "foreground": {"allowed": conf.foreground.allowed, "idle_keyboard_s": conf.foreground.idle_keyboard_s,
@@ -350,24 +404,224 @@ class Operator:
     # ---- 写 ----------------------------------------------------------------------------------
 
     def send_message(self, *, chat: str, text: str, client_msg_id: str | None = None, keep_open: bool = True,
-                     confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+                     confirm: bool = False, caller: str = AGENT, agent: str | None = None, agent_key: str | None = None,
+                     session: str | None = None, mode: str | None = None, trace_id: str | None = None) -> dict[str, Any]:
+        if agent or agent_key:
+            return self._enqueue(kind="text", chat=chat, text=text, client_msg_id=client_msg_id, agent=agent,
+                                 agent_key=agent_key, session=session, mode=mode, trace_id=trace_id)
         # 发之前就记发件箱：Return 按下到核验读完有几秒窗，监听轮询会先读到自家气泡，
         # 事后补记赶不上。失败的发送留一条用不上的记录无害（两分钟过期）。
         self.watcher.note_sent(chat, text)
-        with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
+        with self._op, self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_text(chat, text, client_msg_id=client_msg_id or None, keep_open=bool(keep_open))
         return result.to_dict()
 
     def send_file(self, *, chat: str, path: str, client_msg_id: str | None = None,
-                  confirm: bool = False, caller: str = AGENT) -> dict[str, Any]:
+                  confirm: bool = False, caller: str = AGENT, agent: str | None = None, agent_key: str | None = None,
+                  session: str | None = None, mode: str | None = None, trace_id: str | None = None) -> dict[str, Any]:
+        if agent or agent_key:
+            return self._enqueue(kind="file", chat=chat, path=path, client_msg_id=client_msg_id, agent=agent,
+                                 agent_key=agent_key, session=session, mode=mode, trace_id=trace_id)
         # 文件气泡在监听眼里是媒体消息，正文多半读不出来；万一读出来就是文件名，也记上。
         self.watcher.note_sent(chat, Path(path).name)
-        with self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
+        with self._op, self._one_shot(self.policy.granted, chat, bool(confirm) and caller == HUMAN):
             result = self._require().send_file(chat, path, client_msg_id=client_msg_id or None)
         return result.to_dict()
 
     def release(self, *, caller: str = AGENT) -> dict[str, Any]:
         return self._require().release()
+
+    # ---- 发送队列（带 agent 身份的两个发送口） ----------------------------------------------
+
+    def _enqueue(self, *, kind: str, chat: str, text: str = "", path: str = "", client_msg_id: str | None = None,
+                 agent: str | None = None, agent_key: str | None = None, session: str | None = None,
+                 mode: str | None = None, trace_id: str | None = None, caller: str = AGENT) -> dict[str, Any]:
+        """验身份、验会话范围、入队，然后按同步/异步决定等不等。
+
+        agent 的身份是归属和配额，不是硬边界；但会话范围是硬的：agent.chats 非空时只能发那里面的。
+        全局发送名单/放行照旧要过——队列执行时驱动还会再查一遍（执行时环境可能变了）。
+        """
+        who = self.agent_store.verify(agent, agent_key)
+        name = (chat or "").strip()
+        if who.id:
+            if not who.allows(name):
+                raise NotAllowed(f"agent {who.id} 不允许发这个会话", code="chat_not_granted",
+                                 detail={"agent": who.id, "chat": self._name(name)})
+            if who.per_minute and self.send_queue.count_since(who.id, 60.0) >= who.per_minute:
+                raise OperatorError(f"agent {who.id} 这一分钟发得太多了（上限 {who.per_minute} 条）", code="quota_exceeded",
+                                    detail={"window": "minute", "limit": who.per_minute, "agent": who.id})
+            if who.per_day and self.send_queue.count_since(who.id, 86400.0) >= who.per_day:
+                raise OperatorError(f"agent {who.id} 今天发得太多了（上限 {who.per_day} 条）", code="quota_exceeded",
+                                    detail={"window": "day", "limit": who.per_day, "agent": who.id})
+        effective_mode = (mode or (who.mode if who.id else "") or "async").strip().lower()
+        if effective_mode not in ("sync", "async"):
+            raise OperatorError("mode 只能是 sync 或 async", code="bad_params")
+        trace = (trace_id or "").strip() or _trace_id()
+        job, replayed = self.send_queue.submit(chat=name, text=text, kind=kind, path=path, agent=who.id,
+                                               session=(session or "").strip(), mode=effective_mode,
+                                               client_msg_id=(client_msg_id or "").strip(), trace_id=trace,
+                                               detail={"caller": caller})
+        if replayed:
+            return {"state": job.state, "msg_id": job.msg_id, "trace_id": job.trace_id, "chat": self._name(job.chat),
+                    "agent": job.agent, "mode": job.mode, "replayed": True,
+                    "note": "这个 client_msg_id 之前收过，不重复发"}
+        ack: dict[str, Any] = {"state": QUEUED, "msg_id": job.msg_id, "trace_id": trace, "chat": self._name(name),
+                               "agent": who.id, "session": job.session, "mode": effective_mode, "replayed": False,
+                               "position": self.send_queue.position(job.msg_id),
+                               "note": "消息排队中，请稍等" if effective_mode == "async" else "已入队，等发完回话"}
+        if effective_mode == "async":
+            return ack
+        waited = self.send_queue.wait(job.msg_id)
+        if waited is None:  # 不该发生：刚交进去
+            return ack
+        ack.update({"state": waited.state, "result_state": waited.result_state, "seconds": round(waited.seconds, 2),
+                    "reason": waited.reason, "steps": list(waited.steps), "finished": waited.state in TERMINAL})
+        if waited.state in TERMINAL:
+            ack["note"] = "发完了" if waited.state == "sent" else ("没发出去" if waited.state == "failed" else "结果不明，先 read_chat 看一眼")
+        else:
+            ack["note"] = "还在队列里，稍后用 wechat_send_result 拿结果"
+        return ack
+
+    def _execute_job(self, job: Any) -> dict[str, Any]:
+        """队列 worker 干的活：拿微信的大锁，记发件箱，调驱动。在 worker 线程里跑。"""
+        from wechat_perception.objc_pool import autorelease as _autorelease
+
+        with _autorelease(), self._op:
+            self.stop_token.check()
+            if job.kind == "file":
+                self.watcher.note_sent(job.chat, Path(job.path).name)
+                result = self._require().send_file(job.chat, job.path, client_msg_id=job.client_msg_id or None)
+            else:
+                self.watcher.note_sent(job.chat, job.text)
+                result = self._require().send_text(job.chat, job.text, client_msg_id=job.client_msg_id or None, keep_open=True)
+            return result.to_dict()
+
+    def _audit_job_state(self, job: Any, state: str) -> None:
+        """队列的每次状态变化进审计：入队 / 开始 / 完成。"""
+        action = {QUEUED: "submit", "running": "start", "sent": "finish", "failed": "finish", "unknown": "finish",
+                  "rejected": "finish", "canceled": "finish"}.get(state, state)
+        self.auditor.record(action, trace_id=job.trace_id, msg_id=job.msg_id, agent=job.agent, session=job.session,
+                          chat=job.chat, state=state, text=job.text if state == QUEUED else "",
+                          detail={"kind": job.kind, "mode": job.mode, "chars": len(job.text or "")})
+
+    def _notify_send_finished(self, job: Any, result: dict[str, Any]) -> None:
+        """发完通知提交者：引擎有这把凭据且 agent 对得上活跃实例时定向推，否则只在审计里留痕。"""
+        gateway = self._gateway
+        if gateway is None or not job.agent:
+            self.auditor.record("notify_skipped", trace_id=job.trace_id, msg_id=job.msg_id, agent=job.agent,
+                              chat=job.chat, state=job.state, detail={"why": "no_gateway" if gateway is None else "no_agent"})
+            return
+        payload = {"msg_id": job.msg_id, "agent_id": job.agent, "session_id": job.session, "chat": job.chat,
+                   "state": job.state, "result_state": job.result_state, "kind": job.kind, "chars": len(job.text or ""),
+                   "seconds": round(job.seconds, 2), "ts": round(self._clock(), 3)}
+        try:
+            answer = self._send_to(gateway, payload, job.agent, type_id=EVENT_TYPE_SEND)
+        except Exception as exc:  # noqa: BLE001 - 通知发不出去不影响消息本身
+            self.auditor.record("notify_failed", trace_id=job.trace_id, msg_id=job.msg_id, agent=job.agent, chat=job.chat,
+                              state=job.state, detail={"error": f"{type(exc).__name__}: {exc}"})
+            return
+        delivered = answer.get("ok") is not False
+        event_id = answer.get("event_id")
+        if isinstance(event_id, (int, float)) and not isinstance(event_id, bool) and event_id == 0:
+            delivered = False
+        self.auditor.record("notify" if delivered else "notify_undelivered", trace_id=job.trace_id, msg_id=job.msg_id,
+                          agent=job.agent, chat=job.chat, state=job.state,
+                          detail={"answer": {key: answer.get(key) for key in ("ok", "error", "event_id", "instance")}})
+
+    def send_result(self, *, msg_id: str, wait_s: float = 0.0, caller: str = AGENT) -> dict[str, Any]:
+        """按 msg_id 查一条发送的现状；wait_s > 0 时等到终态或超时。"""
+        ident = (msg_id or "").strip()
+        if not ident:
+            raise OperatorError("要指定 msg_id", code="bad_params")
+        wait_s = max(0.0, min(_float(wait_s, 0.0), 120.0))
+        job = self.send_queue.get(ident)
+        if job is None:
+            raise OperatorError(f"没有这条消息：{ident}", code="not_found")
+        if wait_s and job.state not in TERMINAL:
+            job = self.send_queue.wait(ident, timeout_s=wait_s) or job
+        out = job.to_dict(expose_text=False)
+        out["chat"] = self._name(job.chat)
+        out["pending"] = job.state not in TERMINAL
+        if job.state not in TERMINAL:
+            out["position"] = self.send_queue.position(ident)
+        return out
+
+    def queue(self, *, limit: int = 20, caller: str = AGENT) -> dict[str, Any]:
+        """队列现状：几条在等、最近的记账。"""
+        return {"pending": self.send_queue.pending(), "stats": dict(self.send_queue.stats), "recent": self.send_queue.recent(limit=_int(limit, 20) or 20)}
+
+    def audit(self, *, trace_id: str = "", msg_id: str = "", since: int = 0, limit: int = 100,
+                  caller: str = AGENT) -> dict[str, Any]:
+        expose = caller == HUMAN and self.config.privacy.expose_names
+        records = self.auditor.query(trace_id=trace_id, msg_id=msg_id, since=_int(since, 0) or 0,
+                                   limit=_int(limit, 100) or 100, expose_names=expose)
+        out = []
+        for record in records:
+            item = dict(record)
+            name = str(item.pop("chat_name", "") or "")
+            if name and not expose:
+                item["chat"] = mask(name)
+            out.append(item)
+        return {"records": out, "latest_seq": self.auditor.latest_seq}
+
+    # ---- 绑定与 agent（只有人） -------------------------------------------------------------
+
+    def bind(self, *, action: str = "list", chat: str = "", agent: str = "", session: str = "", mode: str = "",
+             ref: str = "", caller: str = HUMAN) -> dict[str, Any]:
+        if action in ("add", "rm", "list"):
+            pass
+        if action == "add":
+            binding = self.bindings.add(chat=chat, agent=agent, session=session, mode=mode)
+            self._sync_event_allowlist()
+            self._refresh_pusher()
+            return {"binding": binding.to_dict(), "bindings": [item.to_dict() for item in self.bindings.all()]}
+        if action == "rm":
+            gone = self.bindings.remove(ref or chat)
+            self._sync_event_allowlist()
+            self._refresh_pusher()
+            return {"removed": [item.to_dict() for item in gone], "bindings": [item.to_dict() for item in self.bindings.all()]}
+        return {"bindings": [item.to_dict() for item in self.bindings.all()]}
+
+    def agents(self, *, action: str = "list", agent: str = "", chats: list[str] | None = None, mode: str = "",
+               per_minute: int | None = None, per_day: int | None = None, enabled: bool | None = None,
+               caller: str = HUMAN) -> dict[str, Any]:
+        if action == "add":
+            record, key = self.agent_store.add(agent, chats=tuple(chats or ()), mode=mode or "async",
+                                               per_minute=per_minute or 0, per_day=per_day or 0)
+            return {"agent": record.public(), "key": key, "note": "key 只显示这一次，收好；丢了就 rotate"}
+        if action == "rotate":
+            record, key = self.agent_store.rotate(agent)
+            return {"agent": record.public(), "key": key, "note": "旧的 key 立刻失效"}
+        if action == "rm":
+            record = self.agent_store.remove(agent)
+            return {"removed": record.public()}
+        if action == "set":
+            patch: dict[str, Any] = {}
+            if chats is not None:
+                patch["chats"] = tuple(chats)
+            if mode:
+                patch["mode"] = mode
+            if per_minute is not None:
+                patch["per_minute"] = per_minute
+            if per_day is not None:
+                patch["per_day"] = per_day
+            if enabled is not None:
+                patch["enabled"] = enabled
+            return {"agent": self.agent_store.set(agent, **patch).public()}
+        return {"agents": [item.public() for item in self.agent_store.all()]}
+
+    def _sync_event_allowlist(self) -> None:
+        """绑定了的会话自动进事件名单：绑了就说明要收它的消息。
+
+        改的是同一个 ChatPolicy 对象里的 events（不换对象）：监听线程绑着这个对象的方法，
+        换对象它还在看旧的。
+        """
+        names = list(self.config.events.allowlist)
+        for chat in self.bindings.chats():
+            if chat not in names:
+                names.append(chat)
+        self.policy.events = replace(self.config.events, allowlist=tuple(names))
+        self.watcher.policy = self.policy.events
 
     # ---- 通用场景兜底（不认识应用：对前台窗口出场景包、按模型的话动手） ----------
 
@@ -544,6 +798,7 @@ class Operator:
             self._keep.clear()
             self._keeper = threading.Thread(target=self._maintenance_loop, name="deskop-maintenance", daemon=True)
             self._keeper.start()
+        self.send_queue.start()  # 发送队列的 worker：入队就能发，不依赖有没有开监控
         if gateway is not None:
             return self._start_monitoring(gateway)
         return {"monitoring": False, "origin": "", "gateway": "", "note": self._monitor_note}
@@ -555,6 +810,7 @@ class Operator:
             self._keeper = None
         with self._monitor_lock:
             self._stop_monitoring()
+        self.send_queue.stop()
         self.lock.release()
 
     # ---- 监控：盯消息、推给引擎 -------------------------------------------------------------
@@ -596,15 +852,58 @@ class Operator:
         with self._monitor_lock:
             self._stop_monitoring()
             self._gateway, self._monitor_origin, self._monitor_note = gateway, gateway.origin, ""
-            self._pusher = EventPusher(self.inbox, gateway, send=self._send_event, on_rejected=self._note_rejected,
-                                       clock=self._clock, state_path=self.config.push_path)
+            self._pusher = self._build_pusher(gateway)
             self._watching = True
             self._events_until = self._monotonic() + ACTIVE_AFTER_EVENTS_S  # 刚开始盯：先按快的来一阵，不等有人来取事件
             self.watcher.start()
             self._pusher.start()
-        logger.info("monitor on origin=%s gateway=%s", gateway.origin, gateway.url)
+        logger.info("monitor on origin=%s gateway=%s routed=%s", gateway.origin, gateway.url, isinstance(self._pusher, RoutedPusher))
         return {"monitoring": True, "origin": gateway.origin, "gateway": gateway.url, "event_type": EVENT_TYPE,
-                "chats": list(self.config.events.allowlist)}
+                "chats": self._event_chats()}
+
+    def _build_pusher(self, gateway: Gateway) -> EventPusher | RoutedPusher:
+        """有绑定就按绑定定向投（每个 agent 各自记进度）；没有绑定就是老行为：一条广播。"""
+        if not self.bindings.all():
+            return EventPusher(self.inbox, gateway, send=self._send_event, on_rejected=self._note_rejected,
+                               clock=self._clock, state_path=self.config.push_path)
+        return RoutedPusher(self.inbox, gateway, self.bindings, send=self._send_event, send_to=self._send_to,
+                            on_rejected=self._note_rejected, clock=self._clock,
+                            on_delivered=self._note_delivered, on_undelivered=self._note_undelivered,
+                            state_path=self.config.deliveries_path)
+
+    def _refresh_pusher(self) -> None:
+        """绑定变了：监控开着就换一个按新绑定走的推送线程（各自的进度都在文件里，不丢）。"""
+        with self._monitor_lock:
+            if not self._watching or self._gateway is None:
+                return
+            old, self._pusher = self._pusher, None
+            if old is not None:
+                self._last_pusher = dict(old.stats)
+                old.stop()
+            self._pusher = self._build_pusher(self._gateway)
+            self._pusher.start()
+
+    def _event_chats(self) -> list[str]:
+        names = list(self.config.events.allowlist)
+        for chat in self.bindings.chats():
+            if chat not in names:
+                names.append(chat)
+        return names
+
+    def _note_delivered(self, event: Any, target: Any) -> None:
+        """投出去了，记审计：谁的哪条消息投给了哪个 agent 的哪个 session。"""
+        extra = target.extra or {}
+        agent = str(extra.get("agent_id") or (target.key if target.key != "*" else ""))
+        self.auditor.record("deliver", agent=agent, session=str(extra.get("session_id") or ""),
+                            chat=str(getattr(event, "chat", "") or ""), event_seq=getattr(event, "seq", None),
+                            state="delivered")
+
+    def _note_undelivered(self, event: Any, target: Any, answer: dict[str, Any]) -> None:
+        extra = target.extra or {}
+        self.auditor.record("deliver_undelivered", agent=str(extra.get("agent_id") or ""),
+                            session=str(extra.get("session_id") or ""), chat=str(getattr(event, "chat", "") or ""),
+                            event_seq=getattr(event, "seq", None), state="undelivered",
+                            detail={"answer": {key: answer.get(key) for key in ("ok", "error", "event_id")}})
 
     def _stop_monitoring(self, *, note: str = "") -> None:
         """收掉监控。调用方拿着 _monitor_lock。先停监听（不再产生新事件），再停推送。"""

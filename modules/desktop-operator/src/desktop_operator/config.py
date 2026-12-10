@@ -106,6 +106,29 @@ class Config:
     def grants_path(self) -> Path:
         return self.home / "grants.json"
 
+    @property
+    def bindings_path(self) -> Path:
+        """订阅绑定：哪个会话的消息投给哪个 agent 的哪个 session。"""
+        return self.home / "bindings.json"
+
+    @property
+    def agents_path(self) -> Path:
+        """发消息的 agent 名单和钥匙（只存哈希）。"""
+        return self.home / "agents.json"
+
+    @property
+    def deliveries_path(self) -> Path:
+        """每条绑定投递到哪儿了（deliveries.json）：一个 agent 掉线不堵别人的。"""
+        return self.home / "deliveries.json"
+
+    @property
+    def queue_path(self) -> Path:
+        return self.home / "queue.jsonl"
+
+    @property
+    def audit_path(self) -> Path:
+        return self.home / "audit.jsonl"
+
     def load(self) -> "Config":
         """读 home 下的 config.json 叠在默认值上。没有文件、文件坏了都退回默认值。"""
         path = self.config_path

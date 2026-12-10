@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 EVENT_TYPE = "deskop.wechat_message"
+EVENT_TYPE_SEND = "deskop.send_finished"
+"""一条消息发完（或确定没发成）后，通知提交它的那个 agent。"""
 MODULE_ID = "deskop"
 BROADCAST = "*"
 """instance 填它：事件送给所有订阅了这个类型的实例，模块不用记实例编号。"""
@@ -135,9 +137,25 @@ def clear_gateway(home: Path) -> None:
 
 
 def push_event(gateway: Gateway, payload: dict[str, Any], *, timeout_s: float = 10.0) -> dict[str, Any]:
-    """推一条事件。收下了返回引擎的回话（至少带 ok）；没人收（409）返回 ok 为假的回话，不抛。
-    拒收抛 Rejected，这会儿不行抛 Unreachable。"""
-    body = json.dumps({"type": EVENT_TYPE, "payload": payload, "instance": BROADCAST}, ensure_ascii=False).encode("utf-8")
+    """推一条事件（广播给所有订阅了这个类型的实例）。收下了返回引擎的回话（至少带 ok）；
+    没人收（409）返回 ok 为假的回话，不抛。拒收抛 Rejected，这会儿不行抛 Unreachable。"""
+    return _post(gateway, EVENT_TYPE, payload, BROADCAST, timeout_s=timeout_s)
+
+
+def push_event_to(gateway: Gateway, payload: dict[str, Any], instance: str, *, type_id: str = EVENT_TYPE,
+                  timeout_s: float = 10.0) -> dict[str, Any]:
+    """推给指定的一个实例（instance 填 agent id，引擎按 id 或前缀找活跃实例）。
+
+    和广播同一种回话：收下 201（回话里 event_id 非零），没人收 409（no_active_instance /
+    rejected_by_pipeline），拒收抛 Rejected，连不上抛 Unreachable。
+    注意：定向投递也要过实例的订阅闸——实例没订阅这个类型时引擎回 409 rejected_by_pipeline，
+    不是 201。所以调用方不能把 201 当唯一「送到」的依据，要同时看 event_id。
+    """
+    return _post(gateway, type_id, payload, instance or BROADCAST, timeout_s=timeout_s)
+
+
+def _post(gateway: Gateway, type_id: str, payload: dict[str, Any], instance: str, *, timeout_s: float) -> dict[str, Any]:
+    body = json.dumps({"type": type_id, "payload": payload, "instance": instance}, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(  # noqa: S310 - 地址是本机引擎的网关，不是用户数据
         gateway.events_url, data=body, method="POST",
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {gateway.token}"},
