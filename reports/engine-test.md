@@ -1,5 +1,5 @@
-# engine-test @ 41f5f4d (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48036415540
+# engine-test @ f08e887 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48453851348
 
 ## job/step 结论
 ```
@@ -13,7 +13,7 @@ job: engine-windows-test -> in_progress
   step: Publish report to ci-report branch -> in_progress
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> in_progress
+job: windows-build -> success
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run astral-sh/setup-uv@v5 -> success
@@ -22,13 +22,14 @@ job: windows-build -> in_progress
   step: Run swatinem/rust-cache@v2 -> success
   step: Package resources (runtime/deps/engine) -> success
   step: Cargo build (release, limited jobs) -> success
-  step: Build NSIS installer -> in_progress
-  step: Upload installer -> pending
-  step: Publish report to ci-report branch -> pending
-  step: Post Run swatinem/rust-cache@v2 -> pending
-  step: Post Run actions/setup-node@v4 -> pending
-  step: Post Run astral-sh/setup-uv@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
+  step: Build NSIS installer -> success
+  step: Upload installer -> success
+  step: Publish report to ci-report branch -> success
+  step: Post Run swatinem/rust-cache@v2 -> success
+  step: Post Run actions/setup-node@v4 -> success
+  step: Post Run astral-sh/setup-uv@v5 -> success
+  step: Post Run actions/checkout@v4 -> success
+  step: Complete job -> success
 ```
 ## 日志尾部（pytest-win.log）
 ```
@@ -83,8 +84,8 @@ ________________ test_floor_rest_of_the_yielded_reply_is_void _________________
 tests\test_voice_gates_adapter.py:290: in test_floor_rest_of_the_yielded_reply_is_void
     assert hub.push_tts_audio(IID, b"w", "\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5", 2, 0.0, reply_ts) is False
 E   AssertionError: assert True is False
-E    +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796724911.962284)
-E    +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x000001F492B6B8F0>.push_tts_audio
+E    +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796868799.0681372)
+E    +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x0000023F8C04DA00>.push_tts_audio
 ------------------------------ Captured log call ------------------------------
 WARNING  infrastructure.perception.vad:vad.py:73 silero VAD model not found at D:\\a\\digital-life-app\\digital-life-app\\models\\vad\\silero_vad.onnx \u2014 fallback energy gate\nWARNING  infrastructure.perception.voice.ns:ns.py:55 ns denoiser init failed \u2014 \u5265\u79bb\u524d\u7aef\u9000\u56de\u539f\u8def\u5f84\nTraceback (most recent call last):\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 45, in init_denoiser\n    den = make()\n          ^^^^^^\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 31, in <lambda>\n    lambda: sherpa_onnx.OfflineSpeechDenoiser(\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: Load model from C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_floor_rest_of_the_yielded0\\models\\ns\\gtcrn_simple.onnx failed:Load model C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_floor_rest_of_the_yielded0\\models\\ns\\gtcrn_simple.onnx failed. File doesn't exist
 ============================== warnings summary ===============================
@@ -129,34 +130,34 @@ FAILED tests/test_module_install.py::test_load_manifest_resolves_relative_paths 
 FAILED tests/test_module_install.py::test_manifest_allows_empty_events_and_emit_alias - assert ('manual' == 'manual'
   
     manual and False)
- +  where False = <built-in method endswith of str object at 0x000001F49255A1E0>('run.sh')
- +    where <built-in method endswith of str object at 0x000001F49255A1E0> = "'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_manifest_allows_empty_eve0\\mods\\quiet\\run.sh'".endswith
+ +  where False = <built-in method endswith of str object at 0x0000023F8B77CF50>('run.sh')
+ +    where <built-in method endswith of str object at 0x0000023F8B77CF50> = "'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_manifest_allows_empty_eve0\\mods\\quiet\\run.sh'".endswith
 FAILED tests/test_module_install.py::test_data_dir_files_are_private - assert 438 == 384
 FAILED tests/test_module_install.py::test_install_launches_managed_process_with_credentials - assert False
- +  where False = wait_until(<function test_install_launches_managed_process_with_credentials.<locals>.<lambda> at 0x000001F492528AE0>)
+ +  where False = wait_until(<function test_install_launches_managed_process_with_credentials.<locals>.<lambda> at 0x0000023F8B6E7E20>)
 FAILED tests/test_module_install.py::test_enable_switch_reconciles_process - assert False
- +  where False = wait_until(<function test_enable_switch_reconciles_process.<locals>.<lambda> at 0x000001F49252A980>)
+ +  where False = wait_until(<function test_enable_switch_reconciles_process.<locals>.<lambda> at 0x0000023F8B711A80>)
 FAILED tests/test_module_install.py::test_crashed_process_is_restarted - assert False
- +  where False = wait_until(<function test_crashed_process_is_restarted.<locals>.<lambda> at 0x000001F49252AD40>)
+ +  where False = wait_until(<function test_crashed_process_is_restarted.<locals>.<lambda> at 0x0000023F8B712700>)
 FAILED tests/test_module_install.py::test_rotate_restarts_with_new_token - assert False
- +  where False = wait_until(<function test_rotate_restarts_with_new_token.<locals>.<lambda> at 0x000001F4925294E0>)
+ +  where False = wait_until(<function test_rotate_restarts_with_new_token.<locals>.<lambda> at 0x0000023F8B710680>)
 FAILED tests/test_module_install.py::test_revoke_stops_process_and_blocks_launch - assert False
- +  where False = wait_until(<function test_revoke_stops_process_and_blocks_launch.<locals>.<lambda> at 0x000001F4924BE0C0>)
+ +  where False = wait_until(<function test_revoke_stops_process_and_blocks_launch.<locals>.<lambda> at 0x0000023F8B6E7A60>)
 FAILED tests/test_module_install.py::test_config_save_writes_file_and_restarts - assert False
- +  where False = wait_until(<function test_config_save_writes_file_and_restarts.<locals>.<lambda> at 0x000001F49252ADE0>)
+ +  where False = wait_until(<function test_config_save_writes_file_and_restarts.<locals>.<lambda> at 0x0000023F8B712520>)
 FAILED tests/test_module_install.py::test_uninstall_cleans_everything - assert False
- +  where False = wait_until(<function test_uninstall_cleans_everything.<locals>.<lambda> at 0x000001F49252A3E0>)
+ +  where False = wait_until(<function test_uninstall_cleans_everything.<locals>.<lambda> at 0x0000023F8B712200>)
 FAILED tests/test_module_install.py::test_logs_restart_and_discover_endpoints - assert False
- +  where False = wait_until(<function test_logs_restart_and_discover_endpoints.<locals>.<lambda> at 0x000001F49255F4C0>)
+ +  where False = wait_until(<function test_logs_restart_and_discover_endpoints.<locals>.<lambda> at 0x0000023F8B711800>)
 FAILED tests/test_module_install.py::test_list_carries_process_state_tool_counts_and_skills - assert False
- +  where False = wait_until(<function test_list_carries_process_state_tool_counts_and_skills.<locals>.<lambda> at 0x000001F49255EAC0>)
+ +  where False = wait_until(<function test_list_carries_process_state_tool_counts_and_skills.<locals>.<lambda> at 0x0000023F8B7107C0>)
 FAILED tests/test_rich_message_stream.py::test_agent_sniffs_format_before_text - AssertionError: []
 assert []
- +  where [] = <test_rich_message_stream._FakeHub object at 0x000001F4925DCCB0>.events
+ +  where [] = <test_rich_message_stream._FakeHub object at 0x0000023F8BA2D1C0>.events
 FAILED tests/test_rich_message_stream.py::test_agent_no_format_key_when_absent - assert ([])
- +  where [] = <test_rich_message_stream._FakeHub object at 0x000001F4925D64E0>.events
+ +  where [] = <test_rich_message_stream._FakeHub object at 0x0000023F8BA2C8F0>.events
 FAILED tests/test_rich_message_stream.py::test_agent_no_format_misfire_from_body - assert ([])
- +  where [] = <test_rich_message_stream._FakeHub object at 0x000001F4925D47D0>.events
+ +  where [] = <test_rich_message_stream._FakeHub object at 0x0000023F8BAB9790>.events
 FAILED tests/test_rich_message_stream.py::test_agent_streaming_across_fragments - AssertionError: assert [] == ['\u7b2c\u4e00\u6bb5\u3002', '\\n', '\\n']\n  \n  Right contains 3 more items, first extra item: '\u7b2c\u4e00\u6bb5\u3002'\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     '\u7b2c\u4e00\u6bb5\u3002',\n  -     '\\n',\n  -     '\\n',\n  - ]
 FAILED tests/test_tool_modules_import.py::test_dangling_import_checker_catches_the_real_case - AssertionError: ['domain\\capability_tools.py:1 from domain.sense_tools import _burn']
 assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
@@ -172,14 +173,14 @@ assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
     ]
 FAILED tests/test_tts_early_speak.py::test_first_submit_per_sentence_and_ledger - AssertionError: assert [] == [('\u4f60\u597d\u3002', 'dou...test', '+0%')]\n  \n  Right contains 2 more items, first extra item: ('\u4f60\u597d\u3002', 'doubao:vtest', '+0%')\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     (\n  -         '\u4f60\u597d\u3002',\n  -         'doubao:vtest',\n  -         '+0%',\n  -     ),\n  -     (\n  -         '\u7b2c\u4e8c\u53e5\u3002',\n  -         'doubao:vtest',\n  -         '+0%',\n  -     ),\n  - ]
 FAILED tests/test_tts_early_speak.py::test_retry_dedup_skips_covered_prefix - assert 0 == 7
- +  where 0 = <[AttributeError("'AIAgent' object has no attribute 'logs_dir'") raised in repr()] AIAgent object at 0x1f4926dfb90>._voice_prespeak_chars
+ +  where 0 = <[AttributeError("'AIAgent' object has no attribute 'logs_dir'") raised in repr()] AIAgent object at 0x23f89b2dac0>._voice_prespeak_chars
 FAILED tests/test_tts_early_speak.py::test_dispatch_writeback_covered_retry_silent - assert 0 == 12
- +  where 0 = <[AttributeError("'AIAgent' object has no attribute 'logs_dir'") raised in repr()] AIAgent object at 0x1f4924fed80>._voice_prespeak_chars
+ +  where 0 = <[AttributeError("'AIAgent' object has no attribute 'logs_dir'") raised in repr()] AIAgent object at 0x23f8c03a510>._voice_prespeak_chars
 FAILED tests/test_tts_early_speak.py::test_submit_fail_stops_and_keeps_offset - assert 0 == 1
 FAILED tests/test_tts_early_speak.py::test_cap_stops_submits - AssertionError: assert [] == ['\u4e00\u53e5\u8bdd\u3002', '\u4e24\u53e5\u8bdd\u3002']\n  \n  Right contains 2 more items, first extra item: '\u4e00\u53e5\u8bdd\u3002'\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     '\u4e00\u53e5\u8bdd\u3002',\n  -     '\u4e24\u53e5\u8bdd\u3002',\n  - ]
 FAILED tests/test_tts_early_speak.py::test_customer_voice_target_does_not_disarm - AssertionError: assert [] == ['\u9192\u7740\u5462\uff0c\u6d69\u666e\u3002', '\u6709\u4e8b\u513f\u4f60\u8bf4\u3002']\n  \n  Right contains 2 more items, first extra item: '\u9192\u7740\u5462\uff0c\u6d69\u666e\u3002'\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     '\u9192\u7740\u5462\uff0c\u6d69\u666e\u3002',\n  -     '\u6709\u4e8b\u513f\u4f60\u8bf4\u3002',\n  - ]
 FAILED tests/test_tts_early_speak.py::test_non_voice_disarm_keeps_stream_and_ledger - AssertionError: assert [] == ['\u5148\u8bb0\u4e0b\u4e86\u3002']\n  \n  Right contains one more item: '\u5148\u8bb0\u4e0b\u4e86\u3002'\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     '\u5148\u8bb0\u4e0b\u4e86\u3002',\n  - ]
 FAILED tests/test_voice_barge_cut.py::test_prespeak_boundary_pushes_reply_delta_only - AssertionError: assert [] == ['\u4f60\u597d\u3002', '\u4eca\u5929\u804a\u5f97\u5f00\u5fc3\u3002']\n  \n  Right contains 2 more items, first extra item: '\u4f60\u597d\u3002'\n  \n  Full diff: (-: missing in left side, +: extra in left side)\n  + []\n  - [\n  -     '\u4f60\u597d\u3002',\n  -     '\u4eca\u5929\u804a\u5f97\u5f00\u5fc3\u3002',\n  - ]
-FAILED tests/test_voice_gates_adapter.py::test_floor_rest_of_the_yielded_reply_is_void - AssertionError: assert True is False\n +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796724911.962284)\n +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x000001F492B6B8F0>.push_tts_audio
-34 failed, 1962 passed, 49 skipped, 3 warnings in 369.16s (0:06:09)
+FAILED tests/test_voice_gates_adapter.py::test_floor_rest_of_the_yielded_reply_is_void - AssertionError: assert True is False\n +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796868799.0681372)\n +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x0000023F8C04DA00>.push_tts_audio
+34 failed, 2023 passed, 49 skipped, 3 warnings in 292.34s (0:04:52)
 ```
