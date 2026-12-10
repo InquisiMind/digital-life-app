@@ -5,7 +5,8 @@
  * （普通 HID / SessionTap / 显式 HID 源 / 先真移光标，两两组合实测矩阵），微信 4.2 的
  * Qt 都整口吞掉——而同一个进程走截图助手（独占可执行文件路径的编译小程序）就没事。
  * 于是点击也照方抓药：点击交给这个独占路径的小程序，截完即退、不留连接。
- * 用法：click-helper X,Y   （全局逻辑点）
+ * 用法：click-helper X,Y            单击（全局逻辑点）
+ *       click-helper X1,Y1 X2,Y2    按住从起点拖到终点（12-10 补拖动）
  * 退出码：0 成功；2 参数不对。
  *
  * 12-09 加轨迹（用户点名）：光标从当前位置沿一条随机弯的弧线滑过去，先快后慢，
@@ -74,21 +75,64 @@ static void glide(CGPoint to) {
     CFRelease(source);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2 || argv[1][0] == '\0') {
-        return 2;
-    }
-    srand((unsigned)(time(NULL) ^ getpid()));
+static int parse_point(const char *s, CGPoint *out) {
     char *end = NULL;
-    double x = strtod(argv[1], &end);
-    if (end == argv[1] || *end != ',') {
-        return 2;
+    double x = strtod(s, &end);
+    if (end == s || *end != ',') {
+        return 0;
     }
     double y = strtod(end + 1, &end);
     if (*end != '\0') {
+        return 0;
+    }
+    *out = CGPointMake(x, y);
+    return 1;
+}
+
+/* 按住从 pt 拖到 to：先按下，再分步发 dragged（先快后慢带抖动，人手不匀），到点抬起 */
+static void drag(CGEventSourceRef source, CGPoint pt, CGPoint to) {
+    double dx = to.x - pt.x, dy = to.y - pt.y;
+    double dist = sqrt(dx * dx + dy * dy);
+    CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, down);
+    CFRelease(down);
+    usleep(60000);
+    int steps = (int)fmin(12.0 + dist / 14.0, 40.0);
+    for (int i = 1; i <= steps; i++) {
+        double t = (double)i / (double)steps;
+        double e = 1.0 - pow(1.0 - t, 1.8); /* 先快后慢 */
+        CGPoint p = CGPointMake(pt.x + dx * e + (frand() * 2.0 - 1.0) * 0.6,
+                                pt.y + dy * e + (frand() * 2.0 - 1.0) * 0.6);
+        CGEventRef drag_ev = CGEventCreateMouseEvent(source, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
+        CGEventSetIntegerValueField(drag_ev, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, drag_ev);
+        CFRelease(drag_ev);
+        usleep((useconds_t)(14000 + frand() * 16000));
+    }
+    CGEventRef drag_end = CGEventCreateMouseEvent(source, kCGEventLeftMouseDragged, to, kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(drag_end, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, drag_end);
+    CFRelease(drag_end);
+    usleep(60000);
+    CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(up);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || argc > 3 || argv[1][0] == '\0') {
         return 2;
     }
-    CGPoint pt = CGPointMake(x, y);
+    CGPoint pt, to;
+    if (!parse_point(argv[1], &pt)) {
+        return 2;
+    }
+    if (argc == 3 && !parse_point(argv[2], &to)) {
+        return 2;
+    }
+    srand((unsigned)(time(NULL) ^ getpid()));
     glide(pt);
     /* 真移光标：Qt 有的控件按真实光标位置命中 */
     CGAssociateMouseAndMouseCursorPosition(false);
@@ -99,6 +143,11 @@ int main(int argc, char **argv) {
     CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
     CGEventPost(kCGHIDEventTap, move);
     usleep(80000);
+    if (argc == 3) {
+        drag(source, pt, to);
+        CFRelease(source);
+        return 0;
+    }
     CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
     CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
     CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);

@@ -24,7 +24,7 @@ from wechat_perception.frame import FrameSource
 from wechat_perception.ocr_provider import OCRProvider
 from wechat_perception.scene_pack import N, inventory, render_pack
 
-from desktop_operator.click import post_click, post_scroll
+from desktop_operator.click import post_click, post_drag, post_scroll
 from desktop_operator.errors import OperatorError, Unsupported
 from desktop_operator.keys import SystemKeys
 
@@ -165,6 +165,7 @@ class Scene:
         capture=None,
         extractor=extract_elements,
         poster=None,
+        drag=None,
         scroller=None,
         keys=None,
         cursor=cursor_fraction,
@@ -175,6 +176,7 @@ class Scene:
         self._capture = capture  # target → frame；缺省走截图常驻/助手那套
         self._extract = extractor
         self._poster = poster  # point → 真点击；缺省走编译小助手
+        self._drag = drag if drag is not None else post_drag  # (start, end) → 按住拖动
         self._scroller = scroller  # (point, clicks) → 滚轮
         self._keys = keys if keys is not None else SystemKeys()
         self._cursor = cursor
@@ -257,6 +259,28 @@ class Scene:
         else:
             post_scroll(point, clicks)
         return {"ok": True, "app": target.app_name, "scrolled": clicks}
+
+    def drag(self, fr: str, to: str) -> dict:
+        """按住从 fr 拖到 to：两端都按 click 的规矩填（e编号 / x·y），先各自定位守卫再拖。"""
+        target, last = self._require_same_app()
+        p1 = self._resolve_point(target, last, fr)
+        p2 = self._resolve_point(target, last, to)
+        self._guard(target, p1)
+        self._guard(target, p2)
+        self._drag(p1, p2)
+        return {"ok": True, "app": target.app_name,
+                "dragged": [self._to_coord(p1, target.bounds), self._to_coord(p2, target.bounds)]}
+
+    def _resolve_point(self, target, last, spec: str):
+        kind, value = parse_spec(spec)
+        if kind == "point":
+            x, y = parse_point(value)
+            return self._to_global(target, x, y)[0]
+        el = last.by_id.get(value)
+        if el is None:
+            raise OperatorError(f"清单里没有 {value}，先重新 scene", code="bad_params")
+        el = self._revalidate(target, el)
+        return ((el.box[0] + el.box[2]) / 2, (el.box[1] + el.box[3]) / 2)
 
     # ---- 内部 ----------------------------------------------------------------
 

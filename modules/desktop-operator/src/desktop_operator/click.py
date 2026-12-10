@@ -111,6 +111,60 @@ def post_scroll(point: Point, clicks: int, *, sleep: Callable[[float], None] = t
         sleep(0.05)
 
 
+def post_drag(start: Point, end: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """按住从 start 拖到 end：down → 分步 dragged（先快后慢带抖动）→ up。
+
+    血统照 post_click 的实证办：优先点击小助手（带两个点即拖动模式），
+    壳血统进程的合成拖拽同样会被吞，编不出助手再本进程直发（终端血统通）。"""
+    import subprocess
+
+    helper = _ensure_click_helper()
+    if helper is not None:
+        try:
+            subprocess.run([str(helper), f"{float(start[0]):.1f},{float(start[1]):.1f}",
+                            f"{float(end[0]):.1f},{float(end[1]):.1f}"],
+                           check=True, timeout=20, capture_output=True)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass  # 助手跑不起来就退回本进程直发，别让拖动卡死
+    _post_drag_inprocess(start, end, sleep=sleep)
+
+
+def _post_drag_inprocess(start: Point, end: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """本进程直发的拖动：真移光标 + 显式 HID 事件源（终端血统的进程用这条路是通的）。"""
+    import Quartz
+
+    try:
+        source = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    except Exception:
+        source = None
+    try:
+        Quartz.CGDisplayMoveCursorToPoint(Quartz.CGMainDisplayID(), start)
+    except Exception:
+        pass
+    sleep(0.08)
+    move = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventMouseMoved, start, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    sleep(0.08)
+    down = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventLeftMouseDown, start, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, 1)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    sleep(0.06)
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    steps = 24
+    for i in range(1, steps + 1):
+        t = 1.0 - (1.0 - i / steps) ** 1.8  # 先快后慢
+        p = (start[0] + dx * t, start[1] + dy * t)
+        drag_ev = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventLeftMouseDragged, p, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventSetIntegerValueField(drag_ev, Quartz.kCGMouseEventClickState, 1)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag_ev)
+        sleep(0.02)
+    up = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventLeftMouseUp, end, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, 1)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+    sleep(0.05)
+
+
 def _post_click_inprocess(point: Point, *, sleep: Callable[[float], None] = time.sleep) -> None:
     """本进程直发：真移光标 + 显式 HID 事件源。终端血统的进程用这条路是通的。"""
     import Quartz
@@ -193,4 +247,4 @@ def centre(box: tuple[float, float, float, float]) -> Point:
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
 
-__all__ = ["INPUT_ROLES", "Clicker", "centre", "guard", "hit_test", "post_click", "post_scroll", "system_clicker"]
+__all__ = ["INPUT_ROLES", "Clicker", "centre", "guard", "hit_test", "post_click", "post_drag", "post_scroll", "system_clicker"]

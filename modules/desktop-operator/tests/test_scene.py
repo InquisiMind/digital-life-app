@@ -226,6 +226,22 @@ def test_type_key_scroll(tmp_path):
     assert res["scrolled"] == -3
 
 
+def test_drag_element_to_point_with_guard(tmp_path):
+    """拖动：两端都按 click 的规矩解析，终点出窗拒拖（12-10 补的第六件套）。"""
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    scene.take()
+    drags: list[tuple] = []
+    scene._drag = lambda a, b: drags.append((a, b))
+    res = scene.drag("e1", "180·100")
+    assert res["ok"] is True
+    assert drags == [((120.0, 110.0), (460.0, 250.0))]  # 元素中心（全局点）+ 0–200 映回全局
+    with pytest.raises(OperatorError) as exc:
+        scene.drag("e1", "300·100")  # 终点落在窗外
+    assert exc.value.code == "bad_params"
+    assert len(drags) == 1  # 拒拖的那次没出手
+
+
 def test_render_pack_smoke(tmp_path):
     target = _target_at()
     rgba = canvas(400.0, 300.0, (240, 240, 240))
