@@ -417,13 +417,6 @@ class SessionDB:
                 self._conn.rollback()
                 raise
 
-    def count_messages(self, session_id: str) -> int:
-        """session 已积累的消息条数（接续长度闸用，轻量 COUNT）。"""
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        return int(row[0]) if row else 0
-
     def count_event_deliveries(self, session_id: str, event_id: int) -> int:
         """本 session 是否已投递过某事件（wake_signal 行按 ``[#<eid> ·`` 前缀计数）。
 

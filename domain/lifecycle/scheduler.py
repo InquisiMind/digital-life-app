@@ -168,18 +168,16 @@ def _check_continuation(instance_id: str):
         from infrastructure.ai.session_db import SessionDB
         db = SessionDB()
         row = db._conn.execute(
-            "SELECT id, ended_at, end_reason FROM sessions "
+            "SELECT id, ended_at FROM sessions "
             "WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1"
         ).fetchone()
         if row:
             from datetime import datetime, timezone
             ended_dt = datetime.fromtimestamp(row["ended_at"], tz=timezone.utc)
-            reason = str(row["end_reason"] or "")
             if (now_dt() - ended_dt).total_seconds() <= CONTINUATION_WINDOW_S:
                 logger.debug("Continuation session recovered from DB: %s", row["id"])
                 _last_session_end[instance_id or ""] = {
                     "session_id": row["id"], "at": ended_dt,
-                    "end_reason": reason,
                 }
                 return row["id"]
     except Exception:
@@ -1507,7 +1505,6 @@ def _wake_digital_life_inner_safe(
                 # error 回滚路径的终态（completed 路径在 end_session 处登记）
                 _last_session_end[instance_id or ""] = {
                     "session_id": session_id, "at": now_dt(),
-                    "end_reason": rollback_reason,
                 }
             except Exception:
                 pass
@@ -1545,11 +1542,11 @@ def _wake_digital_life_inner_safe(
                     )
                 else:
                     _session_db.end_session(session_id, end_reason)
-                # 终态实体登记（接续判定读这里；end_reason 是实体属性）
+                # 终态实体登记（接续判定读这里；end_reason 已退役为纯存档，
+                # 2026-12-10 /new 退役后接续只看时间窗）
                 from domain.lifecycle.clock import now_dt as _now_dt
                 _last_session_end[instance_id or ""] = {
                     "session_id": session_id, "at": _now_dt(),
-                    "end_reason": end_reason,
                 }
         except Exception as e:
             logger.debug("Failed to mark wake session ended: %s", e)

@@ -2063,7 +2063,6 @@ def test_ledger_delivery_advances_watermark(cfg):
     session = _make_session(cfg, pushed)
     _ledger_feed_ring(session, 100000)
     session._stream_zero_ring_byte = 0
-    session._asr_heard_abs = 50000          # 听位远超 definite 区间
     session._on_sentence("账本测试。", bg_ms=100, ed_ms=1000)
     assert session._ledger_pending_ed == 1000 * 32   # 在途记账
     with patch(
@@ -2088,7 +2087,6 @@ def test_ledger_consecutive_speech_not_dropped(cfg):
     session._on_sentence("第一句话说完。", bg_ms=1000 // 32, ed_ms=20000 // 32)
     assert session._buf.has_unflushed()
     # B 句已在说：partial 把听位推到 40000（已越过 B 将来的区间中段）
-    session._asr_heard_abs = 40000
     # A 投递 → 水位只到 ed(A)=20000
     with patch(
         "infrastructure.perception.voice_router.emit_segment_to_instance",
@@ -2113,7 +2111,6 @@ def test_ledger_pending_not_advanced_by_partial_only_flush(cfg):
     _ledger_feed_ring(session, 200000)
     # partial-only flush（无 definite 入队）：水位不动
     session._buf.feed_partial("只有半句")
-    session._asr_heard_abs = 90000
     with patch(
         "infrastructure.perception.voice_router.emit_segment_to_instance",
         return_value=7,

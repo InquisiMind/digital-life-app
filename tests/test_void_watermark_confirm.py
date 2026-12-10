@@ -85,7 +85,6 @@ def _session(raw_text: str = "", *, live: bool = True) -> WebVoiceSession:
     # __init__，新属性在此补位）
     s._consumed_abs_hi = 0
     s._ledger_pending_ed = 0   # 12-10 漏话根修：水位只由已投递 definite 区间推进
-    s._asr_heard_abs = 0
     s._pcm_dropped = 0
     s._pcm_ring = []
     s._vad_is_user = None

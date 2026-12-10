@@ -378,15 +378,13 @@ class WebVoiceSession:
         # 重识别，不入队（E4）；交付即推进水位（E7）。模式 env
         # ASR_LEDGER_MODE：enforce(缺省,12-10 转正)/shadow(只记不动手)/off。
         self._consumed_abs_hi = 0
-        # ASR 已听位置：定稿 ed 精确（E4）/ partial 近似 -1s 出字延迟（E3）。
-        # 只管「ASR 停吐禁手窗/滞留取证」等听位职责——**不是水位**。
         # ⚠ 12-10 漏话案定谳（zhp「ASR 总是漏话」）：E7 原实现把交付时水位
-        # 推进到 heard——「投递上一句的那一刻，下一句已在说」的连续对话场景，
-        # 下一句区间被标成已消费，definite 到达即连环判旧丢弃（15:02~15:04
-        # 实账连丢 10+ 条，含「小满你听到我的话就先回答我」）。「听过」≠
-        # 「投过」。修=水位只由已投递 definite 自身区间推进（_ledger_pending_ed
-        # 在途记账，投出那一刻转正），heard 与水位彻底分家。
-        self._asr_heard_abs = 0
+        # 推进到「ASR 已听位」——「投递上一句的那一刻，下一句已在说」的连续
+        # 对话场景，下一句区间被标成已消费，definite 到达即连环判旧丢弃
+        # （15:02~15:04 实账连丢 10+ 条，含「小满你听到我的话就先回答我」）。
+        # 「听过」≠「投过」。修=水位只由已投递 definite 自身区间推进（在途
+        # 记账，投出那一刻转正）；旧 _asr_heard_abs 听位字段随之退役（禁手
+        # 窗/取证实际消费的是 _last_asr_activity_at，听位状态无人读）。
         # 在途待投 definite 的最高区间末位（通过判旧闸入队的才记；投出即
         # 转正为水位并清零——echo gate 丢的/silent-skip 的不转正，宁重复
         # 不丢失，重出仍有文本级对齐网兜底）。
@@ -1574,12 +1572,6 @@ class WebVoiceSession:
         self._retranscribe_until = time.time() + seconds
         self.debug_log("ledger_retranscribe_window", seconds=seconds)
 
-    def _note_asr_heard_partial(self) -> None:
-        """partial 无 bg/ed：近似已听到当前采集位前 ~1s（出字延迟余量）。"""
-        self._asr_heard_abs = max(
-            self._asr_heard_abs, self._pcm_dropped + len(self._pcm_ring) - 32000
-        )
-
     def feed_pcm(self, pcm: bytes) -> None:
         # 声纹切片：先写环缓再喂 RTASR
         self._pcm_ring.extend(pcm)
@@ -2209,7 +2201,6 @@ class WebVoiceSession:
             if first:
                 self._first_partial_perf_at = now_perf
             self._last_asr_activity_at = time.time()  # ASR 流活动（技术层活性，照刷）
-            self._note_asr_heard_partial()   # 区间账本：partial 近似已听位
             self._last_partial_new_at = time.time()    # asr_active 判据（技术层）
             # 断言语义层刷新资格（2026-11-02 zhp 注意力设计："还在说"
             #    的延长信号只来自关注声纹——环境声/非关注人的转写字不刷
@@ -3101,7 +3092,6 @@ class WebVoiceSession:
         if _ledger_zero is not None and (bg_ms or ed_ms):
             _bg_abs = _ledger_zero + int(bg_ms * 32)
             _ed_abs = _ledger_zero + int(ed_ms * 32)
-            self._asr_heard_abs = max(self._asr_heard_abs, _ed_abs)
             self._stuck_ban_used = False   # definite 到=服务器成句中，禁手回合划断
             if _ed_abs <= self._consumed_abs_hi:
                 if self._ledger_mode() == "enforce":
