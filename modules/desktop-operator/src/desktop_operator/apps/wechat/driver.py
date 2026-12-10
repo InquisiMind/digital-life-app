@@ -1352,7 +1352,7 @@ class WeChatDriver:
                                     read_seconds=round(_read_at - _round_at, 2),
                                     verdict_seconds=round(self._clock() - _read_at, 2),
                                     value_ok=value_ok, chat_ok=chat_ok, chat=state.chat_name or "",
-                                    via="clipboard" if self._cv_mode else "ax",
+                                    clipboard_read=self._cv_mode,  # bool：tracer 掩一切 str，via 字串会被吃掉（12-09 同课）
                                     value_len=len(draft or ""), chat_len=len(state.chat_name or ""),
                                     alt_len=len(opened.resolved or ""))
                 if value_ok and chat_ok:
