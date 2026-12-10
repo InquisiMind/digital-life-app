@@ -55,6 +55,9 @@ class RoutedPusher:
         self._catchup_s = catchup_s
         self._state_path = state_path
         self.cursors: dict[str, int] = {}
+        # 新目标的起步点：构造那一刻收件箱的末尾（不是第一次 pump 那一刻——监听线程可能
+        # 抢先产出一条刚发生的事件，那样它会被当成旧账永久跳过；12-11 实测偶发）
+        self._anchor = inbox.latest_seq
         self.rejected = ""
         self.undelivered = 0
         """投给在线的实例但被订阅闸/管道拦下的条数（不算进 stats：status 的 pusher 形状保持不变）。"""
@@ -119,9 +122,9 @@ class RoutedPusher:
         now = self._clock()
         for key in self._known_targets():
             if key not in self.cursors:
-                # 这个目标第一次投：从收件箱现在的末尾起步，不翻旧账
-                self._save(key, self.inbox.latest_seq)
-        base = min(self.cursors.values()) if self.cursors else self.inbox.latest_seq
+                # 这个目标第一次投：从构造时的末尾起步，不翻旧账
+                self._save(key, self._anchor)
+        base = min(self.cursors.values()) if self.cursors else self._anchor
         events = self.inbox.since(base, limit=BATCH)
         blocked: set[str] = set()
         clean = True
@@ -132,7 +135,7 @@ class RoutedPusher:
                     continue
                 known = self.cursors.get(target.key)
                 if known is None:
-                    self._save(target.key, self.inbox.latest_seq)
+                    self._save(target.key, self._anchor)
                     continue
                 if event.seq <= known:
                     continue

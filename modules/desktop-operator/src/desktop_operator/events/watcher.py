@@ -440,19 +440,45 @@ class SessionWatcher:
     def run(self) -> None:
         while not self._stop.is_set():
             started = self._clock()
+            entered = False
             try:
                 # 每轮一个 ObjC 自动释放池：监听线程长活，pyobjc 对象（CGImage/
                 # Vision 请求）没有池就压到线程结束才放，footprint 一路涨
                 # （12-10 事故：0.5s 一轮，10 分钟 2.9GB）。池和操作锁在同一层。
-                with autorelease(), self._guard:  # 和会动应用的操作排成一队，不在切换到一半的时候读
+                if not self._enter_guard():
+                    break  # 等锁期间被要求停：这一轮不读，直接收摊
+                entered = True
+                with autorelease():
                     self.tick()
                     if self._after_tick is not None:
                         self._after_tick()
             except Exception:  # noqa: BLE001 - 监听不能因为一次读失败就死
                 self.stats["errors"] += 1
+            finally:
+                if entered:
+                    self._leave_guard()
             elapsed = self._clock() - started
             pause = self._interval() if self._interval is not None else self.policy.poll_interval_s
             self._stop.wait(max(0.05, pause - elapsed))
+
+    def _enter_guard(self) -> bool:
+        """拿操作锁，等锁期间可以被 stop 打断：每 50ms 看一次停止旗。
+
+        一次发送可能占着这把锁十几秒；停监控不该陪着等（12-11：monitor_off 实测被
+        拖到 3 秒，正是 stop() join 上限）。等不到锁就不读这一轮——下一轮会再来。
+        """
+        acquire = getattr(self._guard, "acquire", None)
+        if acquire is None:  # 不是锁（nullcontext 之类）：没有可等的东西
+            return True
+        while not self._stop.is_set():
+            if acquire(timeout=0.05):
+                return True
+        return False
+
+    def _leave_guard(self) -> None:
+        release = getattr(self._guard, "release", None)
+        if release is not None:
+            release()
 
     def stop(self, *, timeout_s: float = 3.0) -> None:
         self._stop.set()

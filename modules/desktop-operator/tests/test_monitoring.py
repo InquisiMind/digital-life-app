@@ -317,7 +317,10 @@ def test_with_credentials_the_service_watches_and_pushes_what_comes_in(tmp_path)
         assert operator.watcher.stats["ignored_chats"] == 1
         facts = operator.dispatch("status", caller=AGENT)["result"]["monitor"]
         assert facts["watching"] is True and facts["origin"] == "env" and facts["pusher"]["pushed"] == 1
-        assert facts["pushed_seq"] == operator.inbox.latest_seq == load_cursor(tmp_path / "push.json")
+        # 推送线程先记内存里的游标、再落盘；刚推完的那一瞬，盘上可能还差一次写。
+        # 等它落完再比，别把「正在写」当成「没写」（12-11 实测的偶发就这一瞬）。
+        assert wait_until(lambda: load_cursor(tmp_path / "push.json") == operator.inbox.latest_seq, timeout=2.0)
+        assert facts["pushed_seq"] == operator.inbox.latest_seq
         assert "dlk_secret" not in json.dumps(operator.dispatch("status", caller=AGENT))  # 令牌不进给智能体看的东西
 
         assert operator.dispatch("monitor_off", {}, caller=HUMAN)["result"]["changed"] is True

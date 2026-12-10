@@ -58,6 +58,10 @@ class EventPusher:
         self._catchup_s = catchup_s
         self._state_path = state_path
         self.cursor: int | None = load_cursor(state_path)
+        # 第一次推的起步点：构造那一刻的末尾。不能取「第一次 pump 那一刻」——
+        # 监听线程可能比推送线程先跑一步、已经产出一条刚发生的事件，那样它会被当成
+        # 旧账永久跳过（12-11 全量测试实测偶发：监控刚开，第一条消息没推出去）。
+        self._anchor = inbox.latest_seq
         self.rejected = ""
         self.stats = {"pushed": 0, "dropped": 0, "failed": 0, "skipped": 0}
         self._wake = threading.Event()
@@ -67,7 +71,7 @@ class EventPusher:
     def pump(self) -> bool:
         """推一轮，返回积压是不是清空了。"""
         if self.cursor is None:
-            self._save(self.inbox.latest_seq)  # 第一次推：从现在的末尾起步，不翻旧账
+            self._save(self._anchor)  # 第一次推：从构造时的末尾起步，不翻旧账
             return True
         now = self._clock()
         events = self.inbox.since(self.cursor, limit=BATCH)

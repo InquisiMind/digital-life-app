@@ -279,8 +279,9 @@ def test_a_bound_agent_that_was_not_subscribed_yet_gets_it_after_it_subscribes(t
         assert fake.of("deskop.wechat_message") == []
         stuck = operator._pusher.cursors["xiaoman"]
         assert stuck == 0
-        undelivered = [item for item in ipc_records(operator) if item["action"] == "deliver_undelivered"]
-        assert undelivered and undelivered[0]["chat"].startswith("S(")
+        # 审计写在计数之后（同一轮里）：等它落，别把「还没写」当「没写」
+        assert wait_until(lambda: any(item["action"] == "deliver_undelivered" and item["chat"].startswith("S(")
+                                      for item in ipc_records(operator)), timeout=3.0)
 
         # 那边订阅上：同一条事件补投过去，游标前进
         fake.instances["xiaoman"] = set(AUTHORIZED)
@@ -288,8 +289,9 @@ def test_a_bound_agent_that_was_not_subscribed_yet_gets_it_after_it_subscribes(t
         got = fake.of("deskop.wechat_message")[0]
         assert got["instance"] == "xiaoman" and got["payload"]["text"] == INBOUND_PREVIEW
         assert operator._pusher.cursors["xiaoman"] >= 1
-        delivered = [item for item in ipc_records(operator) if item["action"] == "deliver"]
-        assert delivered and delivered[0]["agent"] == "xiaoman"
+        # 投递顺序是「先推、再推进游标、后写审计」：游标到位时审计可能还差那一次写，等它落
+        assert wait_until(lambda: any(item["action"] == "deliver" and item["agent"] == "xiaoman"
+                                      for item in ipc_records(operator)), timeout=3.0)
     finally:
         operator.close()
 

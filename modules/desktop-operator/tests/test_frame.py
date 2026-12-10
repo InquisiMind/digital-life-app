@@ -336,7 +336,10 @@ def test_frame_source_picks_how_to_capture(tmp_path, monkeypatch) -> None:
     grabbed = strict.capture(target)
     assert asked == [(str(target.window_id), helper)]
     assert grabbed.how == "helper" and grabbed.rgba is not None and grabbed.cg_image is None
-    assert (grabbed.width, grabbed.height, grabbed.scale_x) == (600, 400, 2.0) and strict.capture(target) is grabbed  # 短缓存
+    assert (grabbed.width, grabbed.height, grabbed.scale_x) == (600, 400, 2.0)
+    # 短缓存：同一窗口、同一个几何，时限内直接复用。时限给足——默认 100ms 在机器满负荷时
+    # 两次调用之间真能过去，测「缓存生效」不该同时测「调度有多快」（12-11 并发压测抓到偶发）。
+    assert strict.capture(target, max_age_ms=10_000) is grabbed
     monkeypatch.setattr(frame, "ensure_helper", no_helper)
     with pytest.raises(FrameError, match="截图助手不可用"):
         frame.FrameSource(capture="helper").capture(target)
