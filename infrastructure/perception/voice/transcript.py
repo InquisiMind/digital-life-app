@@ -73,6 +73,11 @@ class UtteranceBuffer:
         return cls._strip(s)
 
     @classmethod
+    def offset_of(cls, text: str, stripped_len: int) -> int:
+        """公开偏移换算：剥标点域第 N 字的原文尾部边界（交棒裁剪用）。"""
+        return cls._offset_of(text, stripped_len)
+
+    @classmethod
     def _offset_of(cls, text: str, stripped_len: int) -> int:
         """原文中"剥标点后第 stripped_len 个字符"的尾部边界位置。"""
         n = 0

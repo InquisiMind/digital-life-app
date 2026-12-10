@@ -1372,6 +1372,39 @@ class WebVoiceSession:
         threading.Thread(target=self._standby_local_judge, args=(out, win),
                          name="standby-local-judge", daemon=True).start()
 
+    def _handoff_trim_cloud(self, text: str) -> str:
+        """交棒区裁剪（partial/definite 共用，2026-12-10）。
+
+        云端开流回放和本地已转写内容必有 ≤末字级重叠：positive 重叠全剥、
+        纯重听整条丢、无重叠=已过交棒区（解除 baseline）。返回裁剪后文本，
+        ""=整条是重听。裁剪在**队列之前**做——重听内容不进队列，就谈不上
+        二次投递/二次字幕（22:24『小满/饱满』双投的根修层）。
+        """
+        hb = getattr(self, "_handoff_baseline", "")
+        if not hb or not (text or "").strip():
+            return text
+        try:
+            bt = self._buf.strip_punct(hb)
+            ct = self._buf.strip_punct(text)
+            if not bt or not ct:
+                return text
+            if ct in bt:
+                return ""                      # 整条落在已投文本内=重听
+            if ct.startswith(bt):
+                self._handoff_baseline = ""    # 从唤醒词重头转 → 剥掉已投前缀
+                return text[self._buf.offset_of(text, len(bt)):]
+            # 末字被重听：已投文本的后缀 == 云端文本的前缀（最长重叠）
+            for k in range(min(len(bt), len(ct)), 0, -1):
+                if bt.endswith(ct[:k]):
+                    if k == len(ct):
+                        return ""
+                    return text[self._buf.offset_of(text, k):]
+            self._handoff_baseline = ""        # 无重叠=已过交棒区
+            return text
+        except Exception:
+            self._handoff_baseline = ""
+            return text
+
     def _standby_deliver_hit(self, text: str) -> None:
         """命中交棒唯一出口（流式探针与批量裁判共用）：_on_sentence 全链
         +开流接后续话。投递走线程——声纹/门链毫秒~百毫秒级，不占音频帧道。"""
@@ -1391,15 +1424,14 @@ class WebVoiceSession:
         探针 rearm：持久值守（persist）模式下本地继续值守，重置解码器防
         与云端重复转写同段音频；一次性静默下探针本就被旁路，rearm 无害。
         """
+        if self._stream is not None:
+            logger.info("standby deliver skip（云端流已开，转写主权在云）: %r", text[:24])
+            return
         cut = self._handoff_cut_now()
         self._handoff_cut_abs = (cut, time.time())
-        # 回放重转兜底（22:24 实弹）：切点再精确也可能残留末字尾音，云端把
-        # 它转出来单独成句 → 二次投递。baseline=本地已投文本剥标点全串，
-        # 交棒后**第一条**云端 definite 若整体落在 baseline 内 = 纯重转，丢。
-        try:
-            self._handoff_baseline = self._buf.strip_punct(text)
-        except Exception:
-            self._handoff_baseline = ""
+        self._handoff_baseline = ""   # 清位：baseline 在本地投递完成后才设
+        # （顺序即正确性，22:40 实弹：先设 baseline → 本地『哎小满』进队列时
+        #  被自己的判据当云端重转丢掉 → 静默哨兵不触发 → 唤醒失效）
         probe = getattr(self, "_standby_probe", None)
         if probe is not None:
             probe.rearm()
@@ -1412,7 +1444,15 @@ class WebVoiceSession:
 
     def _standby_deliver_hit_inner(self, text: str) -> None:
         try:
-            self._on_sentence(text)
+            self._on_sentence(text)   # 本地文本先入队（静默哨兵/投递全链）
+            # 回放重转兜底（22:24 实弹）：切点再精确也可能残留末字尾音，
+            # 云端重转成单独一句 → 二次投递。baseline=本地已投串；**本地
+            # 投递之后**才设，交棒后第一条云端 definite 整体包含于 baseline
+            # = 纯重转，丢。顺序倒置=把自己判成重转（22:40 唤醒失效实锤）。
+            try:
+                self._handoff_baseline = self._buf.strip_punct(text)
+            except Exception:
+                self._handoff_baseline = ""
         finally:
             self._kick_reopen()   # 命中即开流（切点由 _reopen_stream 消费）
 
@@ -1512,15 +1552,15 @@ class WebVoiceSession:
             )
         except Exception:
             self._handoff_cut_abs = None   # 最小态无环账（测试桩）：退回旧锚路
-        try:
-            self._handoff_baseline = self._buf.strip_punct(text)
-        except Exception:
-            self._handoff_baseline = ""
         # 直调 _on_sentence：wrapper 自带 _sentence_gate_lock 串行闸（值守
         # 投递线程 vs 云 reader 线程毫秒互斥）。此前裁判自持外层锁再进
         # wrapper=同线程二次加锁，threading.Lock 非重入 → 裁判线程死锁
         # 持锁，云路全部堵死（2026-12-09 定位）。单点加锁即串行，无需外层。
         self._on_sentence(text)
+        try:
+            self._handoff_baseline = self._buf.strip_punct(text)   # 投递后设（同序教训）
+        except Exception:
+            self._handoff_baseline = ""
         self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
 
     def _wake_gate_permits(self, pcm: bytes, vad_speech) -> bool:
@@ -2277,6 +2317,16 @@ class WebVoiceSession:
         # 11:48 实弹改制：裸 coverage（≥0.5）对虚词中文系统性虚高——真人
         # 短句「我想看一」对任意播报文本都撞 0.75 被误杀，播报中字幕开不
         # 出来（「无法正常转写」主诉）；逐字包含才是残段的无歧义签名。
+        _trimmed0 = self._handoff_trim_cloud(text or "")
+        if _trimmed0 != (text or ""):
+            # 交棒区云端重听：只留增量；整条重听=刷新活性后丢弃（不显字幕、
+            # 不进队列——与 definite 侧同一判据，22:24 双投根修层之二）
+            self._last_asr_activity_at = time.time()
+            self._last_partial_new_at = time.time()
+            if not (_trimmed0 or "").strip():
+                logger.info("handoff trim drop (partial): %r", (text or "")[:24])
+                return
+            text = _trimmed0
         _t0 = (text or "").strip()
         _t0_is_echo = bool(_t0) and echo.residue_hit(
             _t0, self._recent_echo_window(), min_len=6
@@ -3711,17 +3761,15 @@ class WebVoiceSession:
         从 _on_sentence 挪进本方法做耗时统计，但漏了接线（无人调用、
         definite 不进队列）——恢复 _on_sentence 尾部调用并补回入队首行。
         """
-        # 交棒回放重转兜底（一次性）：云端第一条 definite 整体是本地已投
-        # 文本的子串 = 回放音频的重转，不是新话 → 丢（22:24 重复开头案）。
-        _hb = getattr(self, "_handoff_baseline", "")
-        if _hb:
-            self._handoff_baseline = ""
-            _ts = self._buf.strip_punct(text or "")
-            if _ts and _ts in _hb:
-                logger.info(
-                    "handoff baseline drop（云端重转已投本地文本）: %r ⊂ %r",
-                    text[:20], _hb[:20])
-                return
+        # 交棒回放重转兜底：云端 definite 与本地已投文本的重叠部分剥掉
+        # （纯重听整条丢、末字重叠/唤醒词重头剥前缀）。22:24『小满/饱满』
+        # 双投的根修层；裁剪逻辑见 _handoff_trim_cloud。
+        _trimmed = self._handoff_trim_cloud(text or "")
+        if _trimmed != (text or ""):
+            logger.info("handoff trim (definite): %r -> %r", (text or "")[:24], _trimmed[:24])
+        if not (_trimmed or "").strip():
+            return
+        text = _trimmed
         self._buf.feed_sentence(text)   # 写入转写队列（重复由队列结构消灭）
         self._last_definite_at = time.time()   # 投递延迟打点：definite 到达时刻
         dt_total = (time.time() - self._first_partial_perf_at) if self._first_partial_perf_at else 0.0

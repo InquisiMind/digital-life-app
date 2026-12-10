@@ -145,6 +145,8 @@ def _session(fake_asr=None, silent=True):
     s._tts_echo_suspect = lambda: False   # 播报期弃权判据之一（生产读 TTS 标记态）
     s._ns_last_vad = None                 # ns 判据缺省未裁决（幽灵滤直通）
     s._sentence_gate_lock = threading.Lock()   # 生产 _on_sentence 串行闸同型
+    from infrastructure.perception.voice.transcript import UtteranceBuffer
+    s._buf = UtteranceBuffer()   # 交棒裁剪器要读 strip_punct/offset_of（真实现）
     s.sentences = []          # 文本交接：_on_sentence 投递记录
     s._on_sentence = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
     s.kick_calls = []         # 开流（接后续话）记录
@@ -327,6 +329,66 @@ def test_hit_opens_cloud_immediately_with_cut_point():
         _t.sleep(0.01)
     assert s.sentences == ["小满在吗"]               # 本地文本照投
     assert s.kick_calls == [1]                       # 命中即开流（不等收口）
+
+
+def test_hit_baseline_set_after_delivery_not_before():
+    """顺序即正确性（22:40 唤醒失效实锤）：baseline 必须在本句投递**之后**
+    才设——先设=本地『哎小满』进队时被自己的重转判据丢掉，静默哨兵不触发，
+    唤醒完全失效。"""
+    import time as _t
+    s = _session(fake_asr=_FakeASR("哎小满"))
+    s._stream_creating = False
+    s._cloud_lazy = False
+    s._pcm_ring = bytearray(b"\x01" * 32000)
+    s._pcm_dropped = 0
+    s._handoff_baseline = "OLD"
+    seen: list[tuple[str, str]] = []
+
+    def _on_sent(text, bg_ms=0, ed_ms=0):
+        seen.append((text, s._handoff_baseline))   # 投递时刻的 baseline 现场
+
+    s._on_sentence = _on_sent
+    s._handoff_baseline = ""
+    s._standby_deliver_hit("哎小满")
+    deadline = _t.time() + 3
+    while _t.time() < deadline and not s._handoff_baseline:
+        _t.sleep(0.02)
+    assert seen and seen[0] == ("哎小满", "")        # 投递时 baseline 已清空
+    assert s._handoff_baseline == "哎小满"           # 投递后才设
+
+
+def test_handoff_trim_cloud_cases():
+    """交棒裁剪器四态：整条重听丢/末字重叠剥/唤醒词重头剥/无重叠解除。"""
+    from infrastructure.perception.web_voice import WebVoiceSession
+    s = _session()
+    s._handoff_baseline = "哎小满"
+    trim = WebVoiceSession._handoff_trim_cloud
+    assert trim(s, "小满") == ""                      # 整条在已投内=重听
+    s._handoff_baseline = "哎小满"
+    assert trim(s, "小满帮我查天气") == "帮我查天气"    # 末字重叠：剥「小满」
+    s._handoff_baseline = "哎小满"
+    assert trim(s, "哎小满帮我查天气") == "帮我查天气"  # 重头转：剥已投全串
+    s._handoff_baseline = "哎小满"
+    assert trim(s, "帮我查天气") == "帮我查天气"        # 无重叠：解除 baseline
+    assert s._handoff_baseline == ""
+
+
+def test_handoff_trim_cloud_prefix_case():
+    """云端从唤醒词起重头转（含语气词）：整串已投前缀剥掉，只留新话。"""
+    from infrastructure.perception.web_voice import WebVoiceSession
+    s = _session()
+    s._handoff_baseline = "哎小满"
+    out = WebVoiceSession._handoff_trim_cloud(s, "哎小满现在的天气如何")
+    assert out == "现在的天气如何"
+
+
+def test_hit_skipped_when_cloud_stream_already_open():
+    """转写主权守卫：云流已开（对话态）时本地再命中不重复投递、不重开流
+    ——否则同一句话本地+云端各投一次。"""
+    s = _session(fake_asr=_FakeASR("小满"))
+    s._stream = object()          # 云流已开
+    s._standby_deliver_hit("小满")
+    assert s.sentences == [] and s.kick_calls == []
 
 
 def test_hit_cut_point_leaves_untranscribed_tail():
