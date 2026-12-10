@@ -28,6 +28,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <errno.h>
+#import <malloc/malloc.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -133,6 +134,36 @@ static CGImageRef cg_capture_window(CGWindowID window_id) {
         kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
 }
 
+/* 复用的位图上下文：窗口尺寸不变时每张都重开一个 15MB 的 bitmap，malloc 会把
+ * 释放的页留在自己的空闲表里，RSS 单调上涨（12-10 实测每张 +14.8MB，0.5s 轮询
+ * 一小时就是几十 GB 的「内存占用」读数）。同尺寸复用一块缓冲，RSS 恒定。 */
+static CGContextRef g_context = NULL;
+static size_t g_context_w = 0, g_context_h = 0;
+
+static CGContextRef bitmap_context_for(size_t width, size_t height) {
+    if (g_context != NULL && g_context_w == width && g_context_h == height) {
+        return g_context;
+    }
+    if (g_context != NULL) {
+        CFRelease(g_context);
+        g_context = NULL;
+        g_context_w = g_context_h = 0;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    g_context = CGBitmapContextCreate(
+        NULL, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CFRelease(space);
+    if (g_context != NULL) {
+        g_context_w = width;
+        g_context_h = height;
+    }
+    return g_context;
+}
+
+/* image 的所有权归这里：进入即接管，所有出口都 CGImageRelease。
+ * 12-10 事故：最初没释放，常驻进程每拍一张漏一整张全分辨率图（2316x1650x4≈15MB），
+ * 同事机监听 0.5s 一轮（界面树关着时每轮都走截图路）累计吃了几十 GB 内存。
+ * 单发版进程截完即退，同样的写法没事；常驻版必须逐张释放。 */
 static int emit_image(int fd, CGImageRef image) {
     if (image == NULL) {
         if (tried_and_failed) {
@@ -146,22 +177,21 @@ static int emit_image(int fd, CGImageRef image) {
     size_t height = CGImageGetHeight(image);
     if (width < 2 || height < 2) {
         fputs("window capture has no size\n", stderr);
+        CGImageRelease(image);
         return 4;
     }
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef context = CGBitmapContextCreate(
-        NULL, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CFRelease(space);
+    CGContextRef context = bitmap_context_for(width, height);
     if (context == NULL) {
         fputs("cannot create bitmap context\n", stderr);
+        CGImageRelease(image);
         return 5;
     }
     /* 和 python 那边 cg_image_to_rgba 一样的画法：位图上下文的第一行就是画面最上面一行 */
     CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+    CGImageRelease(image);
     const unsigned char *data = CGBitmapContextGetData(context);
     size_t stride = CGBitmapContextGetBytesPerRow(context);
     if (data == NULL) {
-        CFRelease(context);
         fputs("bitmap context has no data\n", stderr);
         return 5;
     }
@@ -173,7 +203,10 @@ static int emit_image(int fd, CGImageRef image) {
     put_u32(header + 12, (uint32_t)height);
     put_u32(header + 16, (uint32_t)stride);
     int ok = write_all(fd, header, sizeof(header)) && write_all(fd, data, stride * height);
-    CFRelease(context);
+    /* 每张把 malloc 空闲页还给系统：大图释放后页留在空闲表里，RSS 读数只涨不落
+     * （12-10 实测 120 张后 RSS 停在 ~500MB，footprint 只有 20MB）。还给系统后
+     * RSS 跟 footprint 一个量级。 */
+    malloc_zone_pressure_relief(NULL, 0);
     if (!ok) {
         fputs("cannot write pixels\n", stderr);
         return 5;
@@ -216,9 +249,11 @@ int main(void) {
         fputs("no screen capture permission\n", stderr);
         return 3;
     }
-    @autoreleasepool {
-        char line[256];
-        while (fgets(line, sizeof line, stdin)) {
+    /* 每轮一个 autorelease pool：进程长活，系统接口里的 autorelease 对象
+     * （错误串、dispatch 包装）不按轮清就会一直涨（12-10 内存暴涨事故同源项）。 */
+    char line[256];
+    while (fgets(line, sizeof line, stdin)) {
+        @autoreleasepool {
             size_t n = strlen(line);
             while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = '\0';
             if (n == 0) continue;
@@ -261,6 +296,6 @@ int main(void) {
             }
             fflush(stdout);
         }
-        return 0;
     }
+    return 0;
 }

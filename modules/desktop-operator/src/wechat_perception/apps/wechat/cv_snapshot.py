@@ -451,26 +451,100 @@ def chat_blocked(screen: CVScreen) -> bool:
     return bool(found and found[1])
 
 
-def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
-    """按特征找输入框：底部一条大白带（列表右侧模块的下沿）。
+BORDER_MIN, BORDER_MAX = 215, 245
+"""输入板上下边线的灰度带（min 通道）。12-10 活体：边线 223-227，板内底 250。"""
 
-    逐列看 0.845-0.93 窗高的带里"亮像素占比 ≥0.55"，从 0.40 窗宽往右找长度 ≥0.10 窗宽
-    的白段、左缘落在 [0.30, 0.60] 窗宽的那条。返回 (可见框, 右缘是否被截断)——
-    内嵌面板/别的窗盖住右半时，白带右缘自然缩短，截断就是盖住的证据（12-08 活体：
-    面板把白带从窗宽 0.97 截到 0.65）。找不到返回 None，调用方退回比例档。
-    草稿文字只占带高的下段，55% 亮门限在有空和有字两种状态都站得住。
+BORDER_COVER = 0.50
+"""一行里这条线要横跨板宽的比例。草稿字和工具栏图标只占少数列，过不了这道门。"""
+
+MIN_PLATE_PT = 14.0
+"""输入板最矮高度（pt）：低于这个只可能是识别错的线。"""
+
+MAX_PLATE_FRAC = 0.40
+"""输入板最高占窗高比例：再高就是把聊天区的什么线当成边了。"""
+
+UI_LABELS = {"发送", "语音输入", "语音", "表情", "文件", "截图", "取消"}
+"""输入板底部图标排上的 UI 标签。量出来的框（input_strip）含这一排，OCR 会把
+「发送」读成一行字（12-10 活体），不当草稿——否则发送后的清空核验永远看到
+"还没清空"。纯符号行（麦克风读成「⑨」）另由 _WORDISH 过滤。"""
+
+
+def _plate_edges(mn, left_px: int, right_px: int, y_a: int, y_b: int, height_px: int) -> tuple[int | None, int | None]:
+    """量输入板的上下边线（像素 y）。
+
+    12-10 标定（活体 2930×1650、2 倍屏）：板内底 250、聊天底 250 都亮过亮门限，
+    分不出板从哪开始；横贯板宽的中间灰（215-245）只出现在边界上。判据看「灰行
+    的哪一侧接着亮底（248+）」：上边线下面是板内亮底，下边线上面是板内亮底。
+    工具栏那种整片灰带两侧都不亮（贴着窗口底），自然不是板缘。灰线不苛求 1px
+    （活体下边线实测 2-8px 带抗锯齿）——先归成灰段，再量段外 2-4px 处亮不亮。
+    取最靠下的上边线、其下最靠上的下边线（矮板板顶在种子带里、高板板底在种子带
+    里，两头都罩得住）。找不到返回 (None, None)，调用方退回比例档。"""
+    if right_px - left_px < 40:
+        return None, None
+    rows = mn.shape[0]
+
+    def frac(y: int, lo: int, hi: int) -> float:
+        if y < 0 or y >= rows:
+            return 0.0
+        row = mn[y, left_px:right_px]
+        return float(((row >= lo) & (row <= hi)).mean())
+
+    def gray(y: int) -> bool:
+        return frac(y, BORDER_MIN, BORDER_MAX) >= BORDER_COVER
+
+    def bright(y: int) -> bool:
+        return frac(y, 248, 255) >= BORDER_COVER
+
+    def bright_near(y0: int, step: int, count: int = 3) -> bool:
+        return any(bright(y0 + step * k) for k in range(2, 2 + count))
+
+    runs: list[tuple[int, int]] = []
+    y = 0
+    while y < rows:
+        if not gray(y):
+            y += 1
+            continue
+        start = y
+        while y + 1 < rows and gray(y + 1):
+            y += 1
+        runs.append((start, y))
+        y += 1
+
+    floor_top = max(0, int(0.30 * height_px))
+    # 上边线取灰段的最后一行（灰段可能含抗锯齿），下边线取灰段的第一行：
+    # 下边线常和下面的工具栏灰带连成一片（活体：边框 1623-1628 与工具栏 1642+
+    # 之间只隔 10px 亮行；高倍屏下抗锯齿还会把两者粘上），用段首才是板缘本身。
+    tops = [end for start, end in runs
+            if floor_top <= start <= y_b and bright_near(end, +1)]
+    bots = [start for start, end in runs
+            if start >= y_a and bright_near(start, -1)]
+    top_px = max(tops) if tops else None
+    later = [y for y in bots if top_px is None or y > top_px + 2]
+    bot_px = min(later) if later else None
+    return top_px, bot_px
+
+
+def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
+    """按特征找输入框：底部一条大白带，竖向位置和高度都从画面实测。
+
+    横向：0.845-0.93 窗高的种子带里逐列看"亮像素占比 ≥0.55"，从聊天面板左缘往右找
+    长度 ≥0.10 窗宽的白段、左缘落在聊天面板左半的那条（12-09 变宽事故后从面板缘起扫）。
+    竖向：从种子带向上下各找一条横贯板宽的 1px 边线（_plate_edges），量出板的真实
+    上下缘。12-10 同事机教训：高度写死 0.845-0.93，对方输入框更高，第一行字落在
+    框外读不到→假阴性→撤字重打。量不到边线就退回比例档，找不到白段返回 None。
+    返回 (可见框, 右缘是否被截断)——内嵌面板/别的窗盖住右半时白带右缘自然缩短。
     """
     left, top, right, bottom = screen.win
     width, height = right - left, bottom - top
     try:
-        px = screen.pixels()[:, :, :3].astype(float)
+        px = screen.pixels()[:, :, :3]
     except Exception:
         return None
     h, w = px.shape[:2]
     sx, sy = screen.frame.scale_x, screen.frame.scale_y
+    mn = px.min(axis=2)                                        # int16，整帧算一次
     y_a, y_b = int(0.845 * h), int(0.93 * h)
-    band = px[y_a:y_b]
-    bright = (band.min(axis=2) >= 248).mean(axis=0) >= 0.55     # 每列：带内亮像素占比
+    bright = (mn[y_a:y_b] >= 248).mean(axis=0) >= 0.55     # 每列：种子带内亮像素占比
     # 从聊天面板左缘起扫（12-09 变宽事故：写死 0.32 窗宽的起点，窗变宽后越过输入框
     # 真左缘，草稿开头四个字被切在扫描起点之外——读回逐轮都恰好少 4 字，19 字读 15）
     x_start = max(0, int((screen.win_chat[0] - left) * sx))   # pt→px：从聊天面板左缘起扫
@@ -492,7 +566,16 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
             continue   # 输入框的左缘必须在聊天面板左半（同是 pt，直接比）——再往左就是列表区
         right_edge_pt = left + right_px / sx                    # 白段自身的右缘（发送键/盖住物都是非白，自然断开）
         truncated = (right_edge_pt - left) < 0.75 * width       # 12-08 活体：全宽右缘 ~0.87 窗宽，被面板截到 0.65
-        box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
+        top_px, bot_px = _plate_edges(mn, left_px, right_px, y_a, y_b, h)
+        measured = None
+        if top_px is not None and bot_px is not None:
+            plate_pt = (bot_px - top_px) / sy
+            if MIN_PLATE_PT <= plate_pt <= MAX_PLATE_FRAC * height:
+                measured = (top + top_px / sy, top + bot_px / sy)
+        if measured is not None:
+            box = (left_pt, measured[0], right_edge_pt, measured[1])
+        else:
+            box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
         return box, truncated
     return None
 
@@ -531,6 +614,20 @@ def pick_title_lines(screen: CVScreen) -> list:
             if CVScreen.line_cy(line) < top + 0.5 * (bottom - top)]
 
 
+def _draft_read_box(screen: CVScreen, box: Box) -> Box:
+    """读草稿用的框：右缘收在发送键左边。
+
+    量出来的板（input_strip）右缘贴着板边，把发送键和它的「发送」标签也框进来了。
+    发送键位置用布局档的 send 框（相对 win_chat，换窗宽也跟得住），左缘再让 6pt。
+    底部图标行不裁：草稿行在 UI_LABELS 里被剔掉（裁高度会切掉多行草稿的最后一行）。"""
+    send_left = screen.profile.box("send", screen.win_chat)[0]
+    right = min(box[2], send_left - 6.0)
+    return (box[0], box[1], max(box[0] + 10.0, right), box[3])
+
+
+_WORDISH = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+
+
 def input_state(screen: CVScreen, input_box: Box | None = None) -> InputState:
     picked = pick_title_lines(screen)
     # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
@@ -540,12 +637,17 @@ def input_state(screen: CVScreen, input_box: Box | None = None) -> InputState:
     # 重绘半绘帧没找到白带，掉进比例兜底框罩到列表栏，读漏第一行判了假阴性）。
     found = input_strip(screen)
     draft_box = input_box or (found[0] if found else screen.profile.box("input", screen.win_chat))
-    draft_lines = screen.ocr(draft_box)
+    draft_lines = screen.ocr(_draft_read_box(screen, draft_box))
     # 去重：宽面板的裁剪会让 Vision 对同一条草稿出两条重叠假设（12-09 实证：36 字的
     # 一行读成 37+36 两条、join 成 74，读回门全拦死）。行心几乎同高的只留最长那条。
     kept: list = []
     for line in sorted(draft_lines, key=lambda l: len(l.text), reverse=True):
         cy = CVScreen.line_cy(line)
+        text = (line.text or "").strip()
+        if not _WORDISH.search(text):
+            continue   # 图标被读成纯符号（活体：麦克风读成「⑨」），不是草稿
+        if text in UI_LABELS:
+            continue   # 发送键/图标排上的 UI 标签（活体：「发送」），不是草稿
         if all(abs(cy - CVScreen.line_cy(k)) > (line.box[3] - line.box[1]) * 0.6 for k in kept):
             kept.append(line)
     value = "\n".join(line.text for line in kept) if kept else ""

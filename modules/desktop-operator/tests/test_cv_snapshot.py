@@ -9,6 +9,8 @@ import pytest
 
 import numpy as np
 
+from dataclasses import replace
+
 from perception_helpers import (
     COLORS,
     FakeAX,
@@ -80,23 +82,32 @@ def list_scene(*, width: float = W, rows: int = 10, selected: int = 5, unread: i
     return img, world
 
 
-def chat_scene():
-    """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。"""
-    img = canvas(W, H, CHAT_BG)
-    rect(img, (485, 55, W, 700), WHITE)    # 聊天区底白：边界检测的特征（左列表灰、右聊天白）
-    rect(img, (485, 700, W, H), LIST_BG)   # 底部工具条灰：输入条白框搁在灰上（真机结构）
-    rect(img, (505.0, 700.0, 960.0, 766.0), WHITE)   # 输入框白条：输入条特征检测的目标（活体：底带大白带）
-    rect(img, (700.0, 200.0, 940.0, 280.0), GREEN)
-    rect(img, (520.0, 320.0, 760.0, 400.0), WHITE)
-    rect(img, (700.0, 600.0, 940.0, 660.0), GREEN)
-    rect(img, (930.0, 735.0, 980.0, 795.0), (52, 199, 89))
+def chat_scene(*, width: float = W, plate: tuple[float, float, float, float] = (505.0, 700.0, 960.0, 766.0),
+               border: bool = False, draft_cy: float = 750.0, scale: float = 2.0):
+    """画一张聊天窗：我方两条绿气泡、对方一条白气泡、一条时间分隔、标题、草稿、绿色发送键。
+
+    plate 是输入板的白底框，border=True 时在它的上下缘各画一条横贯板宽的 1px 中间灰线
+    （真机 223-227 那两条边线）——量高度靠的就是这两条。draft_cy 是草稿行的中心 y。
+    scale 是画布的像素密度（1x 外接屏用 1.0）。"""
+    img = canvas(width, H, CHAT_BG, scale=scale)
+    rect(img, (485, 55, width, 700), WHITE, scale=scale)    # 聊天区底白：边界检测的特征（左列表灰、右聊天白）
+    rect(img, (485, 700, width, H), LIST_BG, scale=scale)   # 底部工具条灰：输入条白框搁在灰上（真机结构）
+    rect(img, plate, WHITE, scale=scale)   # 输入框白条：输入条特征检测的目标（活体：底带大白带）
+    if border:
+        line = (223, 223, 223)
+        rect(img, (plate[0], plate[1] - 1.0 / scale, plate[2], plate[1]), line, scale=scale)   # 上边线（1px）
+        rect(img, (plate[0], plate[3], plate[2], plate[3] + 1.0 / scale), line, scale=scale)   # 下边线
+    rect(img, (700.0, 200.0, 940.0, 280.0), GREEN, scale=scale)
+    rect(img, (520.0, 320.0, 760.0, 400.0), WHITE, scale=scale)
+    rect(img, (700.0, 600.0, 940.0, 660.0), GREEN, scale=scale)
+    rect(img, (930.0, 735.0, 980.0, 795.0), (52, 199, 89), scale=scale)
     world = [
         ("甲乙对话", 700.0, 45.0),
         ("我说的", 820.0, 240.0),
         ("你说的", 640.0, 360.0),
         ("12:30", 740.0, 560.0),
         ("再一条", 820.0, 630.0),
-        ("草稿一句", 700.0, 750.0),
+        ("草稿一句", 700.0, draft_cy),
     ]
     return img, world
 
@@ -264,6 +275,18 @@ def test_title_picks_the_line_hugging_the_panel_edge() -> None:
     assert state.chat_name == "甲乙对话"
 
 
+def test_input_state_ignores_the_send_label() -> None:
+    """量出来的框含底部图标排：OCR 会把发送键读成「发送」——不能当草稿。
+
+    否则发送后的清空核验（_wait_input_empty）永远看到"还没清空"，每一条发送都会
+    判失败（12-10 活体验证：动态框一上，读回值直接从 None 变成「发送」）。"""
+    img, world = chat_scene()
+    world.append(("发送", 950.0, 770.0))     # 发送键的标签落在板内
+    world.append(("⑨", 1120.0, 772.0))      # 麦克风被读成纯符号
+    state = cv_snapshot.input_state(make_screen(img, world))
+    assert state.value == "草稿一句"
+
+
 def test_input_strip_found_by_feature() -> None:
     """输入框是底部白条这个特征找出来的，不是比例常数钉的。"""
     img, world = chat_scene()
@@ -276,6 +299,54 @@ def test_input_strip_found_by_feature() -> None:
     assert not truncated
     state = cv_snapshot.input_state(screen)
     assert state.value == "草稿一句"
+
+
+def test_input_strip_measures_a_taller_plate() -> None:
+    """输入板比别人高一截（12-10 同事机）：上下边线量出真实高度，草稿再靠上也要读到。
+
+    事故：高度写死 0.845-0.93 窗高，对方输入框更高，第一行字落在框外读不到 →
+    读回假阴性 → 撤字重打。边线画在哪，框就得量到哪。"""
+    plate = (505.0, 668.0, 960.0, 800.0)     # 高 132pt，比标准档高、坐得也更靠上
+    img, world = chat_scene(plate=plate, border=True, draft_cy=690.0)   # 草稿在框顶附近
+    screen = make_screen(img, world)
+    found = cv_snapshot.input_strip(screen)
+    assert found is not None
+    box, _ = found
+    assert box[1] == pytest.approx(plate[1], abs=2.0)
+    assert box[3] == pytest.approx(plate[3], abs=2.0)
+    assert cv_snapshot.input_state(screen).value == "草稿一句"
+
+
+def test_input_strip_measures_a_short_plate() -> None:
+    """矮输入框（标准档只有 66pt）也要按边线量出来，不能比比例档高。"""
+    plate = (505.0, 720.0, 960.0, 780.0)
+    img, world = chat_scene(plate=plate, border=True, draft_cy=750.0)
+    screen = make_screen(img, world)
+    box, _ = cv_snapshot.input_strip(screen)
+    assert box[1] == pytest.approx(plate[1], abs=2.0)
+    assert box[3] == pytest.approx(plate[3], abs=2.0)
+
+
+def test_input_strip_falls_back_when_no_border_lines() -> None:
+    """没有边线可量（贴纸背景/半绘帧）：退回比例档，不报错、不把框量到天上去。"""
+    img, world = chat_scene()   # 不画边线
+    screen = make_screen(img, world)
+    box, truncated = cv_snapshot.input_strip(screen)
+    assert box[1] == pytest.approx(0.845 * H, abs=1.0)
+    assert box[3] == pytest.approx(0.93 * H, abs=1.0)
+
+
+def test_input_strip_follows_a_rescaled_window() -> None:
+    """换屏/缩放变了（1x 外接屏）：pt 坐标和像素的换算跟着帧走，量出来的还是那块板。"""
+    plate = (505.0, 668.0, 960.0, 790.0)
+    img, world = chat_scene(plate=plate, border=True, draft_cy=690.0, scale=1.0)
+    target = replace(make_target(W, H, origin=(0.0, 0.0)), scale=1.0)
+    screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
+    found = cv_snapshot.input_strip(screen)
+    assert found is not None
+    box, _ = found
+    assert box[1] == pytest.approx(plate[1], abs=3.0)
+    assert box[3] == pytest.approx(plate[3], abs=3.0)
 
 
 def test_truncated_input_strip_means_blocked() -> None:

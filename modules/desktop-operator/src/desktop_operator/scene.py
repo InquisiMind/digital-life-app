@@ -262,6 +262,7 @@ class Scene:
                            by_id={el.id: el for el in elements})
         inv = inventory(frame, elements, mouse_frac=mouse)
         self._mark_latest_pack(pack, target.app_name, inv["elements"])
+        self._prune_packs()
         return {"app": target.app_name, "window": inv["window"], "pack": str(pack), "mouse": inv.get("mouse"),
                 "count": len(inv["elements"]), "elements": inv["elements"]}
 
@@ -275,6 +276,19 @@ class Scene:
             (self._out / "current-pack.json").write_text(json.dumps(
                 {"pack": str(pack), "app": app_name, "elements": elements or [], "ts": time.time()},
                 ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    PACK_KEEP = 3
+    """场景包落盘只留最新几张。跟随路每轮都重拍一张（一张 ~0.7MB），不清理就是
+    每分钟涨几十 MB 的磁盘（12-10 同事机 80GB 事故排查项之一）。指针指向的那张
+    永远留；更早的没人读。"""
+
+    def _prune_packs(self) -> None:
+        try:
+            packs = sorted(self._out.glob("scene-*-pack.png"), key=lambda p: p.stat().st_mtime)
+            for old in packs[: -self.PACK_KEEP]:
+                old.unlink(missing_ok=True)
         except OSError:
             pass
 
