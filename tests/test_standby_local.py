@@ -307,39 +307,73 @@ def test_judge_delivers_through_real_wrapper_lock():
     assert s.kick_calls == [1]
 
 
-def test_handoff_gates_reopen_until_quiet_close():
-    """命中→收口之间不许开云流（否则半句尾巴灌给云端重转）；收口交棒后
-    才开（切割点=停顿）。_kick_reopen 是唯一开流入口，旗标在它头上拦。"""
+def test_hit_opens_cloud_immediately_with_cut_point():
+    """命中即切（22:14 死锁翻案）：命中帧同步算切点+立切点+开流，不等收口。"""
+    import time as _t
+    from infrastructure.perception.web_voice import WebVoiceSession
     s = _session(fake_asr=_FakeASR("小满在吗"))
-    s._handoff_pending = False
-    s._handoff_cut_due = 0.0
     s._stream_creating = False
     s._cloud_lazy = False
-    # 命中出口：只立旗投递，不开流
-    s._standby_deliver_hit_inner("小满在吗")
-    assert s.sentences == ["小满在吗"]
-    assert s.kick_calls == [] and s._handoff_pending is True
-    # 收口交棒：清旗 + 登记切点时刻 + 开流（线程内，等一拍）
-    import time as _t
-    s._standby_handoff("小满在吗帮我查天气")
+    s._handoff_cut_abs = None
+    s._pcm_ring = bytearray(b"\x01" * 64000)
+    s._pcm_dropped = 0
+    # 命中出口：同步算切点、rearm 探针、线程内投递+开流
+    s._standby_deliver_hit("小满在吗")
+    assert s._handoff_cut_abs is not None            # 切点当场落账
+    cut, at = s._handoff_cut_abs
+    assert 0 <= cut <= 64000
     deadline = _t.time() + 2
     while _t.time() < deadline and not s.kick_calls:
         _t.sleep(0.01)
-    assert s._handoff_pending is False
-    assert s._handoff_cut_due > 0
-    assert s.kick_calls == [1]
+    assert s.sentences == ["小满在吗"]               # 本地文本照投
+    assert s.kick_calls == [1]                       # 命中即开流（不等收口）
 
 
-def test_handoff_pending_blocks_kick_reopen():
-    """探针外部的补开器（门沿/preroll）在交棒 pending 期间一律被拦。"""
-    s = _session()
-    s._handoff_pending = True
-    s._stream_creating = False
-    s._stream = None
-    s._cloud_lazy = False          # 绕过预算闸，确保拦的是旗标本身
+def test_hit_cut_point_leaves_untranscribed_tail():
+    """切点=环尾往回退未转写余量：解码器已喂 10s、末字起点 8s → 未转写
+    ≈10−8−0.5=1.5s 交云端（本地之后不再转，丢字比重叠重）。"""
     from infrastructure.perception.web_voice import WebVoiceSession
-    WebVoiceSession._kick_reopen(s)
-    assert s.kick_calls == []      # 桩替换了实例方法——直接验生产方法
+    s = _session()
+    s._handoff_cut_abs = None
+    s._pcm_ring = bytearray(b"\x01" * (32000 * 10))   # 10s 环
+    s._pcm_dropped = 0
+    class _St:
+        fed_samples = 16000 * 10
+        last_token_end_s = 8.0
+    class _Probe:
+        _stream = _St()
+    s._standby_probe = _Probe()
+    cut = WebVoiceSession._handoff_cut_now(s)
+    back_s = (32000 * 10 - cut) / 32000.0
+    assert 1.3 <= back_s <= 1.7, back_s            # 10−8.5=1.5s 未转写余量
+
+
+def test_hit_cut_point_no_forced_floor_without_decoder_state():
+    """无解码状态：切点=环尾（零强制回放）——旧版 0.6s 下限=每次交棒都
+    重放已投音频，云端重转成「小满/饱满」二次投递（22:24 实弹）。"""
+    from infrastructure.perception.web_voice import WebVoiceSession
+    s = _session()
+    s._handoff_cut_abs = None
+    s._pcm_ring = bytearray(b"\x01" * 32000)
+    s._pcm_dropped = 0
+    s._standby_probe = None
+    cut = WebVoiceSession._handoff_cut_now(s)
+    assert cut == 32000          # 零回放（宁可后端 baseline 兜底）
+
+
+def test_handoff_baseline_drops_cloud_retranscription():
+    """回放重转兜底（22:24 实弹锁）：交棒后云端第一条 definite 整体落在
+    本地已投文本内 → 丢弃（不二次投递）；之后的真新话照常。队列层直接验
+    （_on_sentence 前置判据在 web_voice，行为等价于「不 feed_sentence」）。"""
+    from infrastructure.perception.voice.transcript import UtteranceBuffer
+    b = UtteranceBuffer()
+    baseline = b.strip_punct("喂小满")
+    b.feed_partial("小满", key="hl")
+    ss = b.strip_punct("小满")
+    assert ss in baseline                     # 判据成立：整体包含
+    b.feed_partial("帮我查一下天气")            # 真新话
+    b.feed_sentence("帮我查一下天气")
+    assert "帮我查一下天气" in b.pending_preview()
 
 
 def test_gate_fallback_permits_cloud_when_local_down():
@@ -479,26 +513,29 @@ def test_probe_hit_delivers_without_quiet_wait():
     assert bgs == []
 
 
-def test_probe_handoff_at_quiet_close_not_hit():
-    """停顿切割点：命中句在句尾静音收口时交棒（全句终稿），交棒伴随重开；
-    未命中句只进背景账不交棒。"""
+def test_probe_hit_hands_off_at_hit_not_close():
+    """命中即切（2026-12-10 终版，收口交棒死锁翻案）：on_hit 在命中帧同步
+    触发（会话侧算切点+开流），不等句尾收口——命中→静默退出→探针被旁路
+    时收口永不发生（22:14 实弹云流永不开）。命中后 rearm 由会话侧做。"""
     from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
-    st = _FakeStream(["喂小满", "喂小满在吗", "喂小满在吗帮我查天气"])
-    hits, bgs, handoffs = [], [], []
+    st = _FakeStream(["喂小满", "喂小满在吗"])
+    hits, bgs = [], []
     p = StandbyStreamProbe(
         st, rms_fn=lambda pcm: 500.0, keywords_fn=lambda: ["小满"],
-        on_hit=hits.append, on_background=bgs.append,
-        on_handoff=handoffs.append)
+        on_hit=hits.append, on_background=bgs.append)
     p.rearm()
     st.resets = 0
     p.feed(b"\x01" * 3200, True, now=1000.0)
     p.feed(b"\x01" * 3200, True, now=1000.2)      # 命中「小满」
-    assert hits and handoffs == []                  # 命中只投递，不交棒
-    p.feed(b"\x01" * 3200, True, now=1001.0)      # 同句末尾
-    p.feed(b"\x00" * 3200, False, now=1001.9)     # 静音 0.9s > 0.8 收口
-    assert len(handoffs) == 1                       # 收口=干净停顿 → 交棒
-    assert "帮我查天气" in handoffs[0]
-    assert bgs == []                                # 命中句不进背景账
+    assert hits == ["喂小满"]                       # 命中帧当场交棒
+    assert bgs == []
+    # 会话侧 rearm（模拟 on_hit 里的 probe.rearm）：解码器重置、hit_at 清零
+    p.rearm()
+    assert st.resets >= 1 and p.hit_at == 0.0
+    # 交棒后的新声音收口 → 背景账（本地不再二次裁判）
+    p.feed(b"\x02" * 3200, True, now=1001.0)
+    p.feed(b"\x00" * 3200, False, now=1002.0)
+    assert len(bgs) == 1 and "喂小满在吗" in bgs[0]
 
 
 def test_probe_belt_blocks_second_hit():

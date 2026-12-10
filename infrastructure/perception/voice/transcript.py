@@ -68,6 +68,11 @@ class UtteranceBuffer:
         return "".join(ch for ch in s if ch not in cls._PUNCT)
 
     @classmethod
+    def strip_punct(cls, s: str) -> str:
+        """公开去标点（交棒 baseline 等外部判据用，与队列内对齐域同口径）。"""
+        return cls._strip(s)
+
+    @classmethod
     def _offset_of(cls, text: str, stripped_len: int) -> int:
         """原文中"剥标点后第 stripped_len 个字符"的尾部边界位置。"""
         n = 0

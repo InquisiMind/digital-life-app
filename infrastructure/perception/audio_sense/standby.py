@@ -84,7 +84,6 @@ class StandbyStreamProbe:
     STALE_S = 60.0              # partial 陈旧界：语音锚太老不入账
 
     def __init__(self, stream, *, rms_fn, keywords_fn, on_hit, on_background,
-                 on_handoff=None,
                  quiet_fn=standby_quiet_end, min_rms_fn=standby_min_rms,
                  max_s_fn=standby_max_utterance_s):
         self._stream = stream
@@ -92,11 +91,6 @@ class StandbyStreamProbe:
         self._keywords_fn = keywords_fn
         self._on_hit = on_hit
         self._on_background = on_background
-        # 收口交棒回调（2026-12-10 zhp「找一个干净的停顿作为切割点」）：
-        # 命中后继续本地解码同句，等句尾真静音收口时回调——会话在这一刻
-        # 把云端流从「最后一个人声帧末位」接上（零重叠零缺口）。
-        # 未注入时退回 on_hit（旧测试桩兼容）。
-        self._on_handoff = on_handoff
         self._quiet_s = quiet_fn
         self._min_rms = min_rms_fn
         self._max_s = max_s_fn
@@ -138,12 +132,13 @@ class StandbyStreamProbe:
                 if kw:
                     self.hit_at = now
                     hit_text = text
-                    # 命中即投递本地文本，但**不重置解码器**：同句尾巴继续
-                    # 本地转写（切割点在句尾停顿，不在命中点——命中点切会让
-                    # 最后一个字的音频两头都不完整）。云端开流推迟到收口。
+                    # 命中即交棒（2026-12-10 终版）：会话侧同步算切点、开云流、
+                    # rearm 本探针。**不在这里 reset**——reset 由 on_hit 侧
+                    # 统一做（切点需要读取本帧解码状态：fed 采样+末字时间戳，
+                    # 先 reset 会把这些清零，切点退化成固定余量）。
                     logger.info(
-                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 本地投递，"
-                        "解码继续，等句尾停顿交棒", kw, hit_text[:20])
+                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 命中即切",
+                        kw, hit_text[:20])
                     self._on_hit(hit_text)
                     return
         # 句尾静音收口 / 30s 强制入账（连续声源永不静音的兜底）
@@ -157,14 +152,10 @@ class StandbyStreamProbe:
                     "standby probe flush dropped: stale=%s phantom=%s "
                     "peak_rms=%.0f text=%r",
                     stale, phantom, self.peak_rms, flushed[:20])
-            elif self.hit_at:
-                # 命中过的句子收口 = 干净停顿 → 交棒切割点（会话按最后
-                # 人声帧末位接云端；全句终稿再投一次，队列前缀对账只补尾差）
-                logger.info(
-                    "standby probe: 收口交棒（命中句终稿 %r）→ 云端从停顿处接",
-                    flushed[:24])
-                (self._on_handoff or self._on_hit)(flushed)
             else:
+                # 命中后探针已被会话 rearm（hit_at 归零、解码器重置）——此处
+                # 到达的 partial 都是交棒后的新声音，按背景账处理（与云路同
+                # 账；是否唤醒由云端转写撞关键词决定，本地不再二次裁判）。
                 self._on_background(flushed)
             self._stream.reset()
             self.partial = ""
