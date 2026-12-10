@@ -616,6 +616,10 @@ def test_send_file_pastes_and_verifies(tmp_path) -> None:
     assert ("v", ("cmd",)) in world.keys and ("return", ()) in world.keys
     entry = [r for r in send_log._log.read() if r.get("mode") == "file"][-1]
     assert entry["state"] == "sent" and entry["client_msg_id"] == "f-1"
+    # 还原凭据的变更号必须是「我们自己写完之后」的（12-10 实弹：拿写之前拍的号，
+    # 变更号必然对不上 → 剪贴板永远不还，用户剪贴板被文件引用占住）
+    assert world.clipboard_restore_token is not None
+    assert world.clipboard_restore_token[0] == world.clipboard_writes + 100  # 假后端的写后变更号
 
 
 def test_send_file_same_id_never_resends(tmp_path) -> None:

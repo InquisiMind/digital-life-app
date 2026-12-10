@@ -70,7 +70,7 @@ class Backend(Protocol):
     def clipboard_write(self, text: str) -> None: ...
     def clipboard_read(self) -> str: ...
     def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]: ...
-    def pasteboard_write_file(self, path: str) -> None: ...
+    def pasteboard_write_file(self, path: str) -> int: ...
     def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool: ...
 
 
@@ -128,8 +128,8 @@ class MacBackend:
     def pasteboard_save(self) -> tuple[int, list[tuple[str, bytes]]]:
         return self._keys.pasteboard_save()
 
-    def pasteboard_write_file(self, path: str) -> None:
-        self._keys.pasteboard_write_file(path)
+    def pasteboard_write_file(self, path: str) -> int:
+        return self._keys.pasteboard_write_file(path)
 
     def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
         return self._keys.pasteboard_restore(token)
@@ -1468,7 +1468,10 @@ class WeChatDriver:
                 self._sleep(0.15)
             self._clear_input_box(element)
             mark("clear-input")
-            self.backend.pasteboard_write_file(str(target_path))
+            after_write = self.backend.pasteboard_write_file(str(target_path))
+            # 还原凭据换成「我们自己写完之后」的变更号：还原守卫拿它对变更号，
+            # 只在"我们写完之后没人动过"时还原——我们自己的写入不算"动过"。
+            saved_clipboard = (after_write, saved_clipboard[1])
             mark("clipboard")
             self.quota.acquire(name)
             self.backend.post_key(self.pid, "v", ("cmd",))

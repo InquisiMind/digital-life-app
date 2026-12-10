@@ -118,10 +118,12 @@ class SystemKeys:
                 items.append((str(uti), bytes(data)))
         return board.changeCount(), items
 
-    def pasteboard_write_file(self, path: str) -> None:
+    def pasteboard_write_file(self, path: str) -> int:
         """把一个本地文件写成剪贴板里的文件引用（Finder ⌘C 的同款语义）。
 
-        微信聊天框 ⌘V 它，得到的是文件卡片。"""
+        微信聊天框 ⌘V 它，得到的是文件卡片。返回写完后的变更号——还剪贴板的凭据
+        要用「我们自己写完之后」的变更号（12-10 实弹：拿写之前拍的号去还，
+        变更号必然对不上，用户的剪贴板就被文件引用一直占着）。"""
         from AppKit import NSPasteboard
         from Foundation import NSURL
 
@@ -130,6 +132,7 @@ class SystemKeys:
         board.clearContents()
         if not board.writeObjects_([url]):
             raise RuntimeError("剪贴板不收这个文件引用")
+        return board.changeCount()
 
     def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
         """还剪贴板。期间用户动过剪贴板（变更号变了）就不动它——那是用户新放的东西。返回是否还原了。"""

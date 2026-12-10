@@ -75,6 +75,8 @@ class World:
         self.clipboard_file: str | None = None   # 剪贴板里现在放着哪个文件的引用
         self.clipboard_saves = 0                 # 发文件流程拍剪贴板现状的次数
         self.clipboard_restores = 0              # 发文件流程还剪贴板的次数
+        self.clipboard_writes = 0                # 发文件流程写文件引用的次数
+        self.clipboard_restore_token: tuple[int, list[tuple[str, bytes]]] | None = None
         self.texts: list[str] = []
         """投给「微信」的字符键（post_text）。"""
         self.activations = 0
@@ -275,11 +277,14 @@ class FakeBackend:
         self.world.clipboard_saves += 1
         return (0, [])
 
-    def pasteboard_write_file(self, path: str) -> None:
+    def pasteboard_write_file(self, path: str) -> int:
         self.world.clipboard_file = path
+        self.world.clipboard_writes += 1
+        return 100 + self.world.clipboard_writes  # 写完后的变更号
 
     def pasteboard_restore(self, token: tuple[int, list[tuple[str, bytes]]]) -> bool:
         self.world.clipboard_restores += 1
+        self.world.clipboard_restore_token = token
         self.world.clipboard_file = None
         return True
 
