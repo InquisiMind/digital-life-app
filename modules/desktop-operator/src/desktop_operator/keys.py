@@ -13,7 +13,12 @@ from desktop_operator.errors import OperatorError, Unsupported
 KEYCODES: dict[str, int] = {
     "return": 36, "enter": 76, "tab": 48, "space": 49, "escape": 53, "delete": 51, "forward_delete": 117,
     "up": 126, "down": 125, "left": 123, "right": 124, "home": 115, "end": 119, "page_up": 116, "page_down": 121,
-    "a": 0, "s": 1, "d": 2, "f": 3, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    # 字母/数字按 kVK 常量补全（2026-12-10 实弹：driver 内务 cmd+w 收搜索小窗撞上表里没 W，
+    # unsupported 断在关窗那步）。数字键码跟着 kVK 表的原始顺序走，看着乱是表本身那样，别重排。
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
+    "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 39, "n": 45, "m": 46,
 }
 COMMAND = 1 << 20
 SHIFT = 1 << 17

@@ -123,6 +123,16 @@ def test_key_specs() -> None:
         keys.keycode("f13")
 
 
+def test_key_specs_all_letters_and_digits() -> None:
+    """全字母+数字都在表里（2026-12-10 实弹：内务 cmd+w 撞上表里没 W，unsupported 断在关窗步）。"""
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789":
+        keys.keycode(ch)  # 不该抛
+    assert keys.keycode("w") == 13            # kVK_ANSI_W，实弹缺的就是它
+    assert keys.parse_key("cmd+w") == (13, keys.COMMAND)
+    assert keys.keycode("h") == 4             # 原表就漏的 h，顺手补齐
+    assert keys.keycode("5") == 23            # 数字键码按 kVK 原序，5=23、6=22（别按大小排）
+
+
 def test_send_turns_framework_errors_into_reasons() -> None:
     def boom(pid, key, mods):
         raise RuntimeError("投不进去")
