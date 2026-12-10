@@ -284,3 +284,53 @@ def test_enter_refuses_when_wrong_app_front(tmp_path):
     with pytest.raises(OperatorError) as exc:
         scene.enter("微信")
     assert exc.value.code == "app_changed"
+
+
+def test_enter_osascript_recognizes_process_name(tmp_path, monkeypatch):
+    """osascript 激活路（实弹 2026-12-10 三个坑）：or 必须写进 whose 括号；System Events 进程
+    类没有 localized name 属性（中文名在 displayed name 上），属性写错直接语法错退出；
+    微信进程名是 "WeChat" 不叫 "微信"——脚本要回实际进程名参与核实，只认请求名永远过不了。"""
+    import subprocess
+
+    from wechat_perception.types import WindowTarget
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, capture_output=True, timeout=10):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=b"WeChat\n", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def _wechat_front():
+        return WindowTarget(pid=4242, bundle_id="com.tencent.xinWeChat", app_name="WeChat", window_id=1,
+                            title="", bounds=(100.0, 100.0, 500.0, 400.0), scale=2.0, on_screen=True)
+
+    scene, _ = _make_scene(tmp_path, _target_at())
+    scene._resolver = _wechat_front
+    res = scene.enter("微信")  # 前台是 "WeChat"，与请求名 "微信" 互不为子串，靠脚本回报名过关
+    assert res["ok"] is True and res["front"] == "WeChat"
+    script = calls[0][2]
+    assert 'whose (name is "微信" or displayed name is "微信")' in script  # 属性名与语法都对
+    assert "return name of p" in script  # 要拿回实际进程名
+
+
+def test_enter_osascript_failure_logged_not_swallowed(tmp_path, monkeypatch):
+    """osascript 退出非零（语法错/权限拒）：不能吞掉——记 warning，核实照跑，前台不对就拒。"""
+    import subprocess
+
+    def fake_run(argv, capture_output=True, timeout=10):
+        return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr="execution error: 语法错误 (-2741)".encode())
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def _wrong():
+        from wechat_perception.types import WindowTarget
+        return WindowTarget(pid=4242, bundle_id="com.test.other", app_name="别的应用", window_id=1,
+                            title="", bounds=(100.0, 100.0, 500.0, 400.0), scale=2.0, on_screen=True)
+
+    scene, _ = _make_scene(tmp_path, _target_at())
+    scene._resolver = _wrong
+    with pytest.raises(OperatorError) as exc:
+        scene.enter("微信")
+    assert exc.value.code == "app_changed"

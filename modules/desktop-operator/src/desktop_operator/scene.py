@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -27,6 +28,8 @@ from wechat_perception.scene_pack import N, inventory, render_pack
 from desktop_operator.click import post_click, post_drag, post_scroll
 from desktop_operator.errors import OperatorError, Unsupported
 from desktop_operator.keys import SystemKeys
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_frontmost_candidates() -> list[target_module.WindowTarget]:
@@ -200,7 +203,14 @@ class Scene:
         """把 app 切到前台：bundle id（含点）走 id 激活，否则按进程名/本地化名试。
 
         激活方式可注入（self._activator），但「切完必须核实前台」永远执行——
-        切完不是目标应用（被抢前台/没切成）就地报错，不带病进入看图模式。"""
+        切完不是目标应用（被抢前台/没切成）就地报错，不带病进入看图模式。
+
+        核实认两个名字：请求名，和激活时系统回的实际进程名（2026-12-10 实弹教训：
+        微信进程在 System Events 里叫 "WeChat" 不叫 "微信"，只认请求名永远过不了；
+        System Events 进程类也没有 localized name 这个属性，中文名挂在 displayed name
+        上，写错属性名 osascript 直接语法错退出，激活根本没发生——所以返回码和
+        stderr 不能吞）。"""
+        proc_name = ""
         if self._activator is not None:
             self._activator(app)
         else:
@@ -209,14 +219,23 @@ class Scene:
             if "." in app:
                 script = f'tell application id "{app}" to activate'
             else:
-                script = (f'tell application "System Events" to set frontmost of '
-                          f'(first application process whose name is "{app}" or whose localized name is "{app}") to true')
-            subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+                script = (f'tell application "System Events"\n'
+                          f'set p to (first application process whose (name is "{app}" or displayed name is "{app}"))\n'
+                          f'set frontmost of p to true\n'
+                          f'return name of p\n'
+                          f'end tell')
+            run = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+            if run.returncode != 0:
+                stderr = run.stderr.decode("utf-8", "replace").strip()
+                logger.warning("activate %s osascript 失败 rc=%s stderr=%s", app, run.returncode, stderr)
+            else:
+                proc_name = run.stdout.decode("utf-8", "replace").strip()
         time.sleep(1.2)  # 切换落定
         front = self._resolver().app_name
-        if app.lower() not in front.lower() and front.lower() not in app.lower():
-            raise OperatorError(f"没切到 {app}：现在前台是 {front}", code="app_changed")
-        return front
+        for name in filter(None, (app, proc_name)):
+            if name.lower() in front.lower() or front.lower() in name.lower():
+                return front
+        raise OperatorError(f"没切到 {app}：现在前台是 {front}", code="app_changed")
 
     def take(self, *, mask_text=None) -> dict:
         """拍一帧前台窗口 → 场景包 + 清单。mask_text(text)->str 由调用方给（掩码纪律）。"""
