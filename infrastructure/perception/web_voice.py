@@ -448,14 +448,9 @@ class WebVoiceSession:
         self._standby_local_asr = None
         self._standby_seg = None
         # 真流式探针（热词档专用，2026-12-09 zhp「ASR 一秒都不能卡」）：
-        # 帧进即解，partial 含唤醒词当下交棒；批量攒段只留给 SenseVoice 回退
-        self._standby_stream = None
-        self._standby_partial = ""      # 上次 partial（变字才判定，省每帧开销）
-        self._standby_last_voice = 0.0  # 语音锚（VAD 人声帧刷新；收口/幽灵闸用）
-        self._standby_peak_rms = 0.0    # 本句能量峰（背景入账幽灵闸）
-        self._standby_hit_at = 0.0      # 哑火带：命中后 5s 内不二命中（云流
-        #                               开启失败退避期防 partial 重复交棒）
-        self._standby_flush_anchor = 0.0  # 30s 强制入账锚（连续声源无静音窗）
+        # 帧进即解，partial 含唤醒词当下交棒；状态全在 StandbyStreamProbe
+        # 内聚（与攒段档 Segmenter 同构），会话只持接线引用
+        self._standby_probe = None
         # 值守本地投递与云流 reader 回调共用 _on_sentence 的互斥（毫秒级
         # 串行——两线程并发动队列/声纹状态会互踩）
         self._sentence_gate_lock = threading.Lock()
@@ -1289,14 +1284,24 @@ class WebVoiceSession:
                     self._standby_local_asr = False
                     return False
                 self._standby_local_asr = asr
-                if type(asr).__name__ == "LocalHotwordASR":
-                    # 热词档=真流式（帧进即解，命中不等收口）；流开失败退攒段档
+                self._standby_probe = None   # 分支内可能重置；先清位防脏引用
+                if getattr(asr, "streamable", False):
+                    # 流式档=真流式（帧进即解，命中不等收口）；探针自愈重开
+                    from infrastructure.perception.audio_sense.standby import (
+                        StandbyStreamProbe,
+                    )
                     from infrastructure.perception.local_speech import (
                         LocalHotwordStream,
                     )
                     st = LocalHotwordStream(asr)
                     if st.open():
-                        self._standby_stream = st
+                        self._standby_probe = StandbyStreamProbe(
+                            st,
+                            rms_fn=self._pcm_rms,
+                            keywords_fn=self._wake_keywords,
+                            on_hit=self._standby_deliver_hit,
+                            on_background=self._standby_collect_background,
+                        )
                         self._standby_seg = None
                         logger.info("standby local armed: engine=%s mode=streaming"
                                     " 帧进即解（含唤醒词当下交棒，不等收口）",
@@ -1307,7 +1312,6 @@ class WebVoiceSession:
                                     "（流式探针开启失败，退攒段档）",
                                     type(asr).__name__)
                 else:
-                    self._standby_stream = None
                     self._standby_seg = StandbySegmenter()
                     logger.info("standby local armed: engine=%s 值守期人声转本地"
                                 "（含唤醒词才升级云流）",
@@ -1325,8 +1329,8 @@ class WebVoiceSession:
     def _standby_local_gate(self, pcm: bytes, vad: bool) -> None:
         """值守本地道的帧级处理（双档派发）。
 
-        热词档=真流式（_standby_streaming_gate）：帧进即解，partial 含唤醒
-        词当下交棒——不等静音收口（2026-12-09 zhp「ASR 一秒都不能卡」，
+        热词档=真流式（StandbyStreamProbe）：帧进即解，partial 含唤醒词
+        当下交棒——不等静音收口（2026-12-09 zhp「ASR 一秒都不能卡」，
         批量档说完到上屏 1.8s=收口 0.8+转写 0.3+门链 0.7）。
         回退档（SenseVoice，非流式模型）=攒段/收口/异步裁判。"""
         # 播报期弃权：TTS 在响（或刚停的回声嫌疑尾窗）不进段——防自食。
@@ -1335,12 +1339,12 @@ class WebVoiceSession:
         # 曾把值守段整场弃光=零收口零裁判（2026-12-09 15:04 实弹三句聋）。
         if is_tts_active(self.instance_id) or self._tts_echo_suspect():
             return
-        stream = getattr(self, "_standby_stream", None)
-        if stream is not None and stream.active:
-            self._standby_streaming_gate(pcm, vad, stream)
+        probe = getattr(self, "_standby_probe", None)
+        if probe is not None:
+            probe.feed(pcm, vad)   # 断流自愈在 probe.feed 内
             return
         if getattr(self, "_standby_seg", None) is None:
-            return   # 流断且无攒段档：本帧无处安放（gate 上层会懒重开探针）
+            return   # 无探针无攒段档：本帧无处安放
         out = self._standby_seg.absorb(pcm, vad, time.time())
         if not out:
             return   # 未收口 / 噪点弃
@@ -1348,110 +1352,21 @@ class WebVoiceSession:
         threading.Thread(target=self._standby_local_judge, args=(out, win),
                          name="standby-local-judge", daemon=True).start()
 
-    def _standby_streaming_gate(self, pcm: bytes, vad: bool, stream) -> None:
-        """真流式道：帧进即解→partial 含唤醒词当下交棒。
+    def _standby_deliver_hit(self, text: str) -> None:
+        """命中交棒唯一出口（流式探针与批量裁判共用）：_on_sentence 全链
+        +开流接后续话。投递走线程——声纹/门链毫秒~百毫秒级，不占音频帧道。"""
+        threading.Thread(target=self._standby_deliver_hit_inner, args=(text,),
+                         name="standby-hit-deliver", daemon=True).start()
 
-        解码全帧喂（VAD 与否都进——流式解码器自带上下文，句头无需 preroll
-        垫回，VAD 起振延迟截句首的问题整体消失）。语音锚只管收口/幽灵闸：
-        - 命中：partial 含唤醒词且 2s 内有人声 → 交棒（异步投递+开流）；
-          哑火带 5s 防云流开流退避期的 partial 重复交棒。
-        - 收口（句尾静音 0.8s）：partial 入值守背景账（能量峰过地板才收，
-          近静音幻觉不入账），解码器重开丢上下文。"""
-        now = time.time()
-        rms = self._pcm_rms(pcm)
-        if rms > self._standby_peak_rms:
-            self._standby_peak_rms = rms
-        if vad:
-            self._standby_last_voice = now
-        text = stream.feed(pcm)
-        if text and text != self._standby_partial:
-            self._standby_partial = text
-            if (now - self._standby_hit_at > 5.0
-                    and now - self._standby_last_voice <= 2.0):
-                try:
-                    from infrastructure.perception.voice_router import (
-                        wake_hit_in_text,
-                    )
-                    kw = wake_hit_in_text(text, self._wake_keywords())
-                except Exception:
-                    kw = next((k for k in self._wake_keywords()
-                               if k and str(k) in text), None)
-                if kw:
-                    self._standby_hit_at = now
-                    hit_text = text
-                    stream.reset()
-                    self._standby_partial = ""
-                    logger.info(
-                        "standby stream: 唤醒命中 %s（流式 partial %r）→ 当下交棒",
-                        kw, hit_text[:20])
-                    threading.Thread(
-                        target=self._standby_stream_deliver, args=(hit_text,),
-                        name="standby-stream-deliver", daemon=True).start()
-                    return
-        # 句尾静音收口：背景账入账+解码器重开（流式道的「一段」=一次静音窗）；
-        # 30s 强制上限（电视等连续声源永不静音，partial 无界=背景账永不落）
-        if (self._standby_partial
-                and (now - self._standby_last_voice > self._standby_quiet()
-                     or now - self._standby_flush_anchor
-                     > self._standby_max_utterance_s())):
-            flushed = self._standby_partial
-            stale = now - self._standby_last_voice > 60.0
-            phantom = self._standby_peak_rms < self._standby_min_rms()
-            if stale or phantom:
-                logger.info("standby stream flush dropped: stale=%s phantom=%s "
-                            "peak_rms=%.0f text=%r", stale, phantom,
-                            self._standby_peak_rms, flushed[:20])
-            else:
-                self._silent_buf.append((now, f"{_unknown_speaker()}：{flushed}"))
-                logger.info("standby stream flush (silent bg): %r", flushed[:30])
-            stream.reset()
-            self._standby_partial = ""
-            self._standby_peak_rms = 0.0
-            self._standby_flush_anchor = now
-
-    def _standby_max_utterance_s(self) -> float:
-        try:
-            from infrastructure.perception.audio_sense.standby import (
-                standby_max_utterance_s,
-            )
-            return standby_max_utterance_s()
-        except Exception:
-            return 30.0
-
-    def _standby_stream_deliver(self, text: str) -> None:
-        """流式命中交棒：与批量裁判同出口（_on_sentence 全链+开流接后续话）。"""
-        logger.info("standby stream deliver: %r", text[:40])
+    def _standby_deliver_hit_inner(self, text: str) -> None:
+        logger.info("standby deliver: %r", text[:40])
         self._on_sentence(text)
         self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
 
-    def _standby_stream_rearm(self) -> None:
-        """值守（再）进入时流式道复位：上一轮 partial/能量峰/哑火带全作废。"""
-        stream = getattr(self, "_standby_stream", None)
-        if stream is not None and stream.active:
-            stream.reset()
-        self._standby_partial = ""
-        self._standby_peak_rms = 0.0
-        self._standby_hit_at = 0.0
-        self._standby_flush_anchor = time.time()
-        self._standby_last_voice = time.time()
-
-    def _standby_quiet(self) -> float:
-        try:
-            from infrastructure.perception.audio_sense.standby import (
-                standby_quiet_end,
-            )
-            return standby_quiet_end()
-        except Exception:
-            return 0.8
-
-    def _standby_min_rms(self) -> float:
-        try:
-            from infrastructure.perception.audio_sense.standby import (
-                standby_min_rms,
-            )
-            return standby_min_rms()
-        except Exception:
-            return 120.0
+    def _standby_collect_background(self, text: str) -> None:
+        """流式道未命中收口：入值守背景账（与云路 _silent_collect 同账）。"""
+        self._silent_buf.append((time.time(), f"{_unknown_speaker()}：{text}"))
+        logger.info("standby probe flush (silent bg): %r", text[:30])
 
     def _standby_local_judge(self, pcm: bytes,
                              voice_window: tuple | None = None) -> None:
@@ -1501,12 +1416,8 @@ class WebVoiceSession:
                         _vw, _vc, text[:40])
         else:
             logger.info("standby local heard: %r", text[:40])
-        try:
-            from infrastructure.perception.voice_router import wake_hit_in_text
-            kw = wake_hit_in_text(text, self._wake_keywords())
-        except Exception:
-            kw = next((k for k in self._wake_keywords()
-                       if k and str(k) in text), None)
+        from infrastructure.perception.audio_sense.standby import wake_hit_in
+        kw = wake_hit_in(text, self._wake_keywords())
         if not kw:
             if self._in_silent():
                 self._silent_buf.append((time.time(),
@@ -1529,10 +1440,10 @@ class WebVoiceSession:
         if vad_speech is None:
             return True   # VAD 不可用走能量门老路，不叠加判定
         # 值守本地闸（2026-12-09 zhp 拍板切流，DIGITAL_LIFE_STANDBY_LOCAL）：
-        # 值守期人声不上云——攒本地 SenseVoice 分段转写，命中唤醒词→本地
-        # 文本直接投递（文本交接）+开流接后续话；未命中→进值守背景账。
-        # 模型缺失/开关关自动回退现行为（宁可烧钱不能聋）。播报期弃权
-        # （TTS 自食防线，与声纹 A 刀「播报期识别弃权」同构）。
+        # 值守期人声不上云——真流式探针帧进即解（12-10 收口内聚为
+        # StandbyStreamProbe），partial 含唤醒词→当下交棒+开流接后续话；
+        # 未命中收口→进值守背景账。模型缺失/开关关自动回退现行为
+        # （宁可烧钱不能聋）。播报期弃权（TTS 自食防线）。
         if self._in_silent():
             if self._standby_local_active():
                 if self._stream_creating:
@@ -4191,10 +4102,9 @@ class WebVoiceSession:
         self._silent_persist = bool(persist)
         self._silent_until = (time.time() + minutes * 60) if minutes > 0 else float("inf")
         self._silent_buf = []
-        try:
-            self._standby_stream_rearm()   # 流式探针复位（上一轮状态全作废）
-        except Exception:
-            pass
+        _probe = getattr(self, "_standby_probe", None)
+        if _probe is not None:
+            _probe.rearm()   # 流式探针复位（上一轮状态全作废）
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})

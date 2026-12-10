@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,112 @@ def standby_max_utterance_s() -> float:
     partial 无界增长、背景账永不落账——到点强制按「一句」入账+重开。
     （与批量档 MAX_SEGMENT_BYTES=30s 同语义，时间制。）"""
     return StandbySegmenter.MAX_SEGMENT_BYTES / 32000.0
+
+
+def wake_hit_in(text: str, keywords: list[str]) -> str | None:
+    """唤醒判定单一入口：同音网优先（voice_router），缺依赖时字面兜底。
+    流式探针与批量裁判共用——判定规则只此一份。"""
+    try:
+        from infrastructure.perception.voice_router import wake_hit_in_text
+        return wake_hit_in_text(text, keywords)
+    except Exception:
+        return next((k for k in keywords or [] if k and str(k) in text), None)
+
+
+class StandbyStreamProbe:
+    """值守真流式探针（12-10）：帧进即解→partial 含唤醒词当下交棒。
+
+    与 StandbySegmenter 同构的纯逻辑内聚类（攒段档的姊妹件）：自持全部
+    流式状态，会话只做接线（rms/关键词/命中投递/背景入账四回调注入），
+    会话零散装字段。回退档（SenseVoice 非流式）继续走 Segmenter。
+
+    状态机：
+    - 全帧喂解码（VAD 与否都进——解码器自带上下文，句头无需 preroll，
+      VAD 起振截句首问题整体消失）；语音锚（VAD 人声帧）只管收口/幽灵闸。
+    - 命中：partial 含唤醒词且 2s 内有人声 → on_hit；哑火带 5s 防云流
+      开流退避期的 partial 重复交棒。
+    - 收口：句尾静音 0.8s 或 30s 强制 → 背景入账（能量峰过地板才收，
+      近静音幻觉/陈旧 partial 不入账）→ 解码器重开丢上下文。
+    - 断流自愈：每帧查活，流死即重开（此前注释吹了没做——流式道会静默
+      聋到会话重建，12-10 结构审查补真）。"""
+
+    HIT_MUTE_S = 5.0            # 哑火带：命中后 5s 内不二命中
+    HIT_VOICE_WINDOW_S = 2.0    # 命中要求 2s 内有人声（语音锚新鲜）
+    STALE_S = 60.0              # partial 陈旧界：语音锚太老不入账
+
+    def __init__(self, stream, *, rms_fn, keywords_fn, on_hit, on_background,
+                 quiet_fn=standby_quiet_end, min_rms_fn=standby_min_rms,
+                 max_s_fn=standby_max_utterance_s):
+        self._stream = stream
+        self._rms_fn = rms_fn
+        self._keywords_fn = keywords_fn
+        self._on_hit = on_hit
+        self._on_background = on_background
+        self._quiet_s = quiet_fn
+        self._min_rms = min_rms_fn
+        self._max_s = max_s_fn
+        self.partial = ""
+        self.last_voice = 0.0
+        self.peak_rms = 0.0
+        self.hit_at = 0.0
+        self.flush_anchor = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._stream.active
+
+    def rearm(self) -> None:
+        """值守（再）进入复位：上一轮 partial/能量峰/哑火带全作废。"""
+        self._stream.reset()
+        self.partial = ""
+        self.peak_rms = 0.0
+        self.hit_at = 0.0
+        now = time.time()
+        self.flush_anchor = now
+        self.last_voice = now
+
+    def feed(self, pcm: bytes, vad: bool, now: float | None = None) -> None:
+        if not self._stream.active and not self._stream.open():
+            return   # 断流自愈失败：本帧无处安放，下帧再试
+        now = time.time() if now is None else now
+        rms = self._rms_fn(pcm)
+        if rms > self.peak_rms:
+            self.peak_rms = rms
+        if vad:
+            self.last_voice = now
+        text = self._stream.feed(pcm)
+        if text and text != self.partial:
+            self.partial = text
+            if (now - self.hit_at > self.HIT_MUTE_S
+                    and now - self.last_voice <= self.HIT_VOICE_WINDOW_S):
+                kw = wake_hit_in(text, self._keywords_fn())
+                if kw:
+                    self.hit_at = now
+                    hit_text = text
+                    self._stream.reset()
+                    self.partial = ""
+                    logger.info(
+                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 当下交棒",
+                        kw, hit_text[:20])
+                    self._on_hit(hit_text)
+                    return
+        # 句尾静音收口 / 30s 强制入账（连续声源永不静音的兜底）
+        if self.partial and (now - self.last_voice > self._quiet_s()
+                             or now - self.flush_anchor > self._max_s()):
+            flushed = self.partial
+            stale = now - self.last_voice > self.STALE_S
+            phantom = self.peak_rms < self._min_rms()
+            if stale or phantom:
+                logger.info(
+                    "standby probe flush dropped: stale=%s phantom=%s "
+                    "peak_rms=%.0f text=%r",
+                    stale, phantom, self.peak_rms, flushed[:20])
+            else:
+                self._on_background(flushed)
+            self._stream.reset()
+            self.partial = ""
+            self.peak_rms = 0.0
+            self.flush_anchor = now
 
 
 class StandbySegmenter:

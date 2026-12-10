@@ -261,6 +261,7 @@ class LocalHotwordASR:
     会抬升唤醒词的转写占比（「有点小忙」类同音串的误写率待基准观察）。"""
 
     MODEL_DIR_ENV = "DIGITAL_LIFE_ASR_MODEL_DIR"
+    streamable = True   # 能力声明：可开真流式探针（StandbyStreamProbe 接线判据）
 
     def __init__(self, wake_words: list[str] | None = None) -> None:
         self._wake_words = [w for w in (wake_words or []) if str(w).strip()]

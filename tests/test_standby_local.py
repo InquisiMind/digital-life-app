@@ -1,10 +1,11 @@
-"""值守本地闸测试（2026-12-09 zhp 拍板切流：值守期人声不上云）。
+"""值守本地闸测试（2026-12-09 拍板切流；12-10 真流式收口）。
 
-终态=文本交接模型：Segmenter 攒段（静音 1.2s 收口）→ 本地 SenseVoice
-转写 → wake_hit_in_text 唤醒判定 → 命中=本地文本直接走 _on_sentence
-全链投递（声纹/回声闸/队列/值守哨兵复用）+懒开云流接后续话；未命中
-→ 进 _silent_buf 值守背景账（与云路同语义，不再丢弃）。播报期弃权
-（TTS 自食防线）。模型缺失/开关关自动回退现行为（宁可烧钱不能聋）。
+终态=双档文本交接模型：热词档 StandbyStreamProbe 帧进即解（partial 含
+唤醒词当下交棒，不等收口；断流自愈懒重开）→ 命中走 _on_sentence 全链
+投递+开云流接后续；收口未命中 → _silent_buf 值守背景账（与云路同账）。
+回退档（SenseVoice 非流式）=Segmenter 攒段（静音 0.8s 收口）→ 批量
+裁判。播报期弃权（TTS 自食防线）。模型缺失/开关关自动回退现行为
+（宁可烧钱不能聋）。能力派发=streamable 声明制，无字符串判型。
 """
 from __future__ import annotations
 
@@ -388,16 +389,23 @@ def test_segmenter_preroll_no_dup_after_close():
     assert s.buf[:3200] == b"\xbb" * 3200        # 只垫本段前的静默帧
 
 
-# ── 真流式道（2026-12-09 zhp「ASR 一秒都不能卡」：命中不等静音收口）────────
+
+# ── 真流式探针（2026-12-10 收口内聚 StandbyStreamProbe：命中不等收口）────
 
 class _FakeStream:
-    """流式探针桩：feed 按脚本逐帧吐 partial（脚本耗尽后停在末项）。"""
+    """流式探针桩：feed 按脚本逐帧吐 partial（脚本耗尽停在末项）。"""
 
     def __init__(self, script):
         self.script = list(script)
         self.i = 0
         self.active = True
+        self.opens = 0
         self.resets = 0
+
+    def open(self):
+        self.opens += 1
+        self.active = True
+        return True
 
     def feed(self, pcm):
         t = self.script[min(self.i, len(self.script) - 1)]
@@ -409,132 +417,198 @@ class _FakeStream:
         self.i = 0
 
 
-def _stream_session(script):
-    """流式道桩：生产 __init__/rearm 后的同形字段全数在位。"""
-    import time as _t
-    s = _session()
-    s._standby_stream = _FakeStream(script)
-    s._standby_partial = ""
-    s._standby_last_voice = _t.time()   # 生产 rearm 同形
-    s._standby_peak_rms = 0.0
-    s._standby_hit_at = 0.0
-    s._standby_flush_anchor = _t.time()
-    return s
+def _probe(script):
+    """纯逻辑探针桩：回调入列表，时间显式传（无真实 sleep）。"""
+    from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
+    st = _FakeStream(script)
+    hits, bgs = [], []
+    p = StandbyStreamProbe(
+        st, rms_fn=lambda pcm: 500.0, keywords_fn=lambda: ["小满"],
+        on_hit=hits.append, on_background=bgs.append)
+    p.rearm()
+    st.resets = 0    # rearm 本身合法重开一次；测试只数业务重开
+    return p, st, hits, bgs
 
 
-def _wait_sentences(s, n=1, timeout=2.0):
-    import time as _t
-    deadline = _t.time() + timeout
-    while _t.time() < deadline:
-        if len(s.sentences) >= n:
-            return True
-        _t.sleep(0.02)
-    return False
-
-
-def test_stream_hit_delivers_without_quiet_wait():
+def test_probe_hit_delivers_without_quiet_wait():
     """命中不等收口：partial 含唤醒词当下交棒（攒段档要停嘴 0.8s+转写）。"""
-    import time as _t
-    s = _stream_session(["喂", "喂小满", "喂小满在"])
-    now = _t.time()
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)   # 「喂」
-    assert s.sentences == []
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)   # 「喂小满」
-    assert _wait_sentences(s)
-    assert s.sentences == ["喂小满"]                 # 说「小满」当下交棒
-    assert s.kick_calls == [1]                       # 开流接后续话
-    assert s._standby_stream.resets == 1             # 交棒即重开（丢上下文）
-    assert s._standby_partial == ""
-    assert now <= s._standby_hit_at                  # 哑火带已落
-    assert len(s._standby_seg.buf) == 0              # 流式道不碰攒段器
+    p, st, hits, bgs = _probe(["喂", "喂小满", "喂小满在"])
+    p.feed(b"\x01" * 3200, True, now=1000.0)          # 「喂」
+    assert hits == []
+    p.feed(b"\x01" * 3200, True, now=1000.1)          # 「喂小满」
+    assert hits == ["喂小满"]                           # 说「小满」当下交棒
+    assert st.resets == 1                               # 交棒即重开（丢上下文）
+    assert p.partial == ""
+    assert bgs == []
 
 
-def test_stream_belt_blocks_second_hit():
-    """哑火带：云流开流退避期（budget 挡 kick 不置 creating）partial 变字
-    也不重复交棒。"""
-    s = _stream_session(["喂小满", "喂小满你好"])
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    assert _wait_sentences(s)
-    assert s.sentences == ["喂小满"]
-    s._kick_reopen = lambda: None                    # 模拟 kick 未置 creating
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    assert _wait_sentences(s, timeout=0.3) is False or len(s.sentences) == 1
-    assert s.sentences == ["喂小满"]                 # 5s 哑火带内不再交棒
+def test_probe_belt_blocks_second_hit():
+    """哑火带：云流开流退避期 partial 变字也不重复交棒。"""
+    p, st, hits, bgs = _probe(["喂小满", "喂小满你好"])
+    p.feed(b"\x01" * 3200, True, now=1000.0)
+    assert hits == ["喂小满"]
+    p.feed(b"\x01" * 3200, True, now=1000.2)          # 5s 哑火带内
+    assert hits == ["喂小满"]                           # 不二命中
 
 
-def test_stream_quiet_flush_to_background():
+def test_probe_quiet_flush_to_background():
     """句尾静音收口：未命中 partial 入值守背景账（与批量档同语义）+重开。"""
-    import time as _t
-    s = _stream_session(["你好", "你好在吗"])
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    assert s.sentences == []                         # 未命中不上屏不交棒
-    _t.sleep(0.9)                                    # 静音窗 0.8s 过点
-    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
-    assert len(s._silent_buf) == 1
-    assert "你好在吗" in s._silent_buf[0][1]
-    assert s._standby_stream.resets == 1             # 入账即重开
-    assert s._standby_partial == ""
-    assert s.sentences == []
+    p, st, hits, bgs = _probe(["你好", "你好在吗"])
+    p.feed(b"\x01" * 3200, True, now=1000.0)
+    p.feed(b"\x01" * 3200, True, now=1000.1)
+    assert hits == []                                   # 未命中不上屏不交棒
+    p.feed(b"\x00" * 3200, False, now=1000.95)        # 静音窗 0.8s 过点
+    assert len(bgs) == 1 and "你好在吗" in bgs[0]
+    assert st.resets == 1                               # 入账即重开
+    assert p.partial == ""
 
 
-def test_stream_flush_stale_dropped():
+def test_probe_flush_stale_dropped():
     """幽灵闸·陈旧：partial 有字但语音锚太老（>60s）不入账。"""
-    import time as _t
-    s = _stream_session(["嗯"])
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    s._standby_last_voice = _t.time() - 120          # 两分钟前的话
-    _t.sleep(0.9)
-    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
-    assert s._silent_buf == []                       # 陈旧 partial 不入账
-    assert s._standby_stream.resets == 1
+    p, st, hits, bgs = _probe(["嗯"])
+    p.feed(b"\x01" * 3200, True, now=1000.0)
+    p.last_voice = 880.0                                # 两分钟前的锚
+    p.feed(b"\x00" * 3200, False, now=1000.95)
+    assert bgs == []                                    # 陈旧 partial 不入账
+    assert st.resets == 1
 
 
-def test_stream_flush_phantom_dropped():
+def test_probe_flush_phantom_dropped():
     """幽灵闸·能量：整句峰能量低于地板（近静音乱码）不入账。"""
-    import time as _t
-    s = _stream_session(["ま。"])
-    s._standby_streaming_gate(b"\x00" * 3200, True, s._standby_stream)   # 零振幅
-    _t.sleep(0.9)
-    s._standby_streaming_gate(b"\x00" * 3200, False, s._standby_stream)
-    assert s._silent_buf == []
-    assert s._standby_stream.resets == 1
+    from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
+    st = _FakeStream(["ま。"])
+    bgs, hits = [], []
+    p = StandbyStreamProbe(
+        st, rms_fn=lambda pcm: 0.0, keywords_fn=lambda: ["小满"],
+        on_hit=hits.append, on_background=bgs.append)
+    p.rearm()
+    st.resets = 0    # rearm 本身合法重开一次；测试只数业务重开
+    p.feed(b"\x00" * 3200, True, now=1000.0)          # 零振幅帧
+    p.feed(b"\x00" * 3200, False, now=1000.95)
+    assert bgs == []
+    assert st.resets == 1
 
 
-def test_stream_rearm_clears_state():
-    """值守再入复位：partial/哑火带/能量峰全作废，探针重开。"""
-    import time as _t
-    s = _stream_session(["喂小满"])
-    s._standby_partial = "喂小满"
-    s._standby_hit_at = _t.time()
-    s._standby_peak_rms = 500.0
-    s._standby_stream_rearm()
-    assert s._standby_stream.resets == 1
-    assert s._standby_partial == ""
-    assert s._standby_hit_at == 0.0
-    assert s._standby_peak_rms == 0.0
-
-
-def test_stream_gate_never_touches_segmenter():
-    """派发锁：流式道在场时攒段器零接触（双簿记=漂移源）。"""
-    s = _stream_session(["喂", "喂小满", "喂小满在"])
-    for _ in range(3):
-        s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    _wait_sentences(s)
-    assert len(s._standby_seg.buf) == 0
-    assert s._standby_seg.last_speech is None
-
-
-def test_stream_max_utterance_force_flush():
+def test_probe_max_utterance_force_flush():
     """30s 强制入账：电视等连续声源永不静音，到点按「一句」入账+重开。"""
-    import time as _t
-    s = _stream_session(["新闻联播", "新闻联播正在播报"])
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    assert s.sentences == []
-    s._standby_flush_anchor = _t.time() - 31.0      # 30s 上限过点
-    s._standby_streaming_gate(b"\x01" * 3200, True, s._standby_stream)
-    assert len(s._silent_buf) == 1                  # 强制入账
-    assert "新闻联播正在播报" in s._silent_buf[0][1]
-    assert s._standby_stream.resets == 1
-    assert s._standby_partial == ""                 # 重开后从头攒
+    p, st, hits, bgs = _probe(["新闻联播", "新闻联播正在播报"])
+    p.feed(b"\x01" * 3200, True, now=1000.0)
+    p.feed(b"\x01" * 3200, True, now=1000.1)
+    assert bgs == []
+    p.flush_anchor = 970.0                              # 30s 上限过点
+    p.feed(b"\x01" * 3200, True, now=1000.2)
+    assert len(bgs) == 1 and "新闻联播正在播报" in bgs[0]
+    assert st.resets == 1
+    assert p.partial == ""
+
+
+def test_probe_rearm_clears_state():
+    """值守再入复位：partial/哑火带/能量峰全作废，探针重开。"""
+    p, st, hits, bgs = _probe(["喂小满"])
+    p.partial = "喂小满"
+    p.hit_at = 999.0
+    p.peak_rms = 500.0
+    p.rearm()
+    assert st.resets == 1
+    assert p.partial == "" and p.hit_at == 0.0 and p.peak_rms == 0.0
+
+
+def test_probe_dead_stream_self_heals():
+    """断流自愈：流死（feed 异常置空）下一帧懒重开，不聋到会话重建。
+    （12-10 结构审查：此前注释吹了没做——静默聋案隐患补真。）"""
+    p, st, hits, bgs = _probe(["喂小满"])
+    st.active = False                                   # 流死
+    p.feed(b"\x01" * 3200, True, now=2000.0)
+    assert st.opens == 1                                # 懒重开
+    assert hits == ["喂小满"]                           # 自愈后照常交棒
+
+
+# ── 接线：能力派发（streamable 声明制，无字符串判型）─────────────────────
+
+def test_active_streamable_builds_probe(monkeypatch):
+    """streamable 引擎 → 探针接线（standby_probe 在场、攒段器退位）。"""
+    import infrastructure.perception.local_speech as ls
+
+    class _FakeHW:
+        streamable = True
+
+        def __init__(self, wake_words=None):
+            self.wake_words = wake_words
+
+        def available(self):
+            return True
+
+    class _FakeStreamCls:
+        active = True
+
+        def __init__(self, asr):
+            self.asr = asr
+
+        def open(self):
+            return True
+
+    monkeypatch.setattr(ls, "LocalHotwordASR", _FakeHW)
+    monkeypatch.setattr(ls, "LocalHotwordStream", _FakeStreamCls)
+    s = _session()
+    s._standby_local_asr = None
+    assert s._standby_local_active() is True
+    assert s._standby_probe is not None and s._standby_probe.active
+    assert s._standby_seg is None                       # 攒段器退位（零双簿记）
+
+
+def test_active_stream_open_fail_falls_back_batch(monkeypatch):
+    """探针开流失败 → 退攒段档（宁降级不聋），不空转。"""
+    import infrastructure.perception.local_speech as ls
+
+    class _FakeHW:
+        streamable = True
+
+        def __init__(self, wake_words=None):
+            self.wake_words = wake_words
+
+        def available(self):
+            return True
+
+    class _DeadStream:
+        def __init__(self, asr):
+            pass
+
+        def open(self):
+            return False
+
+    monkeypatch.setattr(ls, "LocalHotwordASR", _FakeHW)
+    monkeypatch.setattr(ls, "LocalHotwordStream", _DeadStream)
+    s = _session()
+    s._standby_local_asr = None
+    assert s._standby_local_active() is True
+    assert s._standby_probe is None
+    assert s._standby_seg is not None                   # 攒段档接住
+
+
+def test_active_non_streamable_gets_segmenter(monkeypatch):
+    """非流式引擎（SenseVoice）→ 攒段档，不建探针（能力声明制）。"""
+    import infrastructure.perception.local_speech as ls
+
+    class _FakeSV:
+        def __init__(self):
+            pass
+
+        def available(self):
+            return True
+
+    class _NoHW:
+        streamable = True
+
+        def __init__(self, wake_words=None):
+            pass
+
+        def available(self):
+            return False     # 热词模型探明不可用 → SenseVoice 接位
+
+    monkeypatch.setattr(ls, "LocalHotwordASR", _NoHW)
+    monkeypatch.setattr(ls, "LocalSenseVoiceASR", _FakeSV)
+    s = _session()
+    s._standby_local_asr = None
+    assert s._standby_local_active() is True
+    assert s._standby_probe is None
+    assert s._standby_seg is not None
