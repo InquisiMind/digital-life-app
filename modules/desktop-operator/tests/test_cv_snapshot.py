@@ -205,6 +205,33 @@ def test_input_state_reads_title_draft_and_send() -> None:
     assert state.send_enabled is True
 
 
+def test_messages_stop_at_the_measured_plate_top() -> None:
+    """输入板拉高后，消息区下界要截到实测板顶，别把草稿读成一条消息。
+
+    12-10 主人把板拉高到窗高的 0.62-0.99：布局档的消息区下界（0.82 窗高）整个落进板里，
+    板里的草稿行会被当成最后一条消息（发件箱核对、事件尾巴比对都会跟着错）。
+    自建画布：chat_scene 的气泡固定压在 600-660，压不住这条边界。"""
+    img = canvas(W, H, CHAT_BG, scale=2.0)
+    rect(img, (485, 55, W, 600), WHITE, scale=2.0)           # 聊天白底
+    rect(img, (485, 600, W, H), LIST_BG, scale=2.0)          # 底部工具条灰
+    rect(img, (505, 610, 960, 800), WHITE, scale=2.0)        # 高输入板：顶 610，伸进 0.82 窗高 (676.5)
+    line = (223, 223, 223)
+    rect(img, (505, 610 - 0.5, 960, 610), line, scale=2.0)
+    rect(img, (505, 800, 960, 800.5), line, scale=2.0)
+    rect(img, (700, 200, 940, 280), GREEN, scale=2.0)        # 一条我方消息
+    world = [("甲乙对话", 700.0, 45.0), ("我说的", 820.0, 240.0), ("草稿一句", 700.0, 624.0)]
+    screen = make_screen(img, world)
+    texts = [m.text for m in cv_snapshot.messages(screen)]
+    assert texts == ["我说的"]
+
+
+def test_sent_message_tail_ignores_draft() -> None:
+    """板矮（标准档）时消息区照旧覆盖到 0.82 窗高：不能因为截板把最后一条真消息也裁掉。"""
+    img, world = chat_scene()   # 板 700-766，草稿 750
+    texts = [m.text for m in cv_snapshot.messages(make_screen(img, world))]
+    assert texts == ["我说的", "你说的", "12:30", "再一条"]
+
+
 def test_messages_split_by_bubble_color_and_carry_time() -> None:
     img, world = chat_scene()
     messages = cv_snapshot.messages(make_screen(img, world))
@@ -347,6 +374,30 @@ def test_input_strip_follows_a_rescaled_window() -> None:
     box, _ = found
     assert box[1] == pytest.approx(plate[1], abs=3.0)
     assert box[3] == pytest.approx(plate[3], abs=3.0)
+
+
+def test_send_region_follows_the_plate_bottom() -> None:
+    """发送键框跟着实测板的底缘走，不跟窗高比例走（12-10 主人把输入框拉高后的事故形态）。
+
+    拉高后按钮从 0.885 窗高挪到板底附近，固定比例框只罩住按钮上部、再高一点就整块落空——
+    空框时按钮是灰的看不出来，粘贴文件卡那步的「卡片进没进去」靠这块绿，会假报
+    paste_no_effect。板高变了，框跟着板底走。"""
+    tall = (505.0, 668.0, 960.0, 800.0)
+    img, world = chat_scene(plate=tall, border=True, draft_cy=690.0)
+    screen = make_screen(img, world)
+    region = cv_snapshot.send_region(screen)
+    # 合成场景的绿按钮在 (930,735)-(980,795)：框要罩得住它
+    assert region[3] == pytest.approx(tall[3] - 4.0, abs=2.0)
+    assert region[1] <= 760.0 <= region[3]
+    assert region[2] >= 980.0
+    assert screen.count_where(region, cv_snapshot.is_send_green) >= 30
+    assert cv_snapshot.input_state(screen).send_enabled is True
+
+    short = (505.0, 700.0, 960.0, 780.0)
+    img2, world2 = chat_scene(plate=short, border=True, draft_cy=750.0)
+    region2 = cv_snapshot.send_region(make_screen(img2, world2))
+    assert region2[3] == pytest.approx(short[3] - 4.0, abs=2.0)
+    assert region2[3] < region[3]   # 板矮了，框跟着上移
 
 
 def test_truncated_input_strip_means_blocked() -> None:

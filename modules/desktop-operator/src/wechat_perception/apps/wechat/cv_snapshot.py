@@ -614,13 +614,35 @@ def pick_title_lines(screen: CVScreen) -> list:
             if CVScreen.line_cy(line) < top + 0.5 * (bottom - top)]
 
 
-def _draft_read_box(screen: CVScreen, box: Box) -> Box:
+def send_region(screen: CVScreen, plate: Box | None = None) -> Box:
+    """发送键的框：竖向跟着实测输入板的底缘，横向贴聊天面板右缘。
+
+    12-10 主人把输入框拉高后实证：按钮永远贴着输入板底部（板 663-1002pt 时按钮
+    灰底在 968-998），布局档的固定比例框（窗高的 0.885）落在按钮上方 50pt。空框时
+    按钮是灰的看不出来，粘贴文件卡那步靠这块绿色判「卡片进没进去」，板再变高就会
+    假报 paste_no_effect。
+    横向不拿板右缘：按钮往往压在板的右缘上（真机白色右缘 1249.5，按钮 1195-1245；
+    合成/窄窗时按钮索性在板外），贴聊天面板右缘才对得稳。宽度至少 60pt，
+    把图标和「发送」标签一起罩住。量不到板就退回布局档。"""
+    if plate is None:
+        found = input_strip(screen)
+        plate = found[0] if found else None
+    if plate is None:
+        return screen.profile.box("send", screen.win_chat)
+    chat_right = screen.win_chat[2]
+    chat_w = chat_right - screen.win_chat[0]
+    height = min(60.0, max(34.0, 0.35 * (plate[3] - plate[1])))
+    right = chat_right - 4.0
+    return (right - max(0.13 * chat_w, 60.0), plate[3] - 4.0 - height, right, plate[3] - 4.0)
+
+
+def _draft_read_box(screen: CVScreen, box: Box, send_box: Box | None = None) -> Box:
     """读草稿用的框：右缘收在发送键左边。
 
     量出来的板（input_strip）右缘贴着板边，把发送键和它的「发送」标签也框进来了。
-    发送键位置用布局档的 send 框（相对 win_chat，换窗宽也跟得住），左缘再让 6pt。
+    发送键位置（send_region）跟着实测板走，左缘再让 6pt。
     底部图标行不裁：草稿行在 UI_LABELS 里被剔掉（裁高度会切掉多行草稿的最后一行）。"""
-    send_left = screen.profile.box("send", screen.win_chat)[0]
+    send_left = (send_box or send_region(screen))[0]
     right = min(box[2], send_left - 6.0)
     return (box[0], box[1], max(box[0] + 10.0, right), box[3])
 
@@ -636,8 +658,9 @@ def input_state(screen: CVScreen, input_box: Box | None = None) -> InputState:
     # 调用方钉死的输入条框优先（12-10 同事机实弹：点击和读回各自找框，读回那拍
     # 重绘半绘帧没找到白带，掉进比例兜底框罩到列表栏，读漏第一行判了假阴性）。
     found = input_strip(screen)
-    draft_box = input_box or (found[0] if found else screen.profile.box("input", screen.win_chat))
-    draft_lines = screen.ocr(_draft_read_box(screen, draft_box))
+    plate = input_box or (found[0] if found else None)
+    draft_box = plate or screen.profile.box("input", screen.win_chat)
+    draft_lines = screen.ocr(_draft_read_box(screen, draft_box, send_region(screen, plate)))
     # 去重：宽面板的裁剪会让 Vision 对同一条草稿出两条重叠假设（12-09 实证：36 字的
     # 一行读成 37+36 两条、join 成 74，读回门全拦死）。行心几乎同高的只留最长那条。
     kept: list = []
@@ -654,7 +677,7 @@ def input_state(screen: CVScreen, input_box: Box | None = None) -> InputState:
     if _placeholderish(value):
         value = ""
 
-    send_box = screen.profile.box("send", screen.win_chat)
+    send_box = send_region(screen, plate)
     send_green = screen.count_where(send_box, is_send_green) >= 30
     return InputState(chat_name=chat_name, value=value or None,
                       send_enabled=send_green or None, input_focused=None, search_focused=None)
@@ -673,6 +696,12 @@ def messages(screen: CVScreen, chat_name: str | None = None) -> list[ChatMessage
     chat_box = screen.profile.box("chat", win)
     bubbles_box = screen.profile.box("bubbles", win)
     bubble_top, bubble_bottom = bubbles_box[1], bubbles_box[3]
+    # 消息区下界跟着输入板走：布局档的比例下界（0.82 窗高）在输入框拉高后伸进板里，
+    # 草稿会被读成一条消息（12-10 主人拉高板后板顶 663、比例下界 848）。板量到就截到板顶。
+    found = input_strip(screen)
+    if found is not None:
+        bubble_bottom = min(bubble_bottom, found[0][1] - 2.0)
+        bubbles_box = (bubbles_box[0], bubbles_box[1], bubbles_box[2], bubble_bottom)
     chat_center = (chat_box[0] + chat_box[2]) / 2
     min_visible = screen.profile.num("min_visible_pt", 14.0)
     title_bottom = screen.profile.box("title", win)[3]

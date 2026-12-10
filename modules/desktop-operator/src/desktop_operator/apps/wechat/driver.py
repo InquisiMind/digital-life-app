@@ -429,10 +429,11 @@ class WeChatDriver:
                 return (box[0] + 0.25 * (box[2] - box[0]), (box[1] + box[3]) / 2)
             self._pinned_input_box = None
             wc = cv.screen.win_chat
-            win = cv.screen.win
-            return (wc[0] + 0.25 * (wc[2] - wc[0]), win[1] + 0.885 * (win[3] - win[1]))
+            # 兜底按聊天面板算，不按整窗：输入框永远贴着面板底。整窗比例在面板/窗口
+            # 高度变化时会落到板外（12-10 输入框拉高后 0.885 窗高落在板中部以上）。
+            return (wc[0] + 0.25 * (wc[2] - wc[0]), wc[3] - 0.10 * (wc[3] - wc[1]))
         bounds = self.perceiver.target.bounds
-        return (bounds[0] + 0.55 * (bounds[2] - bounds[0]), bounds[1] + 0.885 * (bounds[3] - bounds[1]))
+        return (bounds[0] + 0.55 * (bounds[2] - bounds[0]), bounds[3] - 0.10 * (bounds[3] - bounds[1]))
 
     def _name_read_matches(self, read: str | None, name: str) -> bool:
         """读回与目标名的比对：全匹配（2026-12-10 zhp 定调——联系人维护绝对正确的
