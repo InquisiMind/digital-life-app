@@ -305,6 +305,11 @@ def _move_window_system_events(pos: tuple[float, float], origin: tuple[float, fl
 class WeChatDriver:
     """对着一个微信窗口干活。所有会动微信的操作都从这里出去，别处不要直接碰。"""
 
+    _pinned_input_box = None
+    """本条发送钉死的输入条框（点击时白带找到的框）：读回复用同一框，不各自重找。
+    12-10 同事机实弹教训——点击和读回各自找框，读回那拍重绘半绘帧找不到白带，
+    掉进比例兜底框罩到列表栏，读漏第一行判假阴性，把打对的字撤了。"""
+
     def __init__(self, perceiver: Perceiver, backend: Backend, writes: Writes, *, policy: ChatPolicy, quota: Quota,
                  stop: StopToken, send_log: SendLog, foreground: ForegroundPolicy, send_policy: SendPolicy,
                  tracer: Tracer | None = None, sleep: Callable[[float], None] = time.sleep,
@@ -382,7 +387,7 @@ class WeChatDriver:
         self._cv_mode = cv is not None
         self._cv_last = self._cv_mode
         if cv is not None:
-            return idx, cv.input_state()
+            return idx, cv.input_state(input_box=self._pinned_input_box)
         return idx, state
 
     def _cv(self, *, force: bool = False) -> WechatCvBackend | None:
@@ -420,7 +425,9 @@ class WeChatDriver:
             found = input_strip(cv.screen)
             if found:
                 box = found[0]
+                self._pinned_input_box = box  # 钉住：本次发送的读回/清理都用这个框
                 return (box[0] + 0.25 * (box[2] - box[0]), (box[1] + box[3]) / 2)
+            self._pinned_input_box = None
             wc = cv.screen.win_chat
             win = cv.screen.win
             return (wc[0] + 0.25 * (wc[2] - wc[0]), win[1] + 0.885 * (win[3] - win[1]))
@@ -1350,6 +1357,12 @@ class WeChatDriver:
             if not value_ok or not chat_ok:
                 self._debug_shot("verify-fail")
                 self._dump_verify_scene(text, state.value or "", state.chat_name or "")
+                if not state.value:
+                    # 读回读不到内容＝读不可靠（12-10 同事机实弹：读取偏下一行漏掉第一行，
+                    # 假阴性触发清框，把打对的字撤了）。验证不了≠没打上：不清框不重发，
+                    # 留现场如实报；上层若重试，发送前的无条件清框自会了结残留。
+                    raise VerificationFailed("读回读不到输入框内容（读不可靠，框内保留）", state=FAILED,
+                                             detail={"chat": mask(name), "value_read": "", "reliable": False})
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED,
                                          detail={"chat": mask(name), "value_read": mask(state.value or ""),
@@ -1369,37 +1382,8 @@ class WeChatDriver:
             if not cleared:
                 self._clear_input(expected=text)
                 state, reason = FAILED, "按了发送键，输入框没有清空"
-            else:
-                self._sleep(0.4)
-                # Return 会触发全窗重绘，每一读都强拍新帧：缓存里是按键前的画面，核不了「发到哪了」
-                mark("title-check")
-                chat_ok = self._target_matches(self._observe(force=True)[1].chat_name, target, opened.resolved) \
-                    or self._row_selected(name)   # 标题读不出时，行选中态兜底
-                for _ in range(2):          # 单帧识别会撞上标题带的瞬时杂行（飘着的时间签等），重读两轮
-                    if chat_ok:
-                        break
-                    self._sleep(0.5)
-                    chat_ok = self._target_matches(self._observe(force=True)[1].chat_name, target, opened.resolved) \
-                        or self._row_selected(name)
-                if not chat_ok:
-                    state, reason = UNKNOWN, "按发送键前后会话被切走：输入框清空了，但没法确认这条落在了哪个会话，请人工核对"
-                else:
-                    mark("bubble-check")
-                    seen = self._last_message()
-                    # CV 档读列表也走识别，允许字符级噪声（_value_matches）；树档精确相等
-                    text_seen = seen is not None and (
-                        self._value_matches(text, seen[0]) if self._cv_mode else seen[0] == text)
-                    if not text_seen:
-                        # 气泡没读到不一定是没发出去：Return 后全窗重绘，头几帧里新气泡
-                        # 可能还没画出来。会话行永远看得见，预览/时间刚被这条消息更新——
-                        # 行核验不再只在内嵌面板遮挡时兜底，平时也兜一道。
-                        mark("row-check")
-                        if self._row_carries_message(target, text):
-                            mark("verify-by-row")
-                        else:
-                            state, reason = UNKNOWN, "输入框清空了，但列表末尾没看到这条消息"
-                    elif seen[1] not in (None, "right"):
-                        state, reason = UNKNOWN, "新气泡不在右侧"
+            # 事后不加读（12-10 zhp 定调：核对就两条——框里是原文、头顶是目标会话，
+            # 都在 return 前核完）。输入框被微信自己清空＝应用亲口的回执，零成本。
             mark("verify")
             result = SendResult(state=state, chat=name, text=text, client_msg_id=client_msg_id or "", mode="silent",
                                 seconds=self._clock() - start, reason=reason, steps=steps,
@@ -1411,10 +1395,11 @@ class WeChatDriver:
             self.send_log.record(chat=name, state=FAILED, client_msg_id=client_msg_id or "", text=text,
                                  seconds=self._clock() - start, reason=exc.code, mode="silent", steps=timeline,
                                  detail=detail)
-            if "write" in steps:
+            if "write" in steps and (getattr(exc, "detail", None) or {}).get("reliable", True):
                 try:
                     # 这个会话这轮我们打过字，残留几乎必然是我们的：无条件清
-                    # （12-09 定调「只要有残留就直接清」）；读数错也不留脏
+                    # （12-09 定调「只要有残留就直接清」）；读数错也不留脏。
+                    # 例外＝读不可靠（reliable=False）：读漏第一行这类假阴性不许撤字。
                     self._clear_input(expected=text)
                 except OperatorError:
                     pass

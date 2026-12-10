@@ -53,10 +53,10 @@ def test_send_in_the_open_chat_is_silent(tmp_path) -> None:
     world = World(current=FTS)
     driver, _, send_log, _ = build(world, tmp_path)
     result = driver.send_text(FTS, "你好")
-    # readback/press-return/title-check/bubble-check 是 12-09 加的细分埋点：读回循环、
-    # 按键、Return 后标题核、气泡核各记一步，「卡在哪」能对到 2 秒以内
+    # readback/press-return 是细分埋点：读回循环、按键各记一步，「卡在哪」能对到 2 秒以内。
+    # 12-10 zhp 定调：核对就两条（框里=原文、头顶=目标会话），都在 return 前核完，事后不加读
     assert result.state == "sent" and result.steps == [
-        "open", "clear-input", "write", "readback", "press-return", "return", "title-check", "bubble-check", "verify"]
+        "open", "clear-input", "write", "readback", "press-return", "return", "verify"]
     assert world.chats[FTS][-1] == ("right", "你好") and world.input == ""
     assert world.activations == 0 and world.clicks == [] and world.front == OTHER_PID
     assert [r["state"] for r in send_log._log.read()] == ["sent"]
@@ -174,14 +174,17 @@ def test_when_return_does_not_send_the_state_is_failed_and_our_text_is_cleared(t
     assert send_log._log.read()[0]["state"] == "failed"
 
 
-def test_a_cleared_input_without_the_new_bubble_is_unknown(tmp_path) -> None:
-    """输入框清了、但列表末尾不是这条：结果不明，不冒充成功。"""
+def test_box_cleared_is_sent_without_post_return_reads(tmp_path) -> None:
+    """return 后不加读（12-10 zhp 定调：核对就两条，都在 return 前核完）。
+    输入框被微信清空＝应用亲口的回执，直接 sent——气泡/行核那几拍额外截图，
+    每一拍都是一次误读机会（12-10 同事机假阴性事故），砍掉。"""
     world = World(current=FTS)
     world.send_now = lambda: setattr(world, "input", "")  # type: ignore[method-assign]
     driver, _, send_log, _ = build(world, tmp_path)
     result = driver.send_text(FTS, "会消失的消息")
-    assert result.state == "unknown" and "没看到" in result.reason
-    assert send_log._log.read()[0]["state"] == "unknown"
+    assert result.state == "sent"
+    assert "title-check" not in result.steps and "bubble-check" not in result.steps
+    assert send_log._log.read()[0]["state"] == "sent"
 
 
 def test_writing_into_the_wrong_chat_is_caught_before_sending(tmp_path) -> None:
@@ -311,8 +314,10 @@ def test_a_foreign_draft_in_the_switched_to_chat_is_not_touched(tmp_path) -> Non
     assert world.input == "别人正在打的草稿"
 
 
-def test_chat_switched_around_the_return_reports_unknown(tmp_path) -> None:
-    """按发送键前后会话被切走：输入框清了也不冒充 sent，报 unknown 让人核对。"""
+def test_switch_after_return_is_not_detected_by_design(tmp_path) -> None:
+    """return 之后的切走按设计不检测（12-10 zhp 定调：核对只有 return 前那两条）。
+    输入框被清空＝微信回了执，直接 sent——拿 UNKNOWN 的保守换掉额外截图与误读面，
+    这个取舍是拍过板的。"""
     world = World(current=FTS)
     driver, _, send_log, _ = build(world, tmp_path)
     real_post_key = driver.backend.post_key
@@ -324,8 +329,30 @@ def test_chat_switched_around_the_return_reports_unknown(tmp_path) -> None:
 
     driver.backend.post_key = post_key  # type: ignore[method-assign]
     result = driver.send_text(FTS, "发完被切走的一条")
-    assert result.state == "unknown" and "切走" in result.reason
-    assert send_log._log.read()[0]["state"] == "unknown"
+    assert result.state == "sent"
+    assert send_log._log.read()[0]["state"] == "sent"
+
+
+def test_unreliable_readback_keeps_the_box(tmp_path) -> None:
+    """读回读不到内容＝读不可靠（12-10 同事机实弹：读取偏下一行漏掉第一行，
+    假阴性触发清框把打对的字撤了）。验证不了≠没打上：报失败但不清框，字留着；
+    上层重试时发送前的无条件清框自会了结残留。"""
+    from types import SimpleNamespace
+
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    real_observe = driver._observe
+
+    def blind_observe(*args, **kwargs):
+        idx, state = real_observe(*args, **kwargs)
+        return idx, SimpleNamespace(**{**getattr(state, "__dict__", {}), "value": None})
+
+    driver._observe = blind_observe  # type: ignore[method-assign]
+    with pytest.raises(VerificationFailed) as exc:
+        driver.send_text(FTS, "你好")
+    assert "读不到" in str(exc.value)
+    assert (getattr(exc.value, "detail", None) or {}).get("reliable") is False
+    assert world.input == "你好"  # 框没被清
 
 
 def test_empty_text_and_stopped_service_are_refused(tmp_path) -> None:
@@ -558,7 +585,7 @@ def test_already_open_trusts_selection_when_title_is_unreadable(tmp_path) -> Non
 
     world = World(current="", collapsed=True)   # 树不给会话名，走 CV 档
     driver, _, _, _ = build(world, tmp_path)
-    stub = SimpleNamespace(input_state=lambda: SimpleNamespace(chat_name=None))
+    stub = SimpleNamespace(input_state=lambda input_box=None: SimpleNamespace(chat_name=None))
     driver._cv = lambda *a, **k: stub           # _observe 每次按这个重算 _cv_mode
     driver._row_selected = lambda name: name == FTS
     record = driver.open_chat(FTS)
@@ -571,7 +598,7 @@ def test_wait_chat_accepts_selected_row_when_title_lags(tmp_path) -> None:
 
     world = World(current="", collapsed=True)
     driver, _, _, _ = build(world, tmp_path)
-    stub = SimpleNamespace(input_state=lambda: SimpleNamespace(chat_name=None))
+    stub = SimpleNamespace(input_state=lambda input_box=None: SimpleNamespace(chat_name=None))
     driver._cv = lambda *a, **k: stub
     driver._row_selected = lambda name: name == FTS
     assert driver._wait_chat(FTS, timeout_s=0.5)

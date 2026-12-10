@@ -92,9 +92,9 @@ def test_send_answers_that_are_not_successes(rig) -> None:
     assert code == 0 and out.startswith("✗ 没发出去：文件传输助手") and "没有清空" in out
     world.return_sends = True
     world.send_now = lambda: setattr(world, "input", "")  # type: ignore[method-assign]
+    # 12-10 zhp 定调：return 后不加读，框被微信清空＝回执，直接 sent（曾是 unknown）
     code, out, _ = run("--json", "send", FTS, "会消失的消息", "--release")
-    assert code == 0 and json.loads(out)["state"] == "unknown"
-    assert cli.render("send", None, json.loads(out)).endswith("先 deskop read 看一眼，不要直接重发")
+    assert code == 0 and json.loads(out)["state"] == "sent"
 
 
 def test_read_prints_the_tail_with_sides_when_known(rig) -> None:

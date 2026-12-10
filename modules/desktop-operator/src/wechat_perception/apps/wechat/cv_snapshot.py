@@ -527,14 +527,16 @@ def pick_title_lines(screen: CVScreen) -> list:
             if CVScreen.line_cy(line) < top + 0.5 * (bottom - top)]
 
 
-def input_state(screen: CVScreen) -> InputState:
+def input_state(screen: CVScreen, input_box: Box | None = None) -> InputState:
     picked = pick_title_lines(screen)
     # 真标题贴着面板缘：取最靠左的行，别按行高挑（浮窗标题可能更高）
     chat_name = min(picked, key=lambda line: line.box[0]).text if picked else None
 
+    # 调用方钉死的输入条框优先（12-10 同事机实弹：点击和读回各自找框，读回那拍
+    # 重绘半绘帧没找到白带，掉进比例兜底框罩到列表栏，读漏第一行判了假阴性）。
     found = input_strip(screen)
-    input_box = found[0] if found else screen.profile.box("input", screen.win_chat)
-    draft_lines = screen.ocr(input_box)
+    draft_box = input_box or (found[0] if found else screen.profile.box("input", screen.win_chat))
+    draft_lines = screen.ocr(draft_box)
     # 去重：宽面板的裁剪会让 Vision 对同一条草稿出两条重叠假设（12-09 实证：36 字的
     # 一行读成 37+36 两条、join 成 74，读回门全拦死）。行心几乎同高的只留最长那条。
     kept: list = []
@@ -689,8 +691,8 @@ class WechatCvBackend:
     def __init__(self, frame, ocr, profile: LayoutProfile | None = None) -> None:
         self.screen = open_screen(frame, ocr, profile)
 
-    def input_state(self) -> InputState:
-        return input_state(self.screen)
+    def input_state(self, input_box: Box | None = None) -> InputState:
+        return input_state(self.screen, input_box)
 
     def session_rows(self) -> list[SessionRow]:
         return session_rows(self.screen)
