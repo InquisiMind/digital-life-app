@@ -101,6 +101,9 @@ DEFAULT_PROFILE = LayoutProfile(
     },
     fractions={
         "panel_detect": 1,       # 每帧自检面板边界（标题栏白条特征）；失败退回整窗参照
+        "split_margin_pt": 12.0,  # 锚点法：时间列右缘中位数 → 分界线的固定边距。
+                                  # 12-10 七帧标定：时间右缘 349.3，真分界 361.0（唯一一帧
+                                  # 白占比法也对的 B 帧）→ 361.0-349.3=11.7 ≈ 12pt
         "panel_fallback_pt": 397,  # 自检失败时列表面板的兜底宽（pt）。面板宽固定、不随窗口
                                    # 伸缩（4.2 实测 397），整窗比例当参照会把搜索框算进工具栏
         "pitch": 0.073,          # 一行会话的高度（占窗高）
@@ -183,10 +186,56 @@ def detect_panel_split_pt(screen) -> float | None:
     return panel_w
 
 
+def detect_panel_split_anchor_pt(screen) -> float | None:
+    """分界线锚点投票版：时间戳列共识，颜色无关。
+
+    时间戳只在列表面板右缘成列：右对齐、同一 x、上下排开（12-10 七帧实测：右缘
+    349.3±0.1pt、13 个成员；窗口拖动 110pt、换 4 个会话开着都不动）。对窗口左半带
+    OCR 一次，时间样式的行按右缘聚类（±8pt），取最大簇（平局取左——聊天区的时间
+    分隔也在别的 x 成簇，靠左的永远是列表列）右缘中位数 + 固定边距（split_margin_pt，
+    七帧标定 12pt）= 分界。同簇不足 2 个 → None，调用方退白占比法。
+
+    为什么换锚点：白占比法同一批帧 6/7 返 None（聊天顶贴大视频卡、搜索聚焦时整列
+    判不白），退整窗参照后标题带套住搜索框，读回杂字把切换守卫逼拦（12-10 王雷轮
+    三连拦）。锚点跟颜色无关，35 个稳定元素实测拖动/换会话 Δ≤0.7pt。代价是每帧多
+    一次左半带 OCR（Vision ~0.3s，缓存按帧共享）。"""
+    left, top, right, bottom = screen.win
+    band = (left, top, left + (right - left) * 0.45, bottom)
+    edges = []
+    for line in screen.ocr(band):
+        text = (line.text or "").strip()
+        if not TIME_PAT.search(text) or DATE_ONLY_PAT.match(text) or len(text) > 16:
+            continue
+        edges.append(line.box[2])
+    if len(edges) < 2:
+        return None
+    edges.sort()
+    best: list[float] = []
+    i = 0
+    while i < len(edges):
+        j = i
+        while j + 1 < len(edges) and edges[j + 1] - edges[j] <= 8.0:
+            j += 1
+        cluster = edges[i:j + 1]
+        if len(cluster) > len(best):
+            best = cluster   # 严格大于：平局保留更靠左的簇（列表列）
+        i = j + 1
+    if len(best) < 2:
+        return None
+    margin = screen.profile.num("split_margin_pt", 12.0)
+    panel_w = best[len(best) // 2] - screen.win[0] + margin
+    width_pt = screen.win[2] - screen.win[0]
+    if not (0.20 * width_pt <= panel_w <= 0.60 * width_pt):
+        return None   # 边界跑出这个区间就不是「列表｜聊天」的分界
+    return panel_w
+
+
 def open_screen(frame, ocr, profile: LayoutProfile | None = None) -> CVScreen:
     screen = CVScreen(frame, ocr, profile or DEFAULT_PROFILE)
     if screen.profile.num("panel_detect", 0):
-        panel_w = detect_panel_split_pt(screen)
+        panel_w = detect_panel_split_anchor_pt(screen)
+        if not panel_w:
+            panel_w = detect_panel_split_pt(screen)   # 白占比法兜底（时间列没成列时）
         if panel_w:
             left, top, right, bottom = screen.win
             screen.win_list = (left, top, left + panel_w, bottom)

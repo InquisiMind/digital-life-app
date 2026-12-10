@@ -241,9 +241,10 @@ def test_panel_split_survives_window_resize() -> None:
     img, world = list_scene(width=1400.0)
     target = make_target(1400.0, H, origin=(0.0, 0.0))
     screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
-    assert screen.win_list[2] == pytest.approx(485.0, abs=0.5)   # 找到固定面板线，不是整窗
+    # 锚点法（时间列）先命中：值可能比白占比法左 ~3pt，两条路都算「找到固定面板线」
+    assert screen.win_list[2] == pytest.approx(485.0, abs=4.0)   # 不是整窗
     rows = screen.profile.box("list", screen.win_list)
-    assert rows[0] == pytest.approx(61.0, abs=0.2)               # 列表常数仍在面板内换算
+    assert rows[0] == pytest.approx(61.0, abs=0.5)               # 列表常数仍在面板内换算（锚点线可偏 ~3pt）
     # 同一场景窄窗下解析出的行应逐字段一致
     img2, world2 = list_scene()
     target2 = make_target(W, H, origin=(0.0, 0.0))
@@ -323,10 +324,11 @@ def test_ocr_same_frame_same_box_runs_once() -> None:
     box = (0.0, 0.0, 400.0, 60.0)
     first = screen.ocr(box)
     second = screen.ocr(box)
-    assert len(calls) == 1                      # 只识别一次
+    # 同框只识别一次（open_screen 的锚点带会多识一次，是另一个框）
+    assert calls.count((0.0, 0.0, 400.0, 60.0)) == 1
     assert first == second and first[0].text == "标题"
     assert screen.ocr((0.0, 0.0, 400.0, 61.0))  # 区域不同要重跑
-    assert len(calls) == 2
+    assert len(calls) == 3   # 锚点带 + 查询框 + 变框
 
 
 def test_row_selected_needs_the_emerald_band() -> None:
@@ -347,3 +349,38 @@ def test_row_selected_needs_the_emerald_band() -> None:
     rect(img, (485, 0, W, 55), WHITE)
     rect(img, row, GREEN)
     assert cv_snapshot.row_selected(make_screen(img, []), row) is False
+
+
+# ---- 分界线锚点投票版（12-10 王雷轮：白占比法 6/7 帧返 None，时间列锚点实测 Δ≤0.7pt）----
+
+def _anchor_screen(world, *, rgba=None):
+    img = rgba if rgba is not None else canvas(W, H, LIST_BG)
+    return cv_snapshot.CVScreen(make_frame(img, make_target(W, H)), WorldOCR(world), cv_snapshot.DEFAULT_PROFILE)
+
+
+def test_panel_split_anchor_time_column_wins():
+    # 时间列右缘 = 中心 380 + 半框 40 = 420；聊天区两个时间聚不成更大的簇（也在 0.45W 带外被挡）
+    world = [("10:40", 380.0, 100.0), ("10:39", 380.0, 160.0), ("05:55", 380.0, 220.0)]
+    split = cv_snapshot.detect_panel_split_anchor_pt(_anchor_screen(world))
+    assert split == pytest.approx(420.0 + 12.0, abs=1.0)  # 右缘中位数 + split_margin_pt
+
+
+def test_panel_split_anchor_takes_leftmost_on_tie():
+    # 两簇一样大（各 2 个）→ 取更靠左的（列表列永远在聊天区时间分隔的左边）
+    world = [("10:40", 380.0, 100.0), ("10:39", 380.0, 160.0),
+             ("10:01", 300.0, 300.0), ("10:02", 300.0, 360.0)]
+    split = cv_snapshot.detect_panel_split_anchor_pt(_anchor_screen(world))
+    assert split == pytest.approx(340.0 + 12.0, abs=1.0)
+
+
+def test_panel_split_anchor_none_without_times():
+    world = [("王雷", 200.0, 100.0), ("搜索", 100.0, 25.0)]
+    assert cv_snapshot.detect_panel_split_anchor_pt(_anchor_screen(world)) is None
+
+
+def test_open_screen_falls_back_to_white_column():
+    # 没有时间行、左灰右白 → 锚点法 None，白占比法接住，下游照常拿到分界
+    img = canvas(W, H, LIST_BG)
+    rect(img, (485.0, 0.0, W, H), WHITE)
+    screen = cv_snapshot.open_screen(make_frame(img, make_target(W, H)), WorldOCR([]))
+    assert screen.win_chat[0] == pytest.approx(485.0, abs=12.0)
