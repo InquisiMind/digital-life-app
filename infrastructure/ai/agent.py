@@ -2289,9 +2289,13 @@ class AIAgent:
                 ctx.next_call()
                 self._audit_assistant_had_calls = False
 
-    # ── 视觉 3 轮保留（2026-11-18 zhp 拍板）────────────────────────────
-    # 图片只在 wake 的前 N 个 tool 轮直传；更深的轮次改占位符+vision id
+    # ── 视觉 N 轮保留（2026-11-18 zhp 拍板）────────────────────────────
+    # 随消息图片只在 wake 的前 N 个 tool 轮直传；更深的轮次改占位符+vision id
     # （sense_image 按 id 重看）。看得见与每轮重发字节解耦。
+    # 这条闸只属于「历史里真堆图」的图片：随消息图片会随对话留在上下文里，
+    # 不封顶就无限堆积。跟随帧是另一条路（_apply_follow_frame）：逐请求
+    # 临时注入、不进历史，永远只带最新一张，堆积不存在，轮次上限对它
+    # 只会误伤长任务，故不适用（2026-12-10 实弹证伪）。
     VISION_KEEP_TOOL_ROUNDS = 3
 
     def _vision_over_cap(self, payload: dict[str, Any]) -> bool:
@@ -2313,8 +2317,11 @@ class AIAgent:
         无对话语境的唤醒（事件无 chat_id）看屏幕没有意义，纯烧 token——
         单 wake 连发 8 call、单 call 40 万 token 的实案即此形态。跟随画面
         只有"与人交互"才需要看。
-        3 轮保留（2026-11-18 zhp）：超过 N 个 tool 轮不再贴真帧，改一条
-        占位提示（指路 computer_screenshot 随时重看），视觉仍"找得回"。"""
+        不设轮次上限（2026-12-10 语义修正）：跟随帧是逐请求临时注入、
+        不进历史，上下文里永远只有「此刻最新一张」，堆积风险不存在——
+        轮次封顶对它只会误伤长任务（前置对话把预算烧光，正事一张图
+        都没见过）。轮次上限只属于历史里真堆图的那条路
+        （_apply_inline_images 随消息图片）。"""
         try:
             from domain.lifecycle.runtime_context import get_current_event_chat_id
             if not (get_current_event_chat_id() or "").strip():
@@ -2323,21 +2330,12 @@ class AIAgent:
             pass
         try:
             from infrastructure.ai.vision_inline import build_follow_frame_message
-            if self._vision_over_cap(payload):
-                note = (f"（屏幕画面已收起：wake 已跑 {self.VISION_KEEP_TOOL_ROUNDS} 个工具轮，"
-                        "不再自动贴帧；需要再看屏幕随时调 computer_screenshot）")
-                msgs = payload["messages"]
-                # 只保留一条占位（wire 层临时消息，逐 call 重建，不会累积）
-                msgs[:] = [m for m in msgs if m.get("content") != note]
-                msgs.append({"role": "user", "content": note})
-                return
             msg = build_follow_frame_message(
                 self.instance_id, self.model or "")
             if msg is not None:
                 payload["messages"].append(msg)
         except Exception:
             logger.debug("follow frame inject failed", exc_info=True)
-
     def _apply_inline_images(self, payload: dict[str, Any]) -> None:
         """⑤图片直传（2026-11-06）：wake prompt 的图升级为多模态 content。
 
