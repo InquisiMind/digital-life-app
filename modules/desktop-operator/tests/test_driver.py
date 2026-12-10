@@ -784,3 +784,27 @@ def test_name_read_matches_is_exact(tmp_path) -> None:
     driver._cv_mode = False  # 树档本来就精确
     assert driver._name_read_matches("王雷", "王雷")
     assert not driver._name_read_matches("王超", "王雷")
+
+
+# ---- 剪贴板读回（12-10 zhp：OCR 把 cool 读成 CoOI，读回退役）--------------------------
+
+
+def test_clipboard_draft_read_trusts_only_real_copies(tmp_path) -> None:
+    """可信=变更号前进（cmd+C 真的落地）。焦点不在输入框时复制不发生，
+    剪贴板里是存档旧内容——读到什么都不许信，宁报读不可靠不撤字。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    driver._sleep = lambda *_: None  # type: ignore[method-assign]
+    driver.backend.post_key = lambda *a, **k: None  # type: ignore[method-assign]
+
+    # 复制没落地：前后变更号都是 0
+    driver.backend.pasteboard_save = lambda: (0, [])  # type: ignore[method-assign]
+    driver.backend.clipboard_read = lambda: "cool"  # type: ignore[method-assign]
+    read, trusted = driver._read_draft_via_clipboard()
+    assert trusted is False
+
+    # 复制落地：变更号 3→5，读到的内容可信
+    counts = iter([3, 5])
+    driver.backend.pasteboard_save = lambda: (next(counts), [])  # type: ignore[method-assign]
+    read, trusted = driver._read_draft_via_clipboard()
+    assert trusted is True and read == "cool"

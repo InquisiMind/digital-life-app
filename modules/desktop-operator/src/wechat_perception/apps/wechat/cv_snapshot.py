@@ -231,8 +231,11 @@ def detect_panel_split_anchor_pt(screen) -> float | None:
     return panel_w
 
 
-_SPLIT_CACHE: dict[tuple[int, float, float], tuple[float, float]] = {}
-"""锚点分界缓存：(window_id, 窗宽, 窗高) → (panel_w, 记录时刻)。
+_SPLIT_CACHE: dict[tuple[int, float, float, float], tuple[float, float]] = {}
+"""锚点分界缓存：(window_id, 窗宽, 窗高, 缩放) → (panel_w, 记录时刻)。
+
+键带缩放：窗口从 1x 外接屏挪到 2x 内置屏，pt 尺寸不变时旧键会命中，
+跨屏那几秒的几何不该跨缩放复用（12-10 同事机线索）。
 
 分界=列表面板宽，拖动/拉伸窗口都不变（12-10 七帧实测），换窗或拖面板分隔才变；
 TTL 兜「同窗同尺寸但人拖了分隔」的长尾——过期自动重测，错也只错 TTL 内且方向安全
@@ -245,7 +248,8 @@ def open_screen(frame, ocr, profile: LayoutProfile | None = None) -> CVScreen:
     screen = CVScreen(frame, ocr, profile or DEFAULT_PROFILE)
     if screen.profile.num("panel_detect", 0):
         key = (int(getattr(frame.target, "window_id", -1)),
-               round(screen.win[2] - screen.win[0]), round(screen.win[3] - screen.win[1]))
+               round(screen.win[2] - screen.win[0]), round(screen.win[3] - screen.win[1]),
+               round(float(getattr(frame.target, "scale", 1.0) or 1.0), 1))
         hit = _SPLIT_CACHE.get(key)
         panel_w = hit[0] if hit is not None and time.monotonic() - hit[1] <= SPLIT_CACHE_TTL_S else None
         if panel_w is None:

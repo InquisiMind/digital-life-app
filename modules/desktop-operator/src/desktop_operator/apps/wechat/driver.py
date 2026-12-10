@@ -1340,7 +1340,10 @@ class WeChatDriver:
                 _round_at = self._clock()
                 state = self._observe(force=True)[1]
                 _read_at = self._clock()
-                value_ok = self._value_matches(text, state.value or "") if self._cv_mode else (state.value or "") == text
+                draft, trusted = (self._read_draft_via_clipboard() if self._cv_mode
+                                  else (state.value or "", True))
+                # 剪贴板读回＝字节级原文，精确比对（OCR 模糊匹配退役：错字漏行全是它的假阴性）
+                value_ok = trusted and draft == text
                 chat_ok = self._target_matches(state.chat_name, target, opened.resolved) \
                     or self._row_selected(name)   # 标题读到杂字/截断时，行选中态兜底
                 if self.tracer is not None:
@@ -1349,7 +1352,8 @@ class WeChatDriver:
                                     read_seconds=round(_read_at - _round_at, 2),
                                     verdict_seconds=round(self._clock() - _read_at, 2),
                                     value_ok=value_ok, chat_ok=chat_ok, chat=state.chat_name or "",
-                                    value_len=len(state.value or ""), chat_len=len(state.chat_name or ""),
+                                    via="clipboard" if self._cv_mode else "ax",
+                                    value_len=len(draft or ""), chat_len=len(state.chat_name or ""),
                                     alt_len=len(opened.resolved or ""))
                 if value_ok and chat_ok:
                     break
@@ -1357,15 +1361,16 @@ class WeChatDriver:
             if not value_ok or not chat_ok:
                 self._debug_shot("verify-fail")
                 self._dump_verify_scene(text, state.value or "", state.chat_name or "")
-                if not state.value:
-                    # 读回读不到内容＝读不可靠（12-10 同事机实弹：读取偏下一行漏掉第一行，
+                if (not trusted) or (not self._cv_mode and not state.value):
+                    # 读不可靠（CV 档＝cmd+C 没落地，焦点不在输入框；树档＝读不到内容）。
+                    # 12-10 同事机实弹：读取偏下一行漏掉第一行，
                     # 假阴性触发清框，把打对的字撤了）。验证不了≠没打上：不清框不重发，
                     # 留现场如实报；上层若重试，发送前的无条件清框自会了结残留。
                     raise VerificationFailed("读回读不到输入框内容（读不可靠，框内保留）", state=FAILED,
                                              detail={"chat": mask(name), "value_read": "", "reliable": False})
                 self._clear_input(expected=text)
                 raise VerificationFailed("写入后读回的不一致", state=FAILED,
-                                         detail={"chat": mask(name), "value_read": mask(state.value or ""),
+                                         detail={"chat": mask(name), "value_read": mask(draft or ""),
                                                  "chat_read": mask(state.chat_name or "")})
             self.stop.check()  # 按发送键前的最后一道：此刻到按键之间只剩一次 AX 读的间隔
             mark("press-return")
@@ -1651,6 +1656,22 @@ class WeChatDriver:
                 self.backend.post_key(self.pid, "delete")
             else:
                 self.writes.set_value(idx.get(SELECTORS["input"]), "")
+
+    def _read_draft_via_clipboard(self) -> tuple[str, bool]:
+        """CV 档读回不走 OCR：全选复制从剪贴板拿原文（12-10 zhp——OCR 把 cool 读成
+        CoOI 这类字形混淆无法根治，字节级原文才配当核对依据；同事机假阴性撤字根因）。
+        返回 (读到的内容, 是否可信)。可信=复制真的发生过（变更号前进）：焦点不在输入框
+        时 cmd+C 落不了地，剪贴板里还是存档旧内容，绝不当草稿。剪贴板用完即还，
+        凭据取复制之后的变更号（同 send_file 修法）。cmd+A 只选中不删，无副作用。"""
+        saved = self.backend.pasteboard_save()
+        self.backend.post_key(self.pid, "a", ("cmd",))
+        self._sleep(0.05)
+        self.backend.post_key(self.pid, "c", ("cmd",))
+        self._sleep(0.15)
+        after = self.backend.pasteboard_save()
+        read = self.backend.clipboard_read()
+        self.backend.pasteboard_restore((after[0], saved[1]))
+        return read, after[0] > saved[0]
 
     def _type_like_human(self, element: Any, text: str, chat: str, alt: str | None = None) -> None:
         """按人的样子把 text 弄进输入框：逐段出现，偶尔退回几个字重打（human_typing）。
