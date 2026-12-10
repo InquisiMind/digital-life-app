@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from operator_helpers import FTS, OTHER_CHAT
 
 from desktop_operator.config import EventPolicy
@@ -25,7 +27,7 @@ def row(name: str, unread: int = 0, preview: str = "", time_text: str = "12:00")
 
 
 def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False,
-          wake_on_own_chats: frozenset[str] = frozenset()):
+          wake_on_own_chats: frozenset[str] = frozenset(), outbox_path=None):
     clock = Clock()
     state = {"poll": Poll(rows=[], chat=None, messages=[])}
     inbox = Inbox(tmp_path / "inbox.jsonl", clock=clock)
@@ -33,7 +35,7 @@ def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool =
     watcher = SessionWatcher(lambda: state["poll"], inbox, policy=EventPolicy(debounce_s=debounce_s),
                              allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance,
                              baseline_path=tmp_path / "watch_baseline.json" if baseline else None,
-                             wake_on_own_chats=wake_on_own_chats)
+                             wake_on_own_chats=wake_on_own_chats, outbox_path=outbox_path)
     return watcher, inbox, state, clock, emitted
 
 
@@ -471,3 +473,26 @@ def test_a_real_reply_that_resembles_our_text_is_not_swallowed(tmp_path) -> None
     clock.advance(5.0)
     watcher.tick()
     assert len(emitted) == 1 and watcher.stats["self_filtered"] == 0
+
+
+# ---- 发件箱落盘：重启不丢自家记录（12-10 T4：服务重拉后自家气泡被当入站推给小满）----
+
+def test_outbox_survives_watcher_restart(tmp_path) -> None:
+    outbox = tmp_path / "own_outbox.jsonl"
+    first, _, _, _, _ = build(tmp_path, outbox_path=outbox)
+    first.note_sent(OTHER_CHAT, "稳定性矩阵 T4：连发第二发，请忽略")
+    second, _, _, _, _ = build(tmp_path, outbox_path=outbox)  # 模拟服务重拉：全新实例、空内存
+    assert second._is_own(OTHER_CHAT, "稳定性矩阵 T4：连发第二发，请忽略") is True
+    assert second._is_own(OTHER_CHAT, "别人真的来的消息") is False
+
+
+def test_outbox_load_drops_stale_entries(tmp_path) -> None:
+    import time as _time
+
+    outbox = tmp_path / "own_outbox.jsonl"
+    old = _time.time() - 600  # 十分钟前：早出了两分钟窗
+    outbox.write_text(json.dumps({"chat": OTHER_CHAT, "text": "旧消息", "ts": old}, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+    watcher, _, _, _, _ = build(tmp_path, outbox_path=outbox)
+    assert watcher._is_own(OTHER_CHAT, "旧消息") is False
+    assert "旧消息" not in outbox.read_text(encoding="utf-8")  # 顺手裁短

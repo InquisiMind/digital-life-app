@@ -134,7 +134,8 @@ class SessionWatcher:
                  guard: Any = None, after_tick: Callable[[], None] | None = None,
                  interval: Callable[[], float] | None = None,
                  baseline_path: Path | None = None,
-                 wake_on_own_chats: frozenset[str] = frozenset()) -> None:
+                 wake_on_own_chats: frozenset[str] = frozenset(),
+                 outbox_path: Path | None = None) -> None:
         self._source = source
         self._interval = interval
         self._guard = guard if guard is not None else nullcontext()
@@ -150,7 +151,9 @@ class SessionWatcher:
         self._pending: dict[str, _Pending] = {}
         self._baseline_path = baseline_path
         self._last_chat, self._last_messages = _load_baseline(baseline_path)
-        self._outbox: list[tuple[str, str, float]] = []
+        self._outbox_path = outbox_path
+        self._outbox_lock = threading.Lock()
+        self._outbox: list[tuple[str, str, float]] = self._load_outbox(outbox_path)
         self._primed = False
         self._step: list[InboundEvent] | None = None
         self._stop = threading.Event()
@@ -160,10 +163,47 @@ class SessionWatcher:
     # ---- 发件箱 ----------------------------------------------------------------------------
 
     def note_sent(self, chat: str, text: str) -> None:
-        """记下我们自己发的一条。之后两分钟里，这个会话里和它一样的变化都不算入站。"""
-        self._outbox.append((chat, text, self._clock()))
-        cutoff = self._clock() - OWN_WINDOW_S
-        self._outbox = [item for item in self._outbox if item[2] >= cutoff]
+        """记下我们自己发的一条。之后两分钟里，这个会话里和它一样的变化都不算入站。
+        同时落盘：发件箱原本只在内存，服务重拉即空，重启后头两分钟自家发的消息
+        会被当成新见到的入站推给宿主（12-10 T4 实证：重拉后自家气泡反过来叫醒了小满）。"""
+        with self._outbox_lock:
+            self._outbox.append((chat, text, self._clock()))
+            cutoff = self._clock() - OWN_WINDOW_S
+            self._outbox = [item for item in self._outbox if item[2] >= cutoff]
+        if self._outbox_path is not None:
+            try:
+                with self._outbox_lock, open(self._outbox_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"chat": chat, "text": text, "ts": time.time()}, ensure_ascii=False) + "\n")
+            except OSError:
+                pass  # 落盘失败只丢重启后的过滤，不丢在线过滤
+
+    def _load_outbox(self, path: Path | None) -> list[tuple[str, str, float]]:
+        """启动时把墙钟上还新鲜的发件条目载回来（monotonic 时基不同，统一记成 now——
+        能进这份名单的本来就是两分钟内的事）。文件顺手裁短，只留新鲜行。"""
+        if path is None:
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        now_wall = time.time()
+        kept: list[tuple[str, str, float]] = []
+        fresh_lines: list[str] = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                ts_wall = float(entry["ts"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if now_wall - ts_wall > OWN_WINDOW_S + 60.0:
+                continue
+            fresh_lines.append(line)
+            kept.append((str(entry.get("chat", "")), str(entry.get("text", "")), self._clock()))
+        try:
+            path.write_text("\n".join(fresh_lines) + ("\n" if fresh_lines else ""), encoding="utf-8")
+        except OSError:
+            pass
+        return kept
 
     def _is_own(self, chat: str, text: str) -> bool:
         now = self._clock()

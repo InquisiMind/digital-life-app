@@ -162,6 +162,7 @@ class Operator:
             self._poll, self.inbox, policy=config.events, allowed=self.policy.allows_events,
             clock=monotonic, sleep=sleep, guard=self._op, interval=self._poll_interval,
             baseline_path=self.home / "watch_baseline.json",
+            outbox_path=self.home / "own_outbox.jsonl",
             # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
             wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
         )
