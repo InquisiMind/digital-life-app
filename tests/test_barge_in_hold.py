@@ -247,6 +247,8 @@ def test_playback_stopped_at_freshness(monkeypatch):
 def test_silent_period_defers_interrupt_materials(monkeypatch):
     """静默期暂存的打断材料随唤醒汇总事件带出（20:09 实锤静默吞材料的根修）。"""
     s = object.__new__(WebVoiceSession)
+    s._ledger_pending_ed = 0   # 12-10 漏话根修：_silent_flush 投出后水位转正所需
+    s._consumed_abs_hi = 0
     s._silent_buf = [(time.time(), "李明：小满你在吗")]
     s._silent_persist = False
     s._silent_intr_pending = ("被扣的话", (9, "断在半句"), time.time())

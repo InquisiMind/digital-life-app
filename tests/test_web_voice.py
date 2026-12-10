@@ -2057,18 +2057,70 @@ def _ledger_feed_ring(session, n_bytes: int) -> None:
 
 
 def test_ledger_delivery_advances_watermark(cfg):
-    """原则1：交付即消费——水位推进到 ASR 已听位，不越过在途活语音。"""
+    """原则1：交付即消费——水位只由已投递 definite 自身区间推进
+    （12-10 漏话根修：heard 是听位不是水位，「听过」≠「投过」）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
-    _ledger_feed_ring(session, 1000)
-    session._asr_heard_abs = 50000
-    session.feed_sentence("账本测试。")
+    _ledger_feed_ring(session, 100000)
+    session._stream_zero_ring_byte = 0
+    session._asr_heard_abs = 50000          # 听位远超 definite 区间
+    session._on_sentence("账本测试。", bg_ms=100, ed_ms=1000)
+    assert session._ledger_pending_ed == 1000 * 32   # 在途记账
     with patch(
         "infrastructure.perception.voice_router.emit_segment_to_instance",
         return_value=7,
     ), patch.object(web_voice, "is_tts_active", return_value=False):
         session._flush_pending(force=True)
-    assert session._consumed_abs_hi == min(50000, 1000)
+    assert session._consumed_abs_hi == 1000 * 32     # 投出转正=definite 自己的 ed
+    assert session._ledger_pending_ed == 0           # 转正即清
+
+
+def test_ledger_consecutive_speech_not_dropped(cfg):
+    """12-10 漏话事故锁：连续说话场景——A 投递时 B 已在说（heard 已覆盖
+    B 区间），B 的 definite 到达必须照常入队，不得被判旧丢弃。
+    （改前：水位=投递时 heard，B 的 ed≤水位 → 连环漏话，15:02~15:04 实账
+    连丢 10+ 条含「小满你听到我的话就先回答我」。）"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    _ledger_feed_ring(session, 200000)
+    # A 句：区间 [1000, 20000)，入队
+    session._on_sentence("第一句话说完。", bg_ms=1000 // 32, ed_ms=20000 // 32)
+    assert session._buf.has_unflushed()
+    # B 句已在说：partial 把听位推到 40000（已越过 B 将来的区间中段）
+    session._asr_heard_abs = 40000
+    # A 投递 → 水位只到 ed(A)=20000
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._flush_pending(force=True)
+    assert session._consumed_abs_hi == 20000
+    # B 句 definite 到达（区间 [21000, 40000)，ed==heard）：新鲜话不得丢
+    session._on_sentence("紧接着说的第二句话。", bg_ms=21000 // 32, ed_ms=40000 // 32)
+    assert session._buf.has_unflushed(), "连续说话的下一句被账本误杀（12-10 漏话案）"
+    # 迟到重出稿仍被拦（ed ≤ 已投递水位）：队列里只有 B，重出的 A 不入队
+    session._on_sentence("第一句话说完。", bg_ms=1000 // 32, ed_ms=20000 // 32)
+    assert session._buf.consume(force=True) == "紧接着说的第二句话。"
+
+
+def test_ledger_pending_not_advanced_by_partial_only_flush(cfg):
+    """水位只认投出去的：partial-only 投递（pending_ed=0）不推水位——
+    重出 definite 仍可入队（宁重复不丢失，重出有文本级对齐网兜底）。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream_zero_ring_byte = 0
+    _ledger_feed_ring(session, 200000)
+    # partial-only flush（无 definite 入队）：水位不动
+    session._buf.feed_partial("只有半句")
+    session._asr_heard_abs = 90000
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._flush_pending(force=True)
+    assert session._consumed_abs_hi == 0
+    assert session._ledger_pending_ed == 0
 
 
 def test_ledger_consumed_definite_dropped_in_enforce(cfg, monkeypatch):

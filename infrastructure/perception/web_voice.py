@@ -379,8 +379,18 @@ class WebVoiceSession:
         # ASR_LEDGER_MODE：enforce(缺省,12-10 转正)/shadow(只记不动手)/off。
         self._consumed_abs_hi = 0
         # ASR 已听位置：定稿 ed 精确（E4）/ partial 近似 -1s 出字延迟（E3）。
-        # 交付时水位取它而非当前采集位——在途未转写的活语音不误标已消费。
+        # 只管「ASR 停吐禁手窗/滞留取证」等听位职责——**不是水位**。
+        # ⚠ 12-10 漏话案定谳（zhp「ASR 总是漏话」）：E7 原实现把交付时水位
+        # 推进到 heard——「投递上一句的那一刻，下一句已在说」的连续对话场景，
+        # 下一句区间被标成已消费，definite 到达即连环判旧丢弃（15:02~15:04
+        # 实账连丢 10+ 条，含「小满你听到我的话就先回答我」）。「听过」≠
+        # 「投过」。修=水位只由已投递 definite 自身区间推进（_ledger_pending_ed
+        # 在途记账，投出那一刻转正），heard 与水位彻底分家。
         self._asr_heard_abs = 0
+        # 在途待投 definite 的最高区间末位（通过判旧闸入队的才记；投出即
+        # 转正为水位并清零——echo gate 丢的/silent-skip 的不转正，宁重复
+        # 不丢失，重出仍有文本级对齐网兜底）。
+        self._ledger_pending_ed = 0
         # 恢复禁手窗：STUCK 滞留 / 带锚重开时开窗——正规补转写在途期，
         # ASR停吐兜底不交半句（14:05 :56/:58 两次兜底双交实锤）；窗口过
         # 仍可兜底（半句也比丢字强）。窗 3s 且同回合一次（19:15 长独白
@@ -3111,6 +3121,10 @@ class WebVoiceSession:
                     "ledger note: definite partially-overlaps consumed bg=%d ed=%d hi=%d",
                     _bg_abs, _ed_abs, self._consumed_abs_hi,
                 )
+            # 在途记账（12-10 漏话根修）：只有真的会入队投递的 definite 才进
+            # pending（判旧丢弃的不记）；投出那一刻由 _flush_pending 转正为
+            # 水位——水位语义=「已投递内容的区间末位」，与听位无关。
+            self._ledger_pending_ed = max(self._ledger_pending_ed, _ed_abs)
 
         # ── 渐进式声纹识别（2026-10-30 zhp：自动注册，不需要提前录）──
         # 安全容器：声纹模型不可用/崩溃 → 直接跳过，绝不阻塞成句链路
@@ -3919,13 +3933,14 @@ class WebVoiceSession:
                                playback_stopped_at=_cut_pos)
         # emit 返回 = 事件已落库（锚点②完成）
         self._last_emit_at = time.time()
-        # 区间账本（原则1）：交付即消费——水位推进到 ASR 已听位置（定稿 ed
-        # 精确 / partial -1s 近似），不取当前采集位：在途未转写的活语音
-        # 不误标已消费。
-        self._consumed_abs_hi = max(
-            self._consumed_abs_hi,
-            min(self._asr_heard_abs, self._pcm_dropped + len(self._pcm_ring)),
-        )
+        # 区间账本（原则1）：交付即消费——水位推进到本次投递内容自身的区间
+        # 末位（在途 definite 的 pending_ed），投出即转正清零。12-10 漏话
+        # 根修：旧实现推到 heard（听位）——「投递上一句时下一句已在说」的
+        # 连续对话把下一句区间标死成已消费，definite 到达即连环判旧丢弃。
+        # partial-only 投递（pending_ed=0）不推水位：宁重复不丢失，重出
+        # definite 仍有文本级对齐网兜底。
+        self._consumed_abs_hi = max(self._consumed_abs_hi, self._ledger_pending_ed)
+        self._ledger_pending_ed = 0
         if self._turn_timing is not None and "flush" in self._turn_timing:
             self._turn_timing["event"] = time.time()
 
@@ -4267,6 +4282,10 @@ class WebVoiceSession:
                                interrupted_agent_text=pend_text or None,
                                playback_stopped_at=pend_cut,
                                from_silent_flush=True)
+        # 静默汇总投出同样消费在途区间（对称于常规 flush 的水位转正：
+        # 12-10 漏话根修——水位只由已投递 definite 自身区间推进）
+        self._consumed_abs_hi = max(self._consumed_abs_hi, self._ledger_pending_ed)
+        self._ledger_pending_ed = 0
 
     def _wake_keywords(self) -> list[str]:
         """唤醒词（自愈版）：出生快照可能为空——重启窗恰是实例 app.yaml 被
