@@ -50,15 +50,15 @@ class UtteranceBuffer:
     _DELIVERED_BOOK_MAX = 16     # 已投条目滚动账上限（修订重发对账窗口）
 
     __slots__ = ("_done", "_live", "_delivered_book", "_delivered_tail",
-                 "live", "live_key", "first_pending_at")
+                 "_live_view", "_live_key", "first_pending_at")
 
     def __init__(self) -> None:
         self._done: deque = deque()            # 待投条目（FIFO，consume 只从这弹）
         self._live: _Entry | None = None       # 活动句（partial 流写入目标）
         self._delivered_book: deque = deque()  # 已投条目滚动账（修订对账域）
         self._delivered_tail: str = ""         # 已投尾迹（剥标点滚动 240 字）——模糊兜底域
-        self.live: str = ""                    # 兼容视图：活动句未投增量
-        self.live_key = ""                     # 活动句标识
+        self._live_view: str = ""              # 活动句未投增量（视图缓存，见 live_delta）
+        self._live_key = ""                    # 活动句标识（partial 的 ASR key）
         self.first_pending_at: float = 0.0
 
     # ── 基础 ────────────────────────────────────────────────────────────
@@ -93,7 +93,8 @@ class UtteranceBuffer:
         return e.text[self._offset_of(e.text, len(ds)):]
 
     def _sync_live_view(self) -> None:
-        self.live = self._entry_pending(self._live) if self._live is not None else ""
+        self._live_view = (self._entry_pending(self._live)
+                           if self._live is not None else "")
 
     def _book_append(self, e: _Entry) -> None:
         self._delivered_book.append(e)
@@ -129,8 +130,7 @@ class UtteranceBuffer:
             return False
         return all(e.confirmed for e in self._done)
 
-    def live_delta(self, *, whole: bool = False, confirmed_only: bool = False,
-                   keep_last_sentence: bool = False) -> str:
+    def live_delta(self, *, whole: bool = False, confirmed_only: bool = False) -> str:
         """待投增量视图（兼容旧口径）：
         confirmed_only=True → 已定稿条目的未投增量串联；
         whole=True → 全部条目未投增量（含活动句）。
@@ -143,7 +143,7 @@ class UtteranceBuffer:
         if whole and self._live is not None:
             parts.append(self._entry_pending(self._live))
         elif not confirmed_only and not whole:
-            return self.live   # 旧缺省口径=未定稿视图（live 增量）
+            return self._live_view   # 缺省口径=未定稿视图（活动句未投增量）
         return "".join(parts)
 
     # ── 写入 ─────────────────────────────────────────────────────────────
@@ -161,7 +161,7 @@ class UtteranceBuffer:
         if not t:
             return
         cur = self._live
-        if key and self.live_key and key != self.live_key:
+        if key and self._live_key and key != self._live_key:
             # 豆包开新句：旧条目归位（投讫→滚动账；有剩→队尾 FIFO）
             if cur is not None:
                 if self._strip(self._entry_pending(cur)):
@@ -171,7 +171,7 @@ class UtteranceBuffer:
             cur = None
             self._live = None
         if key:
-            self.live_key = key
+            self._live_key = key
         if cur is None:
             cur = _Entry(t, confirmed=False)
             self._live = cur
@@ -197,7 +197,7 @@ class UtteranceBuffer:
         self._sync_live_view()
         logger.info(
             "[buf-trace] partial in=%r key=%s -> %s live=%r done=%d",
-            t[:24], (key or "-")[-8:], br, self.live[:24], len(self._done),
+            t[:24], (key or "-")[-8:], br, self._live_view[:24], len(self._done),
         )
         self._touch()
 
@@ -317,8 +317,8 @@ class UtteranceBuffer:
 
     def _close_live(self) -> None:
         self._live = None
-        self.live = ""
-        self.live_key = ""
+        self._live_view = ""
+        self._live_key = ""
 
     # ── 模糊兜底（记账对不齐时的真修订场景，信息下限）────────────────────
 
@@ -358,6 +358,18 @@ class UtteranceBuffer:
         return ts[last.b + last.size:]
 
     # ── 消费（队列唯一出口；意图归调用方，数量与对账归队列）──────────────
+
+    def stats(self) -> dict:
+        """诊断快照（STUCK/取证日志用）：不暴露内部容器，结构改动不外溢。"""
+        return {
+            "pending": sum(1 for e in self._done
+                           if self._strip(self._entry_pending(e))),
+            "confirmed": sum(1 for e in self._done if e.confirmed),
+            "book": len(self._delivered_book),
+            "live": bool(self._live is not None
+                         and self._strip(self._entry_pending(self._live))),
+            "pending_chars": len(self.pending_preview()),
+        }
 
     def consume(self, *, force: bool = False, with_unconfirmed: bool = False) -> str:
         """drain：从队首弹可投条目（严格 FIFO——插队结构性不可能）。
@@ -420,6 +432,3 @@ class UtteranceBuffer:
         self._close_live()
         self.first_pending_at = 0.0
 
-    def compact(self) -> None:
-        """队列天然有界（出队即移除）——保留空实现兼容旧调用。"""
-        return

@@ -2645,6 +2645,27 @@ def test_queue_key_switch_keeps_speaking_order():
     assert "第二件事也来了，第二件事补充" in out
 
 
+def test_queue_stats_snapshot_no_internal_peek():
+    """诊断快照契约（2026-12-10 清扫）：日志/取证只读 stats()，不伸进内部
+    容器——队列结构改动不外溢到诊断面。"""
+    b = _raw_buf()
+    b.feed_partial("第一句")
+    b.feed_sentence("第一句定稿。")
+    st = b.stats()
+    assert st["confirmed"] == 1 and st["pending"] >= 1
+    assert st["book"] == 0 and st["pending_chars"] > 0
+    b.consume(force=True)
+    st2 = b.stats()
+    assert st2["pending"] == 0 and st2["book"] >= 1
+    # 死接口已清：compact 空壳/keep_last 死参/公开 live_key
+    assert not hasattr(b, "compact")
+    assert not hasattr(b, "live_key")
+    import inspect
+    from infrastructure.perception.voice.transcript import UtteranceBuffer
+    assert "keep_last_sentence" not in inspect.signature(
+        UtteranceBuffer.live_delta).parameters
+
+
 def test_ledger_mode_default_enforce(monkeypatch):
     """账本缺省 enforce（2026-12-10 转正）：云端迟到重出稿（同区间坐标重吐
     已投递内容）是唯一可靠拦截层，shadow 观察一周零误报后不许再回退。"""

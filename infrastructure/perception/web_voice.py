@@ -3919,7 +3919,6 @@ class WebVoiceSession:
         text = f"{_flush_label}：{text}"
         self._vad_speech_started_at = 0.0  # 本轮封口，下一轮人声重新计时
         self._utterance_open = False
-        self._buf.compact()
         # 投递延迟三点打点（2026-11-06 zhp"卡一下"量化）：停嘴(VAD)→出队=用户
         # 体感的提交延迟；definite→出队=闸补等（差值即豆包侧判定时长）。
         _now = time.time()
@@ -4039,6 +4038,7 @@ class WebVoiceSession:
             if (self._vad.available and self._last_vad_speech_at > 0)
             else None
         )
+        _st = buf.stats()
         logger.warning(
             "web-voice STUCK %.1fs: pending=%r tail=%r book=%d conf=%d age=%.1f "
             "silence=%s window=%.2f last_speech=%.1fs_ago hold=%.1f "
@@ -4047,7 +4047,7 @@ class WebVoiceSession:
             now - buf.first_pending_at,
             buf.pending_content(),
             buf.pending_preview()[-60:],
-            len(buf._delivered_book), len(buf._done),
+            _st["book"], _st["confirmed"],
             now - buf.first_pending_at if buf.first_pending_at else 0,
             f"{silence:.2f}" if silence is not None else "N/A",
             voice_settings.DELIVERY_PAUSE_S,
