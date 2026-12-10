@@ -239,6 +239,68 @@ def _candidate_elements(lines: list) -> list[tuple[str, Any, str]]:
     return out
 
 
+def visible_screens() -> list[tuple[float, float, float, float]]:
+    """各屏可见区（去掉菜单栏/Dock），CG 左上原点——和窗框、System Events 的
+    position 同一套坐标系。多屏时负 x 是左侧屏（12-10 实测 Mi Monitor x -1920..0）。"""
+    import AppKit
+
+    primary_h = AppKit.NSScreen.screens()[0].frame().size.height
+    out = []
+    for s in AppKit.NSScreen.screens():
+        vf = s.visibleFrame()
+        out.append((vf.origin.x, primary_h - vf.origin.y - vf.size.height,
+                    vf.origin.x + vf.size.width, primary_h - vf.origin.y))
+    return out
+
+
+def nearest_visible_position(bounds: tuple[float, float, float, float],
+                             screens: list[tuple[float, float, float, float]]) -> tuple[float, float] | None:
+    """窗悬出屏时的贴回点：窗中心所在那块屏的最近全可见位置（尺寸不动）。
+
+    跨屏悬出时贴回它自己那块，不把窗漂去别的屏；中心已在全部屏外就选中心距最近
+    的一块。完全在屏内返回 None。窗比屏还大是病态，按对齐左上角尽力而为。"""
+    left, top, right, bottom = bounds
+    w, h = right - left, bottom - top
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    host = next((r for r in screens if r[0] <= cx <= r[2] and r[1] <= cy <= r[3]), None)
+    if host is None:
+        if not screens:
+            return None
+        host = min(screens, key=lambda r: min(abs(cx - r[0]), abs(cx - r[2])) + min(abs(cy - r[1]), abs(cy - r[3])))
+    nx = min(max(left, host[0]), max(host[0], host[2] - w))
+    ny = min(max(top, host[1]), max(host[1], host[3] - h))
+    if abs(nx - left) < 1 and abs(ny - top) < 1:
+        return None
+    return (nx, ny)
+
+
+def _move_window_system_events(pos: tuple[float, float], origin: tuple[float, float], pid: int) -> bool:
+    """System Events 挪窗：按当前位置（±8pt 方差 <64）匹配进程里那扇窗——
+    微信会攒工具窗（搜记录面板/图片查看器），别挪错。"""
+    import subprocess
+
+    dx, dy = origin
+    script = (
+        'tell application "System Events"\n'
+        f"  tell (first process whose unix id is {pid})\n"
+        "    repeat with w in windows\n"
+        "      set p to position of w\n"
+        f"      if ((item 1 of p) - {dx:.0f}) * ((item 1 of p) - {dx:.0f})"
+        f" + ((item 2 of p) - {dy:.0f}) * ((item 2 of p) - {dy:.0f}) < 64 then\n"
+        f"        set position of w to {{{pos[0]:.0f}, {pos[1]:.0f}}}\n"
+        "        exit repeat\n"
+        "      end if\n"
+        "    end repeat\n"
+        "  end tell\n"
+        "end tell"
+    )
+    try:
+        done = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6)
+        return done.returncode == 0
+    except Exception:  # noqa: BLE001 - 挪不动按失败处理，调用方照旧往下走
+        return False
+
+
 class WeChatDriver:
     """对着一个微信窗口干活。所有会动微信的操作都从这里出去，别处不要直接碰。"""
 
@@ -246,7 +308,9 @@ class WeChatDriver:
                  stop: StopToken, send_log: SendLog, foreground: ForegroundPolicy, send_policy: SendPolicy,
                  tracer: Tracer | None = None, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
-                 rng_factory: Callable[[], random.Random] | None = None) -> None:
+                 rng_factory: Callable[[], random.Random] | None = None,
+                 screens_fn: Callable[[], list] | None = None,
+                 window_mover: Callable[..., bool] | None = None) -> None:
         self.perceiver = perceiver
         self.backend = backend
         self.writes = writes
@@ -257,6 +321,8 @@ class WeChatDriver:
         self.foreground = foreground
         self.send_policy = send_policy
         self.tracer = tracer
+        self._screens_fn = screens_fn or visible_screens
+        self._window_mover = window_mover or _move_window_system_events
         self._sleep = sleep
         self._clock = clock
         self._rng_factory = rng_factory or random.Random
@@ -566,6 +632,30 @@ class WeChatDriver:
 
     # ---- 切换 ------------------------------------------------------------------------------
 
+    def _ensure_window_visible(self) -> str:
+        """拖出屏的窗先贴回全可见位置再动手（12-10 T5 实证：窗悬出屏底 ~340pt 时
+        感知读得到——截图给整窗缓冲——但屏外点击落不了地，输入框点不进，
+        写入读回不一致）。贴回=窗中心所在屏的最近全可见位置，尺寸不动；
+        量不了/挪不动就按原样走，后面守卫兜底。"""
+        try:
+            bounds = tuple(float(v) for v in self.perceiver.target.bounds)
+            pos = nearest_visible_position(bounds, self._screens_fn())
+            if pos is None:
+                return ""
+            origin = (bounds[0], bounds[1])
+            if not self._window_mover(pos, origin, int(self.pid)):
+                return ""
+            self.perceiver.refresh_target()
+            if self.tracer is not None:
+                self.tracer.log("wechat.reposition", x=pos[0], y=pos[1])
+            return f"贴回({pos[0]:.0f},{pos[1]:.0f})"
+        except Exception:  # noqa: BLE001 - 可见性尽力而为
+            return ""
+
+    def _move_window(self, pos: tuple[float, float]) -> bool:
+        b = self.perceiver.target.bounds
+        return bool(self._window_mover((float(pos[0]), float(pos[1])), (float(b[0]), float(b[1])), int(self.pid)))
+
     def open_chat(self, name: str) -> SwitchRecord:
         """让微信当前打开的是 name。已经是了就什么都不做；否则等用户停手，前台点一下。
 
@@ -573,6 +663,7 @@ class WeChatDriver:
         全部删除，切回只由人显式 deskop release / MCP wechat_release 触发）。"""
         self.stop.check()
         self._search_alt = None
+        self._ensure_window_visible()   # 点会话行也要够得着：悬出屏的窗先贴回
         if self._already_open(name):
             self._pinned = name
             if self._prev_front is None:
@@ -1158,6 +1249,8 @@ class WeChatDriver:
             logger.info("send 步骤 %s 于 %s（+%.1fs）目标=%s", step, wall[step], marks[step], mask(name))
         self.stop.check()
         self.policy.check_send(name)
+        if self._ensure_window_visible():
+            mark("reposition")
         if not (text or "").strip():
             raise OperatorError("消息不能为空", code="empty_text")
         if client_msg_id:

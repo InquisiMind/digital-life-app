@@ -675,3 +675,63 @@ def test_send_file_unknown_when_bubble_never_shows(tmp_path) -> None:
     result = driver.send_file(FTS, str(doc))
     assert result.state == "unknown" and "文件名" in result.reason
     assert world.clipboard_restores == 1       # unknown 也一样还剪贴板
+
+
+# ---- 窗悬出屏先贴回（12-10 T5：窗悬出屏底 ~340pt，感知读得到但屏外点击落不了地）----
+
+def test_nearest_visible_position_fully_on_screen_is_none():
+    from desktop_operator.apps.wechat.driver import nearest_visible_position
+
+    screens = [(0.0, 40.0, 1710.0, 1023.0)]
+    assert nearest_visible_position((61.0, 123.0, 951.0, 948.0), screens) is None
+
+
+def test_nearest_visible_position_clamps_hanging_bottom():
+    from desktop_operator.apps.wechat.driver import nearest_visible_position
+
+    # 12-10 现场：(-172,625)-(849,1450)，屏底 1023——底部悬出 340pt；x 悬进左侧屏但中心在主屏
+    screens = [(-1920.0, 32.0, 0.0, 1080.0), (0.0, 40.0, 1710.0, 1023.0)]
+    pos = nearest_visible_position((-172.0, 625.0, 849.0, 1450.0), screens)
+    assert pos is not None
+    x, y = pos
+    assert y == pytest.approx(1023.0 - (1450.0 - 625.0))  # 贴屏底：ny = 屏底 - 窗高
+    assert x == pytest.approx(0.0)  # 中心在主屏（cx=338）→ 贴回主屏左缘，不再跨屏
+
+
+def test_nearest_visible_position_center_offscreen_picks_nearest():
+    from desktop_operator.apps.wechat.driver import nearest_visible_position
+
+    screens = [(0.0, 40.0, 1710.0, 1023.0)]
+    pos = nearest_visible_position((2000.0, 100.0, 2800.0, 900.0), screens)  # 整窗在主屏右侧外
+    assert pos is not None
+    assert pos[0] == pytest.approx(1710.0 - 800.0)
+
+
+def test_driver_repositions_before_send(tmp_path):
+    from types import SimpleNamespace
+
+    world = World(chats={FTS: [], OTHER_CHAT: []})
+    driver, _, _, _ = build(world, tmp_path, granted=(FTS,))
+    driver._screens_fn = lambda: [(0.0, 40.0, 1710.0, 1400.0)]  # 屏底 1400
+    moved: list[tuple] = []
+    driver._window_mover = lambda pos, origin, pid: moved.append((pos, origin, pid)) or True
+    driver.perceiver.target = SimpleNamespace(
+        pid=WX_PID, bounds=(100.0, 700.0, 1100.0, 1525.0), window_id=1)  # 底部悬出 125pt
+    driver.perceiver.refresh_target = lambda: None
+    note = driver._ensure_window_visible()
+    assert "贴回" in note
+    assert moved and moved[0][0] == (100.0, 1400.0 - 825.0)  # 贴屏底：ny = 屏底 - 窗高
+    assert moved[0][1] == (100.0, 700.0)  # 原位置：挪窗按它匹配
+
+
+def test_driver_skips_reposition_when_fully_visible(tmp_path):
+    from types import SimpleNamespace
+
+    world = World(chats={FTS: [], OTHER_CHAT: []})
+    driver, _, _, _ = build(world, tmp_path, granted=(FTS,))
+    driver._screens_fn = lambda: [(0.0, 40.0, 1710.0, 1023.0)]
+    driver._window_mover = lambda pos, origin, pid: pytest.fail("不该挪")
+    driver.perceiver.target = SimpleNamespace(
+        pid=WX_PID, bounds=(100.0, 200.0, 1100.0, 900.0), window_id=1)
+    driver.perceiver.refresh_target = lambda: None
+    assert driver._ensure_window_visible() == ""
