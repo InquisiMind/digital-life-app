@@ -42,8 +42,12 @@ CAPTURE_LOCK_NAME = "wechat-perception-capture.lock"
 HELPER_LOCK_NAME = "helper.lock"
 """截图助手按次加的锁，放在助手所在的目录里。"""
 
-CAPTURE_WAIT_S = 5.0
-"""等别的进程放掉截图的锁，最多等这么久。"""
+CAPTURE_WAIT_S = 12.0
+"""等别的进程放掉截图的锁，最多等这么久。
+
+12-10 网易云实弹：兜底路（主窗判空→抓备选窗）两连拍背靠背，第一抓超时被杀的
+帮手要残留 ~10s（12-09 实证），壳服务又在 2 秒一轮地抢同一把锁——5s 等锁等不到，
+直接 FrameError。12s 是 12-09 A/B 实证的绿线：抢不到就排队，慢而不败。"""
 
 # 6 秒：16:28 实证（sample 助手）卡死在 SLSWindowListCreateImageProxying 的信号量上——
 # replayd 里这个请求是「卡死」不是「慢」（杀掉重发一次 0.3s 就落地），陪死请求等满 12 秒
