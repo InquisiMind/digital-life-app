@@ -735,3 +735,21 @@ def test_driver_skips_reposition_when_fully_visible(tmp_path):
         pid=WX_PID, bounds=(100.0, 200.0, 1100.0, 900.0), window_id=1)
     driver.perceiver.refresh_target = lambda: None
     assert driver._ensure_window_visible() == ""
+
+
+# ---- 名字比对：全匹配（12-10 王超/王雷 实弹教训，zhp 定调）------------------------------
+
+
+def test_name_read_matches_is_exact(tmp_path) -> None:
+    """联系人维护绝对正确的名字，比对必须全匹配：同长差一字就是另一个人
+    （王超/王雷），绝不容错；读不上落搜索路，搜索路有严格核验。空格是版面噪声。"""
+    world = World(current=FTS)
+    driver, _, _, _ = build(world, tmp_path)
+    driver._cv_mode = True  # CV 档（树收起时的比对路径）
+    assert driver._name_read_matches("王雷", "王雷")
+    assert not driver._name_read_matches("王超", "王雷")  # 同长差一字 = 另一个人
+    assert not driver._name_read_matches("王雷啦", "王雷")  # 长度不同不混
+    assert driver._name_read_matches("王 雷", "王雷")  # 空格不算字差
+    driver._cv_mode = False  # 树档本来就精确
+    assert driver._name_read_matches("王雷", "王雷")
+    assert not driver._name_read_matches("王超", "王雷")

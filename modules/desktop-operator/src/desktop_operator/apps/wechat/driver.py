@@ -427,21 +427,19 @@ class WeChatDriver:
         return (bounds[0] + 0.55 * (bounds[2] - bounds[0]), bounds[1] + 0.885 * (bounds[3] - bounds[1]))
 
     def _name_read_matches(self, read: str | None, name: str) -> bool:
-        """CV 档读回的会话名带识别噪声（错一个字是常态），状态比对要容错。
-
-        只容忍"同长、至多错一个字"——树档保持精确。安全策略不放行这里：授权查的
-        永远是目标名本身（policy），这里只判断"现在开着的是不是目标"。刻意不容忍
-        长度不同的读法，"目标名+后缀"的邻会话不能因为读得像就混过来。
-        """
+        """读回与目标名的比对：全匹配（2026-12-10 zhp 定调——联系人维护绝对正确的
+        名字，读回来对不上就是没对上；识别错字不容忍，行不中自然落搜索路，搜索路
+        有严格核验）。12-10 实弹教训：王超/王雷 同长差一字，「错一字容错」把消息
+        发给了另一个人。空格是版面噪声不算字差，去掉后比。安全策略不放行这里：
+        授权查的永远是目标名本身（policy），这里只判断「现在开着的是不是目标」。"""
         if same_chat(read, name):
             return True
         if not self._cv_mode or not read:
             return False
-        a, b = read.replace(" ", ""), name.replace(" ", "")
-        return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1
+        return read.replace(" ", "") == name.replace(" ", "")
 
     def _target_matches(self, read: str | None, target: str, alt: str | None) -> bool:
-        """发送全程统一的「当前打开的是不是目标」判定：原名同长容错之外，
+        """发送全程统一的「当前打开的是不是目标」判定：原名全匹配之外，
         还认 alt（搜索点中行的全名）本身与「读回是 alt 的非空前缀」（标题带截断）。"""
         if self._name_read_matches(read, target):
             return True
