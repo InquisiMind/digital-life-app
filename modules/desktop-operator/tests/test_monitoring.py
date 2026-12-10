@@ -208,6 +208,17 @@ def test_the_first_push_starts_at_the_end_and_then_follows_in_order(tmp_path) ->
     assert "dlk_secret" not in repr(pusher)
 
 
+def test_an_event_that_arrives_between_start_and_the_first_push_is_not_lost(tmp_path) -> None:
+    """监控刚开的那一瞬：监听线程可能抢先产出一条真正新发生的事件，第一次推不能把它当旧账跳掉。"""
+    inbox = inbox_at(tmp_path / "inbox.jsonl", "旧的")
+    sent: list[str] = []
+    pusher = pusher_for(inbox, lambda g, p: sent.append(p["text"]) or {"ok": True}, state_path=tmp_path / "push.json")
+    inbox.append(kind="preview", chat=FTS, text="刚发生", ts=NOW)  # 构造之后、第一次 pump 之前进了收件箱
+    assert pusher.pump() is True and sent == []  # 第一次 pump 只落起步点（起推锚=构造时的末尾 1）
+    assert pusher.pump() is True  # 第二次推就该把它带出去，而不是当成旧账跳过
+    assert sent == ["刚发生"] and load_cursor(tmp_path / "push.json") == 2
+
+
 def test_a_restart_resumes_where_it_stopped_and_leaves_what_got_stale(tmp_path) -> None:
     inbox = inbox_at(tmp_path / "inbox.jsonl", "一", "二")
     now = NOW + pusher_module.CATCHUP_S + 1
