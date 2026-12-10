@@ -2,10 +2,10 @@
 
 定位（12-10 用户定调）：不是替代主路——微信收发走 wechat_* 专用工具；专用工具
 做不了的界面操作、或它们报错时，才走这一套。这一层不认识任何应用：对前台窗口
-抽元素、画 0–200 标尺的场景包；原子操作是 click / type / key / scroll，
+抽元素、画 0–400 标尺的场景包；原子操作是 click / type / key / scroll，
 点之前重验界面没变（元素指纹对不上就拒点）。
 
-坐标语言只有一种：全局 0–200 整数（场景图边缘的标尺）。模型说 eN 或 x·y，
+坐标语言只有一种：全局 0–400 整数（场景图边缘的标尺，模型主路是报编号角标，坐标只做兜底）。模型说 eN 或 x·y，
 换算和执行永远在这层。
 """
 
@@ -90,7 +90,7 @@ def parse_point(spec: str) -> tuple[int, int]:
     """"123·45" / "123,45" / "123，45" → (123, 45)；别的写法报错。"""
     m = re.fullmatch(r"\s*(\d{1,3})\s*[·.,，]\s*(\d{1,3})\s*", str(spec))
     if m is None:
-        raise OperatorError(f"坐标写法不认识：{spec}（要 x·y，0–200 的整数，例如 62·88）", code="bad_params")
+        raise OperatorError(f"坐标写法不认识：{spec}（要 x·y，0–400 的整数，例如 120·176）", code="bad_params")
     x, y = int(m.group(1)), int(m.group(2))
     if x > N or y > N:
         raise OperatorError(f"坐标超出 0–{N}：{spec}", code="bad_params")
@@ -196,7 +196,7 @@ class Scene:
         之后的 screen_* 动作都钉在这扇窗上；模型每轮经引擎跟随源自动收到
         最新打标包（看图报坐标），不用逐次 scene。切不过去时报错不动手。"""
         front = self._activate(app)
-        out = self.take(mask_text=None)
+        out = self.take()
         return {"ok": True, "entered": app, "front": front, "pack": out["pack"], "count": out["count"]}
 
     def _activate(self, app: str) -> str:
@@ -237,8 +237,12 @@ class Scene:
                 return front
         raise OperatorError(f"没切到 {app}：现在前台是 {front}", code="app_changed")
 
-    def take(self, *, mask_text=None) -> dict:
-        """拍一帧前台窗口 → 场景包 + 清单。mask_text(text)->str 由调用方给（掩码纪律）。"""
+    def take(self) -> dict:
+        """拍一帧前台窗口 → 场景包 + 清单。
+
+        图与清单严格一比一（2026-12-10 用户定案）：图上打编号角标的文字元素就是
+        清单的全部内容，icon 无字不标、不进清单。清单文字一律明文——包图本身就是
+        明文，再打码只是恶心模型；掩码纪律保留在 wechat_* 专用工具上。"""
         target = self._resolver()
         frame = self._grab(target)
         if _blank(frame):
@@ -257,18 +261,15 @@ class Scene:
         self._last = _Last(pid=target.pid, window_id=target.window_id, bounds=tuple(float(v) for v in target.bounds),
                            by_id={el.id: el for el in elements})
         inv = inventory(frame, elements, mouse_frac=mouse)
-        if mask_text is not None:
-            for el in inv["elements"]:
-                el["text"] = mask_text(el["text"])
         self._mark_latest_pack(pack, target.app_name)
         return {"app": target.app_name, "window": inv["window"], "pack": str(pack), "mouse": inv.get("mouse"),
-                "count": len(elements), "elements": inv["elements"]}
+                "count": len(inv["elements"]), "elements": inv["elements"]}
 
     def _mark_latest_pack(self, pack: Path, app_name: str) -> None:
         """落「最新打标场景包」指针（json）：引擎的 deskop 跟随源按它取图。
 
         每轮工具调用引擎贴一张当前画面给模型——普通跟随源贴裸屏幕帧，
-        我们贴打过标的包（0–200 标尺），模型才有坐标系可报。写失败不影响本拍。"""
+        我们贴打过标的包（0–400 标尺），模型才有坐标系可报。写失败不影响本拍。"""
         try:
             (self._out / "current-pack.json").write_text(json.dumps(
                 {"pack": str(pack), "app": app_name, "ts": time.time()}, ensure_ascii=False), encoding="utf-8")

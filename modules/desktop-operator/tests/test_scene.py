@@ -56,7 +56,7 @@ def test_parse_point_and_spec():
     with pytest.raises(OperatorError):
         parse_point("abc")
     with pytest.raises(OperatorError):
-        parse_point("300·10")
+        parse_point("500·10")
     with pytest.raises(OperatorError):
         parse_spec("12")
 
@@ -104,12 +104,16 @@ class _FakeKeys:
         self.pressed.append((pid, key, tuple(mods)))
 
 
-def test_take_masks_text_for_agent(tmp_path):
+def test_take_lists_text_elements_in_plaintext(tmp_path):
+    """清单=明文+只收文字元素（12-10 定案：图上标的=清单有的，一比一；icon 不进）。
+    掩码已从场景包拆除——包图本身是明文，再打码只是恶心模型。"""
     target = _target_at()
-    scene, _ = _make_scene(tmp_path, target)
-    out = scene.take(mask_text=lambda t: "S(2#abcd)" if t else "")
+    scene, _ = _make_scene(tmp_path, target,
+                           extractor=lambda f: [_element(1, (100.0, 100.0, 140.0, 120.0), "按钮"),
+                                                _element(2, (100.0, 130.0, 120.0, 150.0), "", kind="icon", source="blob")])
+    out = scene.take()
     assert out["app"] == "微信"
-    assert out["elements"][0]["text"] == "S(2#abcd)"
+    assert out["elements"] == [{"id": "e1", "kind": "text", "text": "按钮"}]
     assert out["count"] == 1
     assert Path(out["pack"]).exists()
 
@@ -147,9 +151,9 @@ def test_click_element_revalidates_and_posts(tmp_path):
     assert res["ok"] is True
     # 元素中心 (120,110) 是全局点，直接点它
     assert clicks == [(120.0, 110.0)]
-    # 0–200 坐标路：窗口 400x300 @ (100,100)，(100,150) → 全局 (100+200, 100+225)
+    # 0–400 坐标路：窗口 400x300 @ (100,100)，(100,150) → 全局 (100+100, 100+112.5)
     scene.click("100·150")
-    assert clicks[-1] == (300.0, 325.0)
+    assert clicks[-1] == (200.0, 212.5)
 
 
 def test_click_refuses_when_element_gone(tmp_path):
@@ -235,9 +239,9 @@ def test_drag_element_to_point_with_guard(tmp_path):
     scene._drag = lambda a, b: drags.append((a, b))
     res = scene.drag("e1", "180·100")
     assert res["ok"] is True
-    assert drags == [((120.0, 110.0), (460.0, 250.0))]  # 元素中心（全局点）+ 0–200 映回全局
+    assert drags == [((120.0, 110.0), (280.0, 175.0))]  # 元素中心（全局点）+ 0–400 映回全局
     with pytest.raises(OperatorError) as exc:
-        scene.drag("e1", "300·100")  # 终点落在窗外
+        scene.drag("e1", "500·100")  # 终点落在窗外（0–400 之外）
     assert exc.value.code == "bad_params"
     assert len(drags) == 1  # 拒拖的那次没出手
 
@@ -251,8 +255,8 @@ def test_render_pack_smoke(tmp_path):
     pack = render_pack(frame, els, mouse_frac=(0.5, 0.5), out_dir=tmp_path, stem="t1")
     assert pack.exists()
     inv = inventory(frame, els, mouse_frac=(0.5, 0.5))
-    assert inv["elements"][0]["coord"] == [25, 32]  # 中心 (150,147.5) → (50/400*200, 47.5/300*200)
-    assert inv["mouse"]["coord"] == [100, 100]
+    assert inv["elements"][0] == {"id": "e1", "kind": "text", "text": "发送"}
+    assert inv["mouse"]["coord"] == [200, 200]  # 0–400 口径
 
 
 def test_enter_activates_and_marks_latest_pack(tmp_path):

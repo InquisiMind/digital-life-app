@@ -87,29 +87,30 @@ def register(mcp, remote: Remote) -> None:
         """【看图操作模式入口】把目标应用切到前台并锁定它的窗口。
 
         开了视觉跟随（set_vision_follow，source=deskop）后，你每一轮都会自动收到
-        该应用打过标的实时截图（0–200 坐标标尺画在图边缘）——看图报坐标，
-        用 screen_click/screen_type/screen_key/screen_scroll/screen_drag 操作即可。
-        干完记得 set_vision_follow(enabled=false) 关掉跟随。"""
+        该应用的打标实时截图：每个文字元素带描边和编号角标（如 e70）——看图认目标、
+        念它旁边的编号，screen_click("e70") 即可；图上没有编号的东西（漏识别、
+        空白处）才用图边缘 0–400 刻度报坐标。干完记得 set_vision_follow(enabled=false)。"""
         return remote.call("enter", {"app": app})
 
     @mcp.tool()
     def screen_scene() -> dict[str, Any]:
         """【通用兜底】把当前前台应用的窗口拍成「场景包」，专用工具做不了的界面操作用它。
 
-        返回一张图（上半=窗口全图，下半=鼠标周边放大查看窗）+ 元素清单。
-        图上只有一套坐标系：全局 0–200 的整数标尺，数字写在图的上边缘和左边缘，
-        查看窗边缘的数字也是同一套全局坐标；黑签「鼠标 x·y」是当前鼠标位置。
-        决定点哪里：优先 点 e编号（清单里的元素，模块点它的精确中心）；
-        清单里没有合适的元素就 点 x·y（0–200 的整数，对照边缘标尺估）。
-        元素文字按隐私纪律是掩码，位置和编号是全的，够你决定点哪个。"""
+        返回一张图（上半=窗口全图，下半=鼠标周边放大查看窗）+ 编号清单。
+        图上每个文字元素有描边和编号角标；清单与角标严格一比一（编号/类型/文字，
+        文字是明文，可能有 OCR 错字——以图上真实文字为准）。
+        决定点哪里：看图认出目标 → 报它的编号（screen_click("e70")，模块点精确中心）；
+        图上没有编号的东西（没识别出的、要点的空白处）→ 对照图边缘 0–400 刻度报 x·y。
+        点击前模块会重验目标还在不在，变了会拒点并要求重新 screen_scene。"""
         return remote.call("scene")
 
     @mcp.tool()
     def screen_click(
-        spec: Annotated[str, Field(description="点哪里：e12（场景包清单里的元素编号）或 62·88（0–200 坐标，x 在前 y 在后）")],
+        spec: Annotated[str, Field(description="点哪里：e70（图上编号角标，主路）或 120·176（0–400 坐标兜底，x 在前 y 在后）")],
     ) -> dict[str, Any]:
-        """按 screen_scene 的场景包点一下前台应用。模块负责换算成真实点击，
-        点之前会重验界面没变（变了会拒点并要求重新 scene，不要硬点）。"""
+        """按场景包点一下前台应用。主路报图上认出的编号角标（如 "e70"，模块点它的精确中心）；
+        图上没有编号的目标才对照边缘刻度报坐标（如 "120·176"，0–400 整数）。
+        点之前模块会重验目标还在（变了拒点并要求重新 scene，不要硬点）。"""
         return remote.call("click", {"spec": spec})
 
     @mcp.tool()
@@ -129,15 +130,15 @@ def register(mcp, remote: Remote) -> None:
     @mcp.tool()
     def screen_scroll(
         clicks: Annotated[int, Field(description="滚几格：正数向下、负数向上，一格约三行")],
-        at: Annotated[str | None, Field(description="可选，滚动位置 x·y（0–200）；省略滚窗口中部")] = None,
+        at: Annotated[str | None, Field(description="可选，滚动位置 x·y（0–400）；省略滚窗口中部")] = None,
     ) -> dict[str, Any]:
         """在前台窗口里滚轮滚动。"""
         return remote.call("scroll", {"clicks": clicks, "at": at})
 
     @mcp.tool()
     def screen_drag(
-        fr: Annotated[str, Field(description="起点：e12（场景包清单里的元素编号）或 62·88（0–200 坐标）")],
+        fr: Annotated[str, Field(description="起点：e70（图上编号角标）或 120·176（0–400 坐标）")],
         to: Annotated[str, Field(description="终点：同 fr 的写法")],
     ) -> dict[str, Any]:
-        """按住从起点拖到终点（拖滑块、拖窗、框选）。先用 screen_scene 拿场景包。"""
+        """按住从起点拖到终点（拖滑块、拖窗、框选）。先用 screen_scene 拿场景包，起点终点报编号或坐标。"""
         return remote.call("drag", {"fr": fr, "to": to})

@@ -30,7 +30,7 @@ INSTRUCTIONS = """操作这台 Mac 上的微信。现在能做的：
 - 入站事件用 wechat_events 的 since 序号接着取；wait_s 可以长等，不要空转轮询。
 - 微信来消息时，宿主开着监控的话会直接叫醒你（事件 deskop.wechat_message），不用为了等消息一直轮询。
 - 动微信之前先调 wechat_status 看现状：当前开着哪个会话、输入框里有没有草稿、用户在不在用电脑。
-- 通用兜底（screen_* 一族，不认识应用，对前台窗口动手）：微信专用工具做不了的界面操作、或它们报错时才用——先 screen_scene 拿场景包（一张带 0–200 标尺的图 + 元素清单，图上只有一套全局坐标），再 screen_click 点 e编号 或 x·y（0–200 整数，对照图边缘的标尺）；输入用 screen_type（先点中输入框），按键用 screen_key，滚动用 screen_scroll。点击前模块会重验界面没变，变了会拒点，重新 scene 再来。
+- 通用兜底（screen_* 一族，不认识应用，对前台窗口动手）：微信专用工具做不了的界面操作、或它们报错时才用——先 screen_scene 拿场景包（打标图：文字元素带编号角标 eN，清单与角标一比一），主路是看图认目标、screen_click 报它的 e编号；图上没有编号的（漏识别、空白处）才用边缘 0–400 刻度报 x·y。输入用 screen_type（先点中输入框），按键用 screen_key，滚动用 screen_scroll。点击前模块会重验界面没变，变了会拒点，重新 scene 再来。
 """
 
 EXPOSED = ("status", "sessions", "read_chat", "send_message", "send_file", "events", "release",

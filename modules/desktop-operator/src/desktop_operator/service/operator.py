@@ -378,8 +378,9 @@ class Operator:
         return scene
 
     def scene(self, *, caller: str = AGENT, raw: bool = False) -> dict[str, Any]:
-        want_raw = bool(raw) and caller == HUMAN
-        return self._scene_tool().take(mask_text=None if want_raw else (lambda t: mask(t) if t else ""))
+        """raw 参数兼容保留（CLI --raw 还在传）；场景包文字已一律明文（12-10 定案：
+        包图本身就是明文，清单打码只是恶心模型），掩码纪律只在 wechat_* 专用工具上。"""
+        return self._scene_tool().take()
 
     def enter(self, *, caller: str = AGENT, app: str) -> dict[str, Any]:
         return self._scene_tool().enter(app)

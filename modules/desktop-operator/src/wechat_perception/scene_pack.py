@@ -1,9 +1,10 @@
 """场景包渲染：把一帧窗口画成模型能读的画面（12-10 与用户逐轮迭代出的形态）。
 
-- 全局图：截图 + 0–200 唯一坐标系的淡网格（10 一档数字、5 一档中刻度、1 一档细刻度，
-  全住边距不盖画面）+ 鼠标位置（十字 + 黑签）；
-- 查看窗：鼠标周边 25%×25% 裁剪放大 2 倍，同一套全局坐标，窗内元素画框挂签
-  「eN x·y 文字」；上下拼成一张交付。
+- 全局图：截图（原生逻辑分辨率，视网膜屏降采样——压到 1024 后刻度和角标仍可读）
+  + 0–400 唯一坐标系的淡网格 + 鼠标位置（十字 + 签）；
+- 图例：文字元素描边 + 编号角标，图上标的=清单有的，严格一比一（12-10 定案：
+  icon 无字不标、不进清单；模型主路=看图报编号，兜底才用标尺报坐标）；
+- 查看窗：鼠标周边 25%×25% 裁剪放大 2 倍，同一套全局坐标；上下拼成一张交付。
 
 上色纪律（用户定的）：叠线不能单色——逐像素看底下画面换色（灰白底深浅互斥、
 彩色底避同色相），保证每一段线都跟当地画面冲突。实现先在 numpy 数组画线、
@@ -20,7 +21,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 TOP, LEFT = 46, 90          # 上/左边距：刻度标签住这里，不盖画面
-N = 200                     # 全图唯一坐标系
+N = 400                     # 全图唯一坐标系（12-10 加密一倍：每格约 2.6pt）
+LABEL_STEP = N // 10        # 数字标签档
+MID_STEP = N // 20          # 中刻度档
+MINOR_STEP = max(1, N // 200)  # 细刻度档
+GRID_STEP = N // 20         # 画面内淡网格档
+GRID_MAJOR = N // 4         # 网格加重档
+MAX_RENDER_W = 1200         # 渲染宽度上限（视网膜帧降到原生逻辑分辨率附近）
 ZOOM = 2
 CJK = "/System/Library/Fonts/STHeiti Medium.ttc"
 FONT = ImageFont.truetype(CJK, 20)
@@ -122,29 +129,19 @@ def chip(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font) -> None:
 
 
 def inventory(frame, elements, *, mouse_frac=None) -> dict:
-    """元素清单：每个元素的类型/文字/全局 0–200 坐标/精确相对值。"""
+    """元素清单：编号/类型/文字三件套，与图上角标严格一比一（12-10 定案）。
+
+    只收文字元素（icon 无字不标、不进清单）；坐标/置信度是模块内部事，不出口——
+    模型的词汇只有编号（主路）和标尺读数（兜底）。"""
     wl, wt, wr, wb = (float(v) for v in frame.target.bounds)
     ww, wh = wr - wl, wb - wt
-
-    def coord(el) -> tuple[int, int]:
-        cx = ((el.box[0] + el.box[2]) / 2 - wl) / ww
-        cy = ((el.box[1] + el.box[3]) / 2 - wt) / wh
-        return round(cx * N), round(cy * N)
 
     inv = {
         "window": {"x": wl, "y": wt, "w": ww, "h": wh},
         "grid_divisions": N,
         "elements": [
-            {
-                "id": el.id,
-                "kind": el.kind,
-                "text": el.text,
-                "source": el.source,
-                "center_rel": [round(((el.box[0] + el.box[2]) / 2 - wl) / ww, 3), round(((el.box[1] + el.box[3]) / 2 - wt) / wh, 3)],
-                "coord": list(coord(el)),
-                "confidence": round(el.confidence, 2),
-            }
-            for el in elements
+            {"id": el.id, "kind": el.kind, "text": el.text}
+            for el in elements if el.text
         ],
     }
     if mouse_frac is not None:
@@ -153,41 +150,80 @@ def inventory(frame, elements, *, mouse_frac=None) -> dict:
 
 
 def render_pack(frame, elements, *, mouse_frac=None, out_dir: Path, stem: str) -> Path:
-    """画整包（全局+查看窗拼一张），返回打包图路径。不落 JSON，清单归调用方。"""
-    img = frame.pixels()[:, :, :3].astype(np.uint8)
+    """画整包（全局+查看窗拼一张），返回打包图路径。不落 JSON，清单归调用方。
+
+    渲染在原生逻辑分辨率附近（视网膜帧降到 MAX_RENDER_W 内，12-10 定案：
+    包图被压到 1024 后刻度和角标字仍要人眼可读，全尺寸视网膜渲染缩完只剩 7pt）。"""
+    full = frame.pixels()[:, :, :3].astype(np.uint8)
+    k = min(1.0, MAX_RENDER_W / full.shape[1])
+    if k < 1.0:
+        img = np.asarray(Image.fromarray(full).resize(
+            (round(full.shape[1] * k), round(full.shape[0] * k)), Image.LANCZOS))
+    else:
+        img = full
     ih, iw = img.shape[:2]
     canvas = np.full((ih + TOP, iw + LEFT, 3), 248, dtype=np.uint8)
     canvas[TOP:, LEFT:] = img
 
-    # 全局层：画面内 10 一档淡线、50 一档略粗
+    def rbox(el):
+        return tuple(round(float(v) * k) for v in frame.to_pixels(el.box))
+
+    # 全局层：画面内淡网格（GRID_STEP 一档、GRID_MAJOR 加重）
     for i in range(N + 1):
-        if i % 10:
+        if i % GRID_STEP:
             continue
         f = i / N
         x = LEFT + round(f * iw)
         y = TOP + round(f * ih)
-        major = i % 50 == 0
+        major = i % GRID_MAJOR == 0
         draw_line_adaptive(canvas, TOP, x, TOP + ih - 1, x, 2 if major else 1, alpha=0.9 if major else 0.6)
         draw_line_adaptive(canvas, y, LEFT, y, LEFT + iw - 1, 2 if major else 1, alpha=0.9 if major else 0.6)
+
+    # 图例层：文字元素描边 + 编号角标（2026-12-10 定案：图上标的=清单有的，严格一比一；
+    # icon 无字不标、不进清单）。描边在 numpy 相位（先画线后建图，反了线全丢），签在 PIL 相位贴。
+    text_els = [el for el in elements if el.text]
+    for el in text_els:
+        l, t, r, b = rbox(el)
+        draw_box_outline(canvas, LEFT + l, TOP + t, LEFT + r, TOP + b, width=1)
 
     pil = Image.fromarray(canvas)
     draw = ImageDraw.Draw(pil)
 
-    # 边距标尺
+    # 边距标尺（数字标签/中刻度/细刻度三档，随 N 走）
     for i in range(N + 1):
         f = i / N
         x = LEFT + round(f * iw)
         y = TOP + round(f * ih)
-        if i % 10 == 0:
-            label = f"{i:02d}"
-            draw.text((x - 12, 8), label, fill=(170, 70, 0), font=FONT_S)
-            draw.text((8, y - 9), label, fill=(170, 70, 0), font=FONT_S)
-        elif i % 5 == 0:
+        if i % LABEL_STEP == 0:
+            draw.text((x - 14, 8), str(i), fill=(170, 70, 0), font=FONT_S)
+            draw.text((6, y - 9), str(i), fill=(170, 70, 0), font=FONT_S)
+        elif i % MID_STEP == 0:
             draw.line([x, TOP - 10, x, TOP - 2], fill=(200, 140, 90), width=1)
             draw.line([LEFT - 10, y, LEFT - 2, y], fill=(200, 140, 90), width=1)
-        else:
+        elif i % MINOR_STEP == 0:
             draw.line([x, TOP - 6, x, TOP - 2], fill=(215, 175, 135), width=1)
             draw.line([LEFT - 6, y, LEFT - 2, y], fill=(215, 175, 135), width=1)
+
+    # 全局编号角标：文字元素框旁贴「eN」小签（模型看图念编号=点击主路）
+    g_placed: list[tuple[int, int, int, int]] = []
+
+    def g_place(l: int, t: int, r: int, b: int, w: int, h: int) -> tuple[int, int]:
+        spots = [(l + 2, t - h - 2), (l + 2, b + 2), (r + 2, t), (l - w - 2, t)]
+        for x, y in spots:
+            x = max(LEFT, min(x, LEFT + iw - w))
+            y = max(TOP, min(y, TOP + ih - h))
+            rect = (x, y, x + w, y + h)
+            if not any(x1 < rect[2] and rect[0] < x2 and y1 < rect[3] and rect[1] < y2 for x1, y1, x2, y2 in g_placed):
+                g_placed.append(rect)
+                return x, y
+        return spots[0]
+
+    for el in text_els:
+        l, t, r, b = rbox(el)
+        w = int(draw.textlength(el.id, font=FONT_S)) + 6
+        h = FONT_S.size + 6
+        x, y = g_place(LEFT + l, TOP + t, LEFT + r, TOP + b, w, h)
+        chip(draw, x, y, el.id, FONT_S)
 
     # 鼠标（十 + 圆 + 签）；坐标在窗外也要如实说
     if mouse_frac is not None:
@@ -224,11 +260,11 @@ def render_pack(frame, elements, *, mouse_frac=None, out_dir: Path, stem: str) -
     def zpt(px: float, py: float) -> tuple[int, int]:
         return LEFT + round((px - cl) * ZOOM), TOP + round((py - ct) * ZOOM)
 
-    # 局部网格：还是全局 0–200，每根线在它的全局真位置上
+    # 局部网格：还是全局 0–N，每根线在它的全局真位置上
     for g in range(N + 1):
-        if g % 10:
+        if g % GRID_STEP:
             continue
-        major = g % 50 == 0
+        major = g % GRID_MAJOR == 0
         px, py = g / N * iw, g / N * ih
         if cl <= px <= cr:
             zx, _ = zpt(px, 0)
@@ -237,11 +273,8 @@ def render_pack(frame, elements, *, mouse_frac=None, out_dir: Path, stem: str) -
             _, zy = zpt(0, py)
             draw_line_adaptive(peek, zy, LEFT, zy, LEFT + cw * ZOOM - 1, 2 if major else 1, alpha=0.9 if major else 0.6)
 
-    wl, wt, wr, wb = (float(v) for v in frame.target.bounds)
-    ww, wh = wr - wl, wb - wt
-    sx, sy = frame.scale_x, frame.scale_y
-    for el in elements:  # 窗内元素：描边
-        l, t, r, b = frame.to_pixels(el.box)
+    for el in elements:  # 窗内元素：描边（icon 也有框给结构，但不上编号签）
+        l, t, r, b = rbox(el)
         if r <= cl or l >= cr or b <= ct or t >= cb:
             continue
         zx0, zy0 = zpt(l, t)
@@ -264,15 +297,13 @@ def render_pack(frame, elements, *, mouse_frac=None, out_dir: Path, stem: str) -
                 return x, y
         return spots[0]
 
-    for el in elements:  # 小签：id + 全局坐标 + 文字开头
-        l, t, r, b = frame.to_pixels(el.box)
+    for el in text_els:  # 编号签与全局同一套（只标文字元素，图/清单一比一）
+        l, t, r, b = rbox(el)
         if r <= cl or l >= cr or b <= ct or t >= cb:
             continue
         zx0, zy0 = zpt(l, t)
         zx1, zy1 = zpt(r, b)
-        cx_cell = round(((el.box[0] + el.box[2]) / 2 - wl) / ww * N)
-        cy_cell = round(((el.box[1] + el.box[3]) / 2 - wt) / wh * N)
-        tag = f"{el.id} {cx_cell}·{cy_cell}" + (f" {el.text[:8]}" if el.text else "")
+        tag = el.id
         w = int(pdraw.textlength(tag, font=FONT_S)) + 6
         h = FONT_S.size + 6
         x, y = place(zx0, zy0, zx1, zy1, w, h)
@@ -280,18 +311,18 @@ def render_pack(frame, elements, *, mouse_frac=None, out_dir: Path, stem: str) -
 
     gx0, gx1 = round(cl / iw * N), round(cr / iw * N)
     gy0, gy1 = round(ct / ih * N), round(cb / ih * N)
-    rng = f"查看窗（放大 {ZOOM}x）覆盖全局 {gx0}–{gx1} × {gy0}–{gy1}；坐标系与全局同一套 0–{N}，签内数字即全局坐标"
+    rng = f"查看窗（放大 {ZOOM}x）覆盖全局 {gx0}–{gx1} × {gy0}–{gy1}；坐标系与全局同一套 0–{N}"
     pdraw.text((LEFT + 4, 8), rng, fill=(180, 70, 0), font=FONT_S)
     for g in range(N + 1):
-        if g % 10:
+        if g % LABEL_STEP:
             continue
         px, py = g / N * iw, g / N * ih
         if cl <= px <= cr:
             zx, _ = zpt(px, 0)
-            pdraw.text((zx - 12, 30), f"{g:02d}", fill=(170, 70, 0), font=FONT_S)
+            pdraw.text((zx - 12, 30), str(g), fill=(170, 70, 0), font=FONT_S)
         if ct <= py <= cb:
             _, zy = zpt(0, py)
-            pdraw.text((54, zy - 9), f"{g:02d}", fill=(170, 70, 0), font=FONT_S)
+            pdraw.text((54, zy - 9), str(g), fill=(170, 70, 0), font=FONT_S)
 
     cxp, cyp = zpt(mwx, mwy)
     col = tuple(int(v) for v in contrast_colors(peek[cyp - 2 : cyp + 3, cxp - 2 : cxp + 3].reshape(-1, 3)).mean(axis=0))
