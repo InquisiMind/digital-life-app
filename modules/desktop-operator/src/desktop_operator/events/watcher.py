@@ -53,6 +53,18 @@ def _load_baseline(path: Path | None) -> tuple[str | None, list[str]]:
         return None, []
 
 
+_UI_BADGES = ("微信电脑版", "微信手机版")
+
+
+def _badge_noise(text: str) -> bool:
+    """文件卡片上的客户端徽标（「•微信电脑版」）被 OCR 成文字气泡——不是消息
+    （12-10 深夜：FTZ 里反复叫醒小满的就是它，role 识别不出 + 宁滥勿缺放行 +
+    每帧抖出变体被基线比对当成新消息）。去掉装饰符后整串等于徽标才算，
+    正常聊天里提到这几个字的真消息不受影响。"""
+    stripped = re.sub(r"[•·.。:：,，、|\r\n\s]+", "", text or "")
+    return stripped in _UI_BADGES
+
+
 def _time_like(text: str) -> bool:
     """像不像一个"最新消息时间"：HH:MM、昨天/前天、周X/星期X。挡识别噪声用。"""
     if not text:
@@ -308,6 +320,9 @@ class SessionWatcher:
             if self._is_own(name, snippet) or self._is_own(name, preview):
                 self.stats["self_filtered"] += 1
                 continue
+            if _badge_noise(snippet) or _badge_noise(preview):
+                self.stats["badge_filtered"] = self.stats.get("badge_filtered", 0) + 1
+                continue
             pending = self._pending.get(name)
             if pending is None:
                 self._pending[name] = _Pending(chat=name, unread=unread, delta=max(delta, 0), preview=preview, time_text=time_text, last_ts=now)
@@ -356,6 +371,9 @@ class SessionWatcher:
                 continue  # 文字类的空行是识别噪声；media 空文本是张图，要报
             if len(text) <= 10 and _time_like(text):
                 continue  # 时间分隔条被分类成文本气泡（16:09 那次）：纯时间串永远不是消息
+            if _badge_noise(text):
+                self.stats["badge_filtered"] = self.stats.get("badge_filtered", 0) + 1
+                continue  # 文件卡片的客户端徽标（「•微信电脑版」），OCR 抖出的变体也不是消息
             if self._is_own(chat, text):
                 self.stats["self_filtered"] += 1
                 continue

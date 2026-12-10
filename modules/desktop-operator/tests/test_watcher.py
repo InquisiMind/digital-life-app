@@ -496,3 +496,25 @@ def test_outbox_load_drops_stale_entries(tmp_path) -> None:
     watcher, _, _, _, _ = build(tmp_path, outbox_path=outbox)
     assert watcher._is_own(OTHER_CHAT, "旧消息") is False
     assert "旧消息" not in outbox.read_text(encoding="utf-8")  # 顺手裁短
+
+
+def test_badge_noise_never_becomes_a_message(tmp_path) -> None:
+    # 文件卡片徽标 + OCR 抖动变体：不管长什么样都不进事件（12-10 深夜反复叫醒的源头）
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(chat=FTS, rows=[], messages=[
+        {"kind": "text", "text": "•微信电脑版", "role": None},
+        {"kind": "text", "text": ". 微信电脑版", "role": None},
+        {"kind": "text", "text": "：微信电脑版\n•微信电脑版", "role": None},
+    ])
+    for _ in range(3):
+        watcher.tick()
+    assert emitted == []
+    # 尾巴对不上走重置回退时，真消息不因含「微信电脑版」字样被发件箱/模糊比对误吞
+    state["poll"] = Poll(chat=FTS, rows=[], messages=[
+        {"kind": "text", "text": "别人发来的真消息，请查收", "role": "left"},
+    ])
+    watcher.tick()          # 进去抖队列
+    clock.advance(3.0)      # 过去静默窗口
+    watcher.tick()          # 放行
+    assert any("别人发来的真消息" in e.text for e in emitted)
+    assert all("微信电脑版" not in e.text for e in emitted)
