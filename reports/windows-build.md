@@ -1,5 +1,5 @@
-# windows-build @ f08e887 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48453851348
+# windows-build @ 8afb9a0 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48509066075
 
 ## job/step 结论
 ```
@@ -52,7 +52,7 @@ job: windows-build -> in_progress
     [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life") generated 2 warnings (run `cargo fix --bin "digital-life" -p digital-life` to apply 1 suggestion)
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.40s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.46s
        Built application at: D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe
         Info Patching D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe with bundle type information: nsis
  Downloading https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip
@@ -61,15 +61,15 @@ job: windows-build -> in_progress
  Downloading https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.6.1/nsis_tauri_utils.zip
         Info validating hash
         Info Target: x64
-     Running makensis to produce D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.30_x64-setup.exe
+     Running makensis to produce D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.31_x64-setup.exe
     Finished 1 bundle at:
-        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.30_x64-setup.exe (63.77 MiB)
+        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.31_x64-setup.exe (63.78 MiB)
 
 ── 阶段结果 ──
 NSIS_OK
 ── exe 产物 ──
-total 65296
-drwxr-xr-x 1 runneradmin 197121        0 Dec 10 02:12 .
-drwxr-xr-x 1 runneradmin 197121        0 Dec 10 02:10 ..
--rwxr-xr-x 1 runneradmin 197121 66862563 Dec 10 02:12 Digital Life_1.5.30_x64-setup.exe
+total 65312
+drwxr-xr-x 1 runneradmin 197121        0 Dec 10 09:00 .
+drwxr-xr-x 1 runneradmin 197121        0 Dec 10 08:57 ..
+-rwxr-xr-x 1 runneradmin 197121 66875507 Dec 10 09:00 Digital Life_1.5.31_x64-setup.exe
 ```
