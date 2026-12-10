@@ -124,6 +124,19 @@ _DESKOP_PACK_FRESH_S = 1800.0
 def _deskop_follow_frame(instance_id: str) -> Dict[str, Any] | None:
     import shutil
 
+    # 帧必须当场重拍（2026-12-10 实弹教训：守卫按实时窗口重验，模型拿旧包点编号
+    # → scene_changed 死循环；服务重启内存场景清零 → no_scene 死局）。调模块
+    # scene 服务刷新包与清单，帧/清单/守卫三方从此同一时刻；失败才退回上一张。
+    try:
+        from desktop_operator.config import Config
+        from desktop_operator.service import ipc, launch
+        from desktop_operator.service.operator import AGENT
+
+        cfg = Config().load()
+        if launch.ensure_running(cfg):
+            ipc.call(cfg.socket_path, "scene", {}, caller=AGENT, timeout_s=30.0)
+    except Exception:
+        logger.warning("deskop 跟随帧重拍失败，退回上一张场景包", exc_info=True)
     try:
         marker = json.loads(_DESKOP_PACK_MARKER.read_text(encoding="utf-8"))
     except Exception:
