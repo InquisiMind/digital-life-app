@@ -784,35 +784,35 @@ class WeChatDriver:
                       if "搜索" in (line.text or "").replace(" ", "")
                       and "搜一搜" not in (line.text or "").replace(" ", "")]
         if not candidates:
+            return None
 
-            def _white(cand: AnchorCandidate) -> bool:
-                l, t, r, b = cand.box
-                h = max(b - t, 8.0)
-                probe = (l - 6, t - 6, min(r + 3.0 * h, right - 8), b + 6)
-                area = max(1.0, (probe[2] - probe[0]) * (probe[3] - probe[1]))
-                return screen.count_where(probe, lambda px: px.min(axis=2) >= 246) / area >= 0.45
+        def _white(cand: AnchorCandidate) -> bool:
+            l, t, r, b = cand.box
+            h = max(b - t, 8.0)
+            probe = (l - 6, t - 6, min(r + 3.0 * h, right - 8), b + 6)
+            area = max(1.0, (probe[2] - probe[0]) * (probe[3] - probe[1]))
+            return screen.count_where(probe, lambda px: px.min(axis=2) >= 246) / area >= 0.45
 
-            def _plus(cand: AnchorCandidate) -> bool:
-                l, t, r, b = cand.box
-                h = max(b - t, 8.0)
-                box_r = min(r + 3.0 * h, right - 8)  # 与白框探测同一右缘
-                zone = (box_r + 4, t - h * 0.5, box_r + 4 + h * 1.2, b + h * 0.5)
-                return screen.count_where(zone, lambda px: px.min(axis=2) < 170) >= 24
+        def _plus(cand: AnchorCandidate) -> bool:
+            l, t, r, b = cand.box
+            h = max(b - t, 8.0)
+            box_r = min(r + 3.0 * h, right - 8)  # 与白框探测同一右缘
+            zone = (box_r + 4, t - h * 0.5, box_r + 4 + h * 1.2, b + h * 0.5)
+            return screen.count_where(zone, lambda px: px.min(axis=2) < 170) >= 24
 
-            picked = conjunctive_pick(candidates,
-                                      [("文字", lambda c: "搜索" in c.meta["text"]),
-                                       ("白框", _white), ("右邻", _plus)], require=2)
-            if picked is None:
-                if self.tracer is not None:
-                    self.tracer.log("wechat.search-anchor", ok=False, why="conditions_short", n=len(candidates))
-                return None
-            cand, verdicts = picked
-            cx = (cand.box[0] + cand.box[2]) / 2
-            cy = (cand.box[1] + cand.box[3]) / 2
+        picked = conjunctive_pick(candidates,
+                                  [("文字", lambda c: "搜索" in c.meta["text"]),
+                                   ("白框", _white), ("右邻", _plus)], require=2)
+        if picked is None:
             if self.tracer is not None:
-                self.tracer.log("wechat.search-anchor", ok=True, conds=verdicts, pt=(round(cx), round(cy)))
-            return (cx, cy)
-        return None
+                self.tracer.log("wechat.search-anchor", ok=False, why="conditions_short", n=len(candidates))
+            return None
+        cand, verdicts = picked
+        cx = (cand.box[0] + cand.box[2]) / 2
+        cy = (cand.box[1] + cand.box[3]) / 2
+        if self.tracer is not None:
+            self.tracer.log("wechat.search-anchor", ok=True, conds=verdicts, pt=(round(cx), round(cy)))
+        return (cx, cy)
 
     def _search_dismiss(self) -> None:
         """搜索路收场清残留：点回搜索框清掉我们的查询词，再点聊天区标题空白收掉浮层。
