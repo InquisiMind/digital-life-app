@@ -67,8 +67,9 @@ CONTINUATION_WINDOW_S = 15 * 60
 # （force_new 的 ContextVar 机制已删除——/new 现在是 session 实体操作，
 # 见 close_session_user_reset + _check_continuation 的终态判定。）
 
-# 接续回灌硬上限（消息条数）已收编至经历流渲染器（单一事实源）：
-from domain.memory.memory.experience.renderer import SESSION_CONTEXT_HARD_LIMIT  # noqa: E402
+# 接续轮次长度闸已退役（2026-12-10 zhp「C 端 session 不设上限闸」）——
+# SESSION_CONTEXT_HARD_LIMIT 常量仍归经历流渲染器（其自身原文条数熔断用），
+# 接续判定不再消费它：上下文预算由压缩层管（CMP 后判定/T-w 纪要单行道）。
 # 旧的「gap>30min 折叠 + 30min 硬窗丢弃 + recap 总量窗」已退役（2026-11-30
 # 系统性重构）：经历按时间保真度分档渲染（T0 原文/T1 个体折叠/T1.5 当前时段
 # slot 行/T2 已封时段/T3 昨天日块），见 domain/memory/memory/experience/renderer.py。
@@ -139,23 +140,6 @@ def _is_wake_in_progress(instance_id: str) -> bool:
     return bool(_wake_in_progress.get(instance_id, 0))
 
 
-def _session_too_long(session_id: str) -> bool:
-    """session 已积累消息数是否超过上下文预算（接续长度闸）。
-
-    只数条数（便宜、够用）：SESSION_CONTEXT_HARD_LIMIT 量级——达到即说明
-    组装出的上下文必然靠大量折叠撑着，不如开新 session 干净接续。查询
-    失败一律 False（闸失效不阻断接续）。
-    """
-    try:
-        from infrastructure.ai.session_db import SessionDB
-
-        db = SessionDB()
-        n = db.count_messages(session_id)
-        return n >= SESSION_CONTEXT_HARD_LIMIT
-    except Exception:
-        return False
-
-
 def _check_continuation(instance_id: str):
     """上轮 session 结束 <15min → 返回可复用的 session_id，否则 None。
 
@@ -169,6 +153,13 @@ def _check_continuation(instance_id: str):
 
     先查内存 _last_session_end（含 end_reason），丢失时（进程重启）回退
     DB 查询 sessions 表。
+
+    ⚠ 轮次长度闸退役（2026-12-10 zhp 拍板「C 端 session 不设上限闸」）：
+    11-01 曾按消息数（SESSION_CONTEXT_HARD_LIMIT=160）砍断延续——当日实
+    账 12 个 session 里 10 个超闸，几乎每次对话突发都被开新 session
+    （「session 跳」）；其防上下文膨胀的职责已由压缩层接管（CMP 后判定/
+    T-w 纪要/价值密度梯度，b680367…5a23a21——预算才是上下文的边界，轮次
+    不是）。接续判定只看时间窗与终态。
     """
     from domain.lifecycle.clock import now_dt
     _NON_CONTINUABLE_REASONS = ("user_reset",)
@@ -179,23 +170,11 @@ def _check_continuation(instance_id: str):
             in_window = (now_dt() - prev["at"]).total_seconds() <= CONTINUATION_WINDOW_S
             reason = str(prev.get("end_reason") or "")
             if in_window and not reason.startswith(_NON_CONTINUABLE_REASONS):
-                # 长度闸（2026-11-01 zhp"接续处理最多 30 分钟对话量"）：高频
-                # 唤醒日 15min 窗口永远续上，一个 session 滚 3.5h/250 wake →
-                # 上下文 531 条/147KB → 生成 9-15s。session 消息量超闸 → 断开
-                # 延续开新 session（旧 session 摘要经「最近经历」层随行不丢）。
-                if _session_too_long(prev["session_id"]):
-                    logger.info(
-                        "continuation cut: session %s over context budget → new session",
-                        str(prev["session_id"])[:24],
-                    )
-                    return None
                 return prev["session_id"]
         except Exception:
             pass
 
     # 内存状态丢失（如进程重启），回退到 DB 查询最近结束的 session
-    # （长度闸同样生效——2026-11-01 洞：只在内存分支加过，重启后走 DB
-    # 路径旧 session 照样续上）
     try:
         from infrastructure.ai.session_db import SessionDB
         db = SessionDB()
@@ -208,8 +187,7 @@ def _check_continuation(instance_id: str):
             ended_dt = datetime.fromtimestamp(row["ended_at"], tz=timezone.utc)
             reason = str(row["end_reason"] or "")
             if ((now_dt() - ended_dt).total_seconds() <= CONTINUATION_WINDOW_S
-                    and not reason.startswith(_NON_CONTINUABLE_REASONS)
-                    and not _session_too_long(row["id"])):
+                    and not reason.startswith(_NON_CONTINUABLE_REASONS)):
                 logger.debug("Continuation session recovered from DB: %s", row["id"])
                 _last_session_end[instance_id or ""] = {
                     "session_id": row["id"], "at": ended_dt,

@@ -61,6 +61,26 @@ def test_error_reason_still_continues():
     assert _check_continuation("test-ent-iid") == "s1"
 
 
+def test_long_session_still_continues(monkeypatch):
+    """12-10 session 跳案事故锁：轮次长度闸退役——session 消息量再大，
+    窗口内仍接续。当日实账：12 个 session 10 个超 160 闸，几乎每次对话
+    突发都被砍开新 session；上下文预算归压缩层管（CMP 后判定/T-w 纪要
+    单行道），接续判定只看时间窗与终态（zhp「C 端 session 不设上限闸」）。"""
+    from infrastructure.ai.session_db import SessionDB
+
+    class _FakeDB:
+        def __init__(self):
+            self._conn = None
+
+        def count_messages(self, sid):
+            return 99999          # 远超任何轮次预算
+
+    monkeypatch.setattr("infrastructure.ai.session_db.SessionDB", _FakeDB)
+    _set_prev("test-ent-iid", "s1", "completed")
+    assert _check_continuation("test-ent-iid") == "s1", \
+        "轮次闸必须已退役：长 session 窗口内不得被砍断接续"
+
+
 def test_no_prev_session_returns_none():
     scheduler._last_session_end.pop("test-ent2-iid", None)
     assert _check_continuation("test-ent2-iid-none") is None
