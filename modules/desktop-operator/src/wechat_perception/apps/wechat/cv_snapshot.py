@@ -8,6 +8,7 @@ wechat_perception.cv_provider。比例档是"窗口内比例"，微信 4.2 实�
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 
 from wechat_perception.cv_provider import CVScreen, LayoutProfile
@@ -230,10 +231,27 @@ def detect_panel_split_anchor_pt(screen) -> float | None:
     return panel_w
 
 
+_SPLIT_CACHE: dict[tuple[int, float, float], tuple[float, float]] = {}
+"""锚点分界缓存：(window_id, 窗宽, 窗高) → (panel_w, 记录时刻)。
+
+分界=列表面板宽，拖动/拉伸窗口都不变（12-10 七帧实测），换窗或拖面板分隔才变；
+TTL 兜「同窗同尺寸但人拖了分隔」的长尾——过期自动重测，错也只错 TTL 内且方向安全
+（读不对守卫拦，不会发错）。稳态时省掉每帧 ~0.3-0.5s 的锚点带 OCR（12-10 FTZ 轮
+15.4s vs 上午同路 13.4s 的差主要就是它）。"""
+SPLIT_CACHE_TTL_S = 30.0
+
+
 def open_screen(frame, ocr, profile: LayoutProfile | None = None) -> CVScreen:
     screen = CVScreen(frame, ocr, profile or DEFAULT_PROFILE)
     if screen.profile.num("panel_detect", 0):
-        panel_w = detect_panel_split_anchor_pt(screen)
+        key = (int(getattr(frame.target, "window_id", -1)),
+               round(screen.win[2] - screen.win[0]), round(screen.win[3] - screen.win[1]))
+        hit = _SPLIT_CACHE.get(key)
+        panel_w = hit[0] if hit is not None and time.monotonic() - hit[1] <= SPLIT_CACHE_TTL_S else None
+        if panel_w is None:
+            panel_w = detect_panel_split_anchor_pt(screen)
+            if panel_w is not None:
+                _SPLIT_CACHE[key] = (panel_w, time.monotonic())
         if not panel_w:
             panel_w = detect_panel_split_pt(screen)   # 白占比法兜底（时间列没成列时）
         if panel_w:

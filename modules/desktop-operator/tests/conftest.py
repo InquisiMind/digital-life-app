@@ -20,3 +20,13 @@ def _no_resident_capture(monkeypatch):
     """测试一律关掉常驻截图进程：既有的截图路测试（stub 单发助手）不受影响，
     也不在测试环境里真去编译、拉起截图进程。常驻客户端自己的行为有专测。"""
     monkeypatch.setenv("DESKOP_RESIDENT_CAPTURE", "0")
+
+
+@pytest.fixture(autouse=True)
+def _clear_split_cache():
+    """分界缓存跨用例清空：测试共用同一 (window_id, 尺寸) 的假窗，不清会串味。"""
+    from wechat_perception.apps.wechat import cv_snapshot
+
+    cv_snapshot._SPLIT_CACHE.clear()
+    yield
+    cv_snapshot._SPLIT_CACHE.clear()
