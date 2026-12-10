@@ -81,6 +81,18 @@ def register(mcp, remote: Remote) -> None:
     # ---- 通用场景兜底（不认识应用；微信收发请用上面的 wechat_* 专用工具） ----
 
     @mcp.tool()
+    def screen_enter(
+        app: Annotated[str, Field(description="应用名或 bundle id，如 微信 / com.tencent.xinWeChat")],
+    ) -> dict[str, Any]:
+        """【看图操作模式入口】把目标应用切到前台并锁定它的窗口。
+
+        开了视觉跟随（set_vision_follow，source=deskop）后，你每一轮都会自动收到
+        该应用打过标的实时截图（0–200 坐标标尺画在图边缘）——看图报坐标，
+        用 screen_click/screen_type/screen_key/screen_scroll/screen_drag 操作即可。
+        干完记得 set_vision_follow(enabled=false) 关掉跟随。"""
+        return remote.call("enter", {"app": app})
+
+    @mcp.tool()
     def screen_scene() -> dict[str, Any]:
         """【通用兜底】把当前前台应用的窗口拍成「场景包」，专用工具做不了的界面操作用它。
 

@@ -34,11 +34,11 @@ INSTRUCTIONS = """操作这台 Mac 上的微信。现在能做的：
 """
 
 EXPOSED = ("status", "sessions", "read_chat", "send_message", "send_file", "events", "release",
-           "scene", "click", "type", "key", "scroll", "drag")
+           "enter", "scene", "click", "type", "key", "scroll", "drag")
 """智能体能调的操作（Operator 那边的名字）。登记在 mcp_tools.py 里；没有 allow、stop 这些只有人能做的。"""
 
 TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_send_file", "wechat_events", "wechat_release",
-              "screen_scene", "screen_click", "screen_type", "screen_key", "screen_scroll", "screen_drag")
+              "screen_enter", "screen_scene", "screen_click", "screen_type", "screen_key", "screen_scroll", "screen_drag")
 """宿主看到的名字。digital-life 里还会再加一层前缀：mcp_<服务名>_<工具名>。"""
 
 

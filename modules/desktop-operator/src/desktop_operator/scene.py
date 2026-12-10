@@ -166,6 +166,7 @@ class Scene:
         extractor=extract_elements,
         poster=None,
         drag=None,
+        activator=None,
         scroller=None,
         keys=None,
         cursor=cursor_fraction,
@@ -177,6 +178,7 @@ class Scene:
         self._extract = extractor
         self._poster = poster  # point → 真点击；缺省走编译小助手
         self._drag = drag if drag is not None else post_drag  # (start, end) → 按住拖动
+        self._activator = activator  # app → 切前台后返回实际前台名；缺省走 osascript
         self._scroller = scroller  # (point, clicks) → 滚轮
         self._keys = keys if keys is not None else SystemKeys()
         self._cursor = cursor
@@ -184,6 +186,37 @@ class Scene:
         self._seq = 0
 
     # ---- 看 -----------------------------------------------------------------
+
+    def enter(self, app: str) -> dict:
+        """进入「看图操作」模式：把目标应用切到前台，拍第一张打标场景包。
+
+        之后的 screen_* 动作都钉在这扇窗上；模型每轮经引擎跟随源自动收到
+        最新打标包（看图报坐标），不用逐次 scene。切不过去时报错不动手。"""
+        front = self._activate(app)
+        out = self.take(mask_text=None)
+        return {"ok": True, "entered": app, "front": front, "pack": out["pack"], "count": out["count"]}
+
+    def _activate(self, app: str) -> str:
+        """把 app 切到前台：bundle id（含点）走 id 激活，否则按进程名/本地化名试。
+
+        激活方式可注入（self._activator），但「切完必须核实前台」永远执行——
+        切完不是目标应用（被抢前台/没切成）就地报错，不带病进入看图模式。"""
+        if self._activator is not None:
+            self._activator(app)
+        else:
+            import subprocess
+
+            if "." in app:
+                script = f'tell application id "{app}" to activate'
+            else:
+                script = (f'tell application "System Events" to set frontmost of '
+                          f'(first application process whose name is "{app}" or whose localized name is "{app}") to true')
+            subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+        time.sleep(1.2)  # 切换落定
+        front = self._resolver().app_name
+        if app.lower() not in front.lower() and front.lower() not in app.lower():
+            raise OperatorError(f"没切到 {app}：现在前台是 {front}", code="app_changed")
+        return front
 
     def take(self, *, mask_text=None) -> dict:
         """拍一帧前台窗口 → 场景包 + 清单。mask_text(text)->str 由调用方给（掩码纪律）。"""
@@ -208,8 +241,20 @@ class Scene:
         if mask_text is not None:
             for el in inv["elements"]:
                 el["text"] = mask_text(el["text"])
+        self._mark_latest_pack(pack, target.app_name)
         return {"app": target.app_name, "window": inv["window"], "pack": str(pack), "mouse": inv.get("mouse"),
                 "count": len(elements), "elements": inv["elements"]}
+
+    def _mark_latest_pack(self, pack: Path, app_name: str) -> None:
+        """落「最新打标场景包」指针（json）：引擎的 deskop 跟随源按它取图。
+
+        每轮工具调用引擎贴一张当前画面给模型——普通跟随源贴裸屏幕帧，
+        我们贴打过标的包（0–200 标尺），模型才有坐标系可报。写失败不影响本拍。"""
+        try:
+            (self._out / "current-pack.json").write_text(json.dumps(
+                {"pack": str(pack), "app": app_name, "ts": time.time()}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
 
     # ---- 动 -----------------------------------------------------------------
 

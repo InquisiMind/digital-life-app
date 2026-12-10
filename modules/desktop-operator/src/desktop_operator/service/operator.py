@@ -98,6 +98,10 @@ TOOLS: dict[str, Tool] = {
                    "只对事件名单里的会话生成。wait_s 是长等：这秒数内没有新事件才空手返回。",
                    {"since": "只要素号大于它的", "limit": "最多几条", "wait_s": "最长等几秒，0 到 120"}),
     "release": Tool("把我们切过去的会话切回用户原来开着的那个（要等用户停手）。", {}, side_effect=True),
+    "enter": Tool("进入「看图操作」模式：把目标应用切到前台并锁定它的窗口，出第一张打标场景包。"
+                  "开了视觉跟随（set_vision_follow source=deskop）后，你每轮都会自动收到该应用打过标的"
+                  "实时截图（0–200 坐标标尺），按图报坐标用 click/type/key/scroll/drag 操作即可。",
+                  {"app": "应用名或 bundle id，如 微信 / com.tencent.xinWeChat"}, side_effect=True),
     "scene": Tool("把前台应用的窗口拍成「场景包」：一张带 0–200 标尺的图（上半全窗口、下半鼠标周边放大）+ 元素清单。"
                   "通用兜底：微信专用工具做不了的界面操作，先 scene 看一眼再动手；它不认识应用，任何窗口都能用。",
                   {"raw": "只有人带它才有用：元素文字给原文"}),
@@ -376,6 +380,9 @@ class Operator:
     def scene(self, *, caller: str = AGENT, raw: bool = False) -> dict[str, Any]:
         want_raw = bool(raw) and caller == HUMAN
         return self._scene_tool().take(mask_text=None if want_raw else (lambda t: mask(t) if t else ""))
+
+    def enter(self, *, caller: str = AGENT, app: str) -> dict[str, Any]:
+        return self._scene_tool().enter(app)
 
     def click(self, *, caller: str = AGENT, spec: str) -> dict[str, Any]:
         return self._scene_tool().click(spec)

@@ -253,3 +253,34 @@ def test_render_pack_smoke(tmp_path):
     inv = inventory(frame, els, mouse_frac=(0.5, 0.5))
     assert inv["elements"][0]["coord"] == [25, 32]  # 中心 (150,147.5) → (50/400*200, 47.5/300*200)
     assert inv["mouse"]["coord"] == [100, 100]
+
+
+def test_enter_activates_and_marks_latest_pack(tmp_path):
+    """看图操作模式入口：切前台→拍第一张包→落 latest 指针（引擎 deskop 跟随源按它取图）。"""
+    target = _target_at()
+    scene, _ = _make_scene(tmp_path, target)
+    activated: list[str] = []
+    scene._activator = lambda app: activated.append(app) or "微信"
+    res = scene.enter("微信")
+    assert res["ok"] is True and res["front"] == "微信"
+    assert activated == ["微信"]
+    assert Path(res["pack"]).exists()
+    import json
+    marker = json.loads((tmp_path / "current-pack.json").read_text())
+    assert marker["app"] == "微信" and marker["pack"] == res["pack"]
+
+
+def test_enter_refuses_when_wrong_app_front(tmp_path):
+    """激活器切完，前台却不是目标应用（被抢前台/没切成）→ 报错不动手。"""
+    from wechat_perception.types import WindowTarget
+
+    def _wrong():
+        return WindowTarget(pid=4242, bundle_id="com.test.other", app_name="别的应用", window_id=1,
+                            title="", bounds=(100.0, 100.0, 500.0, 400.0), scale=2.0, on_screen=True)
+
+    scene, _ = _make_scene(tmp_path, _target_at())
+    scene._activator = lambda app: "别的应用"
+    scene._resolver = _wrong
+    with pytest.raises(OperatorError) as exc:
+        scene.enter("微信")
+    assert exc.value.code == "app_changed"

@@ -112,6 +112,40 @@ def _prune_follow_frames(d: Path) -> None:
 register_follow_source("desktop", _desktop_follow_frame)
 
 
+# ── deskop 源（2026-12-10 zhp「看图操作模式」）────────────────────────────
+# Mac 电脑操作模块（deskop）打过标的场景包：0–200 坐标标尺画在图边缘，
+# 模型按图报坐标 → screen_click 等原子工具执行。模块每次 scene 落包并更新
+# current-pack.json 指针；这里只读指针取最新一张，压缩规格与 desktop 同。
+# 指针过期/读不到返回 None（跟随链自然降级，不破请求）。
+_DESKOP_PACK_MARKER = Path.home() / "Library" / "Application Support" / "desktop-operator" / "scene" / "current-pack.json"
+_DESKOP_PACK_FRESH_S = 1800.0
+
+
+def _deskop_follow_frame(instance_id: str) -> Dict[str, Any] | None:
+    import shutil
+
+    try:
+        marker = json.loads(_DESKOP_PACK_MARKER.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if time.time() - float(marker.get("ts") or 0) > _DESKOP_PACK_FRESH_S:
+        return None
+    src = Path(str(marker.get("pack") or ""))
+    if not src.is_file():
+        return None
+    work = _screenshot_dir() / f"follow_deskop_{int(time.time() * 1000)}.png"
+    try:
+        shutil.copyfile(src, work)
+    except OSError:
+        return None
+    final = _compress_follow_frame(work)
+    name = f"{marker.get('app') or '目标应用'}·打标场景包"
+    return {"path": str(final), "name": name, "kind": "image"}
+
+
+register_follow_source("deskop", _deskop_follow_frame)
+
+
 def _handle_set_vision_follow(args: Dict[str, Any], **kwargs) -> str:
     """set_vision_follow —— 开关视觉跟随模式（agent 自决入口；前端开关同写一口）。"""
     iid = get_app_instance_id() or ""
