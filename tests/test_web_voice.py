@@ -2155,12 +2155,13 @@ def test_ledger_shadow_keeps_behavior_unchanged(cfg, monkeypatch):
 
 
 def _stall_only_hits(session):
-    """布置成只有 ASR停吐 命中：VAD/门/停嘴证据全部新鲜。"""
+    """布置成只有 ASR停吐 命中：VAD/门/停嘴证据全部新鲜。
+    拨 11s 过未确认档（2026-12-10 分层：未确认停吐线 1.75→10s）。"""
     now = time.time()
     session._last_vad_speech_at = now - 0.1
     session._last_gate_open_at = now - 0.1
     session._last_speech_at = now - 0.1
-    session._last_asr_activity_at = now - 5.0   # 停吐 5s ≥1.75s
+    session._last_asr_activity_at = now - 11.0
 
 
 def test_ledger_retranscribe_window_bans_fallback_in_enforce(cfg, monkeypatch):

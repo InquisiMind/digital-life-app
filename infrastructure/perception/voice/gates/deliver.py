@@ -28,12 +28,15 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
          - VAD 静默 ≥ 档位（声学层说"停嘴了"）
          - 声学门静默 ≥ 档位（VAD 不可用时的降级证据）
          - 停嘴静默 ≥ 档位（无声学层时的最后证据）
-         - ASR 停吐新字 ≥ settings.ASR_IDLE_FLUSH_S=1.75s（声学层被持续杂音
-           钉死时的唯一活口：声音输入的唯一证据=新字流动，字停即话完。
-           锚只在**新字**时刷新，空包/重包不刷——杂音抖动骗不动，
-           2026-10-30 保护；2026-12-01 zhp 从 2.5s 下调）
-      4. 稳定闸：全部定稿；ASR 停吐 ≥1.75s 视为流收敛（definite 长期
-         缺席的唯一兜底，2026-11-05 豆包 36s 事故形态，正常路径不触达）
+         - ASR 停吐新字：已确认 ≥1.75s（声学层被持续杂音钉死时的唯一活口：
+           声音输入的唯一证据=新字流动，字停即话完。锚只在**新字**时刷新，
+           空包/重包不刷——杂音抖动骗不动，2026-10-30 保护）；未确认
+           ≥UNCONFIRMED_STALL_S=10s（definite 迟到不得腰斩成句，
+           2026-12-10 分层）
+      4. 稳定闸：全部定稿；未确认内容走停吐 ≥10s（definite 长期缺席
+         兜底，2026-11-05 豆包 36s 事故形态）或说话人深静默 ≥2.8s
+         （吵闹环境确认句缺席终断，2026-11-02 链路；definite 迟到期间的
+         句内换气不触达——12-10 腰斩+尾巴重复根修）
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
     档位：全定稿 0.5s（豆包已判句尾停顿，重复等待减半，2026-11-06）；
     兜底 1.0s（豆包 36s 事故的防线不动）。返回 (是否投递, 触发原因)。
@@ -67,8 +70,27 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     # 区间账本·兜底禁手（原则3）：恢复禁手窗内（STUCK 滞留/带锚重开后的
     # 在途补转写期），ASR停吐兜底不交半句——14:05 :56/:58 两次兜底把
     # 坏半句+修正半句各交一遍实锤。窗口过仍可兜底（半句也比丢字强）。
+    # 停吐兜底按内容确认度分层（2026-12-10 吞话/重复转写根修）：
+    # 已确认（definite）1.75s——杂音钉死声学层时唯一活口（1203 案正解）；
+    # 未确认（partial）只认定稿、深静默或 UNCONFIRMED_STALL_S 长兜底——
+    # definite 迟到期间 1.75s 兜底=腰斩成句+尾巴重复的双症状之源，
+    # 句内换气（0.25~2s）不等，说话人明确停嘴才交尾巴。
+    _confirmed = buf.is_fully_confirmed()
     _stall_hit = (
-        _asr_idle is not None and _asr_idle >= settings.ASR_IDLE_FLUSH_S
+        _asr_idle is not None
+        and _asr_idle >= (settings.ASR_IDLE_FLUSH_S if _confirmed
+                          else settings.UNCONFIRMED_STALL_S)
+    )
+    # 深静默证据（与停顿闸同源的三个静默信号取最深；停嘴静默是二者皆无
+    # 时的降级）：未确认内容在说话人明确停嘴后可交付（11-02 终断链路）。
+    _voice_silence = silence
+    if _voice_silence is None:
+        _voice_silence = _gate_silence
+    if _voice_silence is None and silence is None and _gate_silence is None:
+        _voice_silence = _idle
+    _deep_quiet = (
+        _voice_silence is not None
+        and _voice_silence >= settings.DEEP_VOICE_QUIET_S
     )
     if (
         _stall_hit
@@ -99,8 +121,7 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     ]
     if not quiet_hits:
         return False, "停顿闸未满足"
-    if not (buf.is_fully_confirmed()
-            or _stall_hit):
+    if not (_confirmed or _stall_hit or _deep_quiet):
         return False, "稳定闸未满足(有 partial 未定稿)"
     if (
         not buf.has_confirmed()

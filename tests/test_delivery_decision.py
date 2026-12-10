@@ -88,13 +88,25 @@ def test_asr_idle_boundary_locks_1_75():
     assert _probe(1.8) is True
 
 
-def test_asr_silent_also_unsticks_unconfirmed_partial():
-    """内容还是 partial（没等来 definite）+ ASR 停吐 3s → 稳定闸走
-    停吐兜底，一样投。"""
+def test_unconfirmed_partial_stall_holds_for_definite():
+    """12-10 吞话/重复转写根修事故锁：内容还是 partial（没等来 definite）
+    + ASR 停吐 3s → 不再腰斩交付（旧行为 1.75s 就投，definite 迟到 8s 时
+    碎片先出、尾巴后粘=双症状）。宁可等定稿。"""
     s = _DecisionSession(delta="帮我把这个投出去")
     s._last_asr_activity_at = time.time() - 3.0
     ok, reason = decide(s, force=False)
+    assert ok is False
+    assert "未满足" in reason   # 停顿闸先拦（停吐档分层后 3s<10s 无 quiet hit）
+
+
+def test_unconfirmed_partial_long_stall_backstop():
+    """真死兜底（2026-11-05 豆包 36s 事故形态）：definite 长期缺席 ≥10s
+    → 未确认内容照样投（半句也比永远不投强）。"""
+    s = _DecisionSession(delta="帮我把这个投出去")
+    s._last_asr_activity_at = time.time() - 11.0
+    ok, reason = decide(s, force=False)
     assert ok is True
+    assert "ASR停吐" in reason
 
 
 def test_confirmed_and_vad_silence_fires():
@@ -127,7 +139,7 @@ def test_unstable_and_unquiet_holds():
 def test_short_noise_fragment_holds():
     """<4 字无定稿且话轮未开：杂音抖动不成段，留队等涨（闸全过也拦）。"""
     s = _DecisionSession(delta="嗯")
-    s._last_asr_activity_at = time.time() - 3.0
+    s._last_asr_activity_at = time.time() - 11.0   # 拨过长兜底档：让前面的闸全过
     ok, reason = decide(s, force=False)
     assert ok is False
     assert "短句" in reason
