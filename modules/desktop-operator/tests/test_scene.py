@@ -272,6 +272,8 @@ def test_enter_activates_and_marks_latest_pack(tmp_path):
     import json
     marker = json.loads((tmp_path / "current-pack.json").read_text())
     assert marker["app"] == "微信" and marker["pack"] == res["pack"]
+    # 跟随帧要拼对照清单（12-10 zhp）：指针里带一比一元素清单，引擎按它拼 note
+    assert marker["elements"] == [{"id": "e1", "kind": "text", "text": "按钮"}]
 
 
 def test_enter_refuses_when_wrong_app_front(tmp_path):

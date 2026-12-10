@@ -261,18 +261,20 @@ class Scene:
         self._last = _Last(pid=target.pid, window_id=target.window_id, bounds=tuple(float(v) for v in target.bounds),
                            by_id={el.id: el for el in elements})
         inv = inventory(frame, elements, mouse_frac=mouse)
-        self._mark_latest_pack(pack, target.app_name)
+        self._mark_latest_pack(pack, target.app_name, inv["elements"])
         return {"app": target.app_name, "window": inv["window"], "pack": str(pack), "mouse": inv.get("mouse"),
                 "count": len(inv["elements"]), "elements": inv["elements"]}
 
-    def _mark_latest_pack(self, pack: Path, app_name: str) -> None:
+    def _mark_latest_pack(self, pack: Path, app_name: str, elements: list[dict] | None = None) -> None:
         """落「最新打标场景包」指针（json）：引擎的 deskop 跟随源按它取图。
 
         每轮工具调用引擎贴一张当前画面给模型——普通跟随源贴裸屏幕帧，
-        我们贴打过标的包（0–400 标尺），模型才有坐标系可报。写失败不影响本拍。"""
+        我们贴打过标的包（0–400 标尺）+ 对照清单（12-10 定案：跟随帧顺带拼
+        清单，模型看一轮就齐，不用再单独 scene）。写失败不影响本拍。"""
         try:
             (self._out / "current-pack.json").write_text(json.dumps(
-                {"pack": str(pack), "app": app_name, "ts": time.time()}, ensure_ascii=False), encoding="utf-8")
+                {"pack": str(pack), "app": app_name, "elements": elements or [], "ts": time.time()},
+                ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
 

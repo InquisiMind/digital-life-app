@@ -1008,11 +1008,20 @@ class AIAgent:
         return messages
 
     def _effective_reasoning_config(self) -> Mapping[str, Any] | None:
-        """本次调用的深度配置：默认人的基本档；首轮速答覆盖只消费一次。"""
+        """本次调用的深度配置：默认人的基本档；首轮速答覆盖只消费一次。
+
+        跟随开着 → quick 档（2026-12-10 zhp「视觉跟随下关 think」：看图操作
+        是高频短回合，每步等不起推理；退出跟随自然回基本档）。"""
         override = getattr(self, "_first_call_depth_pending", "")
         if override:
             self._first_call_depth_pending = ""
             return {**(self.reasoning_config or {}), "depth": override}
+        try:
+            from infrastructure.ai.vision_inline import follow_mode
+            if follow_mode(self.instance_id)[0]:
+                return {**(self.reasoning_config or {}), "depth": "quick"}
+        except Exception:
+            pass
         return self.reasoning_config
 
     # ── 流式消费 + 语音提前播报（2026-10-28）─────────────────────────────────

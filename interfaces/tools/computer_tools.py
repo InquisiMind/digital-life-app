@@ -140,7 +140,16 @@ def _deskop_follow_frame(instance_id: str) -> Dict[str, Any] | None:
         return None
     final = _compress_follow_frame(work)
     name = f"{marker.get('app') or '目标应用'}·打标场景包"
-    return {"path": str(final), "name": name, "kind": "image"}
+    # 对照清单随帧拼接（2026-12-10 zhp：不许为拿清单再单独调 scene）——
+    # 清单与图上角标一比一，模块 scene 时写进指针；上限 2000 字防长清单撑帧。
+    note = ""
+    els = marker.get("elements") or []
+    if els:
+        lines = [f"{e.get('id')} {e.get('text') or ''}".strip() for e in els]
+        note = "对照清单（与图上编号角标一比一，文字以图为准）：\n" + "\n".join(lines)
+        if len(note) > 2000:
+            note = note[:2000] + "\n…（清单过长已截断，看图为准）"
+    return {"path": str(final), "name": name, "kind": "image", "note": note}
 
 
 register_follow_source("deskop", _deskop_follow_frame)

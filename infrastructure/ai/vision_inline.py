@@ -335,6 +335,9 @@ def build_follow_frame_message(instance_id: str, model: str,
         v["follow_last_used"] = time.time()
         _save_follow_cfg(path, cfg)
     text = label or f"（视觉跟随 · {source} 实时画面）"
+    note = str((frame or {}).get("note") or "").strip()
+    if note:
+        text += "\n" + note  # 源自带的对照内容（deskop：编号清单随帧拼接，12-10 zhp）
     if hints:
         text += "\n" + "\n".join(hints)
     return {"role": "user",
