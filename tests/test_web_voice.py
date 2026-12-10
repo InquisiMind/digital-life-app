@@ -2525,3 +2525,16 @@ def test_growing_partial_of_new_sentence_not_suppressed():
     b.feed_partial("你帮我打开第")
     b.feed_partial("你帮我打开第，你帮我打开就好了")
     assert b.consume(force=True, with_unconfirmed=True) == "你帮我打开第，你帮我打开就好了"
+
+
+def test_ledger_mode_default_enforce(monkeypatch):
+    """账本缺省 enforce（2026-12-10 转正）：云端迟到重出稿（同区间坐标重吐
+    已投递内容）是唯一可靠拦截层，shadow 观察一周零误报后不许再回退。"""
+    from infrastructure.perception.web_voice import WebVoiceSession
+    monkeypatch.delenv("ASR_LEDGER_MODE", raising=False)
+    s = WebVoiceSession.__new__(WebVoiceSession)
+    assert s._ledger_mode() == "enforce"
+    monkeypatch.setenv("ASR_LEDGER_MODE", "shadow")
+    assert s._ledger_mode() == "shadow"      # env 覆盖仍在（观察/止血用）
+    monkeypatch.setenv("ASR_LEDGER_MODE", "off")
+    assert s._ledger_mode() == "off"

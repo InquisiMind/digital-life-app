@@ -376,7 +376,7 @@ class WebVoiceSession:
         # _consumed_abs_hi 之前的音频=已投递或明确不入转写，三道口同查一本账：
         # 回放入口只喂水位之后（E5）；definite 区间全落水位前=已消费内容
         # 重识别，不入队（E4）；交付即推进水位（E7）。模式 env
-        # ASR_LEDGER_MODE：shadow(缺省,只记不动手)/enforce/off。
+        # ASR_LEDGER_MODE：enforce(缺省,12-10 转正)/shadow(只记不动手)/off。
         self._consumed_abs_hi = 0
         # ASR 已听位置：定稿 ed 精确（E4）/ partial 近似 -1s 出字延迟（E3）。
         # 交付时水位取它而非当前采集位——在途未转写的活语音不误标已消费。
@@ -1633,8 +1633,15 @@ class WebVoiceSession:
     # ── 区间账本助手（2026-12-03，字段定义见 __init__ 账本块）──────────
 
     def _ledger_mode(self) -> str:
-        """区间账本模式：shadow 只记不动手（缺省），enforce 真剪/真丢/真禁手。"""
-        return os.getenv("ASR_LEDGER_MODE") or "shadow"
+        """区间账本模式：enforce 真剪/真丢/真禁手（缺省，2026-12-10 转正），
+        shadow 只记不动手，off 全关。
+
+        转正依据（shadow 观察一周零误报 + 实弹验收）：①12-10 上午云端迟到
+        重出稿案——同一条连接同区间坐标（bg=42962 与原版一致）74s 后重吐
+        8 条已投递内容，账本 would-drop 8/8 全中，文本修订网只拦住 3 条；
+        ②喂入侧自证干净：sauc tap 136.2s < 墙钟 140s（零重复字节）+
+        pace-guard 零告警——重复产出在云端，区间闸是唯一可靠拦截层。"""
+        return os.getenv("ASR_LEDGER_MODE") or "enforce"
 
     def _open_retranscribe_window(self, seconds: float = 3.0) -> None:
         """恢复禁手开窗：滞留/带锚重开=正规补转写在途，停吐兜底让路。
