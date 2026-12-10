@@ -307,6 +307,41 @@ def test_judge_delivers_through_real_wrapper_lock():
     assert s.kick_calls == [1]
 
 
+def test_handoff_gates_reopen_until_quiet_close():
+    """命中→收口之间不许开云流（否则半句尾巴灌给云端重转）；收口交棒后
+    才开（切割点=停顿）。_kick_reopen 是唯一开流入口，旗标在它头上拦。"""
+    s = _session(fake_asr=_FakeASR("小满在吗"))
+    s._handoff_pending = False
+    s._handoff_cut_due = 0.0
+    s._stream_creating = False
+    s._cloud_lazy = False
+    # 命中出口：只立旗投递，不开流
+    s._standby_deliver_hit_inner("小满在吗")
+    assert s.sentences == ["小满在吗"]
+    assert s.kick_calls == [] and s._handoff_pending is True
+    # 收口交棒：清旗 + 登记切点时刻 + 开流（线程内，等一拍）
+    import time as _t
+    s._standby_handoff("小满在吗帮我查天气")
+    deadline = _t.time() + 2
+    while _t.time() < deadline and not s.kick_calls:
+        _t.sleep(0.01)
+    assert s._handoff_pending is False
+    assert s._handoff_cut_due > 0
+    assert s.kick_calls == [1]
+
+
+def test_handoff_pending_blocks_kick_reopen():
+    """探针外部的补开器（门沿/preroll）在交棒 pending 期间一律被拦。"""
+    s = _session()
+    s._handoff_pending = True
+    s._stream_creating = False
+    s._stream = None
+    s._cloud_lazy = False          # 绕过预算闸，确保拦的是旗标本身
+    from infrastructure.perception.web_voice import WebVoiceSession
+    WebVoiceSession._kick_reopen(s)
+    assert s.kick_calls == []      # 桩替换了实例方法——直接验生产方法
+
+
 def test_gate_fallback_permits_cloud_when_local_down():
     """本地层不可用（探明 False）：静默期帧放行走云路（真回退）——
     此前落旧 ASR_GATE 门+关流=值守期整段聋（12-09 实弹三句零转写）。"""
@@ -431,15 +466,39 @@ def _probe(script):
 
 
 def test_probe_hit_delivers_without_quiet_wait():
-    """命中不等收口：partial 含唤醒词当下交棒（攒段档要停嘴 0.8s+转写）。"""
+    """命中不等收口投递本地文本（攒段档要停嘴 0.8s+转写），但**不重置
+    解码器**——同句尾巴继续本地转写，交棒推迟到句尾停顿（2026-12-10
+    切割点改版：命中点切会让末字音频两头不完整）。"""
     p, st, hits, bgs = _probe(["喂", "喂小满", "喂小满在"])
     p.feed(b"\x01" * 3200, True, now=1000.0)          # 「喂」
     assert hits == []
     p.feed(b"\x01" * 3200, True, now=1000.1)          # 「喂小满」
-    assert hits == ["喂小满"]                           # 说「小满」当下交棒
-    assert st.resets == 1                               # 交棒即重开（丢上下文）
-    assert p.partial == ""
+    assert hits == ["喂小满"]                           # 说「小满」当下投递
+    assert st.resets == 0                               # 解码器不重置（同句续转）
+    assert p.partial == "喂小满在" or p.partial == "喂小满"
     assert bgs == []
+
+
+def test_probe_handoff_at_quiet_close_not_hit():
+    """停顿切割点：命中句在句尾静音收口时交棒（全句终稿），交棒伴随重开；
+    未命中句只进背景账不交棒。"""
+    from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
+    st = _FakeStream(["喂小满", "喂小满在吗", "喂小满在吗帮我查天气"])
+    hits, bgs, handoffs = [], [], []
+    p = StandbyStreamProbe(
+        st, rms_fn=lambda pcm: 500.0, keywords_fn=lambda: ["小满"],
+        on_hit=hits.append, on_background=bgs.append,
+        on_handoff=handoffs.append)
+    p.rearm()
+    st.resets = 0
+    p.feed(b"\x01" * 3200, True, now=1000.0)
+    p.feed(b"\x01" * 3200, True, now=1000.2)      # 命中「小满」
+    assert hits and handoffs == []                  # 命中只投递，不交棒
+    p.feed(b"\x01" * 3200, True, now=1001.0)      # 同句末尾
+    p.feed(b"\x00" * 3200, False, now=1001.9)     # 静音 0.9s > 0.8 收口
+    assert len(handoffs) == 1                       # 收口=干净停顿 → 交棒
+    assert "帮我查天气" in handoffs[0]
+    assert bgs == []                                # 命中句不进背景账
 
 
 def test_probe_belt_blocks_second_hit():

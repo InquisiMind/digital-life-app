@@ -371,6 +371,17 @@ class WebVoiceSession:
         # （2026-12-03 实证：打断/STUCK 会在说话中拆流，上述前提不成立——
         #   14:05 一秒三气泡=回放重转写已投递音频。以下区间账本补上账。）
         self._closed_onset_ring_pos: int | None = None  # 断流期首次人声环内字节位（None=未记录）
+        # ── 唤醒交棒（2026-12-10 zhp「本地转唤醒句、下一句换云端」）─────────
+        # 值守本地命中唤醒词：本地文本投递给队列，解码器继续把**同一句**
+        # 转完；句尾真静音（探针 0.8s 收口）才算「干净停顿」——那一刻一起
+        # 做两件事：全句终稿补投（队列前缀对账只补尾差）+ 开云流从停顿处
+        # 接。云端回放起点=收口时环尾回退 HANDOFF_CUT_GUARD_S（收口帧到
+        # 最后人声帧的距离=静音窗 0.8s，回退 1.0s 恰好落进这段静音、不碰
+        # 已投内容——零重叠零缺口，2026-12-10 实测 sherpa 末字时间戳可精
+        # 确定位）。_handoff_pending 在收口前拦「提前开流」的补开器。
+        self._handoff_pending = False   # 命中→收口之间：拦提前开流
+        self._handoff_cut_due = 0.0     # 收口交棒时刻（_reopen_stream 消费，10s 时效）
+        self._closed_onset_ring_pos = None
         # ── 区间账本（2026-12-03 zhp 三原则：投递即消费/只有一条线/没有补丁）──
         # 坐标=环绝对位（_pcm_dropped+环内偏移，跨流死亡连续）。已消费水位
         # _consumed_abs_hi 之前的音频=已投递或明确不入转写，三道口同查一本账：
@@ -1309,6 +1320,7 @@ class WebVoiceSession:
                             keywords_fn=self._wake_keywords,
                             on_hit=self._standby_deliver_hit,
                             on_background=self._standby_collect_background,
+                            on_handoff=self._standby_handoff,
                         )
                         self._standby_seg = None
                         logger.info("standby local armed: engine=%s mode=streaming"
@@ -1367,9 +1379,31 @@ class WebVoiceSession:
                          name="standby-hit-deliver", daemon=True).start()
 
     def _standby_deliver_hit_inner(self, text: str) -> None:
-        logger.info("standby deliver: %r", text[:40])
+        """命中即投递本地文本；**不开云流**（2026-12-10 zhp：切割点在句尾
+        干净停顿）。开流交给收口交棒 _standby_handoff——命中点开流会把
+        半句尾巴灌给云端重转，句尾切才零重叠。"""
+        logger.info("standby deliver: %r（解码继续，等收口交棒）", text[:40])
+        self._handoff_pending = True
         self._on_sentence(text)
-        self._kick_reopen()   # 后续话接云（异步；预算挡=自带气泡+退避）
+
+    def _standby_handoff(self, text: str) -> None:
+        """收口交棒（探针句尾静音 0.8s 到点）：全句终稿补投 + 开云流接后续。
+
+        补投走 _on_sentence 全链：命中时已投的前缀由转写队列精确对账剥掉，
+        只有尾差入队（零重复）。开流由 _reopen_stream 从「环尾 −
+        HANDOFF_CUT_GUARD_S」回放——落点在静音窗内（0.8s），不碰已投音频。
+        """
+        self._handoff_pending = False
+        self._handoff_cut_due = time.time()
+        logger.info("standby handoff（停顿切点）: %r", text[:40])
+
+        def _deliver() -> None:
+            try:
+                self._on_sentence(text)
+            finally:
+                self._kick_reopen()
+
+        threading.Thread(target=_deliver, name="standby-handoff", daemon=True).start()
 
     def _standby_collect_background(self, text: str) -> None:
         """流式道未命中收口：入值守背景账（与云路 _silent_collect 同账）。"""
@@ -1789,6 +1823,8 @@ class WebVoiceSession:
         self._kick_idle_close()
 
     def _kick_reopen(self) -> None:
+        if getattr(self, "_handoff_pending", False):
+            return   # 值守命中未收口：切割点在句尾干净停顿（见 _standby_handoff）
         if self._stream_creating:
             return
         # 日预算闸（2026-12-03）：当日云端流累计超预算 → 拒开（当日休眠，
@@ -1836,8 +1872,44 @@ class WebVoiceSession:
                     # 前面，bg/ed 时间轴从第一帧起就错位）
                     onset = self._closed_onset_ring_pos
                     self._closed_onset_ring_pos = None
+                    # 交棒优先（2026-12-10）：值守期 onset 早被首个人声帧占住
+                    # （断流锚语义=补课断流缝，这里不适用）——交棒开流必须
+                    # 从停顿切点起，否则整段已投音频重灌云端。
+                    if getattr(self, "_handoff_cut_due", 0.0):
+                        onset = None
                     zero_abs: int | None = None
-                    if onset is not None:
+                    # 唤醒交棒（2026-12-10）：没有断流锚（值守期流一直缺位，
+                    # _closed_onset_ring_pos 早已是几分钟前的陈旧人声）——
+                    # 从"此刻环尾 - 交棒余量"回放，落点=收口静音窗内部，
+                    # 已投内容一个字节不进云（零重叠），静音窗之后的音频
+                    # 全部交给云（零缺口；余量之外的句尾由 preroll 补喂）。
+                    _handoff_cut: int | None = None
+                    _due_at = getattr(self, "_handoff_cut_due", 0.0)
+                    if onset is None and _due_at and time.time() - _due_at < 10.0:
+                        # 交棒（值守收口）开流：切点=环尾回退静音余量。
+                        # 10s 时效：预算/退避挡下后重试不能用旧切点。
+                        self._handoff_cut_due = 0.0
+                        _cut_back = int(voice_settings.HANDOFF_CUT_GUARD_S * 32000)
+                        _handoff_cut = max(
+                            self._pcm_dropped,
+                            self._pcm_dropped + len(self._pcm_ring) - _cut_back,
+                        )
+                    if _handoff_cut is not None:
+                        start_b = max(0, _handoff_cut - self._pcm_dropped)
+                        self._stuck_ban_used = False
+                        self._preroll.clear()
+                        if start_b < len(self._pcm_ring):
+                            data = bytes(self._pcm_ring[start_b:])
+                            stream.feed(data)
+                            zero_abs = self._pcm_dropped + start_b
+                            logger.info(
+                                "voice-asr handoff replay: %.1fs（停顿切点，零重叠）",
+                                len(data) / 32000.0,
+                            )
+                        if self._preroll:
+                            stream.feed(bytes(self._preroll))
+                            self._preroll.clear()
+                    elif onset is not None:
                         start_b, _hi_b = voice_stream.replay_start(
                             onset, voice_settings.REPLAY_MARGIN_B, self._pcm_dropped,
                             self._consumed_abs_hi)
@@ -4115,6 +4187,8 @@ class WebVoiceSession:
         _probe = getattr(self, "_standby_probe", None)
         if _probe is not None:
             _probe.rearm()   # 流式探针复位（上一轮状态全作废）
+        self._handoff_pending = False
+        self._handoff_cut_due = 0.0
         note = f"🔇 静默期开始（{reason or '模型设置'}；唤醒词：{'、'.join(self._silent_keywords) or '无'}）"
         self._push({"type": "silent_enter", "note": note,
                     "keywords": self._silent_keywords, "persist": self._silent_persist})

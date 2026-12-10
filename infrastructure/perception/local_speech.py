@@ -436,6 +436,11 @@ class LocalHotwordStream:
         self._asr = asr
         self._recognizer = None
         self._stream = None
+        # 解码器时钟（2026-12-10 唤醒交棒切割点）：已喂本流的总采样数 +
+        # 当前 partial 末字的起点时间戳（秒，音频内坐标）。切点用它换算——
+        # "这句话本地已经转写到音频第几秒"，云端从那之后的静音处接。
+        self.fed_samples = 0
+        self.last_token_end_s = 0.0
 
     def open(self) -> bool:
         """建流（引擎已在 _standby_local_active 探明可用；失败返回 False）。"""
@@ -462,9 +467,20 @@ class LocalHotwordStream:
                               dtype=np.int16).astype(np.float32) / 32768.0
             if len(x):
                 self._stream.accept_waveform(16000, x)
+                self.fed_samples += len(x)
                 while self._recognizer.is_ready(self._stream):
                     self._recognizer.decode_stream(self._stream)
-            return self._recognizer.get_result(self._stream) or ""
+            # 附带末字时间戳（tokens/timestamps 走 get_result_all；实测时间戳
+            # =该字起点，末字终点按 +0.3s/字 估算偏保守——只用于切点，不用
+            # 于计费/对账）
+            try:
+                res = self._recognizer.get_result_all(self._stream)
+                toks = list(res.timestamps) if res is not None else []
+                if toks:
+                    self.last_token_end_s = float(max(toks))
+                return (res.text if res is not None else "") or ""
+            except Exception:
+                return self._recognizer.get_result(self._stream) or ""
         except Exception as exc:
             logger.info("hotword stream feed failed: %s", str(exc)[:120])
             self._stream = None
@@ -477,6 +493,8 @@ class LocalHotwordStream:
                 self._stream = self._recognizer.create_stream()
             except Exception:
                 self._stream = None
+            self.fed_samples = 0
+            self.last_token_end_s = 0.0
 
 
 def _warn_hotword_off_once(reason: str) -> None:
