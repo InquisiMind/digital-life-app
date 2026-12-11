@@ -14,8 +14,8 @@ from operator_helpers import FTS, OTHER_CHAT, World, fake_operator
 
 from desktop_operator.config import Config, EventPolicy
 from desktop_operator.service.operator import Operator
-from desktop_operator.events import gateway, pusher as pusher_module
-from desktop_operator.events.gateway import Gateway, Rejected, Unreachable
+from desktop_operator.events import engine as gateway, pusher as pusher_module
+from desktop_operator.events.engine import Gateway, Rejected, Unreachable
 from desktop_operator.events.inbox import InboundEvent, Inbox
 from desktop_operator.events.pusher import EventPusher, load_cursor, payload_of
 from desktop_operator.service import operator as operator_module
@@ -62,15 +62,15 @@ def test_credentials_in_the_environment_mean_monitoring() -> None:
 
 
 def test_saved_credentials_are_private_and_survive_a_restart(tmp_path) -> None:
-    assert gateway.load_gateway(tmp_path) is None
-    gateway.save_gateway(tmp_path, Gateway("http://127.0.0.1:8642", "secret", "manual"))
+    assert gateway.load_sink(tmp_path) is None
+    gateway.save_sink(tmp_path, Gateway("http://127.0.0.1:8642", "secret", "manual"))
     assert (tmp_path / "gateway.json").stat().st_mode & 0o777 == 0o600
-    assert gateway.load_gateway(tmp_path) == Gateway("http://127.0.0.1:8642", "secret", "manual")
-    gateway.clear_gateway(tmp_path)
-    gateway.clear_gateway(tmp_path)  # 已经没了也不报错
-    assert gateway.load_gateway(tmp_path) is None
+    assert gateway.load_sink(tmp_path) == Gateway("http://127.0.0.1:8642", "secret", "manual")
+    gateway.clear_sink(tmp_path)
+    gateway.clear_sink(tmp_path)  # 已经没了也不报错
+    assert gateway.load_sink(tmp_path) is None
     (tmp_path / "gateway.json").write_text("{bad", encoding="utf-8")
-    assert gateway.load_gateway(tmp_path) is None
+    assert gateway.load_sink(tmp_path) is None
     assert Gateway.from_dict({"url": "x"}) is None  # 没令牌的记录不算数
 
 
@@ -319,8 +319,9 @@ def test_with_credentials_the_service_watches_and_pushes_what_comes_in(tmp_path)
     operator = standby(tmp_path)
     world = operator.world
     try:
-        started = operator.start(gateway=ENGINE)
-        assert started == {"monitoring": True, "origin": "env", "gateway": ENGINE.url, "event_type": "deskop.wechat_message", "chats": [FTS]}
+        started = operator.start(sink=ENGINE)
+        assert started == {"monitoring": True, "origin": "env", "kind": "engine", "gateway": ENGINE.url,
+                           "event_type": "deskop.wechat_message", "chats": [FTS]}
         assert wait_until(lambda: operator.watcher.stats["ticks"] >= 1, timeout=2.0)  # 第一次读是基线
         world.unread.update({FTS: 2, OTHER_CHAT: 1})
         assert wait_until(lambda: len(operator.sent) == 1, timeout=3.0)
@@ -355,11 +356,11 @@ def test_monitor_on_without_a_token_asks_the_engine_and_remembers_it(tmp_path) -
     try:
         result = operator.dispatch("monitor_on", {"url": "127.0.0.1:9000"}, caller=HUMAN)
         assert result["ok"] and result["result"]["origin"] == "manual" and asked == ["http://127.0.0.1:9000"]
-        assert gateway.load_gateway(tmp_path) == operator._gateway == Gateway("http://127.0.0.1:9000", "from-engine", "manual")  # 人开的：重启后接着监控
+        assert gateway.load_sink(tmp_path) == operator._gateway == Gateway("http://127.0.0.1:9000", "from-engine", "manual")  # 人开的：重启后接着监控
         for method in ("monitor_on", "monitor_off"):
             assert operator.dispatch(method, {"url": "x", "token": "y"}, caller=AGENT)["error"]["code"] == "not_allowed"
         assert operator.dispatch("monitor_off", {}, caller=HUMAN)["result"] == {"monitoring": False, "changed": True, "origin": ""}
-        assert operator.watcher._thread is None and gateway.load_gateway(tmp_path) is None  # 人说了停：服务重启后不要自己再开
+        assert operator.watcher._thread is None and gateway.load_sink(tmp_path) is None  # 人说了停：服务重启后不要自己再开
     finally:
         operator.close()
     assert operator.dispatch("monitor_on", {"url": "x", "token": "y", "extra": 1}, caller=HUMAN)["error"]["code"] == "bad_params"
@@ -378,18 +379,18 @@ def test_when_the_engine_cannot_be_reached_monitoring_does_not_start(tmp_path) -
     response = operator.dispatch("monitor_on", {}, caller=HUMAN)
     assert response["ok"] is False and response["error"]["code"] == "gateway_unavailable"
     assert "http://127.0.0.1:8642" in response["error"]["message"] and "refused" in response["error"]["message"]
-    assert operator._watching is False and operator.watcher._thread is None and gateway.load_gateway(tmp_path) is None
+    assert operator._watching is False and operator.watcher._thread is None and gateway.load_sink(tmp_path) is None
 
 
 def test_a_managed_service_refuses_a_handover_and_a_keeper_only_takes_back_its_own(tmp_path) -> None:
     operator = standby(tmp_path)
     hand = {"url": ENGINE.url, "token": "other", "origin": "handover"}
     try:
-        operator.start(gateway=ENGINE)
+        operator.start(sink=ENGINE)
         assert operator.dispatch("monitor_on", hand, caller=HUMAN)["error"]["code"] == "already_managed"
         operator.monitor_off()
         assert operator.dispatch("monitor_on", hand, caller=HUMAN)["result"]["origin"] == "handover"
-        assert gateway.load_gateway(tmp_path) is None  # 转交来的不记盘：跟着引擎走，引擎说停就停
+        assert gateway.load_sink(tmp_path) is None  # 转交来的不记盘：跟着引擎走，引擎说停就停
         assert operator.dispatch("monitor_off", {"origin": "env"}, caller=HUMAN)["result"] == {"monitoring": True, "changed": False, "origin": "handover"}
         assert operator._watching is True
         assert operator.dispatch("monitor_off", {"origin": "handover"}, caller=HUMAN)["result"] == {"monitoring": False, "changed": True, "origin": ""}
@@ -406,7 +407,7 @@ def test_when_the_engine_rejects_our_events_the_watching_stops_and_says_why(tmp_
 
     operator._send_event = send
     try:
-        operator.start(gateway=ENGINE)
+        operator.start(sink=ENGINE)
         assert wait_until(lambda: operator.watcher.stats["ticks"] >= 1, timeout=2.0)
         operator.world.unread[FTS] = 2
         assert wait_until(lambda: operator._monitor_origin == "", timeout=4.0)  # 拒收 → 监听停 → 后台循环收干净
@@ -430,7 +431,7 @@ def test_turning_monitoring_off_is_not_blocked_by_an_operation_in_flight(tmp_pat
 
     worker = threading.Thread(target=busy, daemon=True)
     try:
-        operator.start(gateway=ENGINE)
+        operator.start(sink=ENGINE)
         worker.start()
         assert holding.wait(2.0)
         answers: list[dict] = []
@@ -447,13 +448,13 @@ def test_turning_monitoring_off_is_not_blocked_by_an_operation_in_flight(tmp_pat
 def test_switching_to_another_engine_replaces_the_monitoring(tmp_path) -> None:
     operator = standby(tmp_path)
     try:
-        operator.start(gateway=ENGINE)
+        operator.start(sink=ENGINE)
         other = Gateway("http://127.0.0.1:9000", "another", "manual")
         assert operator.dispatch("monitor_on", {"url": other.url, "token": other.token}, caller=HUMAN)["result"]["gateway"] == other.url
         facts = operator.dispatch("status", caller=AGENT)["result"]["monitor"]
         assert facts["origin"] == "manual" and facts["gateway"] == other.url
-        assert operator._pusher.gateway == other and operator.watcher._thread is not None
-        assert gateway.load_gateway(tmp_path) == other
+        assert operator._pusher.sink == other and operator.watcher._thread is not None
+        assert gateway.load_sink(tmp_path) == other
     finally:
         operator.close()
     assert operator._pusher is None and operator.watcher._thread is None and operator._keeper is None

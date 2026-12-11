@@ -22,8 +22,8 @@ from desktop_operator.apps.wechat.driver import WeChatDriver
 from desktop_operator.audit import Audit
 from desktop_operator.config import Config
 from desktop_operator.errors import NotAllowed, OperatorError
-from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, EVENT_TYPE_SEND, ORIGINS, Gateway, GatewayError,
-                                             clear_gateway, normalize_url, push_event, push_event_to, register, save_gateway)
+from desktop_operator.events.engine import (DEFAULT_GATEWAY, ORIGINS, Gateway, GatewayError, clear_sink, register, save_sink)
+from desktop_operator.events.transport import EVENT_TYPE, EVENT_TYPE_SEND, WebhookSink, normalize_url, senders_for
 from desktop_operator.events.inbox import Inbox
 from desktop_operator.events.ledger import SentLedger
 from desktop_operator.events.pusher import EventPusher
@@ -183,7 +183,8 @@ class Operator:
     def __init__(self, config: Config, *, driver_factory: DriverFactory, facts: Callable[[], dict[str, Any]] | None = None,
                  read_idle: Callable[[], tuple[float | None, float | None]] | None = None, clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 watching: bool = False, send_event: Callable[..., dict[str, Any]] = push_event,
+                 watching: bool = False, send_event: Callable[..., dict[str, Any]] | None = None,
+                 send_to_event: Callable[..., dict[str, Any]] | None = None,
                  registrar: Callable[[str], Gateway] = register) -> None:
         self.config = config
         self.home = Path(config.home)
@@ -224,8 +225,7 @@ class Operator:
         self._sync_event_allowlist()  # 盘上已有的绑定：启动时就把它们的会话并进事件名单
         # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。
         self._watching = watching
-        self._send_event, self._registrar = send_event, registrar
-        self._send_to = push_event_to
+        self._send_event, self._send_to, self._registrar = send_event, send_to_event, registrar
         self._gateway: Gateway | None = None
         self._pusher: EventPusher | None = None
         self._monitor_origin = ""
@@ -510,7 +510,7 @@ class Operator:
                           detail={"kind": job.kind, "mode": job.mode, "chars": len(job.text or "")})
 
     def _notify_send_finished(self, job: Any, result: dict[str, Any]) -> None:
-        """发完通知提交者：引擎有这把凭据且 agent 对得上活跃实例时定向推，否则只在审计里留痕。"""
+        """发完通知提交者：有订阅方且 agent 对得上活跃订阅者时定向推，否则只在审计里留痕。"""
         gateway = self._gateway
         if gateway is None or not job.agent:
             self.auditor.record("notify_skipped", trace_id=job.trace_id, msg_id=job.msg_id, agent=job.agent,
@@ -800,15 +800,15 @@ class Operator:
 
     # ---- 生命周期 ----------------------------------------------------------------------------
 
-    def start(self, *, gateway: Gateway | None = None) -> dict[str, Any]:
-        """常驻服务启动。带了引擎凭据就监控（盯消息、推给引擎）；没带就是待命，只应付认读和操作。"""
+    def start(self, *, sink: Any = None) -> dict[str, Any]:
+        """常驻服务启动。带了订阅方（引擎凭据或 webhook）就监控（盯消息、推过去）；没带就是待命，只应付认读和操作。"""
         if self._keeper is None:
             self._keep.clear()
             self._keeper = threading.Thread(target=self._maintenance_loop, name="deskop-maintenance", daemon=True)
             self._keeper.start()
         self.send_queue.start()  # 发送队列的 worker：入队就能发，不依赖有没有开监控
-        if gateway is not None:
-            return self._start_monitoring(gateway)
+        if sink is not None:
+            return self._start_monitoring(sink)
         return {"monitoring": False, "origin": "", "gateway": "", "note": self._monitor_note}
 
     def close(self) -> None:
@@ -821,29 +821,38 @@ class Operator:
         self.send_queue.stop()
         self.lock.release()
 
-    # ---- 监控：盯消息、推给引擎 -------------------------------------------------------------
+    # ---- 监控：盯消息、推给订阅方（选接） ----------------------------------------------------
 
-    def monitor_on(self, *, url: str = "", token: str = "", origin: str = "", caller: str = HUMAN) -> dict[str, Any]:
-        """开始监控：盯事件名单里的会话，来了消息就推给引擎。
+    def monitor_on(self, *, url: str = "", token: str = "", origin: str = "", kind: str = "engine",
+                   secret: str = "", caller: str = HUMAN) -> dict[str, Any]:
+        """开始监控：盯事件名单里的会话，来了消息就推给订阅方。监控是选接的——不接它，工具照常能用。
 
-        只有能以人的身份调的那一方开得了：人在命令行里（deskop monitor on），或者引擎托管的那个进程转交给待命服务。
-        没带令牌就向引擎登记换一把。人自己开的记在状态目录里，服务重启后接着监控；托管转交的不记，跟着引擎走。
+        kind=webhook：最通用的订阅，对方给一个收事件的 API 就行（我们只推元数据）。
+        kind=engine：对接引擎的适配器；没带令牌就向引擎登记换一把。
+        只有能以人的身份调的那一方开得了：人在命令行里（deskop monitor on），或者托管的那个进程转交给待命服务。
+        人自己开的记在状态目录里，服务重启后接着监控；托管转交的不记，跟着对接方走。
         """
         origin = origin if origin in ORIGINS else "manual"
         if origin == "handover" and self._monitor_origin == "env":
-            raise OperatorError("这个服务本身就是引擎托管的，不接转交", code="already_managed")
-        token = (token or "").strip()
-        if token:
-            gateway = Gateway(url=normalize_url(url) or DEFAULT_GATEWAY, token=token, origin=origin)
+            raise OperatorError("这个服务本身就是托管启动的，不接转交", code="already_managed")
+        if kind == "webhook":
+            url = normalize_url(url)
+            if not url:
+                raise OperatorError("webhook 订阅要给收事件的地址（--webhook URL）", code="bad_params")
+            sink = WebhookSink(url, secret=(secret or "").strip(), origin=origin)
         else:
-            url = normalize_url(url) or DEFAULT_GATEWAY
-            try:
-                gateway = replace(self._registrar(url), origin=origin)
-            except GatewayError as exc:
-                raise OperatorError(str(exc), code="gateway_unavailable") from exc
+            token = (token or "").strip()
+            if token:
+                sink = Gateway(url=normalize_url(url) or DEFAULT_GATEWAY, token=token, origin=origin)
+            else:
+                url = normalize_url(url) or DEFAULT_GATEWAY
+                try:
+                    sink = replace(self._registrar(url), origin=origin)
+                except GatewayError as exc:
+                    raise OperatorError(str(exc), code="gateway_unavailable") from exc
         if origin == "manual":
-            save_gateway(self.home, gateway)
-        return self._start_monitoring(gateway)
+            save_sink(self.home, sink)
+        return self._start_monitoring(sink)
 
     def monitor_off(self, *, origin: str = "", caller: str = HUMAN) -> dict[str, Any]:
         """停止监控：不盯了、不推了，常驻服务接着待命。origin 不空时只收回那一路开的监控，别路开的不动。"""
@@ -853,28 +862,32 @@ class Operator:
             was = self._monitor_origin
             self._stop_monitoring(note="监控没开：不盯微信消息。")
             if not origin:
-                clear_gateway(self.home)  # 人说了停：服务重启后也不要自己再开
+                clear_sink(self.home)  # 人说了停：服务重启后也不要自己再开
         return {"monitoring": False, "changed": bool(was), "origin": ""}
 
-    def _start_monitoring(self, gateway: Gateway) -> dict[str, Any]:
+    def _start_monitoring(self, sink: Any) -> dict[str, Any]:
         with self._monitor_lock:
             self._stop_monitoring()
-            self._gateway, self._monitor_origin, self._monitor_note = gateway, gateway.origin, ""
-            self._pusher = self._build_pusher(gateway)
+            if self._send_event is None or self._send_to is None:
+                sink_send, sink_send_to = senders_for(sink)
+                self._send_event = self._send_event or sink_send
+                self._send_to = self._send_to or sink_send_to
+            self._gateway, self._monitor_origin, self._monitor_note = sink, sink.origin, ""
+            self._pusher = self._build_pusher(sink)
             self._watching = True
             self._events_until = self._monotonic() + ACTIVE_AFTER_EVENTS_S  # 刚开始盯：先按快的来一阵，不等有人来取事件
             self.watcher.start()
             self._pusher.start()
-        logger.info("monitor on origin=%s gateway=%s routed=%s", gateway.origin, gateway.url, isinstance(self._pusher, RoutedPusher))
-        return {"monitoring": True, "origin": gateway.origin, "gateway": gateway.url, "event_type": EVENT_TYPE,
-                "chats": self._event_chats()}
+        logger.info("monitor on origin=%s sink=%s routed=%s", sink.origin, sink.url, isinstance(self._pusher, RoutedPusher))
+        return {"monitoring": True, "origin": sink.origin, "kind": getattr(sink, "kind", "engine"), "gateway": sink.url,
+                "event_type": EVENT_TYPE, "chats": self._event_chats()}
 
-    def _build_pusher(self, gateway: Gateway) -> EventPusher | RoutedPusher:
+    def _build_pusher(self, sink: Any) -> EventPusher | RoutedPusher:
         """有绑定就按绑定定向投（每个 agent 各自记进度）；没有绑定就是老行为：一条广播。"""
         if not self.bindings.all():
-            return EventPusher(self.inbox, gateway, send=self._send_event, on_rejected=self._note_rejected,
+            return EventPusher(self.inbox, sink, send=self._send_event, on_rejected=self._note_rejected,
                                clock=self._clock, state_path=self.config.push_path)
-        return RoutedPusher(self.inbox, gateway, self.bindings, send=self._send_event, send_to=self._send_to,
+        return RoutedPusher(self.inbox, sink, self.bindings, send=self._send_event, send_to=self._send_to,
                             on_rejected=self._note_rejected, clock=self._clock,
                             on_delivered=self._note_delivered, on_undelivered=self._note_undelivered,
                             state_path=self.config.deliveries_path)

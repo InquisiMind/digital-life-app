@@ -18,8 +18,8 @@ from operator_helpers import FTS, fake_operator
 
 from desktop_operator import cli
 from desktop_operator.config import Config
-from desktop_operator.events import gateway
-from desktop_operator.events.gateway import Gateway
+from desktop_operator.events import engine as gateway
+from desktop_operator.events.engine import Gateway
 from desktop_operator.safety.state import ExclusiveLock
 from desktop_operator.service import launch
 
@@ -35,9 +35,9 @@ class Service:
         self.closed = False
         self.started: list[Gateway | None] = []
 
-    def start(self, *, gateway: Gateway | None = None) -> dict:
-        self.started.append(gateway)
-        return {"monitoring": gateway is not None}
+    def start(self, *, sink=None) -> dict:
+        self.started.append(sink)
+        return {"monitoring": sink is not None}
 
     def close(self) -> None:
         self.closed = True
@@ -124,7 +124,7 @@ def test_a_service_started_without_credentials_stands_by(rig, capsys) -> None:
 
 
 def test_monitoring_a_person_turned_on_survives_a_restart(rig) -> None:
-    gateway.save_gateway(rig.home, Gateway(url=TOKEN.url, token="mine", origin="manual"))
+    gateway.save_sink(rig.home, Gateway(url=TOKEN.url, token="mine", origin="manual"))
     stop_when(lambda: FakeServer.made and FakeServer.made[0].opened)
     assert cli.cmd_serve(None, rig.config) == 0
     assert FakeServer.made[0].operator.started == [Gateway(url=TOKEN.url, token="mine", origin="manual")]
@@ -183,23 +183,23 @@ def test_monitor_on_brings_the_service_up_first_then_asks_it(tmp_path, monkeypat
     monkeypatch.setattr(cli.ipc, "call", call)
     monkeypatch.setattr(launch, "ensure_running", ensure_running)
     assert cli.main(["--home", str(tmp_path), "monitor", "on"]) == 0
-    assert ensured == [1] and asked[-1] == ("monitor_on", {"url": "", "token": ""}, HUMAN)
-    assert capsys.readouterr().out.strip() == f"监控已开：盯「{FTS}」这些事件名单里的会话，来了消息就推给引擎（{gateway.DEFAULT_GATEWAY}）。"
+    assert ensured == [1] and asked[-1] == ("monitor_on", {"kind": "engine", "url": "", "token": "", "secret": ""}, HUMAN)
+    assert capsys.readouterr().out.strip() == f"监控已开：盯「{FTS}」这些事件名单里的会话，来了消息就推给订阅方（engine，{gateway.DEFAULT_GATEWAY}）。"
     assert cli.main(["--home", str(tmp_path), "monitor", "on", "--gateway", "127.0.0.1:9000", "--token", "tok"]) == 0
-    assert asked[-1] == ("monitor_on", {"url": "127.0.0.1:9000", "token": "tok"}, HUMAN) and ensured == [1]
+    assert asked[-1] == ("monitor_on", {"kind": "engine", "url": "127.0.0.1:9000", "token": "tok", "secret": ""}, HUMAN) and ensured == [1]
     assert cli.main(["--home", str(tmp_path), "--agent", "monitor", "on"]) == 1  # 智能体开不了监控
     assert asked[-1][2] == cli.AGENT
 
 
 def test_monitor_off_without_a_service_still_forgets_what_a_person_turned_on(tmp_path, monkeypatch, capsys) -> None:
-    gateway.save_gateway(tmp_path, Gateway(url=TOKEN.url, token="mine", origin="manual"))
+    gateway.save_sink(tmp_path, Gateway(url=TOKEN.url, token="mine", origin="manual"))
     ensured = []
     monkeypatch.setattr(launch, "ensure_running", lambda config: ensured.append(1) or True)
     monkeypatch.setattr(cli.ipc, "is_running", lambda path, **_: False)
     monkeypatch.setattr(cli, "make_operator", lambda config: fake_operator(config)[0])
     assert cli.main(["--home", str(tmp_path), "monitor", "off"]) == 0
     assert capsys.readouterr().out.strip() == "监控本来就没开。"
-    assert gateway.load_gateway(tmp_path) is None and ensured == []  # 停监控不用把服务拉起来
+    assert gateway.load_sink(tmp_path) is None and ensured == []  # 停监控不用把服务拉起来
 
 
 def test_monitor_off_and_status_in_words(tmp_path, capsys) -> None:

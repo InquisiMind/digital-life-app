@@ -1,10 +1,20 @@
 # deskop：Mac 电脑操作
 
-digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操作这台 Mac 上的微信：看会话、读消息、发文字、发文件，也能盯着事件名单里的会话、来消息时叫醒引擎。做法来自对识流 AI 助手的逆向（只读感知 → 动作原语 → 流程 → 安全），在这里收成一个能独立运行、也能被引擎当模块装进来的东西。2026-12-09 瘦身后聚焦微信一条线：通用应用操作（菜单/启动/事件）收起了对外入口，等有真实场景再接回。
+**一个独立的 Mac 应用操作模块**（目录 `modules/desktop-operator/`），当前能力聚焦微信：看会话、读消息、发文字、发文件。对外的关系只有两种——**工具调用**（MCP 9 个工具 / CLI，任何 agent 拿到就能用）和**事件订阅**（选接：来消息推给订阅方，`deskop monitor on --webhook URL` 或对接引擎）。做法来自对识流 AI 助手的逆向（只读感知 → 动作原语 → 流程 → 安全）。2026-12-09 瘦身后聚焦微信一条线：通用应用操作（菜单/启动/事件）收起了对外入口，等有真实场景再接回。
 
 - 识流是别人的产品，账号、额度、云端都不碰。这里是**你自己的智能体当大脑**，识流的能力在我们这边重做。
 - 默认只对「文件传输助手」动手。别的会话要人在命令行里放行。
-- 装进引擎不用改引擎的代码：模块中心「添加模块 → 从目录安装」，读的就是这里的 `module.yaml`。
+- **最小闭环不需要任何对接**：装好、给权限、连上 MCP，agent 就能读和发。监控是选接的（见「接入」）。
+
+## 接入：三种姿态
+
+| 姿态 | 谁用 | 怎么做 |
+|---|---|---|
+| 1. 纯工具（最小闭环） | 任何能讲 MCP 的 agent | `./deskop mcp` 挂进宿主 → 9 个工具；订阅用 `events` 工具长轮询 |
+| 2. webhook 订阅（选接） | 常驻的 agent 服务 | 对方给一个收事件的 API → `deskop monitor on --webhook URL [--secret S]`；事件 JSON POST 过去，只带元数据（哪个会话、谁、内容、序号、时间），鉴权 `Authorization: Bearer <secret>`；回话按 HTTP 状态码：2xx 收下 / 404、410 没人 / 401、403、422 拒收（停） / 其余稍后重试 |
+| 3. 引擎托管（digital-life） | digital-life 生态 | 模块中心「从目录安装」读 `module.yaml`；引擎注入凭据，事件按实例订阅投递——对接由引擎侧完成，对模块来说只是又一种订阅方（`events/engine.py` 适配器） |
+
+投递的契约在 `src/desktop_operator/events/transport.py`：推送线程只认 `send(sink, payload)` / `send_to(sink, payload, target, type_id=)` 两个回调和三态回话（收下 / 没人 / 重试），订阅方是谁、走什么协议，它一概不知道。
 
 ## 一个内核，三个外壳
 
@@ -15,7 +25,7 @@ digital-life 的一个标准模块，目录是 `modules/desktop-operator/`。操
    deskop ──────▶│  service/operator.py  对外只有一个门 dispatch()           │
    （命令行，人）  │   ├ 名单、配额、急停、幂等、两种身份（人 / 智能体）            │
                  │   └ apps/wechat/driver.py  打开会话、发、读、恢复           │
-   MCP ─────────▶│  service/mcp_server.py  给宿主看的 6 个工具                │
+   MCP ─────────▶│  service/mcp_server.py  给宿主看的 9 个工具                │
    （智能体）      │  service/ipc.py  本地套接字，一问一答                      │
                  └────────────────────────┬─────────────────────────────────┘
                                           │ 只读感知（截图经常驻截图进程，OCR 用系统 Vision）
@@ -154,7 +164,7 @@ agent 带 `agent`+`agent_key` 调 `send_message`/`send_file`：`mode=async` 立�
 **这层身份是什么、不是什么。** 钥匙解决归属、配额、路由，不是防同机恶意进程的硬边界（同一个用户下的进程
 能伪造参数）。要硬隔离得把 MCP 从 stdio 换成 HTTP——引擎对 HTTP 会注入 `X-DL-Instance` 头，身份不用调用方自报。
 
-**监控（事件叫醒）是 2026-12-10 接回来的**：事件名单默认只有文件传输助手；引擎托管启动（模块中心开关打开）自带凭据就监控，人也可以 `deskop monitor on` 自己开、服务重启后还在。2026-12-09 收窄拍板的其余部分不变：通用应用操作（`app_*`）、系统音量仍收着，等有真实场景再按需接回（`appops.py` 底座还在）。
+**监控（事件叫醒）是选接的**：不接监控，工具照常能读能发（最小闭环）。要接就给一个订阅方：`deskop monitor on --webhook URL`（通用），或对接引擎（托管启动自带凭据；人也可以 `deskop monitor on --gateway` 自己开）。事件名单默认只有文件传输助手。服务重启后监控还在。2026-12-09 收窄拍板的其余部分不变：通用应用操作（`app_*`）、系统音量仍收着，等有真实场景再按需接回（`appops.py` 底座还在）。
 
 放行、急停这些只有人能做的操作**没有**做成 MCP 工具（`allow`/`disallow`/`stop`/`resume`/诊断的 `debug_ocr`/`debug_red` 都是 human_only）：智能体那一侧根本没有这个口子。独立的清框工具已删（12-10 定案）：发送流程自己无条件清框（先清再发），智能体平时要清框用原子动作（`screen_key` 的 cmd+a、delete）就够了。
 
@@ -171,7 +181,7 @@ agent 带 `agent`+`agent_key` 调 `send_message`/`send_file`：`mode=async` 立�
 - **不碰用户的东西。** 输入框里有草稿就不覆盖；写入前后都核对标题栏是不是那个会话（严格同名——别名扩展救回来的候选也不靠包含关系混过核验）；真点击之前有三道守卫（目标在前台、这个点上是谁的控件、控件类型对不对）；抢前台之前先等用户停手；用完把前台还回去。
 - **独占。** 全机同一时间只有一个进程在动微信（文件锁）。
 - **掩码。** 名单外的会话名、预览、消息，在输出和日志里都是 `S(长度#哈希)`。发送记录只存正文的哈希。要原文得显式配置 `privacy.expose_names`。
-- **令牌。** 引擎给的令牌只在环境变量和状态目录的 `gateway.json`（权限 0600）里，不进日志，不进给智能体看的结果。
+- **令牌。** 订阅凭据（引擎令牌、webhook 的 secret）只在环境变量和状态目录的 `gateway.json`（权限 0600）里，不进日志，不进给智能体看的结果。
 
 ## 几条硬约束
 
@@ -209,7 +219,7 @@ agent 带 `agent`+`agent_key` 调 `send_message`/`send_file`：`mode=async` 立�
 
 配置放在模块自己的状态目录，不放在引擎的模块数据目录：常驻服务有两种启动方式，两边必须读到同一份配置，所以 `module.yaml` 里 `config_schema` 留空。
 
-状态目录里还有：`sends.jsonl`（每条发送记录，幂等和配额恢复靠它，带每步计时）、`trace.jsonl`（每一步的轨迹，默认只有掩码和计数）、`grants.json`（放行过的会话）、`gateway.json`（引擎给的令牌）、`service.log`、`STOP`。引擎托管时进程的输出另有一份：`config/module_data/deskop/connector.log`。
+状态目录里还有：`sends.jsonl`（每条发送记录，幂等和配额恢复靠它，带每步计时）、`trace.jsonl`（每一步的轨迹，默认只有掩码和计数）、`grants.json`（放行过的会话）、`gateway.json`（订阅凭据：引擎令牌或 webhook）、`service.log`、`STOP`。引擎托管时进程的输出另有一份：`config/module_data/deskop/connector.log`。
 
 ## 路线
 

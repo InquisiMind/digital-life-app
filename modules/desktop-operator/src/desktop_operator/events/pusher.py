@@ -1,6 +1,6 @@
 """把收件箱里的事件推给引擎。后台线程；测试里只调 pump()。
 
-事件先落盘（收件箱）再推：引擎不在就攒着，回来后按序号补推。推进到哪儿记在状态目录的 push.json 里，
+事件先落盘（收件箱）再推：订阅方这会儿不在就攒着，回来后按序号补推。推进到哪儿记在状态目录的 push.json 里，
 服务重启后接着推，不重发。攒得太久的（超过 catchup_s）是陈账，跳过：叫醒实例去看几小时前的消息没有意义。
 """
 
@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from desktop_operator.events.gateway import Gateway, Rejected, Unreachable, push_event
+from desktop_operator.events.transport import Rejected, Unreachable
 from desktop_operator.events.inbox import InboundEvent, Inbox
 
 logger = logging.getLogger(__name__)
@@ -50,10 +50,10 @@ class EventPusher:
     send 和 clock 是留给测试换的。rejected 非空表示引擎拒收过：线程自己退出，监控由常驻服务收掉。
     """
 
-    def __init__(self, inbox: Inbox, gateway: Gateway, *, send: Callable[..., dict[str, Any]] = push_event,
+    def __init__(self, inbox: Inbox, sink: Any, *, send: Callable[..., dict[str, Any]],
                  on_rejected: Callable[[str], None] | None = None, clock: Callable[[], float] = time.time,
                  catchup_s: float = CATCHUP_S, state_path: Path | None = None) -> None:
-        self.inbox, self.gateway = inbox, gateway
+        self.inbox, self.sink = inbox, sink
         self._send, self._on_rejected, self._clock = send, on_rejected, clock
         self._catchup_s = catchup_s
         self._state_path = state_path
@@ -81,7 +81,7 @@ class EventPusher:
                 self.stats["skipped"] += 1
                 continue
             try:
-                answer = self._send(self.gateway, payload_of(event))
+                answer = self._send(self.sink, payload_of(event))
             except Unreachable:
                 self.stats["failed"] += 1
                 return False
@@ -114,7 +114,7 @@ class EventPusher:
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"pushed_seq": seq, "gateway": self.gateway.url}) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps({"pushed_seq": seq, "sink": self.sink.url}) + "\n", encoding="utf-8")
             tmp.replace(self._state_path)
         except OSError:
             logger.warning("记不下推送进度：%s", self._state_path, exc_info=True)

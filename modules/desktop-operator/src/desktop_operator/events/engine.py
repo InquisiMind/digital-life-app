@@ -1,12 +1,16 @@
-"""和引擎（digital-life 这类宿主）打交道：拿凭据、推事件。
+"""对接 digital-life 这类引擎的订阅适配器：拿凭据、按引擎的网关契约推事件。
 
-凭据两个来路：
-- 引擎托管启动常驻服务时经环境变量给：DL_MODULE_TOKEN、DL_GATEWAY_URL。带着令牌启动 = 监控。
-- 人自己开监控（deskop monitor on）：向引擎登记换来，记在状态目录的 gateway.json 里，服务重启后还在。
+这是可插拔运输里「刚好对接了引擎」的那一份。对接由引擎侧完成，模块不主动找引擎：
+- 引擎托管启动常驻服务时经环境变量注入：DL_MODULE_TOKEN、DL_GATEWAY_URL。带着令牌启动 = 监控。
+- 人自己开监控（deskop monitor on --gateway）：向引擎登记换来令牌，记在状态目录的
+  gateway.json 里，服务重启后还在。
 
-推事件：POST <网关>/module-gateway/v1/events，带令牌。引擎的回话分四种，推送线程（pusher.py）照着办：
-- 收下了（2xx）。
-- 拒收（401、403、404、422）：令牌不对、模块被停用、这个事件类型没登记或没授权、我们发的数据不合格。
+对模块其余部分，这里只是 push / push_to 两个回调加一个带 url/origin 的对象——
+推送线程（pusher.py）按 transport.py 的三态契约办事，不知道对面是引擎。
+
+引擎的回话分四种：
+- 收下了（2xx，回话里 event_id 非零）。
+- 拒收（401、403、404、422）：令牌不对、模块被停用、这个事件类型没登记或没授权、数据不合格。
   再推也没用，监控停下，原因留给 deskop status。
 - 这会儿不行（连不上、429、5xx）：过一会儿接着推，事件留在收件箱里不丢。
 - 没人收（409）：没有订阅这个类型的实例在线。这一条跳过，不堵着后面的。
@@ -22,14 +26,20 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-EVENT_TYPE = "deskop.wechat_message"
-EVENT_TYPE_SEND = "deskop.send_finished"
-"""一条消息发完（或确定没发成）后，通知提交它的那个 agent。"""
+from desktop_operator.events.transport import (
+    BROADCAST,
+    EVENT_TYPE,
+    EVENT_TYPE_SEND,
+    Rejected,
+    SinkError,
+    Unreachable,
+    normalize_url,
+)
+
 MODULE_ID = "deskop"
-BROADCAST = "*"
-"""instance 填它：事件送给所有订阅了这个类型的实例，模块不用记实例编号。"""
 DEFAULT_GATEWAY = "http://127.0.0.1:8642"
-"""开发引擎的默认地址。别的环境用 DL_GATEWAY_URL 或 deskop monitor on --gateway 指定。"""
+"""引擎适配器的默认地址，只在对接引擎时用（别的运输不走这里）。别的环境用 DL_GATEWAY_URL
+或 deskop monitor on --gateway 指定。"""
 EVENTS_PATH = "/module-gateway/v1/events"
 TOKEN_ENV = "DL_MODULE_TOKEN"
 URL_ENV = "DL_GATEWAY_URL"
@@ -37,6 +47,9 @@ ORIGINS = ("env", "handover", "manual")
 """监控是谁开的：引擎托管启动时给的；托管的那个进程转交给待命服务的；人在命令行里开的。"""
 REJECTED_STATUSES = (401, 403, 404, 422)
 NOBODY_STATUSES = (409,)
+
+GatewayError = SinkError
+"""旧名字。错误类的根在 transport.py。"""
 
 FALLBACK_EVENT = {
     "id": EVENT_TYPE, "display_name": "微信来消息",
@@ -48,22 +61,6 @@ FALLBACK_EVENT = {
 """找不到模块目录里的 events.yaml 时的退路。内容和那一份保持一致。"""
 
 
-class GatewayError(Exception):
-    """和引擎打交道出了错。code 说清是哪一种。"""
-
-    def __init__(self, message: str, *, code: str = "gateway_error", status: int | None = None) -> None:
-        super().__init__(message)
-        self.code, self.status = code, status
-
-
-class Rejected(GatewayError):
-    """引擎拒收，再推也没用：令牌无效、模块被停用、这个事件类型没登记或没授权。"""
-
-
-class Unreachable(GatewayError):
-    """这会儿推不过去：引擎不在、限速、它自己出了错。过一会儿再试。"""
-
-
 @dataclass(frozen=True)
 class Gateway:
     """往哪个引擎推、用什么身份。token 是密钥：不进日志、不进给智能体看的结果。"""
@@ -73,8 +70,21 @@ class Gateway:
     origin: str = "env"
 
     @property
+    def kind(self) -> str:
+        return "engine"
+
+    @property
     def events_url(self) -> str:
         return self.url + EVENTS_PATH
+
+    def push(self, payload: dict[str, Any], *, timeout_s: float = 10.0) -> dict[str, Any]:
+        """订阅方形状的回调：广播。推送线程只认这两个方法，不认识对面是引擎。"""
+        return push_event(self, payload, timeout_s=timeout_s)
+
+    def push_to(self, payload: dict[str, Any], target: str, *, type_id: str = EVENT_TYPE,
+                timeout_s: float = 10.0) -> dict[str, Any]:
+        """订阅方形状的回调：定向给一个实例（agent id，引擎按 id 或前缀找）。"""
+        return push_event_to(self, payload, target, type_id=type_id, timeout_s=timeout_s)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -82,17 +92,10 @@ class Gateway:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Gateway | None":
         token = str((data or {}).get("token") or "").strip()
-        url = normalize_url(str((data or {}).get("url") or ""))
         if not token:
             return None
-        return cls(url=url or DEFAULT_GATEWAY, token=token, origin=str(data.get("origin") or "manual"))
-
-
-def normalize_url(url: str) -> str:
-    url = (url or "").strip()
-    if url and "://" not in url:
-        url = "http://" + url
-    return url.rstrip("/")
+        return cls(url=normalize_url(str((data or {}).get("url") or "")) or DEFAULT_GATEWAY,
+                   token=token, origin=str(data.get("origin") or "manual"))
 
 
 def from_env(environ: dict[str, str] | None = None) -> Gateway | None:
@@ -104,31 +107,41 @@ def from_env(environ: dict[str, str] | None = None) -> Gateway | None:
     return Gateway(url=normalize_url(env.get(URL_ENV) or "") or DEFAULT_GATEWAY, token=token, origin="env")
 
 
-def gateway_path(home: Path) -> Path:
+# ---- 订阅凭据落盘：gateway.json 存任何一种订阅方（kind 分流） -------------------------------
+
+
+def sink_path(home: Path) -> Path:
     return Path(home) / "gateway.json"
 
 
-def load_gateway(home: Path) -> Gateway | None:
-    """人自己开监控时记下的凭据。"""
-    try:
-        data = json.loads(gateway_path(home).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return Gateway.from_dict(data if isinstance(data, dict) else {})
-
-
-def save_gateway(home: Path, gateway: Gateway) -> None:
-    path = gateway_path(home)
+def save_sink(home: Path, sink: Any) -> None:
+    path = sink_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(gateway.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(sink.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o600)
     tmp.replace(path)
 
 
-def clear_gateway(home: Path) -> None:
+def load_sink(home: Path) -> Any:
+    """人自己开监控时记下的订阅方。没有 kind 字段的老文件按引擎凭据读（向后兼容）。"""
     try:
-        gateway_path(home).unlink()
+        data = json.loads(sink_path(home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("kind") or "engine") == "webhook":
+        from desktop_operator.events.transport import WebhookSink
+
+        return WebhookSink(normalize_url(str(data.get("url") or "")), secret=str(data.get("secret") or ""),
+                           origin=str(data.get("origin") or "manual"))
+    return Gateway.from_dict(data)
+
+
+def clear_sink(home: Path) -> None:
+    try:
+        sink_path(home).unlink()
     except FileNotFoundError:
         pass
 
@@ -184,7 +197,7 @@ def _answer(raw: bytes) -> dict[str, Any]:
     return data if isinstance(data, dict) else {"ok": True}
 
 
-def _http_error(status: int, answer: dict[str, Any], url: str) -> GatewayError:
+def _http_error(status: int, answer: dict[str, Any], url: str) -> SinkError:
     reason = str(answer.get("error") or "")
     tag = f"HTTP {status}" + (f" {reason}" if reason else "")
     if status in REJECTED_STATUSES:
@@ -205,7 +218,7 @@ def _reason(status: int, reason: str) -> str:
 
 
 def register(url: str, *, timeout_s: float = 10.0) -> Gateway:
-    """向引擎登记本模块，换一把令牌（deskop monitor on 不带令牌时用）。引擎里已经登记过就轮换。"""
+    """向引擎登记本模块，换一把令牌（deskop monitor on --gateway 不带令牌时用）。引擎里已经登记过就轮换。"""
     url = normalize_url(url) or DEFAULT_GATEWAY
     listing = _call("GET", url + "/api/modules", timeout_s=timeout_s)
     known = any(str(rec.get("id") or rec.get("name") or "") == MODULE_ID for rec in listing.get("modules") or [])
@@ -213,7 +226,7 @@ def register(url: str, *, timeout_s: float = 10.0) -> Gateway:
                    body=None if known else declaration(), timeout_s=timeout_s)
     token = str(answer.get("token") or "")
     if not token:
-        raise GatewayError(f"引擎没有给令牌（{url}）", code="no_token")
+        raise SinkError(f"引擎没有给令牌（{url}）", code="no_token")
     return Gateway(url=url, token=token, origin="manual")
 
 

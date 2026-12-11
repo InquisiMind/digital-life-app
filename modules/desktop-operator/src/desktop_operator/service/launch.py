@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from desktop_operator.config import Config
-from desktop_operator.events.gateway import TOKEN_ENV
+from desktop_operator.events.engine import TOKEN_ENV
 from desktop_operator.service import ipc
 
 START_TIMEOUT_S = 25.0

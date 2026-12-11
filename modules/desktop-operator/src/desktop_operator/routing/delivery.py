@@ -1,10 +1,10 @@
 """把收件箱里的事件按绑定投给对应的 agent。
 
 没有绑定（默认）时就是老行为：一条事件广播给所有订阅的实例。配了绑定之后，一条事件只投给
-这个会话绑定的那个 agent（引擎按实例 id 定向），payload 里带上 agent_id / session_id 占位符。
+这个会话绑定的那个 agent（订阅方按实例 id 定向），payload 里带上 agent_id / session_id 占位符。
 
 每条目标各自记推进到哪儿（deliveries.json）：一个 agent 掉线只卡它自己，不影响别的 agent 收消息。
-投递结果不靠「201 就算送到」判断——引擎对没订阅这个类型的实例会回 409 rejected_by_pipeline，
+投递结果不靠「201 就算送到」判断——对接方对没订阅这个类型的订阅者会回「在线但没订阅」（引擎路是 409 rejected_by_pipeline），
 得看回话里的 ok 和 event_id：没送到就不推进游标（等它订阅了再投），只有「这个实例不在线」才翻篇。
 """
 
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from desktop_operator.events.gateway import Gateway, Rejected, Unreachable, push_event, push_event_to
+from desktop_operator.events.transport import Rejected, Unreachable
 from desktop_operator.events.inbox import InboundEvent, Inbox
 from desktop_operator.events.pusher import BATCH, CATCHUP_S, IDLE_S, MAX_BACKOFF_S, payload_of
 from desktop_operator.routing.bindings import BindingStore, binding_payload
@@ -41,15 +41,15 @@ class Target:
 class RoutedPusher:
     """按绑定投递的推送线程。接口和 EventPusher 一样（pump/start/stop/stats/cursor/rejected）。"""
 
-    def __init__(self, inbox: Inbox, gateway: Gateway, bindings: BindingStore, *,
-                 send: Callable[..., dict[str, Any]] = push_event,
-                 send_to: Callable[..., dict[str, Any]] = push_event_to,
+    def __init__(self, inbox: Inbox, sink: Any, bindings: BindingStore, *,
+                 send: Callable[..., dict[str, Any]],
+                 send_to: Callable[..., dict[str, Any]],
                  clock: Callable[[], float] = time.time,
                  on_rejected: Callable[[str], None] | None = None,
                  on_delivered: Callable[[InboundEvent, Target], None] | None = None,
                  on_undelivered: Callable[[InboundEvent, Target, dict[str, Any]], None] | None = None,
                  catchup_s: float = CATCHUP_S, state_path: Path | None = None) -> None:
-        self.inbox, self.gateway, self.bindings = inbox, gateway, bindings
+        self.inbox, self.sink, self.bindings = inbox, sink, bindings
         self._send, self._send_to, self._clock = send, send_to, clock
         self._on_rejected, self._on_delivered, self._on_undelivered = on_rejected, on_delivered, on_undelivered
         self._catchup_s = catchup_s
@@ -90,7 +90,7 @@ class RoutedPusher:
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_name(self._state_path.name + ".tmp")
-            tmp.write_text(json.dumps({"cursors": self.cursors, "gateway": self.gateway.url}) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps({"cursors": self.cursors, "sink": self.sink.url}) + "\n", encoding="utf-8")
             tmp.replace(self._state_path)
         except OSError:
             logger.warning("记不下投递进度：%s", self._state_path, exc_info=True)
@@ -179,8 +179,8 @@ class RoutedPusher:
     def _deliver(self, target: Target, event: InboundEvent) -> dict[str, Any]:
         payload = payload_of(event, target.extra)
         if target.instance == DEFAULT_TARGET:
-            return self._send(self.gateway, payload)
-        return self._send_to(self.gateway, payload, target.instance)
+            return self._send(self.sink, payload)
+        return self._send_to(self.sink, payload, target.instance)
 
     def _note_delivered(self, event: InboundEvent, target: Target) -> None:
         if self._on_delivered is None:

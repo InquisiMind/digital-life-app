@@ -1,6 +1,6 @@
 """MCP 服务（stdio）。
 
-宿主（digital-life 这类）把它当子进程拉起来，看到的是一组带说明的工具。它自己不碰微信：
+宿主把它当子进程拉起来，看到的是一组带说明的工具。它自己不碰微信：
 每个工具都转给常驻服务，并且一律以 agent 的身份——名单外的会话它动不了，confirm 参数也不暴露给它。
 常驻服务没在跑时，第一次调用会把它拉到后台。
 """
@@ -40,7 +40,7 @@ screen_* 通用兜底七件暂剔（2026-12-10 zhp：视觉跟随路暂停，分
 
 TOOL_NAMES = ("wechat_status", "wechat_sessions", "wechat_read_chat", "wechat_send_message", "wechat_send_file", "wechat_events",
               "wechat_release", "wechat_send_result", "wechat_audit")
-"""宿主看到的名字。digital-life 里还会再加一层前缀：mcp_<服务名>_<工具名>。"""
+"""宿主看到的名字。不少宿主还会再加一层前缀：mcp_<服务名>_<工具名>。"""
 
 
 class Remote:

@@ -23,7 +23,7 @@ import pytest
 from operator_helpers import FTS, OTHER_CHAT, World, fake_operator
 
 from desktop_operator.config import Config, EventPolicy
-from desktop_operator.events.gateway import Gateway
+from desktop_operator.events.engine import Gateway
 from desktop_operator.service import ipc
 from desktop_operator.service.operator import AGENT, HUMAN
 
@@ -159,7 +159,7 @@ def test_a_message_walks_the_whole_loop_both_ways(tmp_path, engine) -> None:
     serving.start()
 
     try:
-        started = operator.start(gateway=gateway)
+        started = operator.start(sink=gateway)
         assert started["monitoring"] is True
         assert wait_until(lambda: operator.watcher.stats["ticks"] >= 1, timeout=3.0)  # 先读一遍基线
         assert wait_until(lambda: isinstance(operator._pusher, object) and operator._pusher.cursors, timeout=3.0)
@@ -269,7 +269,7 @@ def test_a_bound_agent_that_was_not_subscribed_yet_gets_it_after_it_subscribes(t
         assert operator.dispatch("allow", {"chat": OTHER_CHAT}, caller=HUMAN)["ok"]
         operator.dispatch("agents", {"action": "add", "agent": "xiaoman", "chats": [OTHER_CHAT]}, caller=HUMAN)
         operator.dispatch("bind", {"action": "add", "chat": OTHER_CHAT, "agent": "xiaoman", "session": SESSION}, caller=HUMAN)
-        operator.start(gateway=gateway)
+        operator.start(sink=gateway)
         assert wait_until(lambda: operator.watcher.stats["ticks"] >= 1, timeout=3.0)  # 基线先读一遍
         assert wait_until(lambda: operator._pusher.cursors, timeout=3.0)
         world.unread = {OTHER_CHAT: 1}

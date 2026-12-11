@@ -25,7 +25,7 @@ ENGINE = None
 
 
 def make(tmp_path, world=None, *, real_time=False, **extra):
-    from desktop_operator.events.gateway import Gateway
+    from desktop_operator.events.engine import Gateway
 
     config = Config(home=Path(tmp_path), events=EventPolicy(allowlist=(FTS,)))
     operator, world, clock, _ = fake_operator(config, world or World(current=FTS), real_time=real_time, **extra)
@@ -352,7 +352,7 @@ def test_agent_quotas_are_enforced_at_submission(tmp_path) -> None:
 def test_a_binding_pulls_its_chat_into_the_event_list_and_reroutes(tmp_path) -> None:
     operator, world, clock = make(tmp_path)
     try:
-        operator.start(gateway=operator.test_gateway)
+        operator.start(sink=operator.test_gateway)
         operator._pusher.stop()  # 推送线程先停：只验装配
         assert not operator.policy.allows_events(OTHER_CHAT)
         response = operator.dispatch("bind", {"action": "add", "chat": OTHER_CHAT, "agent": "xiaoman"}, caller=HUMAN)
@@ -378,12 +378,12 @@ def test_only_people_manage_bindings_and_agents(tmp_path) -> None:
 
 
 def _gateway():
-    from desktop_operator.events.gateway import Gateway
+    from desktop_operator.events.engine import Gateway
 
     return Gateway(url="http://127.0.0.1:8642", token="dlk_secret", origin="env")
 
 
 def _unreachable():
-    from desktop_operator.events.gateway import Unreachable
+    from desktop_operator.events.engine import Unreachable
 
     return Unreachable("连不上")
