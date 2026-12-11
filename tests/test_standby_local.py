@@ -151,9 +151,6 @@ def _session(fake_asr=None, silent=True):
     s._sentence_gate_lock = threading.Lock()   # 生产 _on_sentence 串行闸同型
     from infrastructure.perception.voice.transcript import UtteranceBuffer
     s._buf = UtteranceBuffer()   # 交棒裁剪器要读 strip_punct/offset_of（真实现）
-    s._handoff_waiting = False   # 交棒态（门/收口/预览路径读）
-    s._handoff_cut_abs = None
-    s._handoff_shadow = None
     s.sentences = []          # 文本交接：_on_sentence 投递记录
     s._on_sentence = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
     s.kick_calls = []         # 开流（接后续话）记录
@@ -258,50 +255,25 @@ def test_active_hotword_preferred(monkeypatch):
 
 # ── 裁判：文本交接 ────────────────────────────────────────────────────────
 
-def test_judge_hit_persist_delivers_local_text():
-    """值守档（persist）：本地就是它的 ASR——整段走 _on_sentence 投递，
-    后续音频继续本地听（不换云）。"""
+def test_judge_hit_delivers_local_text():
+    """文本交接：批量档段已收口——整段走 _on_sentence 全链投递+开流。"""
     import time as _t
-    s = _session(fake_asr=_FakeASR("小马帮我看看日程"), silent=True)
-    s._silent_persist = True
+    s = _session(fake_asr=_FakeASR("小马帮我看看日程"), silent=False)
     s._handoff_waiting = False
     s._handoff_cut_abs = None
     s._standby_probe = _P()
-    s._standby_local_judge(b"\x01" * 8000)
-    deadline = _t.time() + 2
-    while _t.time() < deadline and not s.sentences:
-        _t.sleep(0.01)
-    assert s.sentences == ["小马帮我看看日程"]       # 值守档：本地文本投递
-    assert s.kick_calls == []                        # 不换云
-
-
-def test_judge_hit_onetime_shadow_only_then_cloud():
-    """一次性档（2026-12-11 影子协议）：唤醒句文本权威归云——本地只留
-    影子不投，开云（带唤醒句起点切点）且退静默。"""
-    import time as _t
-    s = _session(fake_asr=_FakeASR("白小满在吗"), silent=True)
-    s._silent_persist = False
-    s._handoff_waiting = False
-    s._handoff_cut_abs = None
-    s._standby_probe = _P()
-    s._pcm_ring = bytearray(b"\x01" * 64000)
-    s._pcm_dropped = 0
-    s._vad_speech_started_at = _t.time() - 1.0
     s._standby_local_judge(b"\x01" * 8000)
     deadline = _t.time() + 2
     while _t.time() < deadline and not s.kick_calls:
         _t.sleep(0.01)
-    assert s.sentences == []                          # 本地不投（云来投）
-    assert s.kick_calls == [1]                        # 开云
-    assert s._handoff_shadow is not None              # 影子留底（兜底用）
-    assert s._handoff_shadow[0] == "白小满在吗"
+    assert s.sentences == ["小马帮我看看日程"]       # 本地文本直接投递
+    assert s.kick_calls == [1]                       # 开流给后续话
 
 
-def test_judge_homophone_hit_persist_delivers():
-    """同音网：转写成「小妈」也认出在叫它（值守档照投）。"""
+def test_judge_homophone_hit_delivers():
+    """同音网：转写成「小妈」也认出在叫它，照样投递。"""
     import time as _t
-    s = _session(fake_asr=_FakeASR("喂，小妈，你在吗"), silent=True)
-    s._silent_persist = True
+    s = _session(fake_asr=_FakeASR("喂，小妈，你在吗"), silent=False)
     s._handoff_waiting = False
     s._standby_probe = _P()
     s._standby_local_judge(b"\x01" * 8000)
@@ -328,25 +300,19 @@ def test_judge_miss_nonsilent_no_background():
     assert s._silent_buf == []
 
 
-def test_judge_hit_budget_exceeded_keeps_shadow_for_fallback():
-    """预算耗尽：开云被闸挡 → 影子留底，6s 后由 _handoff_shadow_check 补投
-    （不再喊了不理；宁误转不漏唤醒）。"""
+def test_judge_hit_delivers_even_budget_exceeded():
+    """投递不依赖云流——预算耗尽仍投递唤醒句（不再喊了不理）。"""
     import time as _t
-    s = _session(fake_asr=_FakeASR("小满在吗"), silent=True)
-    s._silent_persist = False
+    s = _session(fake_asr=_FakeASR("小满在吗"), silent=False)
     s._handoff_waiting = False
     s._standby_probe = _P()
-    s._pcm_ring = bytearray(b"\x01" * 32000)
-    s._pcm_dropped = 0
     s._asr_budget_exceeded = lambda: True
     s._standby_local_judge(b"\x01" * 8000)
-    assert s.sentences == []                         # 云没开，本地不投
-    assert s._handoff_shadow is not None
-    # 影子过窗 → 兜底补投
-    s._handoff_shadow = (s._handoff_shadow[0], _t.time() - 7.0)
-    s._handoff_shadow_check()
-    assert s.sentences == ["小满在吗"]
-    assert s._handoff_shadow is None
+    deadline = _t.time() + 2
+    while _t.time() < deadline and not s.kick_calls:
+        _t.sleep(0.01)
+    assert s.sentences == ["小满在吗"]               # 投递无条件
+    assert s.kick_calls == [1]                       # kick 仍尝试（内部预算闸自会挡）
 
 
 def test_judge_transcribe_fail_silent():
@@ -360,21 +326,21 @@ def test_judge_transcribe_fail_silent():
 
 
 def test_judge_delivers_through_real_wrapper_lock():
-    """裁判线程走 _on_sentence 真 wrapper+真锁（值守档）：接线与串行闸单点性。
+    """裁判线程走 _on_sentence 真 wrapper+真锁：验证接线与串行闸单点性。
     历史上裁判自持外层锁再进 wrapper=同线程二次加锁，Lock 非重入死锁
     持锁、云路全堵（2026-12-09 定位）——本用例若回退旧写法会挂死。"""
     import time as _t
-    s = _session(fake_asr=_FakeASR("小满在吗"), silent=True)
-    s._silent_persist = True
+    s = _session(fake_asr=_FakeASR("小满在吗"), silent=False)
     s._on_sentence_impl = lambda text, bg_ms=0, ed_ms=0: s.sentences.append(text)
     del s._on_sentence   # 露出类上真 wrapper（_session 桩只遮实例属性）
     s._handoff_waiting = False
     s._standby_probe = _P()
     s._standby_local_judge(b"\x01" * 8000)
     deadline = _t.time() + 2
-    while _t.time() < deadline and not s.sentences:
+    while _t.time() < deadline and not s.kick_calls:
         _t.sleep(0.01)
     assert s.sentences == ["小满在吗"]
+    assert s.kick_calls == [1]
 
 
 class _P:
@@ -386,22 +352,16 @@ class _P:
         self.rearms += 1
 
 
-def test_hit_opens_cloud_immediately_with_shadow():
-    """命中＝唤醒事实成立（2026-12-11 影子协议）：立即开云（回放唤醒句
-    起点），本地文本只留影子不投——唤醒句不再由弱模型定稿。"""
+def test_hit_marks_only_no_delivery_no_cloud():
+    """命中＝命中标记：不投递、不开云（唤醒句等断句收口整句投一次）。"""
     s = _session(fake_asr=_FakeASR("小满"))
     s._cloud_lazy = False
     s._handoff_waiting = False
     s._handoff_cut_abs = None
-    s._handoff_shadow = None
-    s._pcm_ring = bytearray(b"\x01" * 64000)
-    s._pcm_dropped = 0
-    s._standby_handoff_hit("来小满")
-    assert s.sentences == []              # 不投递（云来投）
-    assert s.kick_calls == [1]            # 立即开云
+    s._standby_handoff_hit("小满")
+    assert s.sentences == []              # 不投递
+    assert s.kick_calls == []             # 不开流
     assert s._handoff_waiting is True
-    assert s._handoff_shadow[0] == "来小满"
-    assert s._handoff_cut_abs is not None  # 唤醒句起点切点
 
 
 def test_hit_skips_when_cloud_sovereign_or_waiting():
@@ -418,8 +378,9 @@ def test_hit_skips_when_cloud_sovereign_or_waiting():
     assert s._handoff_waiting is True     # 不变
 
 
-def test_close_onetime_updates_shadow_not_delivery():
-    """一次性档收口：唤醒句文本只更新影子（云在重转），本地不投。"""
+def test_close_delivers_whole_sentence_then_opens_cloud():
+    """收口＝唯一投递点＋换云：整句投一次、切点=环尾、开流一次。
+    （解码器复位由探针 close 分支自己做，会话侧不再重复 rearm。）"""
     import time as _t
     from infrastructure.perception.web_voice import WebVoiceSession
     s = _session()
@@ -430,11 +391,14 @@ def test_close_onetime_updates_shadow_not_delivery():
     s._handoff_cut_abs = None
     s._standby_probe = _P()
     WebVoiceSession._standby_handoff_close(s, "小满帮我查天气")
-    assert s._handoff_waiting is True              # 云接管期：帧归云，不回落本地
+    assert s._handoff_waiting is False
+    assert s._handoff_cut_abs[0] == 64000          # 切点=环尾
     assert s._standby_probe.rearms == 0
-    _t.sleep(0.1)
-    assert s.sentences == []                        # 本地不投
-    assert s._handoff_shadow[0] == "小满帮我查天气"  # 影子留底
+    deadline = _t.time() + 2
+    while _t.time() < deadline and not s.kick_calls:
+        _t.sleep(0.01)
+    assert s.sentences == ["小满帮我查天气"]        # 整句一次投递
+    assert s.kick_calls == [1]
 
 
 def test_close_persist_silent_delivers_but_stays_local():
@@ -458,24 +422,22 @@ def test_close_persist_silent_delivers_but_stays_local():
     assert s.kick_calls == []                       # 不换云
 
 
-def test_judge_batch_cut_uses_segment_start():
-    """批量档切点=段首时刻反推的环位（唤醒句整句交云重转，2026-12-11）：
-    切点落在段首附近，唤醒句零缺口进云；不是段尾、也不是环尾。"""
+def test_judge_batch_cut_uses_segment_end_not_ring_tail():
+    """批量档切点=段尾时刻反推的环位（收口→裁判隔了转写耗时）：用环尾
+    会把这段时间的新话整段跳过（丢第二句开头）。"""
     import time as _t
-    s = _session(fake_asr=_FakeASR("小满"), silent=True)
-    s._silent_persist = False
+    s = _session(fake_asr=_FakeASR("小满"), silent=False)
     s._handoff_waiting = False
-    s._handoff_cut_abs = None
     s._pcm_ring = bytearray(b"\x01" * 32000)      # 1s 环
     s._pcm_dropped = 0
-    # 段首=0.8s 前（段长 0.8s）→ 切点应≈环尾−0.8s−0.25s，而不是环尾
-    _win = (_t.time() - 0.8, _t.time())
+    # 段尾=0.5s 前（收口后走了转写耗时）→ 切点应≈环尾−0.5s，不是环尾
+    _win = (_t.time() - 1.5, _t.time() - 0.5)
     s._standby_local_judge(b"\x01" * 8000, _win)
     deadline = _t.time() + 2
     while _t.time() < deadline and s._handoff_cut_abs is None:
         _t.sleep(0.01)
     cut = s._handoff_cut_abs[0]
-    assert 0 <= cut <= 12000, cut                  # 段首附近（不是 32000 环尾）
+    assert 8000 <= cut <= 24000, cut               # 落在段尾附近而非 32000
 
 
 def test_close_no_text_still_switches_cloud():
@@ -509,39 +471,31 @@ def test_close_skips_delivery_when_cloud_already_open():
     s._standby_probe = _P()
     s._stream = object()
     WebVoiceSession._standby_handoff_close(s, "小满")
+    deadline = _t.time() + 1
+    while _t.time() < deadline and not s._handoff_cut_abs:
+        _t.sleep(0.01)
     _t.sleep(0.2)
-    assert s.sentences == []                        # 不投（一次性档本地不投）
+    assert s.sentences == []                        # 不投
     # 流已开时 _kick_reopen 首行即返回（真方法，桩被它自身的"流在位"闸挡）
     assert s._stream is not None
 
 
-def test_waiting_persist_keeps_local_onetime_hands_to_cloud():
-    """交棒期所有权：persist 档（云不会来）→ 本地继续听、补开器被拦；
-    一次性档（云已接管唤醒句）→ 帧归云、不再本地吃。"""
+def test_waiting_blocks_reopen_and_keeps_frames():
+    """waiting 期间：补开器被拦（唤醒句期间云端不听）；本地闸继续收帧
+    （唤醒句尾巴必须继续本地转，断句才完整）。"""
     from infrastructure.perception.web_voice import WebVoiceSession
-    # persist：本地听
     s = _session()
     s._handoff_waiting = True
-    s._handoff_cut_abs = None
-    s._silent_persist = True
     s._cloud_lazy = False
     WebVoiceSession._kick_reopen(s)
     assert s.kick_calls == []                     # 开流被拦
     assert s._wake_gate_permits(b"\x01" * 3200, True) is False   # 继续本地吃帧
     assert len(s._standby_seg.buf) > 0
-    # 一次性：交棒期帧归云
-    s2 = _session()
-    s2._handoff_waiting = True
-    s2._handoff_cut_abs = (0, 0.0)
-    s2._silent_persist = False
-    s2._cloud_lazy = False
-    assert s2._wake_gate_permits(b"\x01" * 3200, True) is True
-    assert len(s2._standby_seg.buf) == 0
 
 
-def test_waiting_dead_local_stream_persist_delivers():
-    """persist 档唤醒句等到一半本地流死了：立即按收口投递（唯一写者）。
-    一次性档不走这里（命中即开云，影子兜底）。"""
+def test_waiting_dead_local_stream_switches_cloud_immediately():
+    """唤醒句等到一半本地流死了又开不回来：立即按收口换云（否则喊了
+    唤醒词永久哑）。partial 就是手里的唤醒句文本。"""
     import time as _t
     from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
 
@@ -569,7 +523,6 @@ def test_waiting_dead_local_stream_persist_delivers():
     probe.hit_at = 1.0
     s._standby_probe = probe
     s._handoff_waiting = True
-    s._silent_persist = True
     s._standby_local_gate(b"\x01" * 3200, True)   # 一帧唤醒本地流，失败
     deadline = _t.time() + 2
     while _t.time() < deadline and not s.sentences:
@@ -950,58 +903,3 @@ def test_active_non_streamable_gets_segmenter(monkeypatch):
     assert s._standby_local_active() is True
     assert s._standby_probe is None
     assert s._standby_seg is not None
-
-# ── 2026-12-11 影子协议新增锁 ─────────────────────────────────────────────
-
-def test_probe_feed_returns_preview_for_ui():
-    """聆听期预览：probe.feed 返回新 partial（会话推 UI 圆点/灰字），
-    命中帧返回 None（交棒，云接管）。"""
-    p, st, hits, bgs = _probe(["你", "你好", "喂小满"])
-    assert p.feed(b"\x01" * 3200, True, now=1000.0) == "你"
-    assert p.feed(b"\x01" * 3200, True, now=1000.1) == "你好"
-    assert p.feed(b"\x01" * 3200, True, now=1000.2) is None   # 命中帧不预览
-    assert hits == ["喂小满"]
-
-
-def test_local_gate_pushes_preview_not_queue():
-    """值守期预览只上屏（partial 帧）不进队列：事件出口由唤醒/兜底决定。"""
-    s = _session()
-    pushed = []
-    s._push = pushed.append
-    p, st, hits, bgs = _probe(["你好"])
-    s._standby_probe = p
-    s._standby_local_gate(b"\x01" * 3200, True)
-    assert pushed and pushed[-1]["type"] == "partial"
-    assert pushed[-1]["text"] == "你好"
-    assert s._buf.pending_content() is False     # 队列零写入
-
-
-def test_shadow_fallback_delivers_when_cloud_silent():
-    """影子兜底：云端过窗一个字没吐 → 本地唤醒句补投（不能哑）。"""
-    import time as _t
-    s = _session()
-    s._handoff_shadow = ("白小满在吗", _t.time() - 7.0)
-    s._last_definite_at = 0.0
-    s._handoff_shadow_check()
-    assert s.sentences == ["白小满在吗"]
-    assert s._handoff_shadow is None
-
-
-def test_shadow_voided_when_cloud_text_arrives():
-    """云端出字：影子作废（唤醒句正文以云文本为准），云 definite 走强制
-    唤醒哨兵——哪怕云把「小满」听成别的字也照常唤醒汇总。"""
-    import time as _t
-    s = _session()
-    s._handoff_shadow = ("白小满在吗", _t.time() - 1.0)
-    s._handoff_waiting = True
-    s._wake_forced = None
-    # 模拟 _on_sentence_impl 的消费点逻辑
-    if s._handoff_shadow is not None:
-        s._handoff_shadow = None
-        s._handoff_waiting = False
-        if s._in_silent() and not s._silent_persist:
-            s._wake_forced = "喂小马在吗"
-    s._handoff_shadow_check()                     # 过了窗也不补投（已作废）
-    assert s.sentences == []
-    assert s._wake_forced == "喂小马在吗"
-    assert s._handoff_waiting is False

@@ -119,13 +119,9 @@ class StandbyStreamProbe:
         self.flush_anchor = now
         self.last_voice = now
 
-    def feed(self, pcm: bytes, vad: bool, now: float | None = None) -> str | None:
-        """一帧进解码器。返回**新 partial 文本**（与上次不同才非 None）——
-        会话拿它做聆听期预览上屏（2026-12-11 zhp「小圆点没显示转写」：
-        预览只走 UI，事件出口由唤醒/兜底决定）。命中帧返回 None（云接管）。
-        """
+    def feed(self, pcm: bytes, vad: bool, now: float | None = None) -> None:
         if not self._stream.active and not self._stream.open():
-            return None   # 断流自愈失败：本帧无处安放，下帧再试
+            return   # 断流自愈失败：本帧无处安放，下帧再试
         now = time.time() if now is None else now
         rms = self._rms_fn(pcm)
         if rms > self.peak_rms:
@@ -141,15 +137,13 @@ class StandbyStreamProbe:
                 if kw:
                     self.hit_at = now
                     hit_text = text
-                    # 命中＝唤醒事实成立：交会话换云（唤醒句原文由云端回放
-                    # 重转，本地文本降为兜底/影子）。解码器不重置——云端
-                    # 不可用时本地收口仍能交出一句完整文本。
+                    # 命中＝唤醒句归本地：投递本地文本，**解码器不重置**，
+                    # 同一句继续本地转（尾巴不能丢），收口时才换云端。
                     logger.info(
-                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 交会话换云",
+                        "standby probe: 唤醒命中 %s（流式 partial %r）→ 唤醒句归本地",
                         kw, hit_text[:20])
                     self._on_hit(hit_text)
-                    return None
-            return text
+                    return
         # 句尾静音收口 / 30s 强制入账（连续声源永不静音的兜底）
         if self.partial and (now - self.last_voice > self._quiet_s()
                              or now - self.flush_anchor > self._max_s()):
@@ -178,8 +172,6 @@ class StandbyStreamProbe:
             self.peak_rms = 0.0
             self.flush_anchor = now
             self.hit_at = 0.0
-            return None
-        return None
 
 
 class StandbySegmenter:
