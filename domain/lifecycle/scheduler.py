@@ -1584,13 +1584,14 @@ def _wake_digital_life_inner_safe(
                 reset_current_wake_id(_wake_id_token)
             except Exception:
                 pass
-        # 记忆巩固：session 结束后自动生成 digest
+        # 记忆巩固：session 结束后生成 digest —— 后台线程，不占唤醒锁
+        # （2026-12-11 zhp：收尾里的辅助工作必须是异步的。此前同步跑在这里，
+        # 那时唤醒锁还没放，见 _spawn_post_wake_consolidation。）
         try:
             if _session_db and session_id:
-                from domain.memory.memory.summaries.consolidation_runtime import consolidate_after_session
-                consolidate_after_session(_session_db, session_id)
+                _spawn_post_wake_consolidation(_session_db, session_id)
         except Exception as e:
-            logger.debug("Memory consolidation failed: %s", e)
+            logger.warning("Memory consolidation spawn failed for %s: %s", session_id, e)
 
         # P3 T039 的项目/待办自动切片 re-index 已下线（zhp 2026-11-06 拍板：
         # 项目信息不是认知——系统把 projects/ 灌进认知相是未设计好的机制，
@@ -1635,6 +1636,55 @@ def _wake_digital_life_inner_safe(
         reset_current_session_id(_session_id_token)
 
     return summary
+
+
+# 收尾记忆巩固的在途串行锁与线程表（见 _spawn_post_wake_consolidation）。
+_post_wake_consolidation_lock = threading.Lock()
+_post_wake_consolidation_threads: List[threading.Thread] = []
+
+
+def _spawn_post_wake_consolidation(session_db: Any, session_id: str) -> threading.Thread:
+    """session 结束后的记忆巩固丢到后台线程，不占唤醒锁。
+
+    2026-12-11 zhp：模型休息之后，收尾里的辅助工作必须是异步的，不能卡住
+    后面的输入。此前 consolidate_after_session 同步跑在 _wake_digital_life_inner_safe
+    的 finally 里——那时唤醒锁还没放。它内部带模型调用（认知评估裁判，超时
+    封顶 30s）和嵌入索引：模型已经 rest，锁却被记忆整理占着，期间到达的
+    语音事件要等放锁才被唤醒（当日 36 轮唤醒里 17 轮收尾 31s，逐条实测
+    语音事件等了 12~30s）。调用点在 _wake_digital_life_inner_safe 的 finally，
+    而 wake_digital_life 要等它返回才放锁。
+
+    - 上下文整份拷贝（copy_context，与 _run_agent 同一写法）：线程里看到的
+      实例/会话/事务上下文与原同步调用时一致，日志仍带实例标签。
+    - 巩固之间串行：旧实现靠唤醒锁天然先后，这里用独立锁保持先后
+      （FTS 重建、旧摘要清理不互踩），但不再挡住下一轮唤醒。
+    - 失败只记日志：后台收尾不能反过来影响已经结束的唤醒。
+    """
+    from domain.memory.memory.summaries.consolidation_runtime import consolidate_after_session
+
+    context = copy_context()
+
+    def _run() -> None:
+        with _post_wake_consolidation_lock:
+            try:
+                context.run(consolidate_after_session, session_db, session_id)
+            except Exception as e:
+                logger.warning("Memory consolidation failed for %s: %s", session_id, e)
+
+    _post_wake_consolidation_threads[:] = [
+        t for t in _post_wake_consolidation_threads if t.is_alive()
+    ]
+    t = threading.Thread(target=_run, name="wake-consolidation", daemon=True)
+    _post_wake_consolidation_threads.append(t)
+    t.start()
+    return t
+
+
+def _wait_post_wake_consolidation(timeout: float = 10.0) -> None:
+    """等在途的后台巩固跑完（测试排空与停机排空用；超时即返回，不抛）。"""
+    for t in list(_post_wake_consolidation_threads):
+        if t is not threading.current_thread():
+            t.join(timeout)
 
 
 def _rollback_to_blocked(affair_id: str, reason: str = "unknown") -> None:
