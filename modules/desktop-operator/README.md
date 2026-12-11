@@ -10,7 +10,7 @@
 
 | 姿态 | 谁用 | 怎么做 |
 |---|---|---|
-| 1. 纯工具（最小闭环） | 任何能讲 MCP 的 agent | `./deskop mcp` 挂进宿主 → 9 个工具；订阅用 `events` 工具长轮询 |
+| 1. 纯工具（最小闭环） | 任何能讲 MCP 的 agent | `./deskop mcp` 挂进宿主 → 9 个工具；订阅用 `events` 工具长轮询。**不强制关联任何 agent**：不带身份直发也行（全局名单、配额、三态结果照管）；`agents add` + agent/key 只是排队、独立配额、完成通知这些多 agent 功能的选件 |
 | 2. webhook 订阅（选接） | 常驻的 agent 服务 | 对方给一个收事件的 API → `deskop monitor on --webhook URL [--secret S]`；事件 JSON POST 过去，只带元数据（哪个会话、谁、内容、序号、时间），鉴权 `Authorization: Bearer <secret>`；回话按 HTTP 状态码：2xx 收下 / 404、410 没人 / 401、403、422 拒收（停） / 其余稍后重试 |
 | 3. 引擎托管（digital-life） | digital-life 生态 | 模块中心「从目录安装」读 `module.yaml`；引擎注入凭据，事件按实例订阅投递——对接由引擎侧完成，对模块来说只是又一种订阅方（`events/engine.py` 适配器） |
 
