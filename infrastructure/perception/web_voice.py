@@ -974,12 +974,15 @@ class WebVoiceSession:
             return False
         try:
             logger.info("TTS web push seq=%d %dKB: %r", seq, len(wav_bytes) // 1024, text[:20])
-            # 段落落 hub 历史（默认 played=True）：打断时 note_interrupted_at_seq
-            # 按 seq 回写未播状态——历史里"哪些播了哪些没播"可查（zhp 2026-11-08）
-            if seq is not None and seq >= 0:
-                self._record_history("agent_seg", text, seq=seq)
             push_json({"type": "tts_segment", "text": text, "seq": seq})
             fn(wav_bytes)
+            # 段落落 hub 历史（默认 played=True）：打断时 note_interrupted_at_seq
+            # 按 seq 回写未播状态——历史里"哪些播了哪些没播"可查（zhp 2026-11-08）。
+            # 推成功之后才记（2026-12-11 zhp「发送失败的应该是不播的」）：此前
+            # 先记后推，推送抛错=页面没收到这一段，历史里却挂着"已播"，刷新后
+            # 对话流把它当播过的段回放。
+            if seq is not None and seq >= 0:
+                self._record_history("agent_seg", text, seq=seq)
             # ── 壳模式播放活动窗（2026-11-05 zhp"有回声很明显"根治）──
             # TTS 播放发生在壳进程（cpal 扬声器），引擎本地播放标记和页面
             # 回报两条路都不通 → _tts_echo_suspect 恒 False → 回声覆盖率门
@@ -1095,10 +1098,11 @@ class WebVoiceSession:
             return False
         try:
             logger.info("TTS web push seq=%d (stream start): %r", seq, text[:20])
-            if seq is not None and seq >= 0:
-                self._record_history("agent_seg", text, seq=seq)
             push_json({"type": "tts_segment", "text": text, "seq": seq})
             push_json({"type": "tts_stream_start", "seq": seq, "rate": 24000})
+            # 历史落账在推送成功之后（同 _push_tts_send：发送失败的不挂"已播"）
+            if seq is not None and seq >= 0:
+                self._record_history("agent_seg", text, seq=seq)
             self._last_tts_sent_at = time.time()
             self._core_event("segment_sent", seq, text)   # 判定门核心（B3）：段进待播队列
             try:
@@ -3514,7 +3518,11 @@ class WebVoiceSession:
             or getattr(self, "interrupt_playback_open", True)
         ):
             self._cancel_recovery()
-        # 白字上屏（显示不等聚合）；注入进聚合窗口
+        # 定稿只更新队列里的文本版本，自己不触发任何显示/投递动作
+        # （2026-12-11 zhp：不存在独立于断句判断的「定准」环节——投递的
+        # 时候队列里是什么文本就投什么，定稿版已到用定稿版、没到用草稿，
+        # 迟到的不补）。何时投由 voice/gates/deliver.decide 断句判断决定，
+        # 通过后写通道→写事件→前端渲染一次完成（_emit_to_instance）。
         self._last_speech_at = time.time()
         self._sentence_total += 1
         # ── 链路计时锚点①：ASR 确认（说过回声/他人门禁的才是真人句）──
@@ -3544,7 +3552,6 @@ class WebVoiceSession:
             self._turn_timing["speech_end"] = max(t.get("speech_end", 0.0), cand)
             self._turn_timing["last_asr"] = now  # 断句口径锚点：最后确认句（2026-11-02 zhp）
         self._last_asr_activity_at = time.time()  # 确认句也是 ASR 流活动
-        self._push({"type": "sentence", "text": text})
         # ── 说话人切换硬隔断（2026-11-01 zhp："有明确间隔的应该硬隔断"）──
         # 多人环境（旁人连续聊天）里，句级声纹的说话人切换点就是 utterance
         # 边界：旁人接话瞬间把上一说话人的积压立即终断送出——用户的话不被
@@ -4683,6 +4690,22 @@ class WebVoiceSession:
                     # 静默唤醒折叠渲染（2026-11-05 zhp）：明细+触发句结构化下行，
                     # 前端触发句独立成气泡、收集明细收起可展开
                     _down["silent_meta"] = silent_meta
+                # 投递成功才收草稿（2026-12-11 zhp）：此前这条消息在云端
+                # 定稿到达时就发——定稿自己成了一道更前置的断句：草稿清了、
+                # 旧调试页把定稿句当确认句预览上了屏，而队列还在等停顿判断
+                # （10:58 定稿→出队 6s，"已渲染却没进事件"观感）。现在它
+                # 只在断句判断通过、通道行与事件都写入之后下发——页面上
+                # 看到的字一定在通道里。必须先于 event_sent 到：voice-
+                # console/voice-panel 收到它时把"正在说"预览泡摆好，紧接着
+                # 由 event_sent 转正成同一条；反序会多出一个孤儿预览泡。
+                # text=去说话人前缀的正文（与前端 event_sent 取 body 同规则）。
+                self._push({
+                    "type": "sentence",
+                    "text": (text[len(speaker_label) + 1:]
+                             if speaker_label
+                             and text.startswith(speaker_label + "：")
+                             else text),
+                })
                 self._push(_down)
                 # turn_done 空信号不落对话历史（2026-11-05 zhp"不能单独出现"）：
                 # 它只承担"分段后收尾唤醒"职责，落历史会以用户消息气泡回放

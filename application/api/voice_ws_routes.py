@@ -8,8 +8,10 @@
 
 下行消息（JSON）：
   {"type": "hello", "instance_id": ...}            连接成功（RTASR 已就绪）
-  {"type": "partial", "text": ...}                 实时字幕（豆包中间结果）
-  {"type": "sentence", "text": ...}                确认句（已进入聚合窗口）
+  {"type": "partial", "text": ...}                 实时字幕（豆包中间结果；草稿预览，不算投递）
+  {"type": "sentence", "text": ...}                这段话已投递（断句判断通过、通道行与事件
+                                                   都已写入；先于 event_sent 到，页面据此
+                                                   收起草稿。定稿到达时不再单独下发）
   {"type": "echo_dropped", "text": ...}            回声句被闸门丢弃
   {"type": "event_sent", "event_id":..., "text":...} utterance 已成事件（text=这段话全文）
   {"type": "agent_step", "name", "phase", "args", "result"}  执行步骤（思考/工具起止）

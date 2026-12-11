@@ -18,8 +18,11 @@ from infrastructure.perception.voice import keywords
 
 
 def _feed_fragments(text_value: str, chunk: int = 3):
-    """把完整 arguments JSON 按 chunk 字符切片喂入，模拟 SSE 碎片流。"""
-    raw = json.dumps({"text": text_value, "channel": ""}, ensure_ascii=False)
+    """把完整 arguments JSON 按 chunk 字符切片喂入，模拟 SSE 碎片流。
+
+    字段序同 send_message schema（channel 先于 text）：目的地门在正文开始
+    流动前就已打开，句子边流边出。"""
+    raw = json.dumps({"channel": "voice:zhp", "text": text_value}, ensure_ascii=False)
     stream = TextFieldSentenceStream()
     sentences: list[str] = []
     for i in range(0, len(raw), chunk):
@@ -31,7 +34,7 @@ def _feed_fragments(text_value: str, chunk: int = 3):
 def test_prefix_monotonic_and_complete():
     """前缀随输入增长单调不减；闭合后等于完整 text 值。"""
     value = "第一句。第二句，比较长所以会在逗号处断开。尾句"
-    raw = json.dumps({"text": value, "channel": ""}, ensure_ascii=False)
+    raw = json.dumps({"channel": "voice:zhp", "text": value}, ensure_ascii=False)
     stream = TextFieldSentenceStream()
     last = ""
     for i in range(0, len(raw), 2):
@@ -71,7 +74,9 @@ def test_offset_alignment_with_dispatch_slicing():
 def test_sentence_breaks():
     """句末标点立即断；逗号攒够 min_soft_len 才断；尾巴不吐。"""
     stream = TextFieldSentenceStream(min_soft_len=6)
-    raw = json.dumps({"text": "好的。这个任务我记下来了，稍后给你整理一份摘要。"}, ensure_ascii=False)
+    raw = json.dumps({"channel": "voice:zhp",
+                      "text": "好的。这个任务我记下来了，稍后给你整理一份摘要。"},
+                     ensure_ascii=False)
     for i in range(0, len(raw), 5):
         stream.feed(raw[i:i + 5])
         stream.pop_sentences()
@@ -88,6 +93,78 @@ def test_no_text_field_yet():
     assert stream.pop_sentences() == []
     stream.feed('nnel": "", "te')
     assert safe_text_prefix(stream._args) is None
+
+
+# ── 目的地门（2026-12-11 zhp「发送失败的应该是不播的」）──────────────────────
+
+
+def test_destination_gate_holds_until_target_known():
+    """text 先流、通道后到（模型没按字段序写）：通道值到齐之前一句不吐，
+    到齐后按原切句语义一次放行，emitted_chars 记账不变。"""
+    stream = TextFieldSentenceStream()
+    for frag in ('{"text": "第一句。第二句', '。第三句。', '"channel": "voi'):
+        stream.feed(frag)
+        assert not stream.destination_known
+        assert stream.pop_sentences() == []
+    stream.feed('ce:zhp"}')
+    assert stream.destination_known
+    assert stream.pop_sentences() == ["第一句。", "第二句。", "第三句。"]
+    assert stream.emitted_chars == len("第一句。第二句。第三句。")
+
+
+def test_destination_gate_opens_before_text_when_channel_first():
+    """schema 字段序 channel 先于 text：通道值一闭合门就开，首句照常边流边
+    出（逐句提前播报的首句时延不回退）。"""
+    stream = TextFieldSentenceStream()
+    stream.feed('{"channel": "cust')
+    assert not stream.destination_known
+    stream.feed('omer:zhp_voice", "text": "你好。')
+    assert stream.destination_known
+    assert stream.pop_sentences() == ["你好。"]
+
+
+def test_missing_or_empty_channel_keeps_gate_closed():
+    """没写通道/通道留空：send_message 必然发送失败（附候选清单）——发不
+    出去的消息不提前念，参数闭合也不开门（整条交给 dispatch 按发送结果）。"""
+    stream = TextFieldSentenceStream()
+    stream.feed('{"text": "好的。马上处理。"}')
+    assert not stream.destination_known
+    assert stream.pop_sentences() == []
+    stream2 = TextFieldSentenceStream()
+    stream2.feed('{"channel": "", "text": "好的。"}')
+    assert not stream2.destination_known
+    assert stream2.pop_sentences() == []
+
+
+def test_channel_array_keeps_gate_closed():
+    """通道数组（多目标）不是 string 目标：不提前念，dispatch 按各路发送
+    结果播（语音那一路在发送时出声）。"""
+    stream = TextFieldSentenceStream()
+    stream.feed('{"channel": ["voice:zhp", "feishu:dm:ou_1"], "text": "好的。')
+    stream.feed('"}')
+    assert not stream.destination_known
+    assert stream.pop_sentences() == []
+
+
+def test_escaped_channel_example_in_text_is_not_a_target():
+    """正文里举例通道写法（JSON 里引号必转义）不会被当成目标。"""
+    stream = TextFieldSentenceStream()
+    stream.feed('{"text": "例：{\\"channel\\": \\"feishu:dm:ou_1\\"} 就这样。')
+    assert not stream.destination_known
+    assert stream.pop_sentences() == []
+
+
+def test_raw_args_hides_unterminated_string_value():
+    """raw_args 不暴露流到一半的字符串值（目标甄别按正则取值，半截值会被
+    当成完整目标——'customer'/'fe' 误缴械实锤）；闭合后一次给全。"""
+    stream = TextFieldSentenceStream()
+    stream.feed('{"channel": "customer')
+    assert stream.raw_args == '{"channel": "'
+    stream.feed(':zhp_voice", "format": "mark')
+    assert stream.raw_args == '{"channel": "customer:zhp_voice", "format": "'
+    stream.feed('down", "text": "你')
+    assert stream.raw_args == (
+        '{"channel": "customer:zhp_voice", "format": "markdown", "text": "')
 
 
 def test_agent_dispatch_strips_prefix(monkeypatch):
@@ -349,13 +426,19 @@ def test_pipeline_order_and_speaker_off():
         assert vo._tts_queue.empty()                          # 不入队不合成
     # 两半都必须在 context 里：此前后半段裸 setattr，断言一失败 undo 不跑，
     # is_tts_enabled/_ensure_player 的替身泄漏进后续测试（全量套 4 连败实锤）。
-    with monkeypatch.context() as mp:
-        mp.setattr(vo, "is_tts_enabled", lambda iid=None: True)
-        mp.setattr(vo, "_ensure_player", lambda: None)
-        before = vo._next_seq
-        vo.speak("第一句", voice=_VOICE)
-        vo.speak("第二句", voice=_VOICE)
-        assert vo._next_seq == before + 2   # 发号单调递增（恢复续播账本键）
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(vo, "is_tts_enabled", lambda iid=None: True)
+            mp.setattr(vo, "_ensure_player", lambda: None)
+            before = vo._next_seq
+            vo.speak("第一句", voice=_VOICE)
+            vo.speak("第二句", voice=_VOICE)
+            assert vo._next_seq == before + 2   # 发号单调递增（恢复续播账本键）
+    finally:
+        # 发号会登记「已播文本」全局账本（回声自食闸的数据源）——不清理
+        # 则「第一句/第二句」泄漏进后续测试：别的用例投出的句子只要含这
+        # 几个字就被回声闸当自食丢弃（test_web_voice 3 连败实锤）。
+        vo.reset_played_ring_for_test()
 
 def test_stop_playback_sets_clear_watermark():
     """收口版契约：清空动作设水位（hub.drop_tts_from），在飞合成段在收货点
@@ -477,7 +560,11 @@ def test_stop_command_zero_threshold():
 
 def test_white_text_always_stops_playback():
     """zhp 规则：白字（成句确认）出现即停——不受打断闩锁限制、
-    段间间隙（标记闪断但 2s 内有播放信号）也要停。"""
+    段间间隙（标记闪断但 2s 内有播放信号）也要停。
+
+    停播是对插话的反应，不是投递：定稿到达不再单独上屏（2026-12-11
+    zhp：断句判断通过、投递成功才下发 sentence）——三景都只断言停播 +
+    句子照常进对话。"""
     from infrastructure.perception import web_voice as wv
     from infrastructure.perception.web_voice import WebVoiceSession
     from infrastructure.perception.config import PerceptionConfig
@@ -497,7 +584,7 @@ def test_white_text_always_stops_playback():
         sess._voiceprint_matched = True   # 用户本人（声纹判据：我说话才打断）
         sess._on_sentence("行行行小满，那你先停吧")
     assert stopped == [1]
-    assert {"type": "sentence", "text": "行行行小满，那你先停吧"} in pushed  # 白字照常
+    assert sess._buf.has_unflushed()          # 句子照常进对话（投递时才上屏）
 
     # 场景2：段间间隙——标记已闪断，但 2s 内有播放信号 → 照样停
     stopped.clear()
@@ -512,7 +599,7 @@ def test_white_text_always_stops_playback():
         sess._on_sentence("小满别念了听我说")
     assert stopped == [1]
 
-    # 场景3：彻底播完超过活动窗（2s）→ 不当回声丢弃，句子照常上屏；
+    # 场景3：彻底播完超过活动窗（2s）→ 不当回声丢弃，句子照常进对话；
     # 20s 滞后窗内确认句仍走真人停播检查（白字=确凿插话，停播调用无害）
     stopped.clear()
     sess._last_playback_signal_at = _time.time() - 5.0
@@ -522,7 +609,7 @@ def test_white_text_always_stops_playback():
     ):
         sess._voiceprint_matched = True
         sess._on_sentence("再帮我看看别的")
-    assert {"type": "sentence", "text": "再帮我看看别的"} in pushed
+    assert sess._buf.has_unflushed()
 
 
 def _mk_listener_session():

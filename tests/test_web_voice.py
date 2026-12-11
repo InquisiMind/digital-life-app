@@ -119,6 +119,66 @@ def test_sentence_emitted_with_quick_first_reply(cfg, marker):
     assert _ev["speaker"] == "说话人" and _ev["is_user"] is False
 
 
+def test_sentence_downlink_only_after_delivery(cfg):
+    """定稿不单独上屏（2026-12-11 zhp：不存在独立于断句判断的定准环节）。
+
+    云端定稿到达只更新队列里的文本版本——不下发 sentence；断句判断
+    放行、通道行与事件写入成功之后才下发，且先于 event_sent（旧调试页
+    靠这个顺序把"正在说"预览泡转正成同一条，反序会多出孤儿预览泡）。
+    """
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=7,
+    ), patch.object(web_voice, "is_tts_active", return_value=False):
+        session._on_sentence("帮我查个东西。")
+        session._flush_pending(force=False)     # 刚说完没停顿：判断不放行
+        assert not any(m.get("type") in ("sentence", "event_sent")
+                       for m in pushed)
+        assert session._buf.pending_content()
+        session._flush_pending(force=True)      # 判断通过 → 投递
+    kinds = [m["type"] for m in pushed
+             if m.get("type") in ("sentence", "event_sent")]
+    assert kinds == ["sentence", "event_sent"]
+    _s = next(m for m in pushed if m.get("type") == "sentence")
+    assert _s["text"] == "帮我查个东西。"       # 去说话人前缀的正文
+
+
+def test_tts_segment_history_recorded_only_after_push(cfg):
+    """TTS 段「已播」落账在推送成功之后（2026-12-11 zhp「发送失败的应该是
+    是不播的」）：推送抛错=页面没收到这一段，历史里不得挂着"已播"（刷新后
+    对话流会把它当播过的段回放）。整段口与流式口同一纪律。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    recorded: list[dict] = []
+
+    def _record(kind, text, *, seq=None):
+        recorded.append({"kind": kind, "text": text, "seq": seq})
+
+    def _gone(_wav):
+        raise RuntimeError("client gone")
+
+    def _gone_json(_msg):
+        raise RuntimeError("client gone")
+
+    session._record_history = _record
+    session._push_binary = _gone
+    assert session.push_tts_audio(b"RIFF", "你好。", seq=3) is False   # 二进制推送抛错
+    assert recorded == []
+    # 流式口：JSON 下行抛错（页面已断）
+    session._push_client = _gone_json
+    assert session.tts_stream_start(4, "第二段。") is False
+    assert recorded == []
+
+    session._push_client = pushed.append
+    session._push_binary = lambda _wav: None
+    assert session.push_tts_audio(b"RIFF", "你好。", seq=3) is True
+    assert session.tts_stream_start(4, "第二段。") is True
+    assert recorded == [{"kind": "agent_seg", "text": "你好。", "seq": 3},
+                        {"kind": "agent_seg", "text": "第二段。", "seq": 4}]
+
+
 def test_sentence_dropped_while_tts_active(cfg, marker):
     """TTS 播放中、内容像小满刚说的话（高覆盖）= 残余回声 → 丢弃，不 emit。"""
     marker("iid-x")

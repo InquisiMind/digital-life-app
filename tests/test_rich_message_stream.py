@@ -24,7 +24,7 @@ def test_safe_text_prefix_decodes_escapes():
 def test_pop_sentences_strip_default_trims():
     """旧行为（TTS 口语形态）：句界空白剥掉。"""
     s = TextFieldSentenceStream()
-    s.feed('{"text": "你好。\\n\\n第二句。"}')
+    s.feed('{"channel": "customer:zhp_voice", "text": "你好。\\n\\n第二句。"}')
     assert s.pop_sentences() == ["你好。", "第二句。"]
 
 
@@ -32,7 +32,7 @@ def test_pop_sentences_strip_false_keeps_whitespace():
     """T021：strip=False 保留空行/缩进原样——markdown 增量渲染靠它；
     emitted_chars 记账按原始前缀长度推进（与 prespeak 切片严格对齐）。"""
     s = TextFieldSentenceStream()
-    s.feed('{"text": "第一段。\\n\\n  - 项目一\\n"}')
+    s.feed('{"channel": "customer:zhp_voice", "text": "第一段。\\n\\n  - 项目一\\n"}')
     got = s.pop_sentences(strip=False)
     assert "".join(got) == "第一段。\n\n  - 项目一\n", got
     assert "\n" in got, "裸空行句子必须原样保留（strip=False 的意义所在）"
@@ -83,7 +83,8 @@ def test_agent_sniffs_format_before_text(monkeypatch):
     ag = _make_agent()
     _patch_voice_env(monkeypatch, hub)
 
-    _feed(ag, '{"format": "markdown",', ' "text": "## 标题\\n\\n第一段。')
+    _feed(ag, '{"channel": "customer:zhp_voice", "format": "markdown",',
+          ' "text": "## 标题\\n\\n第一段。')
     assert hub.events, hub.events
     assert all(e.get("type") == "reply_delta" for e in hub.events)
     assert hub.events[0].get("format") == "markdown"
@@ -96,7 +97,7 @@ def test_agent_no_format_key_when_absent(monkeypatch):
     hub = _FakeHub()
     ag = _make_agent()
     _patch_voice_env(monkeypatch, hub)
-    _feed(ag, '{"text": "你好。"}')
+    _feed(ag, '{"channel": "customer:zhp_voice", "text": "你好。"}')
     assert hub.events and all("format" not in e for e in hub.events)
 
 
@@ -105,7 +106,7 @@ def test_agent_no_format_misfire_from_body(monkeypatch):
     hub = _FakeHub()
     ag = _make_agent()
     _patch_voice_env(monkeypatch, hub)
-    _feed(ag, '{"text": "用户问 format 参数怎么用。"}')
+    _feed(ag, '{"channel": "customer:zhp_voice", "text": "用户问 format 参数怎么用。"}')
     assert hub.events and all("format" not in e for e in hub.events)
 
 
@@ -114,7 +115,7 @@ def test_agent_streaming_across_fragments(monkeypatch):
     hub = _FakeHub()
     ag = _make_agent()
     _patch_voice_env(monkeypatch, hub)
-    _feed(ag, '{"format": "markdown",')
+    _feed(ag, '{"channel": "customer:zhp_voice", "format": "markdown",')
     assert hub.events == []          # text 还没开始 → 无事件
     _feed(ag, ' "text": "第一段。\\n\\n第二')
     assert [e["text"] for e in hub.events] == ["第一段。", "\n", "\n"]

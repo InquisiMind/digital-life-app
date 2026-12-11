@@ -313,7 +313,9 @@ def test_prespeak_boundary_pushes_reply_delta_only():
          patch("infrastructure.config.get_app_instance_id", return_value="inst-d"), \
          patch.object(hub, "push_json_event", _capture), \
          patch("infrastructure.perception.voice_output.speak", spoken_ok):
-        agent._maybe_voice_early_speak(0, "send_message", '{"text": "你好。今天聊')
+        # 字段序同 schema（channel 先于 text）：目的地已知，句子按边界推显示
+        agent._maybe_voice_early_speak(
+            0, "send_message", '{"channel": "customer:zhp_voice", "text": "你好。今天聊')
         agent._maybe_voice_early_speak(0, "send_message", '得开心。')
     assert deltas == ["你好。", "今天聊得开心。"]   # 显示信号=句子边界全量
     assert spoken == []                             # 预播不发声（播报归 express 成功后）

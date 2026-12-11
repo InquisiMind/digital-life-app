@@ -8,6 +8,15 @@
 只做一件事：从**累积的** arguments JSON 片段里，安全地解码 ``text`` 字段的最长
 前缀。安全 = 不会停在转义序列中间（``\\"`` / ``\\uXXXX`` 被切断时回退到上一个
 边界），因此前缀随输入增长单调不减，可作"TTS 已播前缀长度"的记账依据。
+
+目的地门（2026-12-11 zhp「发送失败的应该是不播的」）：句子再完整，不知道这条
+消息发给谁之前也不吐——发飞书/客户文字版的消息被当成语音回复念出来，根因就是
+text 先于 channel 流出，首句在看到通道之前已经出声（日志实锤：缴械时已念
+46/117/163/449 字）。发给谁确定 = 顶层 channel/chat_id 的非空字符串值完整
+到达。没写通道不算（send_message 通道留空=发送失败附候选清单，发不出去的
+消息不提前念，整条交给 dispatch 按发送结果处理）；数组形态（多目标）同理。
+schema 把 channel 排在 text 之前（见 action_tools.send_message），常规路径下
+门在正文开始流动前就已打开，逐句提前播报的首句时延不变。
 """
 from __future__ import annotations
 
@@ -21,6 +30,8 @@ _SENTENCE_END = "。！？!?；;"
 # 缓冲内软句界（逗号/顿号）：攒够 min_soft_len 字才切，避免碎句连播
 _SOFT_BREAK = "，、,"
 _TEXT_KEY_RE = re.compile(r'"text"\s*:\s*"')
+# 目的地键（顶层非空 string 值）：值必须有闭合引号才算到达——半截值不匹配
+_TARGET_RE = re.compile(r'"(?:channel|chat_id)"\s*:\s*"((?:[^"\\]|\\.)+)"')
 
 # \u 转义按 4 个 hex 解码
 _SIMPLE_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
@@ -73,6 +84,8 @@ class TextFieldSentenceStream:
                 tts_speak(sentence)          # 提前播报
         # 流结束后剩余未成句的尾巴不吐——由工具正式执行时播（见
         # voice prespeak offset：_send_voice_local 剥离已播前缀）
+
+    发给谁确定之前（destination_known）不吐句：见模块文档「目的地门」。
     """
 
     def __init__(self, *, min_soft_len: int = 18) -> None:
@@ -80,6 +93,10 @@ class TextFieldSentenceStream:
         self._min_soft_len = min_soft_len
         self._pending = ""          # 已解码、未成句的缓冲
         self._emitted_chars = 0     # 已吐出总字符数（= prespeak offset）
+        # 字符串扫描状态（feed 里增量推进，见 _scan；raw_args 据此截断）
+        self._open_quote = -1       # 未闭合字符串的开引号下标（-1=没有）
+        self._esc = False           # 未闭合字符串里上一字符是否为转义符
+        self._dest_seen = False     # 顶层 channel/chat_id 完整非空值已到达
 
     @property
     def emitted_chars(self) -> int:
@@ -87,11 +104,49 @@ class TextFieldSentenceStream:
 
     @property
     def raw_args(self) -> str:
-        """已积累的原始 arguments 文本（目标甄别用：channel/chat_id 甄别提前播报）。"""
-        return self._args
+        """已到达且完整的原始 arguments 文本（目标甄别/格式嗅探用）。
+
+        未闭合的字符串值不暴露（截到它的开引号为止），闭合后一次给全。
+        消费方按正则取 ``"channel": "…"`` 的值时没有"值到齐了没有"的信息：
+        ``customer`` 是 ``customer:zhp_voice`` 流到一半，会被当成完整目标——
+        2026-12-10/11 实锤 9 次误缴械（'customer' / 'fe'）。本模块对 text 值
+        本来就只暴露安全前缀（safe_text_prefix），这里是同一条纪律。"""
+        if self._open_quote < 0:
+            return self._args
+        return self._args[:self._open_quote + 1]
+
+    @property
+    def destination_known(self) -> bool:
+        """这条消息发给谁是否已经确定（目的地门）。
+
+        True = 顶层 channel/chat_id 的非空字符串值完整到达。只认 string：
+        没写通道/留空=send_message 必然发送失败（附候选清单），发不出去的
+        消息不提前念；数组形态（多目标）同样交给 dispatch 按发送结果播。
+        正文里举例通道写法不会误命中：JSON 字符串里的引号必须转义
+        （``\\"channel\\"``），键名后紧跟的是反斜杠，正则要求紧贴未转义的
+        引号。是不是语音通道不在这里判（agent 侧目标甄别，缴械非语音目标）。"""
+        if not self._dest_seen:
+            self._dest_seen = _TARGET_RE.search(self._args) is not None
+        return self._dest_seen
 
     def feed(self, fragment: str) -> None:
         self._args += fragment
+        self._scan(fragment)
+
+    def _scan(self, fragment: str) -> None:
+        """逐字符推进字符串开合扫描（每个字符只看一次），喂 raw_args 截断。"""
+        base = len(self._args) - len(fragment)
+        for i, ch in enumerate(fragment):
+            if self._open_quote >= 0:
+                if self._esc:
+                    self._esc = False
+                elif ch == "\\":
+                    self._esc = True
+                elif ch == '"':
+                    self._open_quote = -1
+                continue
+            if ch == '"':
+                self._open_quote = base + i
 
     def pop_sentences(self, strip: bool = True) -> list[str]:
         """吐出已完成的 text 前缀句子。
@@ -110,9 +165,15 @@ class TextFieldSentenceStream:
         边界（emitted_chars 推进后的值，含被 strip 掉的空白）——逐句提交
         （B5b）做失败重试对账时，按句记账偏移必须落在句界上，批次粒度的
         emitted_chars 末值切不到中间句。pop_sentences 是本方法的薄包装。
+
+        目的地门：发给谁还没确定（destination_known=False）时一句不吐，
+        也不动缓冲——已解码的增量留在原处，门一开按原切句语义一次放行，
+        emitted_chars 记账不受影响。
         """
         prefix = safe_text_prefix(self._args)
         if prefix is None:
+            return []
+        if not self.destination_known:
             return []
         # 已见过的解码文本 = 已吐出 + 待成句缓冲；只处理新增量
         seen = self._emitted_chars + len(self._pending)

@@ -1651,7 +1651,20 @@ registry.register(
         ),
         "parameters": {
             "type": "object",
+            # 字段序=模型流式吐参数的先后，两条契约都靠它：channel 先于
+            # text——语音逐句提前播报要在念出第一个字之前知道这条消息发给
+            # 谁（tool_stream 目的地门；2026-12-11 zhp「发送失败的应该是不播
+            # 的」）；format 先于 text——格式嗅探要在正文开始流动前锁死
+            # （007 T020）。
             "properties": {
+                "channel": {
+                    "type": ["string", "array"],
+                    "description": (
+                        "目标通道 ID（必填，取自上下文/联系人/日程里给的 ID），"
+                        "传数组=一次发多个（如语音+飞书留文字版），任一被拦截则中止剩余。"
+                        "留空直接发送失败（附候选清单），不会自动猜目标。"
+                    ),
+                },
                 "format": {
                     "type": "string",
                     "default": "text",
@@ -1665,14 +1678,6 @@ registry.register(
                 "text": {
                     "type": "string",
                     "description": "要说的话。@某人直接在文本里写 @名字（如 @张三），系统自动解析",
-                },
-                "channel": {
-                    "type": ["string", "array"],
-                    "description": (
-                        "目标通道 ID（必填，取自上下文/联系人/日程里给的 ID），"
-                        "传数组=一次发多个（如语音+飞书留文字版），任一被拦截则中止剩余。"
-                        "留空直接发送失败（附候选清单），不会自动猜目标。"
-                    ),
                 },
                 "attachments": {
                     "type": "array",

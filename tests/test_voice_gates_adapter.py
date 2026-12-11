@@ -240,7 +240,9 @@ def test_floor_sentence_without_partials_interrupts(cfg, stops):
     _agent_speaking(s)
     s._on_sentence("我想问一下天气。", 0, 1500)
     stops.assert_called_once_with(instance_id=IID)
-    assert any(m.get("type") == "sentence" for m in pushed)       # 文字照常上屏
+    # 定稿不单独上屏（2026-12-11 zhp：断句判断通过、投递成功才下发
+    # sentence）——此刻只有停播反应，显示/投递都还没发生
+    assert not any(m.get("type") == "sentence" for m in pushed)
     assert s._buf.has_unflushed()               # 照常进对话
 
 
