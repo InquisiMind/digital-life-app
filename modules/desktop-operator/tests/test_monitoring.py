@@ -382,6 +382,24 @@ def test_when_the_engine_cannot_be_reached_monitoring_does_not_start(tmp_path) -
     assert operator._watching is False and operator.watcher._thread is None and gateway.load_sink(tmp_path) is None
 
 
+def test_the_handover_payload_with_kind_and_secret_passes_validation(tmp_path) -> None:
+    """交接口信（_hand_over 发的）带 kind/secret，必须登记在工具参数表里。
+
+    12-11 实证：解耦加了订阅方种类却没登记参数表，交接全被 bad_params 拒——
+    托管服务杀了之后监控再也交不回来。"""
+    operator = standby(tmp_path)
+    try:
+        hand = {"kind": "engine", "url": ENGINE.url, "origin": "handover", "token": ENGINE.token, "secret": ""}
+        result = operator.dispatch("monitor_on", hand, caller=HUMAN)
+        assert result["ok"] and result["result"]["origin"] == "handover"
+        assert operator.dispatch("monitor_off", {}, caller=HUMAN)["ok"]
+        hook = dict(hand, kind="webhook", url="http://127.0.0.1:9000/hook", secret="k")
+        result = operator.dispatch("monitor_on", hook, caller=HUMAN)
+        assert result["ok"] and result["result"]["kind"] == "webhook"
+    finally:
+        operator.close()
+
+
 def test_a_managed_service_refuses_a_handover_and_a_keeper_only_takes_back_its_own(tmp_path) -> None:
     operator = standby(tmp_path)
     hand = {"url": ENGINE.url, "token": "other", "origin": "handover"}

@@ -532,7 +532,8 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
     竖向：从种子带向上下各找一条横贯板宽的 1px 边线（_plate_edges），量出板的真实
     上下缘。12-10 同事机教训：高度写死 0.845-0.93，对方输入框更高，第一行字落在
     框外读不到→假阴性→撤字重打。量不到边线就退回比例档，找不到白段返回 None。
-    返回 (可见框, 右缘是否被截断)——内嵌面板/别的窗盖住右半时白带右缘自然缩短。
+    返回 (可见框, 右缘是否被截断, 板缘是否实测到)——内嵌面板/别的窗盖住右半时白带右缘自然缩短；
+    第三位是给「拿框顶当板缘」的调用方的提醒：False 时框顶只是种子带的位置。
     """
     left, top, right, bottom = screen.win
     width, height = right - left, bottom - top
@@ -574,21 +575,25 @@ def input_strip(screen: CVScreen) -> tuple[Box, bool] | None:
                 measured = (top + top_px / sy, top + bot_px / sy)
         if measured is not None:
             box = (left_pt, measured[0], right_edge_pt, measured[1])
-        else:
-            box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
-        return box, truncated
+            return box, truncated, True
+        # 量不到边线：退回种子带比例框。框顶只是带宽的位置，不是板缘——
+        # 谁拿它当板顶用谁就被骗（12-11 语音提示态：框顶 0.845 窗高比布局档
+        # 下界还深，气泡区因此伸进板里，占位提示被读成消息）。measured=False
+        # 就是在提醒这件事。
+        box = (left_pt, top + 0.845 * height, right_edge_pt, top + 0.93 * height)
+        return box, truncated, False
     return None
 
 
 
 
-PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音"}
+PLACEHOLDERS = {"长按鼠标语音输入", "输入消息", "长按鼠标语音", "长按触控板语音输入"}
 
 
 def _placeholderish(value: str) -> bool:
     """占位提示过滤：OCR 读它必有噪字（实测「语音」读成「语普」），精确集合匹配会漏。
 
-    同长错至多 2 字、或互相包含，都算占位。真草稿撞上这三条短语的概率可忽略。
+    同长错至多 2 字、或互相包含，都算占位。真草稿撞上这几条短语的概率可忽略。
     """
     text = (value or "").replace(" ", "").replace("\n", "")
     if not text:
@@ -698,8 +703,11 @@ def messages(screen: CVScreen, chat_name: str | None = None) -> list[ChatMessage
     bubble_top, bubble_bottom = bubbles_box[1], bubbles_box[3]
     # 消息区下界跟着输入板走：布局档的比例下界（0.82 窗高）在输入框拉高后伸进板里，
     # 草稿会被读成一条消息（12-10 主人拉高板后板顶 663、比例下界 848）。板量到就截到板顶。
+    # 只信实测板顶：种子带框顶（0.845 窗高）是带的位置不是板缘，没有资格收窄气泡区
+    # （12-11 语音提示态实证：板缘量不到时提示行落进布局档下界之内被读成 left 消息）。
+    # 量不到板的那段靠下面的占位过滤兜——输入区的一切文本都不是消息。
     found = input_strip(screen)
-    if found is not None:
+    if found is not None and found[2]:
         bubble_bottom = min(bubble_bottom, found[0][1] - 2.0)
         bubbles_box = (bubbles_box[0], bubbles_box[1], bubbles_box[2], bubble_bottom)
     chat_center = (chat_box[0] + chat_box[2]) / 2
@@ -723,6 +731,9 @@ def messages(screen: CVScreen, chat_name: str | None = None) -> list[ChatMessage
         if not group:
             return
         text = " ".join(line.text for line in group)
+        if _placeholderish(text):
+            group, group_box, group_side = [], None, None
+            return   # 输入区的占位/提示（「输入消息」「长按触控板 语音输入」…）不是消息
         l = min(line.box[0] for line in group)
         t = min(line.box[1] for line in group)
         r = max(line.box[2] for line in group)

@@ -320,7 +320,7 @@ def test_input_strip_found_by_feature() -> None:
     screen = make_screen(img, world)
     found = cv_snapshot.input_strip(screen)
     assert found is not None
-    box, truncated = found
+    box, truncated, measured = found
     assert box[0] == pytest.approx(505.0, abs=3.0)
     assert box[2] == pytest.approx(930.0, abs=3.0)   # 白带的可见右缘=第一个非白物（合成里是发送键；真窗是框右缘）
     assert not truncated
@@ -338,10 +338,52 @@ def test_input_strip_measures_a_taller_plate() -> None:
     screen = make_screen(img, world)
     found = cv_snapshot.input_strip(screen)
     assert found is not None
-    box, _ = found
-    assert box[1] == pytest.approx(plate[1], abs=2.0)
+    box, _, measured = found
+    assert measured and box[1] == pytest.approx(plate[1], abs=2.0)
     assert box[3] == pytest.approx(plate[3], abs=2.0)
     assert cv_snapshot.input_state(screen).value == "草稿一句"
+
+
+def test_input_strip_says_when_the_plate_top_is_only_a_seed_band() -> None:
+    """量不到板缘时明说：框顶只是种子带的位置，不是板缘（12-11 幻影事件的教训）。
+
+    语音提示态下面板没有可量的边线结构，input_strip 退回比例框——调用方得知道
+    这个框顶是编的，不能拿去当板缘收窄气泡区。"""
+    img, world = chat_scene()
+    found = cv_snapshot.input_strip(make_screen(img, world))
+    assert found is not None and found[2] is False          # 没画边线：量不到
+    img, world = chat_scene(border=True)
+    found = cv_snapshot.input_strip(make_screen(img, world))
+    assert found is not None and found[2] is True           # 画了边线：实测到
+
+
+def test_messages_never_report_the_input_hint() -> None:
+    """输入区的占位提示（「长按触控板 语音输入」）不是消息，量没量到板都不能出树。
+
+    12-11 幻影事件：提示常驻后一显一隐，基线一变就当 left 消息报给 agent。
+    两层各管一段：量到板缘靠截（板顶之下的都不看），量不到靠占位过滤。"""
+    hint = "长按触控板 语音输入"
+    plate = (505.0, 660.0, 960.0, 800.0)                     # 比布局档下界（0.82 窗高=676.5）更高的板
+    # 板缘实测：截到板顶，提示（在板顶之下）根本不进识别带
+    img, world = chat_scene(plate=plate, border=True, draft_cy=672.0)
+    world = [(hint, 700.0, 672.0) if text == "草稿一句" else (text, x, y) for text, x, y in world]
+    msgs = cv_snapshot.messages(make_screen(img, world), "甲乙对话")
+    assert all("语音输入" not in m.text for m in msgs)
+    # 板缘量不到：提示行落进布局档下界之内，靠占位过滤兜住
+    img, world = chat_scene(plate=plate, border=False, draft_cy=672.0)
+    world = [(hint, 700.0, 672.0) if text == "草稿一句" else (text, x, y) for text, x, y in world]
+    screen = make_screen(img, world)
+    msgs = cv_snapshot.messages(screen, "甲乙对话")
+    assert all("语音输入" not in m.text for m in msgs)
+    assert any(m.text == "再一条" for m in msgs)             # 别误伤真消息
+    assert cv_snapshot.input_state(screen).value is None     # 草稿读数同样不认提示
+
+
+def test_placeholder_fuzzy_covers_the_trackpad_variant() -> None:
+    assert cv_snapshot._placeholderish("长按触控板 语音输入")
+    assert cv_snapshot._placeholderish("长按鼠标语音输入")
+    assert cv_snapshot._placeholderish("长按触控板语普输入")   # OCR 噪字
+    assert not cv_snapshot._placeholderish("约好三点碰头")
 
 
 def test_input_strip_measures_a_short_plate() -> None:
@@ -349,7 +391,7 @@ def test_input_strip_measures_a_short_plate() -> None:
     plate = (505.0, 720.0, 960.0, 780.0)
     img, world = chat_scene(plate=plate, border=True, draft_cy=750.0)
     screen = make_screen(img, world)
-    box, _ = cv_snapshot.input_strip(screen)
+    box, _, _m = cv_snapshot.input_strip(screen)
     assert box[1] == pytest.approx(plate[1], abs=2.0)
     assert box[3] == pytest.approx(plate[3], abs=2.0)
 
@@ -358,7 +400,7 @@ def test_input_strip_falls_back_when_no_border_lines() -> None:
     """没有边线可量（贴纸背景/半绘帧）：退回比例档，不报错、不把框量到天上去。"""
     img, world = chat_scene()   # 不画边线
     screen = make_screen(img, world)
-    box, truncated = cv_snapshot.input_strip(screen)
+    box, truncated, _measured = cv_snapshot.input_strip(screen)
     assert box[1] == pytest.approx(0.845 * H, abs=1.0)
     assert box[3] == pytest.approx(0.93 * H, abs=1.0)
 
@@ -371,7 +413,7 @@ def test_input_strip_follows_a_rescaled_window() -> None:
     screen = cv_snapshot.open_screen(make_frame(img, target), WorldOCR(world))
     found = cv_snapshot.input_strip(screen)
     assert found is not None
-    box, _ = found
+    box, _, _measured = found
     assert box[1] == pytest.approx(plate[1], abs=3.0)
     assert box[3] == pytest.approx(plate[3], abs=3.0)
 

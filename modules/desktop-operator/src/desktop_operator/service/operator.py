@@ -170,7 +170,8 @@ TOOLS: dict[str, Tool] = {
     "resume": Tool("（只有人）解除急停。", {}, human_only=True),
     "ping": Tool("服务在不在。", {}),
     "monitor_on": Tool("（只有人）开始监控：盯事件名单里的会话，来了消息就推给引擎。不带 token 时向引擎登记换取。",
-                       {"url": "引擎地址", "token": "令牌；省略就向引擎换", "origin": "这一路监控是谁开的（内部用）"}, human_only=True),
+                       {"url": "引擎地址或订阅方 URL", "token": "令牌；省略就向引擎换", "origin": "这一路监控是谁开的（内部用）",
+                        "kind": "订阅方种类：engine 或 webhook", "secret": "webhook 的 Bearer 密钥"}, human_only=True),
     "monitor_off": Tool("（只有人）停止监控，常驻服务接着待命。", {"origin": "只收回这一路开的监控"}, human_only=True),
 }
 
