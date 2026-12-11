@@ -25,13 +25,14 @@ from desktop_operator.errors import NotAllowed, OperatorError
 from desktop_operator.events.gateway import (DEFAULT_GATEWAY, EVENT_TYPE, EVENT_TYPE_SEND, ORIGINS, Gateway, GatewayError,
                                              clear_gateway, normalize_url, push_event, push_event_to, register, save_gateway)
 from desktop_operator.events.inbox import Inbox
+from desktop_operator.events.ledger import SentLedger
 from desktop_operator.events.pusher import EventPusher
 from desktop_operator.events.watcher import Poll, SessionWatcher
 from desktop_operator.queue.agents import Agent, AgentStore
 from desktop_operator.queue.send_queue import QUEUED, TERMINAL, SendQueue
 from desktop_operator.routing.bindings import BindingStore
 from desktop_operator.routing.delivery import RoutedPusher
-from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask, text_hash
+from desktop_operator.safety.policy import ALLOW, ChatPolicy, Quota, mask
 from desktop_operator.safety.state import ExclusiveLock, SendLog, StopToken, Tracer
 from desktop_operator.scene import Scene
 from wechat_perception.objc_pool import autorelease
@@ -211,11 +212,12 @@ class Operator:
         self._load_grants()
         stamps, last = self.send_log.stamps()
         self.quota.restore(stamps, last)
+        self._ledger = SentLedger(self.home / "sent_ledger.json")  # 一份实例两处用：监听认自家、读回认右侧
         self.watcher = SessionWatcher(
             self._poll, self.inbox, policy=config.events, allowed=self.policy.allows_events,
             clock=monotonic, sleep=sleep, guard=self._op, interval=self._poll_interval,
             baseline_path=self.home / "watch_baseline.json",
-            outbox_path=self.home / "own_outbox.jsonl",
+            ledger=self._ledger,
             # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
             wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
         )
@@ -377,10 +379,12 @@ class Operator:
         # 这一回没截到图（没有录屏权限、助手编不出来）时左右留空，自己发过的再按发送记录标成右侧。
         tail = driver.read_tail(name, limit=_int(limit, 10), pixels=True)
         framed = bool(tail.pop("framed", False))
-        known = self.send_log.sent_hashes(since=self._clock() - 86400) if self.send_log is not None else {}
         for message in tail["messages"]:
-            if message.get("role") is None and message.get("kind") == "text" and text_hash(message.get("text") or "") in known:
-                message["role"], message["role_source"] = "right", "outbox"
+            # 左右判不出时按台账认领：我们在这个会话里发过这段字就是右侧。台账按会话记
+            # 发过的每条字、没有时间窗（旧的 24 小时发送记录窗在跟盲区赛跑，隔夜就认不
+            # 回来了）；严格同文才认，标错一侧会骗到读的人，不搞模糊比对。
+            if message.get("role") is None and message.get("kind") == "text" and self._ledger.has_exact(name, message.get("text") or ""):
+                message["role"], message["role_source"] = "right", "ledger"
         tail["role_source"] = "pixels" if framed else "none"
         return tail
 

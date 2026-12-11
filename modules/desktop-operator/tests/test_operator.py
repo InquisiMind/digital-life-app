@@ -143,8 +143,8 @@ def test_reading_the_open_chat_obeys_the_lists_too(tmp_path) -> None:
     assert read["chat"] == FTS and [m["text"] for m in read["messages"]] == ["早", "晚"] and read["switched"] is False
 
 
-def test_sides_come_from_pixels_and_the_outbox_only_fills_the_gaps(tmp_path) -> None:
-    """截图交给截图助手（帧源配的是 helper）。截不到图时左右留空、自己发过的按发送记录标成右侧；截到了就以像素为准。"""
+def test_sides_come_from_pixels_and_the_ledger_only_fills_the_gaps(tmp_path) -> None:
+    """截图交给截图助手（帧源配的是 helper）。截不到图时左右留空、自己发过的按台账标成右侧；截到了就以像素为准。"""
     operator, world, _, _ = make(tmp_path, World(current=FTS))
     driver = operator._require()
     frames = driver.perceiver.frames
@@ -153,7 +153,7 @@ def test_sides_come_from_pixels_and_the_outbox_only_fills_the_gaps(tmp_path) -> 
     out = operator.dispatch("read_chat", {"limit": 10}, caller=AGENT)["result"]
     assert frames.captures == 1 and out["role_source"] == "none" and "framed" not in out  # 假的帧源截不到，但确实去截了
     assert [(m["text"], m["role"], m["role_source"]) for m in out["messages"]] == [
-        ("早", None, ""), ("晚", None, ""), ("我发的", "right", "outbox")]
+        ("早", None, ""), ("晚", None, ""), ("我发的", "right", "ledger")]
     world.chats[FTS].append(("left", "我发的"))  # 对方原样回了一句一样的：截不到图就分不出来，也会被认成我们发的
     again = operator.dispatch("read_chat", {"limit": 1}, caller=AGENT)["result"]["messages"]
     assert again[-1]["role"] == "right" and len(again) == 1
@@ -163,7 +163,7 @@ def test_sides_come_from_pixels_and_the_outbox_only_fills_the_gaps(tmp_path) -> 
         {"role": None, "kind": "text", "text": "我发的", "role_source": "", "clipped": False}]}  # type: ignore[method-assign]
     out = operator.dispatch("read_chat", {"limit": 10}, caller=AGENT)["result"]
     assert out["role_source"] == "pixels"
-    assert [(m["role"], m["role_source"]) for m in out["messages"]] == [("left", "pixels"), ("right", "outbox")]
+    assert [(m["role"], m["role_source"]) for m in out["messages"]] == [("left", "pixels"), ("right", "ledger")]
     assert operator.dispatch("status", caller=AGENT)["result"]["capture"]["mode"] == "helper"
 
 

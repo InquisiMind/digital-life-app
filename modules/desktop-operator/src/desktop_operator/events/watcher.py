@@ -8,7 +8,12 @@
 - 当前打开的会话（而且在事件白名单里）的气泡列表尾巴上多了几条 → 带全文的事件。
   新消息来了列表不滚动，只在尾巴上加，所以拿上一轮的尾巴去对新一轮的开头，对上了才报，对不上就重新立基线。
 
-自己刚发出去的消息也会改预览、也会出现在气泡列表里，要拿发件箱对一下，不当成入站。
+「这条字是谁的」和「这条字是不是新来的」分开判。谁的是台账问题（SentLedger，按会话
+记我们发过的每条字，无时间窗）：自家刚发的会改预览、也会出现在气泡列表里，查到台账
+就不当入站；盲区（窗口被盖住/锁屏）会跨过自家发送，行状态停在发送之前，恢复可读的
+第一拍会把自家旧消息当新动静——按时间过期的短窗拦不住（12-11 实证：02:47 自家测试
+消息，10:25 被当 preview 叫醒了 agent）。是不是新的归结构信号（角标增量、气泡尾巴、
+时间列），台账不掺和：收到的消息不按"见过就不报"去重，同文发两遍会吞掉真的第二条。
 新消息会让会话浮到列表顶部，所以只盯可见的这几行就够，不用滚动列表。
 """
 
@@ -27,13 +32,13 @@ from typing import Any
 
 from desktop_operator.config import EventPolicy
 from desktop_operator.events.inbox import MESSAGE, PREVIEW, InboundEvent, Inbox
+from desktop_operator.events.ledger import SentLedger
 from wechat_perception.objc_pool import autorelease
 
 logger = logging.getLogger(__name__)
 
 SENDER_RE = re.compile(r"^\s*(.+?)\s*[:：]\s*(.*)$", re.S)
 URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
-OWN_WINDOW_S = 120.0
 BASELINE_MAX_AGE_S = 86400.0
 """消息基线最多接续一天。超过就当全新开始：多天前的尾巴接着比，会把几天前的旧消息当新报。"""
 
@@ -148,7 +153,7 @@ class SessionWatcher:
                  interval: Callable[[], float] | None = None,
                  baseline_path: Path | None = None,
                  wake_on_own_chats: frozenset[str] = frozenset(),
-                 outbox_path: Path | None = None) -> None:
+                 ledger: SentLedger | None = None) -> None:
         self._source = source
         self._interval = interval
         self._guard = guard if guard is not None else nullcontext()
@@ -164,88 +169,25 @@ class SessionWatcher:
         self._pending: dict[str, _Pending] = {}
         self._baseline_path = baseline_path
         self._last_chat, self._last_messages = _load_baseline(baseline_path)
-        self._outbox_path = outbox_path
-        self._outbox_lock = threading.Lock()
-        self._outbox: list[tuple[str, str, float]] = self._load_outbox(outbox_path)
+        self._ledger = ledger if ledger is not None else SentLedger(None)
         self._primed = False
         self._step: list[InboundEvent] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.stats = {"ticks": 0, "errors": 0, "ignored_chats": 0, "self_filtered": 0, "resets": 0, "emitted": 0}
 
-    # ---- 发件箱 ----------------------------------------------------------------------------
+    # ---- 台账（自家发送） --------------------------------------------------------------------
 
     def note_sent(self, chat: str, text: str) -> None:
-        """记下我们自己发的一条。之后两分钟里，这个会话里和它一样的变化都不算入站。
-        同时落盘：发件箱原本只在内存，服务重拉即空，重启后头两分钟自家发的消息
-        会被当成新见到的入站推给宿主（12-10 T4 实证：重拉后自家气泡反过来叫醒了小满）。"""
-        with self._outbox_lock:
-            self._outbox.append((chat, text, self._clock()))
-            cutoff = self._clock() - OWN_WINDOW_S
-            self._outbox = [item for item in self._outbox if item[2] >= cutoff]
-        if self._outbox_path is not None:
-            try:
-                with self._outbox_lock, open(self._outbox_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"chat": chat, "text": text, "ts": time.time()}, ensure_ascii=False) + "\n")
-            except OSError:
-                pass  # 落盘失败只丢重启后的过滤，不丢在线过滤
-
-    def _load_outbox(self, path: Path | None) -> list[tuple[str, str, float]]:
-        """启动时把墙钟上还新鲜的发件条目载回来（monotonic 时基不同，统一记成 now——
-        能进这份名单的本来就是两分钟内的事）。文件顺手裁短，只留新鲜行。"""
-        if path is None:
-            return []
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return []
-        now_wall = time.time()
-        kept: list[tuple[str, str, float]] = []
-        fresh_lines: list[str] = []
-        for line in lines:
-            try:
-                entry = json.loads(line)
-                ts_wall = float(entry["ts"])
-            except (ValueError, KeyError, TypeError):
-                continue
-            if now_wall - ts_wall > OWN_WINDOW_S + 60.0:
-                continue
-            fresh_lines.append(line)
-            kept.append((str(entry.get("chat", "")), str(entry.get("text", "")), self._clock()))
-        try:
-            path.write_text("\n".join(fresh_lines) + ("\n" if fresh_lines else ""), encoding="utf-8")
-        except OSError:
-            pass
-        return kept
+        """记下我们自己发的一条。台账按会话记发过的每条字，没有时间窗：这个会话里
+        同样的字从此都不算入站，盲区（窗口被盖住/锁屏）跨多久都认得——旧发件箱按
+        时间过期，窗比盲区短就拦不住（12-11 实证：隔夜 7.6 小时自家消息被当 preview
+        叫醒了 agent）。落盘见 SentLedger：服务重拉不丢（12-10 T4 实证的另一半）。"""
+        self._ledger.add(chat, text)
 
     def _is_own(self, chat: str, text: str) -> bool:
-        now = self._clock()
-        snippet = (text or "").strip()
-        return any(
-            c == chat and now - ts < OWN_WINDOW_S and self._own_text_match(snippet, t.strip())
-            for c, t, ts in self._outbox
-        )
-
-    @staticmethod
-    def _own_text_match(snippet: str, sent: str) -> bool:
-        """发件箱比对要扛四件事（12-09 真漏过三条）：CV 识别噪字；行预览被截断（尾部 …、
-        OCR 掉尾连省略号都没有）；自己消息的行预览不带「我：」，split_sender 会从正文里
-        的第一个冒号把它从中间剁开，剁出的碎尾巴对不上原文；短消息整段都进不了旧的
-        长字数门。所以：整段相等、去省略号后互相包含（≥8 字）、或前缀足够像（≥12 字 ≥0.8）。"""
-        if snippet == sent:
-            return True
-        core = snippet.replace("…", "").replace("...", "").strip()
-        if not core:
-            return False
-        if len(core) >= 8 and (core in sent or sent in core):
-            return True
-        if len(core) >= 12:
-            import difflib
-
-            if difflib.SequenceMatcher(None, core, sent[: len(core)]).ratio() >= 0.8:
-                return True
-            return difflib.SequenceMatcher(None, core, sent).ratio() >= 0.8
-        return False
+        """这段字是这个会话里我们发过的吗。比对规则在 ledger.texts_match。"""
+        return self._ledger.has(chat, text)
 
     # ---- 基线 ------------------------------------------------------------------------------
 
@@ -317,7 +259,9 @@ class SessionWatcher:
                 self.stats["ignored_chats"] += 1
                 continue
             # 自己消息的行预览不一定带「我：」（FTZ 实测不带），split_sender 剁开的碎尾巴
-            # 对不上发件箱；整段原始预览也送进去比对一遍（12-09 seq123-125 三条全从这漏）
+            # 对不上原文；整段原始预览也送进台账比对一遍（12-09 seq123-125 三条全从这漏）。
+            # 台账说发过就是自家回声，角标涨也不放行——群里自己发的也可能计数（12-09 实测）。
+            # 行路宁可漏一次同文真消息（气泡路 left 会兜住），不可把自家回声广播给所有 agent。
             if self._is_own(name, snippet) or self._is_own(name, preview):
                 self.stats["self_filtered"] += 1
                 continue
@@ -375,7 +319,9 @@ class SessionWatcher:
             if _badge_noise(text):
                 self.stats["badge_filtered"] = self.stats.get("badge_filtered", 0) + 1
                 continue  # 文件卡片的客户端徽标（「•微信电脑版」），OCR 抖出的变体也不是消息
-            if self._is_own(chat, text):
+            # 台账说发过 + 不是明确的对方（right 或判不出）= 自家气泡的回声；明确是 left
+            # 就是别人发了同样的话，照报（台账只答"是谁的"，不吞别人的字）
+            if self._is_own(chat, text) and message.get("role") != "left":
                 self.stats["self_filtered"] += 1
                 continue
             # 监控要的是别人的消息：本账号发的（right，任何设备——人手打、手机、小满）

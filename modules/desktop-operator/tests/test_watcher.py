@@ -8,6 +8,7 @@ from operator_helpers import FTS, OTHER_CHAT
 
 from desktop_operator.config import EventPolicy
 from desktop_operator.events.inbox import Inbox
+from desktop_operator.events.ledger import CAPACITY_PER_CHAT, SentLedger
 from desktop_operator.events.watcher import Poll, SessionWatcher, fresh_tail, split_sender
 
 
@@ -27,15 +28,16 @@ def row(name: str, unread: int = 0, preview: str = "", time_text: str = "12:00")
 
 
 def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False,
-          wake_on_own_chats: frozenset[str] = frozenset(), outbox_path=None):
+          wake_on_own_chats: frozenset[str] = frozenset(), ledger_path=None):
     clock = Clock()
     state = {"poll": Poll(rows=[], chat=None, messages=[])}
     inbox = Inbox(tmp_path / "inbox.jsonl", clock=clock)
     emitted = []
+    ledger = SentLedger(ledger_path)
     watcher = SessionWatcher(lambda: state["poll"], inbox, policy=EventPolicy(debounce_s=debounce_s),
                              allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance,
                              baseline_path=tmp_path / "watch_baseline.json" if baseline else None,
-                             wake_on_own_chats=wake_on_own_chats, outbox_path=outbox_path)
+                             wake_on_own_chats=wake_on_own_chats, ledger=ledger)
     return watcher, inbox, state, clock, emitted
 
 
@@ -420,8 +422,8 @@ def test_right_bubbles_in_a_real_chat_never_wake(tmp_path) -> None:
     assert watcher.tick() == [] and emitted == []
 
 
-def test_own_preview_without_my_prefix_passes_the_raw_text_to_the_outbox(tmp_path) -> None:
-    """FTZ 行预览不带「我：」，split_sender 会从正文冒号剁开；原始预览必须也进比对（12-09 seq123 实漏）。"""
+def test_own_preview_without_my_prefix_passes_the_raw_text_to_the_ledger(tmp_path) -> None:
+    """FTZ 行预览不带「我：」，split_sender 会从正文冒号剁开；原始预览必须也进台账比对（12-09 seq123 实漏）。"""
     watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(rows=[row(FTS, 0, "早")])
     watcher.tick()
@@ -475,27 +477,82 @@ def test_a_real_reply_that_resembles_our_text_is_not_swallowed(tmp_path) -> None
     assert len(emitted) == 1 and watcher.stats["self_filtered"] == 0
 
 
-# ---- 发件箱落盘：重启不丢自家记录（12-10 T4：服务重拉后自家气泡被当入站推给小满）----
+# ---- 台账：自家发送按会话记账，无时间窗；重启不丢（12-10 T4：服务重拉后自家气泡被当入站推给小满）----
 
-def test_outbox_survives_watcher_restart(tmp_path) -> None:
-    outbox = tmp_path / "own_outbox.jsonl"
-    first, _, _, _, _ = build(tmp_path, outbox_path=outbox)
+def test_ledger_survives_watcher_restart(tmp_path) -> None:
+    ledger_path = tmp_path / "sent_ledger.json"
+    first, _, _, _, _ = build(tmp_path, ledger_path=ledger_path)
     first.note_sent(OTHER_CHAT, "稳定性矩阵 T4：连发第二发，请忽略")
-    second, _, _, _, _ = build(tmp_path, outbox_path=outbox)  # 模拟服务重拉：全新实例、空内存
+    second, _, _, _, _ = build(tmp_path, ledger_path=ledger_path)  # 模拟服务重拉：全新实例、空内存
     assert second._is_own(OTHER_CHAT, "稳定性矩阵 T4：连发第二发，请忽略") is True
     assert second._is_own(OTHER_CHAT, "别人真的来的消息") is False
 
 
-def test_outbox_load_drops_stale_entries(tmp_path) -> None:
-    import time as _time
+def test_ledger_is_bounded_per_chat(tmp_path) -> None:
+    """台账按容量界（每会话 64 条），不按时间：最老的挤出去，是给误标留的逃生口。"""
+    ledger_path = tmp_path / "sent_ledger.json"
+    watcher, _, _, _, _ = build(tmp_path, ledger_path=ledger_path)
+    for i in range(CAPACITY_PER_CHAT + 16):
+        watcher.note_sent(OTHER_CHAT, f"批量测试 {i:03d}")
+    assert watcher._is_own(OTHER_CHAT, f"批量测试 {CAPACITY_PER_CHAT + 15:03d}") is True
+    assert watcher._is_own(OTHER_CHAT, "批量测试 000") is False
 
-    outbox = tmp_path / "own_outbox.jsonl"
-    old = _time.time() - 600  # 十分钟前：早出了两分钟窗
-    outbox.write_text(json.dumps({"chat": OTHER_CHAT, "text": "旧消息", "ts": old}, ensure_ascii=False) + "\n",
-                      encoding="utf-8")
-    watcher, _, _, _, _ = build(tmp_path, outbox_path=outbox)
-    assert watcher._is_own(OTHER_CHAT, "旧消息") is False
-    assert "旧消息" not in outbox.read_text(encoding="utf-8")  # 顺手裁短
+
+def test_own_send_that_outlives_a_long_blind_gap_never_wakes(tmp_path) -> None:
+    """盲区（窗口被盖住/锁屏）跨过自家发送：行状态停在发送前，恢复可读的第一拍
+    time_forward 门重新武装，把自家旧消息当新动静。台账没有时间窗，隔多久都认得
+    （12-11 实证：02:47 自家测试消息，10:25 窗口重新可读后被当 preview 叫醒了 agent，
+    隔了 7.6 小时——旧发件箱两分钟就过期，拦不住）。"""
+    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+    state["poll"] = Poll(rows=[row(FTS, 0, "昨晚的消息", "昨天")])
+    watcher.tick()  # 盲区前最后一次可读：行状态停在昨天
+    watcher.note_sent(FTS, "三处修复部署后的回归一发，请忽略")
+    clock.advance(7.6 * 3600)  # 盲区 7.6 小时（实测的间隔）
+    state["poll"] = Poll(rows=[row(FTS, 0, "三处修复部署后的回归一发，请忽略", "02:47")])
+    assert watcher.tick() == [] and emitted == []
+    assert watcher.stats["self_filtered"] >= 1
+    # 盲区里真来的别人消息照常报：台账只答"是谁的"，不许吞真消息
+    state["poll"] = Poll(rows=[row(FTS, 2, "张三: 早", "10:26")])
+    watcher.tick()          # 进去抖队列
+    clock.advance(3.0)
+    events = watcher.tick()  # 过了静默窗口，放行
+    assert len(events) == 1 and events[0].kind == "preview" and "早" in events[0].text
+
+
+def test_a_same_text_repeat_is_swallowed_on_the_row_leg(tmp_path) -> None:
+    """行路同文即吞，角标涨了也不放行——群里自己发的也可能计数（12-09 实测）。
+    宁可漏一次同文真消息（气泡路 left 会兜住），不可把自家回声叫醒所有 agent。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    state["poll"] = Poll(rows=[row(FTS, 0, "早")])
+    watcher.tick()
+    watcher.note_sent(FTS, "收到")
+    state["poll"] = Poll(rows=[row(FTS, 1, "收到", "12:05")])
+    watcher.tick()
+    clock.advance(3.0)
+    assert watcher.tick() == [] and emitted == [] and watcher.stats["self_filtered"] == 1
+
+
+def test_a_left_bubble_repeating_our_text_still_wakes_but_a_right_one_does_not(tmp_path) -> None:
+    """气泡路同文碰撞：明确是对方（left）就报；right 或判不出就按台账当自家回声。"""
+    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
+    watcher.tick()
+    watcher.note_sent(FTS, "好的，就这么办")
+    # 判不出左右（CV 常态）：台账说发过 → 不叫醒
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                         messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": "好的，就这么办", "role": None}])
+    watcher.tick()
+    clock.advance(3.0)
+    assert watcher.tick() == [] and emitted == []
+    # 明确是对方（left）：同文也照报
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                         messages=[{"kind": "text", "text": "早"},
+                                   {"kind": "text", "text": "好的，就这么办", "role": None},
+                                   {"kind": "text", "text": "好的，就这么办", "role": "left"}])
+    watcher.tick()
+    clock.advance(3.0)
+    events = watcher.tick()
+    assert any("好的，就这么办" in e.text for e in events)
 
 
 def test_badge_noise_never_becomes_a_message(tmp_path) -> None:

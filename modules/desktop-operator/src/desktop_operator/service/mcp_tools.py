@@ -41,7 +41,7 @@ def register(mcp, remote: Remote) -> None:
         limit: Annotated[int, Field(description="几条")] = 10,
     ) -> dict[str, Any]:
         """读一个会话末尾的消息。kind 是 text 文字 / media 图片语音等 / system 系统提示。
-        role 是 left 对方说的、right 自己发的，按截图里气泡的位置判；自己发过的另按发送记录也认得出来（那条的 role_source 是 outbox）。
+        role 是 left 对方说的、right 自己发的，按截图里气泡的位置判；自己发过的按台账（我们发过的字）也认得出来（那条的 role_source 是 ledger）。
         null 表示判不出：媒体和系统提示本来就判不出；整批都是 null 且 role_source 是 none，是这一回没截到图，不要当成对方说的。
         会先打开这个会话，于是它的未读被清掉；不在名单里的会话读不了。"""
         return remote.call("read_chat", {"chat": chat, "limit": limit})
