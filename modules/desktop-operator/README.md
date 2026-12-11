@@ -89,7 +89,7 @@ cd modules/desktop-operator
 
 解释器按这个顺序找：`DESKOP_PYTHON`（人指定的）→ `DL_PYTHON`（引擎拉起本进程时给的）→ 仓库的 `.venv`。不在仓库里的时候把 `src/` 加进 `PYTHONPATH`。
 
-权限是按"谁拉起的进程"算的：从终端跑继承终端的授权；被 digital-life 拉起算它的；打包后的应用要单独给。从 `deskop status` 能看出当前是哪种。
+权限是 macOS 的隐私墙（TCC）在管：**按"哪个应用拉起的进程"+ 每台机器记**。从终端跑就算终端的授权；被宿主 app 拉起就算宿主的；换一种跑法就要再给一次（责任进程不同）。**没法程序化授予**——这正是这面墙存在的意义，只有人在系统设置里（或系统弹窗上）点头才算数；企业批量部署唯一的例外是 MDM 描述文件预授权。模块自己会把疼压到最小：首次真用到才弹窗，常驻截图进程让录屏授权一次就稳（不会每帧重问），`deskop status` 会明说缺哪项（`ax_trusted` / `capture_allowed`）。
 
 **截图路**：常驻服务优先走一个**常驻截图进程**（`src/wechat_perception/native/capture_resident.m`，stdin 每行一个请求、回一帧像素，见 PERCEPTION.md"已知限制"），它坏了或编不出来自动落回**单发截图助手**（`capture.m`，每帧起一个进程、截完就退），再不行才本进程直接截。三个助手都编进 `~/Library/Caches/wechat-perception/`；`deskop status` 的"截图"一行会说当前走哪条。
 
@@ -229,7 +229,7 @@ agent 带 `agent`+`agent_key` 调 `send_message`/`send_file`：`mode=async` 立�
 
 ## 没验的、做不了的
 
-- **被 digital-life 打包后的应用拉起时的权限归属。** 从仓库启动的开发引擎和终端里验的；打包应用的"责任进程"是它自己，要单独给辅助功能和录屏权限（助手们那时也算它拉起的）。
+- ~~被 digital-life 打包后的应用拉起时的权限归属~~ 已于 2026-12-04 在本机验过：壳托管的进程 `ax_trusted`/`capture_allowed` 为真、助手截图正常——前提是那台机器上给壳 app 本身授过权；**新机器上仍要人给一次，换宿主（终端 ↔ 壳）要再给一次**。
 - **截图的老接口。** 按窗口 id 截还在用系统标"已弃用"的 `CGWindowListCreateImage`（它的语义是连被遮挡的窗口也照拍，SC 给不了）；矩形快道已经换 ScreenCaptureKit（macOS 15.2+，不排 replayd 的队）。哪天系统真把老接口拿掉，要给窗口路换方案。
 - **真实来消息的推送链路**随事件流一起收掉了；机制还在 git 历史，需要时再接回。
 - 媒体和系统提示判不出左右，`role` 为空，不拿更前面那条冒充。
