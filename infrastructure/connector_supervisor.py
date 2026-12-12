@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import os
 import shlex
-import signal
 import subprocess
 import sys
 import threading
@@ -187,10 +186,11 @@ class ConnectorSupervisor:
                 return
             proc, st.proc = st.proc, None
         try:
-            proc.send_signal(signal.SIGTERM)
-            proc.wait(timeout=TERM_GRACE_S)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            # 停法住兼容层：POSIX=TERM→宽限→KILL（原样）；Windows=整棵树收掉
+            # （.cmd 包装器启动的模块，孙进程不收会占着 connector.log 句柄成孤儿）
+            from infrastructure.platform_compat import stop_process_tree
+
+            stop_process_tree(proc, grace_s=TERM_GRACE_S)
         except Exception:
             logger.warning("connector stop error: %s", module_id, exc_info=True)
         with self._lock:
@@ -284,6 +284,8 @@ class ConnectorSupervisor:
                 return
             env = {**os.environ, **env_extra}
             sink = self._log_sink(module_id, spec)
+            from infrastructure.platform_compat import hidden_console_kwargs
+
             try:
                 proc = subprocess.Popen(
                     shlex.split(spec.command),
@@ -292,6 +294,8 @@ class ConnectorSupervisor:
                     stdin=subprocess.DEVNULL,  # 模块不该读到引擎的标准输入（stdio 型子进程会把它吃掉）
                     stdout=sink if sink is not None else subprocess.DEVNULL,
                     stderr=subprocess.STDOUT if sink is not None else subprocess.DEVNULL,
+                    # Windows 打包版里引擎无控制台：不带它，长驻模块会顶着一个黑窗跑
+                    **hidden_console_kwargs(),
                 )
             except Exception:
                 logger.warning("connector spawn failed: %s", module_id, exc_info=True)

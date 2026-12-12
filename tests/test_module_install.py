@@ -22,6 +22,13 @@ from pathlib import Path
 
 import pytest
 
+# 模块启动脚本按平台出：POSIX=sh 脚本（shebang 直接执行），Windows=批处理
+# （CreateProcess 能直接拉起 .cmd）。引擎的模块机制本身平台无关——这里换的
+# 只是"模块作者提供的入口文件"形态；断言里凡指向入口文件的名字都走这两个常量。
+IS_WINDOWS = sys.platform == "win32"
+RUN = "run.cmd" if IS_WINDOWS else "run.sh"
+MCP = "mcp.cmd" if IS_WINDOWS else "mcp.sh"
+
 
 class _FakeRequest:
     """只实现 handler 用到的面：headers / json() / match_info。"""
@@ -85,14 +92,26 @@ def make_module(root: Path, name="demo", *, version="0.2.0", run_mode="managed",
     """
     d = root / "mods" / name
     d.mkdir(parents=True, exist_ok=True)  # 再调一次 = 作者改了声明后重装
-    body = run_body if run_body is not None else f'exec "{sys.executable}" -c "import time; time.sleep(60)"'
-    (d / "run.sh").write_text(
-        "#!/bin/sh\n"
-        "printf '%s\\n%s\\n%s\\n' \"$DL_MODULE_TOKEN\" \"$DL_GATEWAY_URL\" \"$DL_MODULE_DIR\" > \"$PWD/env.txt\"\n"
-        + body + "\n", encoding="utf-8")
-    (d / "run.sh").chmod(0o755)
-    (d / "mcp.sh").write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
-    (d / "mcp.sh").chmod(0o755)
+    if IS_WINDOWS:
+        # 批处理版：echo 的值带引号（防路径里的 & ( ) 被 cmd 当语法），读的一侧剥引号。
+        # 内容只用 ASCII + CRLF——任何代码页的 cmd 都认。
+        body = run_body if run_body is not None else f'"{sys.executable}" -c "import time; time.sleep(60)"'
+        (d / RUN).write_text(
+            '@echo off\r\n'
+            '> "%CD%\\env.txt" echo "%DL_MODULE_TOKEN%"\r\n'
+            '>> "%CD%\\env.txt" echo "%DL_GATEWAY_URL%"\r\n'
+            '>> "%CD%\\env.txt" echo "%DL_MODULE_DIR%"\r\n'
+            + body + "\r\n", encoding="utf-8")
+        (d / MCP).write_text("@echo off\r\nping -n 61 127.0.0.1 >nul\r\n", encoding="utf-8")
+    else:
+        body = run_body if run_body is not None else f'exec "{sys.executable}" -c "import time; time.sleep(60)"'
+        (d / RUN).write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n%s\\n%s\\n' \"$DL_MODULE_TOKEN\" \"$DL_GATEWAY_URL\" \"$DL_MODULE_DIR\" > \"$PWD/env.txt\"\n"
+            + body + "\n", encoding="utf-8")
+        (d / RUN).chmod(0o755)
+        (d / MCP).write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+        (d / MCP).chmod(0o755)
     skill = d / "skills" / f"{name}-skill"
     skill.mkdir(parents=True, exist_ok=True)
     (skill / "SKILL.md").write_text(
@@ -105,7 +124,7 @@ def make_module(root: Path, name="demo", *, version="0.2.0", run_mode="managed",
         '    wake_prompt: "滴答 {n}"\n', encoding="utf-8")
     tools = ""
     if with_server:
-        tools += (f"  - mcp: {name}\n    transport: stdio\n    command: ./mcp.sh\n"
+        tools += (f"  - mcp: {name}\n    transport: stdio\n    command: ./{MCP}\n"
                   '    args: ["serve"]\n    open_via: status\n'
                   "  - mcp: existing-elsewhere\n")
     (d / "module.yaml").write_text(f"""
@@ -116,13 +135,13 @@ description: 演示模块
 runtime:
   kind: external
   run_mode: {run_mode}
-  run: ./run.sh
+  run: ./{RUN}
 events: [{name}.tick]
 auth: {{rate_limit: 30}}
 config_schema:
   - {{key: speed, type: number, default: 2, title: 速度}}
 tools:
-{tools}cli: ./run.sh
+{tools}cli: ./{RUN}
 """, encoding="utf-8")
     return d
 
@@ -138,31 +157,39 @@ def _recorder(monkeypatch):
 
 
 def _env_lines(module_dir: Path) -> list[str]:
-    """启动脚本落在模块目录里的三个环境变量（文件可能还在写，读不全返回空）。"""
+    """启动脚本落在模块目录里的三个环境变量（文件可能还在写，读不全返回空）。
+
+    批处理版 echo 出来的值带引号，这里统一剥掉——两个平台的启动脚本给回同样的值。
+    按行切、不按空白切：值本身可能带空格（模块数据目录在带空格的路径下）。
+    """
     path = module_dir / "env.txt"
     try:
-        lines = path.read_text(encoding="utf-8").split()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return []
-    return lines
+    return [line.strip().strip('"').strip() for line in text.splitlines() if line.strip()]
 
 
 # ───────────────── 声明读取与校验 ─────────────────
 
 
 def test_load_manifest_resolves_relative_paths(isolated_root):
+    import shlex
+
     from infrastructure.module_manifest import load_manifest
 
     m = load_manifest(make_module(isolated_root))
     d = isolated_root / "mods" / "demo"
     assert m["id"] == "demo" and m["version"] == "0.2.0" and m["dir"] == str(d.resolve())
+    # run 是"交给 shell 的命令行"：需要引号的路径（含空格，或 Windows 的反斜杠）
+    # 会被 shlex.join 带上引号——期望值按同一规则拼，两端一致
     assert m["runtime"] == {"kind": "external", "run_mode": "managed",
-                            "run": f"{d.resolve() / 'run.sh'}"}
+                            "run": shlex.join([str(d.resolve() / RUN)])}
     server, ref = m["tools"]
     assert server == {"mcp": "demo", "transport": "stdio",
-                      "command": str((d / "mcp.sh").resolve()), "args": ["serve"], "open_via": "status"}
+                      "command": str((d / MCP).resolve()), "args": ["serve"], "open_via": "status"}
     assert ref == {"mcp": "existing-elsewhere", "ref_only": True}  # 只有名字 = 引用别处的服务
-    assert m["cli"] == str(d / "run.sh")
+    assert m["cli"] == str(d.resolve() / RUN)
     assert m["events"] == [{"id": "demo.tick", "display_name": "滴答",
                             "payload_schema": {"n": "integer"}, "wake_prompt": "滴答 {n}",
                             "trigger_type": "condition"}]
@@ -183,15 +210,15 @@ def test_mcp_command_is_a_bare_path_when_the_dir_has_spaces_or_chinese(isolated_
     d = make_module(isolated_root / "探索 项目", name="demo")
     m = load_manifest(d)
     server = m["tools"][0]
-    program = str((d / "mcp.sh").resolve())
+    program = str((d / MCP).resolve())
     assert server["command"] == program and " " in program  # 裸路径，原样
-    assert shlex.split(m["runtime"]["run"]) == [str((d / "run.sh").resolve())]  # shell 命令行：引号被 shell 剥掉
+    assert shlex.split(m["runtime"]["run"]) == [str((d / RUN).resolve())]  # shell 命令行：引号被 shell 剥掉
     with pytest.raises(FileNotFoundError):
         subprocess.run([shlex.join([program])], check=False, timeout=5)  # 带引号的当程序名就是找不到
 
     base = (d / "module.yaml").read_text(encoding="utf-8")
     (d / "module.yaml").write_text(
-        base.replace("command: ./mcp.sh\n", "command: ./mcp.sh serve --fast\n").replace('    args: ["serve"]\n', ""),
+        base.replace(f"command: ./{MCP}\n", f"command: ./{MCP} serve --fast\n").replace('    args: ["serve"]\n', ""),
         encoding="utf-8")
     server = load_manifest(d)["tools"][0]
     assert server["command"] == program and server["args"] == ["serve", "--fast"]  # 连参数一起写的：参数归 args
@@ -209,7 +236,7 @@ def test_load_manifest_rejects_bad_declarations(isolated_root):
     write(base.replace("events: [demo.tick]", "events: [other.tick]"))
     with pytest.raises(ManifestError, match="命名空间"):
         load_manifest(d)  # 越命名空间
-    write(base.replace("run: ./run.sh", 'run: ""'))
+    write(base.replace(f"run: ./{RUN}", 'run: ""'))
     with pytest.raises(ManifestError, match="managed"):
         load_manifest(d)  # 托管但没给 run
     write(base.replace("kind: external", "kind: inprocess"))
@@ -239,7 +266,7 @@ def test_restart_backoff_ceiling_can_be_declared(isolated_root):
     base = (d / "module.yaml").read_text(encoding="utf-8")
 
     def write(runtime_extra: str) -> None:
-        (d / "module.yaml").write_text(base.replace("  run: ./run.sh\n", "  run: ./run.sh\n" + runtime_extra), encoding="utf-8")
+        (d / "module.yaml").write_text(base.replace(f"  run: ./{RUN}\n", f"  run: ./{RUN}\n" + runtime_extra), encoding="utf-8")
 
     write("  restart: {max_backoff: 2m}\n")
     assert load_manifest(d)["runtime"]["restart"] == {"max_backoff_s": 120.0}
@@ -256,6 +283,8 @@ def test_restart_backoff_ceiling_can_be_declared(isolated_root):
 
 def test_manifest_allows_empty_events_and_emit_alias(isolated_root):
     """契约必填、内容可空（只供工具的模块）；auth.emit 可顶替 events 当授权书。"""
+    import shlex
+
     from infrastructure.module_manifest import load_manifest
 
     d = make_module(isolated_root, "quiet")
@@ -270,7 +299,10 @@ def test_manifest_allows_empty_events_and_emit_alias(isolated_root):
         "auth:\n  emit: [quiet.ping]\n", encoding="utf-8")
     m = load_manifest(d)
     assert [e["id"] for e in m["events"]] == ["quiet.ping"]
-    assert m["runtime"]["run_mode"] == "manual" and m["runtime"]["run"].endswith("run.sh")
+    # 模块目录在带空格的路径下时，命令串里的路径会被 shell 引号包住（交给 shell 的写法，
+    # 是对的）——所以按「解析出来的第一个词」比，不按命令串的结尾比。
+    run = shlex.split(m["runtime"]["run"])
+    assert m["runtime"]["run_mode"] == "manual" and len(run) == 1 and run[0].endswith("run.sh")
 
 
 # ───────────────── 登记表：登记或更新 + 数据目录 ─────────────────
@@ -311,9 +343,12 @@ def test_data_dir_files_are_private(isolated_root):
     assert json.loads(conn.read_text(encoding="utf-8")) == {
         "token": out["token"], "gateway_url": "http://127.0.0.1:8642", "module_id": "priv"}
     assert json.loads((module_data_dir("priv") / "config.json").read_text(encoding="utf-8")) == {"speed": 3}
-    for name in ("connection.json", "config.json"):
-        mode = stat.S_IMODE((module_data_dir("priv") / name).stat().st_mode)
-        assert mode == 0o600  # 明文令牌：只给本用户
+    if not IS_WINDOWS:
+        # POSIX 权限位。Windows 没有 chmod 权限位语义（只能切只读位）——私密性
+        # 由数据目录所在的用户目录 ACL 负责
+        for name in ("connection.json", "config.json"):
+            mode = stat.S_IMODE((module_data_dir("priv") / name).stat().st_mode)
+            assert mode == 0o600  # 明文令牌：只给本用户
     STORE.clear_connection("priv")
     assert not conn.exists() and STORE.clear_connection("priv") is None  # 再清一次不炸
 
@@ -354,7 +389,7 @@ def test_install_launches_managed_process_with_credentials(isolated_root, monkey
     assert token.startswith("dlk_")
     assert get_event_type("demo.tick") is not None            # 事件类型入注册表
     assert mcp_calls == [[                                 # 声明的服务交给写入器（引用型也在名单里）
-        {"mcp": "demo", "transport": "stdio", "command": str((d / "mcp.sh").resolve()),
+        {"mcp": "demo", "transport": "stdio", "command": str((d / MCP).resolve()),
          "args": ["serve"], "open_via": "status"},
         {"mcp": "existing-elsewhere", "ref_only": True}]]
     conn = json.loads((module_data_dir("demo") / "connection.json").read_text(encoding="utf-8"))
@@ -436,7 +471,7 @@ def test_rotate_restarts_with_new_token(isolated_root, monkeypatch):
     assert status == 200 and body["token"] != old and STORE.verify_token(old) is None
     assert json.loads((module_data_dir("demo") / "connection.json").read_text(encoding="utf-8"))["token"] == body["token"]
     assert wait_until(lambda: (d / "env.txt").exists()
-                      and (d / "env.txt").read_text(encoding="utf-8").split()[0] == body["token"])
+                      and (d / "env.txt").read_text(encoding="utf-8").split()[0].strip('"') == body["token"])
 
 
 def test_revoke_stops_process_and_blocks_launch(isolated_root, monkeypatch):
@@ -654,24 +689,17 @@ def _proc_state(mid: str, key: str = "state"):
 
 
 def _pid_alive(pid) -> bool:
-    import os
+    """探活走兼容层（Windows 上 os.kill(pid, 0) 是杀进程，不是探活）。"""
+    from infrastructure.platform_compat import pid_alive
 
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return bool(pid) and pid_alive(pid)
 
 
 def os_kill(pid):
-    import os
-    import signal
+    """硬杀（连子进程）：Windows 上测试模块是 .cmd 包装器，真干活的 python 是它的子进程。"""
+    from infrastructure.platform_compat import term_tree
 
-    os.kill(pid, signal.SIGKILL)
+    term_tree(pid, hard=True)
 
 
 # ───────────────── 技能层：模块捆绑技能进查找链 ─────────────────

@@ -50,6 +50,8 @@ def probe_audio_duration(path: str | Path) -> float:
     import shutil
     import subprocess
 
+    from infrastructure.platform_compat import hidden_console_kwargs
+
     ff = shutil.which("ffprobe") or shutil.which("ffmpeg")
     if not ff:
         return 0.0
@@ -58,7 +60,8 @@ def probe_audio_duration(path: str | Path) -> float:
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
         ]
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15).decode().strip()
+        out = subprocess.check_output(
+            cmd, stderr=subprocess.DEVNULL, timeout=15, **hidden_console_kwargs()).decode().strip()
         return float(out) if out else 0.0
     except Exception as exc:
         logger.debug("probe duration failed: %s", exc)

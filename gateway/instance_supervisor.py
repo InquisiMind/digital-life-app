@@ -31,6 +31,7 @@ from typing import Optional
 from infrastructure.platform_compat import (
     hard_kill_tree,
     pid_alive,
+    process_command_line,
     send_knock,
     spawn_kwargs,
     term_pid,
@@ -190,14 +191,16 @@ class InstanceSupervisor:
             pid = int(pid_file.read_text().strip())
         except (OSError, ValueError):
             return False
-        try:
-            out = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-        except Exception:
+        # 便宜的核对在前：进程还在，且是本解释器的进程（Windows 上 pid 回收快，
+        # 号很容易已被别的进程占用）。查命令行在 Windows 上要起一次 PowerShell
+        # （冷启动数秒），而硬杀留下的 pid 文件是常态——不能每次启动都白付
+        if not pid_alive(pid, ours=True):
             return False
-        if "--instance" not in out or instance_id not in out:
+        # 命令行经兼容层取（POSIX=ps；Windows 没有 ps，走 CIM 查询）。查不到就是
+        # 没有可收养的进程。以前这里直接调 ps 并吞掉所有异常——Windows 上等于
+        # 永远「不收养」，兜底路径是死的（2026-12-12 复查补通）
+        out = process_command_line(pid)
+        if not out or "--instance" not in out or instance_id not in out:
             return False
         if instance_id not in self._procs:
             self._procs[instance_id] = _InstanceProc(instance_id=instance_id)
@@ -213,8 +216,9 @@ class InstanceSupervisor:
         """启动一个实例子进程。返回是否成功 spawn。"""
         # 已收养且仍活着 → 不重复收养也不 spawn
         if instance_id in self._adopted_pids:
-            # Windows 上 os.kill(pid, 0) 是杀进程不是探活——走兼容层
-            if pid_alive(self._adopted_pids[instance_id]):
+            # Windows 上 os.kill(pid, 0) 是杀进程不是探活——走兼容层；ours=True：
+            # 收养登记的号得属于同一解释器的进程（防 PID 复用认错人）
+            if pid_alive(self._adopted_pids[instance_id], ours=True):
                 logger.info("Instance %s adopted worker still running", instance_id[:8])
                 return True
             # 收养对象死了：清登记，走正常 spawn（pid 文件由 worker finally 清）
@@ -327,8 +331,8 @@ class InstanceSupervisor:
                 # 重启限额逻辑 respawn——_spawn 会先尝试再收养/重新 spawn）
                 if iid in self._adopted_pids:
                     pid = self._adopted_pids[iid]
-                    # Windows 上 os.kill(pid, 0) 是杀进程——走兼容层探活
-                    if pid_alive(pid):
+                    # Windows 上 os.kill(pid, 0) 是杀进程——走兼容层探活（ours=True 防 PID 复用）
+                    if pid_alive(pid, ours=True):
                         continue
                     logger.warning("Adopted worker %s pid=%d died", iid[:8], pid)
                     del self._adopted_pids[iid]

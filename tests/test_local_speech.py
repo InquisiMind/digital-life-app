@@ -12,8 +12,17 @@
 
 from __future__ import annotations
 
+import sys
+
+import pytest
+
 import infrastructure.perception.local_speech as ls
 import infrastructure.perception.voice_output as vo
+
+# 终点兜底配音（/usr/bin/say）只有 macOS 有：Windows/Linux 上 kokoro 未起时
+# 降级链终点直接抛错（设计如此——宁可该段可观测失败，不静默无声）。
+say_fallback_only = pytest.mark.skipif(
+    sys.platform != "darwin", reason="本机兜底配音=say 仅 macOS（Windows 无等价物，见 docs/porting）")
 
 
 # ────────────────────────── available() 门 ──────────────────────────
@@ -84,6 +93,7 @@ def test_synth_one_qwen3_route(monkeypatch):
     assert seen["speaker"] == "uncle_fu"
 
 
+@say_fallback_only
 def test_synth_one_qwen3_fallback_when_unavailable(monkeypatch):
     """qwen3 不可用 → kokoro/say 降级链，不炸、发回退提示。"""
     class _No:
@@ -98,6 +108,7 @@ def test_synth_one_qwen3_fallback_when_unavailable(monkeypatch):
     assert (data, ext) == (b"RIFF-say", "wav")
 
 
+@say_fallback_only
 def test_synth_one_qwen3_broken_engine_fallback(monkeypatch):
     """available True 但 synthesize 抛（模型加载失败等）→ 降级链兜住。"""
     class _Broken:

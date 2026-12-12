@@ -2408,17 +2408,16 @@ async def get_token_stats(request: web.Request) -> web.Response:
 
 
 async def get_metrics(request: web.Request) -> web.Response:
-    import resource
+    from infrastructure.platform_compat import max_rss_mb
+
     n = 0
     try:
         from infrastructure.config import discover_instances
         n = len(discover_instances())
     except Exception:
         pass
-    import sys
-    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_mb = int(ru / 1048576) if sys.platform == "darwin" else int(ru / 1024)
-    return web.json_response({"ok": True, "instances": n, "rss_mb": rss_mb})
+    # 内存占用走兼容层：Windows 没有 resource 模块（此前这里 import 即 500）
+    return web.json_response({"ok": True, "instances": n, "rss_mb": max_rss_mb()})
 
 
 # ════════════════════════════════════════════════════════════════════════════

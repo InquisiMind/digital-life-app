@@ -157,8 +157,13 @@ def test_a_managed_process_sees_the_engine_interpreter(isolated_root, tmp_path):
 
     sup = ConnectorSupervisor(poll_interval_s=0.05)
     out = tmp_path / "seen.txt"
+    # 用本解释器的一行脚本当"模块"（同文件其余用例的写法）——不借 /bin/sh，Windows 上同样能跑。
+    # 脚本里写文件要指定 UTF-8：解释器的路径可能带中文（本机仓库目录就是），不指定的话
+    # 在「默认编码不是 UTF-8」的环境里（Windows 上没开 UTF-8 模式时）写不出去，子进程
+    # 当场退出，看起来像「模块没拿到环境变量」。
     spec = make_spec(isolated_root, "py-mod",
-                     f'/bin/sh -c \'printf "%s" "$DL_PYTHON" > "{out}"\'')
+                     f'"{sys.executable}" -c "import os, sys; '
+                     f'open(sys.argv[1], \'w\', encoding=\'utf-8\').write(os.environ[\'DL_PYTHON\'])" "{out}"')
     write_credentials(spec)
     sup.start_all([spec])
     try:

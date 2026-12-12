@@ -239,6 +239,10 @@ def _seed_one(app_dir: Path) -> None:
     # 真实图片（仓库图标 1024²）——审美自查需要真实观感，2×2 点阵看不出效果
     shutil.copy(REPO / "mac-app/icon_1024.png", png)
     mp4.write_bytes(b"\x00\x00\x00\x20ftypmp42isomiso2avc1mp41")
+    # 行 E 的第二张本机图：路径带空格和中文（Windows 上用户名带空格、中文用户名都会这样）。
+    # 源码里要用尖括号包住才合规；页面拿到的地址是转义过的，还原后才对得上附件记录
+    png_sp = up / "带 空格 图.png"
+    shutil.copy(png, png_sp)
     db = app_dir / "data" / "state.db"
     db.parent.mkdir(parents=True, exist_ok=True)
     import sqlite3
@@ -280,13 +284,21 @@ def _seed_one(app_dir: Path) -> None:
         (iid, str(png), png.stat().st_size))
     # US2/T031：markdown 内联本机图的登记行（path 与行 E 源码逐字一致，前端按 path 对表）
     att_img = [{"attachment_id": "local:seedimg", "name": "seed-g.png",
-                "path": str(png), "kind": "image", "size": png.stat().st_size}]
+                "path": str(png), "kind": "image", "size": png.stat().st_size},
+               {"attachment_id": "local:seedimg2", "name": png_sp.name,
+                "path": str(png_sp), "kind": "image", "size": png_sp.stat().st_size}]
     conn.execute(
         "INSERT INTO attachments (attachment_id, instance_id, source, source_key,"
         " mime, local_path, sha256, size_bytes, created_at)"
         " VALUES ('local:seedimg', ?, 'local', 'seedimg', 'image/png', ?, 'seedsha2', ?,"
         " '2026-12-05T10:00:04')",
         (iid, str(png), png.stat().st_size))
+    conn.execute(
+        "INSERT INTO attachments (attachment_id, instance_id, source, source_key,"
+        " mime, local_path, sha256, size_bytes, created_at)"
+        " VALUES ('local:seedimg2', ?, 'local', 'seedimg2', 'image/png', ?, 'seedsha3', ?,"
+        " '2026-12-05T10:00:04')",
+        (iid, str(png_sp), png_sp.stat().st_size))
     rows = [
         ("out", "看看这张\n" + hint, "小满", "2026-12-05T10:00:00",
          json.dumps(att, ensure_ascii=False), ""),
@@ -305,7 +317,7 @@ def _seed_one(app_dir: Path) -> None:
         # E 行（007 US2/T031）：markdown 内联图片三态——本机已登记（直出）、
         # 外链（折叠，点击前零请求；.invalid 永不解析→点击后退化链接）、
         # 未登记本机路径（占位）
-        ("out", f"图片三态\n\n![本地图]({png})\n\n"
+        ("out", f"图片三态\n\n![本地图]({png})\n\n![带空格图](<{png_sp}>)\n\n"
                 "![外链图](https://e2e-invalid.invalid/cat.png)\n\n"
                 "![幽灵图](/nonexistent/ghost.png)",
          "小满", "2026-12-05T10:00:04",
@@ -374,10 +386,13 @@ def rich_gate(page, base: str) -> None:
     check(img_ok, "⑤E markdown 本机图按附件 url 直出")
     if img_ok:
         e_bub = page.locator(".bub.md", has_text="图片三态").first
-        check(e_bub.locator("a.md-inimg").count() == 1
+        check(e_bub.locator("a.md-inimg").count() == 2
               and "/api/app/attachments/" in
               (e_bub.locator("a.md-inimg img").first.get_attribute("src") or ""),
               "⑤E 内联图寻址走附件 raw 端点（不落本机路径）")
+        check((e_bub.locator("a.md-inimg img").nth(1).get_attribute("src") or "")
+              == "/api/app/attachments/local%3Aseedimg2/raw",
+              "⑤E 带空格、中文路径的内联图也对得上附件（转义后的地址还原再比）")
         check(e_bub.locator(".md-imgph").count() == 1,
               "⑤E 未登记本机图落占位（src 不进 DOM）")
         fold = e_bub.locator(".md-imgfold")

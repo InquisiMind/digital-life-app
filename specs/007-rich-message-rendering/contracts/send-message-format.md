@@ -64,7 +64,7 @@ zhp 的定案：「从输入端让他知道了他输出的时候要以怎样的�
 
 **R-Attachments**：`kind ∈ image|video|audio|file`，由扩展名经统一 MIME 表判定；登记失败的文件在回执 `attachments_error` 里点名（现状是静默跳过）。
 
-**R-MarkdownImages**：`format=markdown` 时，源码里 `![alt](/abs/本机路径.png)` 指向的存在的图片文件由系统登记为附件（与 `attachments=` 合并、按路径去重）。
+**R-MarkdownImages**：`format=markdown` 时，源码里 `![alt](/abs/本机路径.png)` 指向的存在的图片文件由系统登记为附件（与 `attachments=` 合并、按路径去重）。路径的两种写法都认：裸串（不含空白和括号），或尖括号包住的 `![alt](<C:/Users/me/a b.png>)`——路径带空格、括号时**必须**用后者（markdown 的规矩：裸串里出现空白就不算图片，页面的解析器同样不认）；目标按网址写法做过百分号转义的（`%20`、`%E5…`）按还原后的路径算。Windows 路径用正斜杠写（`C:/…`，反斜杠在 markdown 里是转义符）。页面按还原后的路径对附件记录（2026-12-12 补：此前带空格/非 ASCII 的路径两端都对不上）。
 
 **R-TextUnchanged**：`format=text` 时所有通道的行为与改造前一致（FR-027）——文本路径不得出现以 `format` 为条件的分支。
 

@@ -22,9 +22,11 @@ from typing import Any
 logger = logging.getLogger("digital_life.ingress.registry")
 
 
-def _build_feishu(cfg: dict[str, Any], secrets_env: dict[str, str]) -> Any:
-    """飞书 adapter 工厂。凭证不全返回 None（跳过，不报错）。"""
-    from interfaces.ingress.feishu import FeishuAdapter
+def _feishu_credentials(cfg: dict[str, Any], secrets_env: dict[str, str]) -> tuple[str, str]:
+    """飞书凭据 (app_id, app_secret)。缺一个、或还是 init_instance 模板的占位值
+    （用户还没填）→ ("", "")：占位值不是凭据，拿它去连飞书只会换来一遍遍连接失败。
+    工厂和热重载签名都从这里取——两处对「配没配」的判定因此不会分叉。"""
+    from infrastructure.bootstrap.instance import is_template_placeholder
 
     app_id = str(cfg.get("app_id") or "").strip()
     app_secret = (
@@ -32,6 +34,17 @@ def _build_feishu(cfg: dict[str, Any], secrets_env: dict[str, str]) -> Any:
         or os.getenv("FEISHU_APP_SECRET")
         or ""
     ).strip()
+    if (not app_id or not app_secret
+            or is_template_placeholder(app_id) or is_template_placeholder(app_secret)):
+        return "", ""
+    return app_id, app_secret
+
+
+def _build_feishu(cfg: dict[str, Any], secrets_env: dict[str, str]) -> Any:
+    """飞书 adapter 工厂。凭证不全返回 None（跳过，不报错）。"""
+    from interfaces.ingress.feishu import FeishuAdapter
+
+    app_id, app_secret = _feishu_credentials(cfg, secrets_env)
     domain = str(cfg.get("feishu_domain") or "").strip() or None
     if not app_id or not app_secret:
         logger.info("feishu channel skipped: missing app_id or app_secret")
@@ -168,8 +181,7 @@ def channel_signatures(
     for ch_name, ch_cfg in channels.items():
         adapter_type = str(ch_cfg.get("type") or ch_name)
         if adapter_type == "feishu":
-            app_id = str(ch_cfg.get("app_id") or "").strip()
-            secret = (secrets_env.get("FEISHU_APP_SECRET") or os.getenv("FEISHU_APP_SECRET") or "").strip()
+            app_id, secret = _feishu_credentials(ch_cfg, secrets_env)
             if not app_id or not secret:
                 continue
             domain = str(ch_cfg.get("feishu_domain") or "").strip()

@@ -40,20 +40,15 @@ APP="target/release/bundle/macos/Digital Life.app"
 /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Digital Life 可能需要使用摄像头进行视觉理解'" "$APP/Contents/Info.plist" 2>/dev/null || true
 
 # ── 出机清洗：主二进制 panic 路径里的构建机家目录（2026-11-12 终扫 638 处实锤）──
-/usr/bin/python3 - "$APP/Contents/MacOS/digital-life" <<'PYSCRUB'
-import pathlib, sys
-f = pathlib.Path(sys.argv[1])
-data = f.read_bytes()
-out = (data.replace(b"zhanghaopu", b"dlbuild000")
-           .replace(b"Zhanghaopu", b"Dlbuild000")
-           .replace("张浩普".encode(), "张小明".encode())   # 中文名兜底（2026-11-12）
-           .replace(b"115.190.165.99", b"000.000.000.00"))
-if out != data:
-    f.write_bytes(out)
-    print("  binary scrubbed: builder identity replaced")
-else:
-    print("  binary clean")
-PYSCRUB
+# 清洗表与备料步（package-local.sh）共用 packaging/stage_common.py 的同一份身份置换表
+/usr/bin/python3 packaging/stage_common.py scrub --path "$APP/Contents/MacOS/digital-life"
+# 清洗后对整个 .app 再扫一遍（备料目录 + 主程序）：有残留就停，不进签名/封 DMG
+if /usr/bin/python3 packaging/stage_common.py residue --path "$APP"; then
+    echo "  ✅ 整包零真名零路径"
+else
+    echo "  ❌ 清洗残留——禁止带着构建机身份发布" >&2
+    exit 1
+fi
 
 # ── 重签（TCC 授权稳定性的根，2026-11-11 判案）────────────────────────────
 # 病根：tauri 签名发生在前，上面 PlistBuddy 改 Info.plist 在后 → 封套被打破

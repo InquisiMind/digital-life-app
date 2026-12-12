@@ -104,11 +104,12 @@ body.agent-busy #msgs::before{content:"";position:absolute;inset:0;pointer-event
   #sendBtn{transition:none!important}
 }
 body{
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif;   /* 字体栈两端通用：mac 命中 SF/苹方，Windows 命中 Segoe UI/微软雅黑 */
   background:var(--bg); color:var(--text); font-size:13px; line-height:1.55;
   border-radius:16px; overflow:hidden; -webkit-font-smoothing:antialiased;
   user-select:none; cursor:default;
 }
+body.tauri-windows{border-radius:0}   /* Windows 是系统标准标题栏：圆角留给系统，页面铺满 */
 #app{height:100%;display:flex;flex-direction:row}
 
 /* ── 标题栏 ── */
@@ -116,7 +117,7 @@ body{
 .mark{width:18px;height:18px;border-radius:6px;flex:0 0 auto;
   background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
   box-shadow:0 2px 8px color-mix(in srgb,var(--acc) 45%,transparent)}
-body.tauri .sideTop{padding-left:78px}   /* Tauri 无边框窗：给 mac 红绿灯让位 */
+body.tauri-macos .sideTop{padding-left:78px}   /* Tauri 无边框窗：给 mac 红绿灯让位（Windows 有系统标题栏，不需要） */
 .brand .t{font-size:13.5px;font-weight:600;letter-spacing:.2px}
 .hbtn{
   width:30px;height:30px;border-radius:8px;border:none;background:transparent;
@@ -141,7 +142,7 @@ nav#side{
 #side::-webkit-scrollbar{width:3px}
 .sideTop{flex:0 0 40px;display:flex;align-items:center;gap:8px;padding:0 10px;margin-bottom:6px}
 body:not(.tauri) .sideTop{display:none}   /* 网页模式无红绿灯，空元素+分割线很怪（zhp 2026-11-06） */
-body.tauri .sideTop{padding-left:78px}
+body.tauri-macos .sideTop{padding-left:78px}
 .sideTop .mark{width:18px;height:18px;border-radius:6px;flex:0 0 auto;
   background:radial-gradient(circle at 30% 30%,#8E7BFF,var(--acc) 55%,var(--acc2));
   box-shadow:0 2px 8px color-mix(in srgb,var(--acc) 45%,transparent)}
@@ -1927,7 +1928,13 @@ const when=(ts)=>{
     :d.getFullYear()+"/"+(d.getMonth()+1)+"/"+d.getDate())+" "+hhmmssms(d);
 };
 const IS_TAURI=!!(window.__TAURI__&&window.__TAURI__.core);
-const TAURI_MODE=IS_TAURI;   // 壳内=云端模式：连接与音频由壳负责，页面只渲染
+const TAURI_MODE=IS_TAURI;   // 壳内：事件桥/自启/开链接走壳；语音走哪条链另见 NATIVE_VOICE
+/* 壳能力握手（2026-12-12 双端解耦）：壳在文档起始注入 window.__DL_SHELL__——平台事实
+   的唯一来源（声明见 mac-app/src/platform），页面不猜自己在哪个系统，照声明选路径。
+   声明缺位（浏览器 / 没带握手的老壳）按历史唯一出货形态回退：macOS+原生语音。 */
+const SHELL=(TAURI_MODE&&window.__DL_SHELL__)||{os:"macos",native_voice:true,voice_autostart:true};
+const NATIVE_VOICE=TAURI_MODE&&SHELL.native_voice!==false;   // true=语音由壳原生链承担；false=壳内也走 WebView 链路
+const VOICE_AUTOSTART=NATIVE_VOICE&&SHELL.voice_autostart!==false;   // 启动时能否自动恢复收音（WebView 链路要真机验过才放开）
 // 访问码：壳打开页面时经 ?ac= 传入 → localStorage → 所有 fetch 自动带 header
 const URL_AC=new URLSearchParams(location.search).get("ac");
 if(URL_AC)localStorage.setItem("dl_ac",URL_AC);
@@ -1965,7 +1972,7 @@ window.fetch=function(input,init){
     .catch(e=>{try{new Image().src="/js_fetch_err?e="+encodeURIComponent(String(e).slice(0,100))+"&r="+Math.random().toString(36).slice(2,8);}catch(_){}});
   return _p;
 };
-if(IS_TAURI)document.body.classList.add("tauri");
+if(IS_TAURI){document.body.classList.add("tauri");document.body.classList.add("tauri-"+String(SHELL.os||"macos"));}   // 平台类名照壳声明来（tauri-macos / tauri-windows），样式差异挂在这上面
 function toast(text){const t=document.createElement("div");t.className="sys";
   t.style.cssText="position:absolute;left:50%;bottom:70px;transform:translateX(-50%);z-index:30;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:7px 14px;font-size:11.5px;box-shadow:0 8px 24px rgba(0,0,0,.2)";
   t.textContent=text;$("main").appendChild(t);setTimeout(()=>t.remove(),3200);}
@@ -4369,7 +4376,7 @@ function scheduleReconn(){
    执行抽屉（渲染归属=当前实例名，串台即假对话）；控制类放行维持生命周期。 */
 const VOICE_CTRL_EVTS=new Set(["hello","stopped","evicted","error","asr_error","enroll_progress","draft_state","silent_enter","silent_exit"]);
 function voiceEvForView(m){
-  const bound=String((TAURI_MODE?voiceBoundInst:((ws&&ws._inst)||voiceBoundInst))||"").trim();
+  const bound=String((NATIVE_VOICE?voiceBoundInst:((ws&&ws._inst)||voiceBoundInst))||"").trim();
   return !(bound&&selId&&bound!==selId&&!VOICE_CTRL_EVTS.has(m.type));
 }
 function dispatchVoiceEvent(m){
@@ -4489,7 +4496,7 @@ switch(m.type){
 let _vpAutoVoice=false;
 function _vpVoiceRestore(){
   if(!_vpAutoVoice)return;_vpAutoVoice=false;
-  if(TAURI_MODE){shellCall({cmd:"voice_stop"});voiceBoundInst="";voiceBoundName="";}
+  if(NATIVE_VOICE){shellCall({cmd:"voice_stop"});voiceBoundInst="";voiceBoundName="";}
   else if(wantSession){try{endSession(false);}catch(_){}}
 }
 /* 声纹录制控制（HTTP；壳模式语音 WS 无控制通道，2026-11-06）
@@ -4505,7 +4512,7 @@ async function vpEnrollKick(p){
     let engineActive=false;
     try{const st=await fetch("/internal/voice/session_state?instance="+encodeURIComponent(selId)).then(r=>r.json());engineActive=!!(st&&st.active);}catch(_){}
     if(!engineActive){
-      if(TAURI_MODE){
+      if(NATIVE_VOICE){
         if(voiceBoundInst&&voiceBoundInst!==selId&&!(await dlConfirm("语音当前在别的实例上，切到本实例录制吗？（当前会话会被停掉）","切换并录制"))){vpPush({cancelled:true});return;}
         const ack=await shellCall({cmd:"voice_start",instance:selId});
         if(ack&&!ack.ok){vpPush({error:"语音启动失败："+(ack.err||"未知")});return;}
@@ -4551,7 +4558,7 @@ function connectWS(){
   ws.onclose=()=>{if(wantSession)scheduleReconn();};
 }
 // 壳模式：壳 emit 的云端事件 → 同一分派渲染
-if (TAURI_MODE && window.__TAURI__ && window.__TAURI__.event) {
+if (NATIVE_VOICE && window.__TAURI__ && window.__TAURI__.event) {
   window.__TAURI__.event.listen("v-ev", (e) => {
     const m = e.payload; if (!m || !m.type) return;
     if(!voiceEvForView(m))return;   // 绑定实例≠当前视图：消息流不上屏（防串台）
@@ -4599,7 +4606,7 @@ function vlog(ev,detail){
 async function startSession(){
   if(wantSession||running)return;   // 幂等（2026-11-07 互踢事故：连接建立要数秒（豆包握手），期间重复点击=连环开会话互踢）
   $("micBtn").disabled=true;
-  if(TAURI_MODE){
+  if(NATIVE_VOICE){
     try{
       /* 开场意图随启动交给壳（壳拼握手 URL 带 mode=）——与浏览器路径 connectWS
          同一个式子：新开会话=待生效的 _pending（刚点的 / 上次记住的）。此前壳模式
@@ -4630,7 +4637,7 @@ function endSession(sendStop,keepSilent){
   if(!keepSilent){setSilentUI(false);_pendingSilent=false;_pendingPersist=false;}
   setActLine(null,false);veStop();
   setMicMuted(false);
-  if(TAURI_MODE){
+  if(NATIVE_VOICE){
     shellCall({cmd:"voice_stop"});voiceBoundInst="";voiceBoundName="";   /* 停了就是没绑（此前不复位→声纹录制误判"已开"跳过拉起，zhp 2026-11-07 实测踩中） */
   }else{
     if(sendStop&&ws&&ws.readyState===WebSocket.OPEN){try{ws.send(JSON.stringify({type:"stop"}));}catch(_){}}
@@ -4887,7 +4894,7 @@ $("visionBtn").addEventListener("click",toggleVision);
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
 $("micWrap").addEventListener("mouseenter",renderRecPop);
 function setMicMuted(on){micMuted=on;
-  if(TAURI_MODE&&running)shellCall({cmd:"voice_mute",enable:on});   // 静音源头闸在壳 cpal 采集（Web 路径的 worklet 闸仅浏览器模式生效）
+  if(NATIVE_VOICE&&running)shellCall({cmd:"voice_mute",enable:on});   // 静音源头闸在壳 cpal 采集（Web 路径的 worklet 闸仅浏览器模式生效）
   try{if(mediaStream)mediaStream.getAudioTracks().forEach(t=>{t.enabled=!on;});}catch(_){}
   /* 按钮本体/状态 pill/菜单勾选/记忆一起跟手（2026-12-11：静音成为收音菜单
      的一态，此前这几个视图都不知道 micMuted） */
@@ -4916,7 +4923,7 @@ async function tickHist(){
   histChTimer=null;
   try{
     if(selGroup){await tickGrp();}   // 群房间打开时投影群通道账本（单聊游标不动）
-    else if(running&&selId&&Date.now()-_wsLiveAt<90000&&(TAURI_MODE||(ws&&ws.readyState===WebSocket.OPEN))){   // ws 会话中：语音行只推进游标不渲染（已由 ws 流实时上屏），防边界重复；文字行（打字）必须渲染——引擎对打字无 ws 下行，渲染只能靠投影，此前整分支跳过=会话中打字永不上屏（2026-11-09 17:12 zhp"打字没渲染"实锤）。判活不看 readyState——半开僵尸 ws（合盖一夜/休眠断连无 FIN）readyState 恒 OPEN、running 残留，投影分支被永久劫持=消息渲染丢失（2026-11-08 早 9:30 叫醒消息不上屏根因；11-07 互踢修复只挡了显式 close）。判据=活水位：90s 无入站事件即回落库投影自愈
+    else if(running&&selId&&Date.now()-_wsLiveAt<90000&&(NATIVE_VOICE||(ws&&ws.readyState===WebSocket.OPEN))){   // ws 会话中：语音行只推进游标不渲染（已由 ws 流实时上屏），防边界重复；文字行（打字）必须渲染——引擎对打字无 ws 下行，渲染只能靠投影，此前整分支跳过=会话中打字永不上屏（2026-11-09 17:12 zhp"打字没渲染"实锤）。判活不看 readyState——半开僵尸 ws（合盖一夜/休眠断连无 FIN）readyState 恒 OPEN、running 残留，投影分支被永久劫持=消息渲染丢失（2026-11-08 早 9:30 叫醒消息不上屏根因；11-07 互踢修复只挡了显式 close）。判据=活水位：90s 无入站事件即回落库投影自愈
       const r=await fetch("/internal/voice/channel_history?instance="+encodeURIComponent(selId)+"&after="+histChAfter);
       const d=await r.json();
       if(d&&d.ok&&d.items&&d.items.length){
@@ -5170,7 +5177,11 @@ function _mdImages(bub,atts){
         real.src=src;
       });
     }else{                               // 本机路径：按 path 命中附件 → url 直出
-      const hit=byPath[src];
+      // 解析器给的 src 是按网址规矩转义过的（空格→%20、中文→%E5…），附件记录里存的是
+      // 原始路径——还原以后再比，带空格、带中文的路径才对得上（转义坏了就按原串比）
+      let real=src;
+      try{real=decodeURIComponent(src);}catch(_){  }
+      const hit=byPath[real]||byPath[src];
       if(hit&&hit.url){
         locals.push({url:hit.url,name:hit.name||alt||"图片"});
         const a=document.createElement("a");
@@ -6353,11 +6364,12 @@ if(TAURI_MODE&&window.__TAURI__&&window.__TAURI__.app){
 }else{const el=$("appVer");if(el)el.textContent="web";}
 
 /* 收音状态恢复（2026-11-06 zhp"状态保留"）：上次是聆听/静默值守/对话，
-   下次打开原样带进新会话；上次静音则保持静音（无隐私问题）。仅壳模式自动开
-   （网页模式受浏览器手势限制）。运行中切换收音状态走 setSilent（HTTP
-   session_control，失败自动回滚 UI）。 */
+   下次打开原样带进新会话；上次静音则保持静音（无隐私问题）。仅壳声明可自动开
+   （VOICE_AUTOSTART）才自动开——壳原生语音链不受浏览器手势限制；壳内走 WebView
+   链路的平台（Windows）等真机验过再放开，网页模式受浏览器手势限制照旧不自动开。
+   运行中切换收音状态走 setSilent（HTTP session_control，失败自动回滚 UI）。 */
 async function restoreVoiceMode(){
-  if(!TAURI_MODE)return;
+  if(!VOICE_AUTOSTART)return;
   const mode=localStorage.getItem("dl_voice_mode")||"off";
   if(mode==="off"||!selId)return;
   /* 意图随握手（2026-11-09 根修配套）：恢复态作为 _pending 传给 startSession

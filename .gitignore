@@ -223,4 +223,7 @@ config/module_data/
 specs/mac-product-commercial-rollout.md
 
 # experiments/：本地实验与活钥匙，永不入库
-eperiments/
+experiments/
+
+# 出机清洗的身份表：构建机的真名/地址，只在本机（入库的是 identity.example.txt 模板）
+mac-app/packaging/identity.local.txt

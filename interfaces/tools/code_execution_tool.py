@@ -16,6 +16,13 @@ import time
 import uuid
 from typing import Any
 
+from infrastructure.platform_compat import (
+    engine_child_env,
+    hidden_console_kwargs,
+    kill_and_drain,
+    windows_system_env,
+)
+
 logger = logging.getLogger(__name__)
 
 MAX_STDOUT_BYTES = 50_000
@@ -65,9 +72,9 @@ def execute_code(code: str, timeout: int | None = None, cwd: str | None = None) 
     tool_call_counter = [0]
 
     try:
-        # Write script
+        # Write script（显式 UTF-8：Python 源码恒按 UTF-8 读，写入侧不能跟系统编码走）
         script_path = os.path.join(tmpdir, "script.py")
-        with open(script_path, "w") as f:
+        with open(script_path, "w", encoding="utf-8") as f:
             f.write(code)
 
         # Build safe child environment
@@ -84,6 +91,11 @@ def execute_code(code: str, timeout: int | None = None, cwd: str | None = None) 
             if any(k.startswith(p) for p in _SAFE_PREFIXES):
                 child_env[k] = v
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # 平台补齐（POSIX 都是空操作）：Windows 的 SystemRoot/ComSpec 等系统变量
+        # 不在上面这张前缀表里，漏了子进程 Winsock 起不来、.cmd 脚本拉不起来；
+        # 外加 Python UTF-8 模式——子进程 print 中文才不会按 GBK 出去被读成乱码
+        child_env.update(windows_system_env())
+        child_env.update(engine_child_env())
 
         proc = subprocess.Popen(
             [sys.executable, script_path],
@@ -92,13 +104,15 @@ def execute_code(code: str, timeout: int | None = None, cwd: str | None = None) 
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
+            **hidden_console_kwargs(),  # Windows 打包版：不弹黑窗（agent 每跑一段代码闪一次）
         )
 
         try:
             stdout_bytes, stderr_bytes = proc.communicate(timeout=effective_timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout_bytes, stderr_bytes = proc.communicate()
+            # 连子孙一起收（Windows）、再把已产出的输出读干净且带上限——脚本自己
+            # 拉了后台进程时，proc.kill() + communicate() 会等管道等到天荒地老
+            stdout_bytes, stderr_bytes = kill_and_drain(proc)
             return json.dumps({
                 "status": "timeout",
                 "output": _strip_ansi(

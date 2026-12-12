@@ -30,9 +30,10 @@ import sys
 import uuid as _uuid
 from pathlib import Path
 
-# parents[2] = 项目根（infrastructure/bootstrap/instance.py → .. → infrastructure/ → .. → 项目根）
-# 必须与 infrastructure/config/__init__.py 里的 get_project_root() 一致，否则实例会被
-# 错误地建到 infrastructure/apps/ 而非 <root>/apps/，master 网关 discover_active_instances()
+# ROOT = 引擎代码目录（infrastructure/bootstrap/instance.py 往上三级）。人设模板、作息
+# 模板、内置技能、sys.path 这些「随代码走」的东西用它。实例本身建在哪不归它管——
+# 按 get_project_root()（数据根）走，见 init_instance：实例发现只认数据根的
+# apps/<uuid>/config/app.yaml，建到别处 master 网关 discover_active_instances()
 # 永远发现不了，前端实例列表空白。
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -46,6 +47,23 @@ DEFAULT_SKILLS = [
     "feishu_api",
     "todo_execution",
 ]
+
+# 模板里「还没填」时写的占位值——不是凭据。写进新实例只是为了告诉手工改文件的人
+# 这一格填什么。判断「飞书配没配」的地方（interfaces/ingress/registry.py 起不起
+# 适配器、system_routes 的通道状态）一律先过 is_template_placeholder。
+# 2026-12-12 按真实安装摆法模拟全新装机首启：占位值被当成已配置，新实例拿它去连
+# 飞书——连不上，看门狗按退避一遍遍重建，实例日志里一直堆连接失败的调用栈，
+# 通道状态还显示「已连接」。
+FEISHU_APP_ID_PLACEHOLDER = "cli_xxxxxxxxx"
+# 旧模板写过 12 个 x 的版本（scripts/migrate_messenger_to_channels.py 同认这两个）
+FEISHU_APP_ID_PLACEHOLDERS = frozenset({FEISHU_APP_ID_PLACEHOLDER, "cli_xxxxxxxxxxxxx"})
+FEISHU_APP_SECRET_PLACEHOLDER = "你的飞书 App Secret"
+
+
+def is_template_placeholder(value: object) -> bool:
+    """值是不是模板占位（= 用户还没填）。"""
+    text = str(value or "").strip()
+    return text in FEISHU_APP_ID_PLACEHOLDERS or text == FEISHU_APP_SECRET_PLACEHOLDER
 
 
 # ── 校验 ──
@@ -136,6 +154,7 @@ def _gen_config(inst_dir: Path, display_name: str, *,
 
     # ── app.yaml ──
     from domain.lifecycle.clock import now_iso as _now_iso
+    _app_id = feishu_app_id or f'"{FEISHU_APP_ID_PLACEHOLDER}"'
     app_yaml = f"""# {display_name} 实例配置
 # 由 init_instance.py 生成，可手动修改。修改后 digital-life restart 生效。
 
@@ -170,7 +189,7 @@ channels:
   feishu:
     type: feishu
     feishu_domain: https://open.feishu.cn     # 国内默认，国际版改 https://open.larksuite.com
-    app_id: {feishu_app_id or '"cli_xxxxxxxxx"'}  # 控制台「飞书通道」填写
+    app_id: {_app_id}  # 控制台「飞书通道」填写
     # app_secret 从 config/secrets.env 的 FEISHU_APP_SECRET 读取
   wechat:
     type: wechat_clawbot
@@ -198,7 +217,7 @@ skills:
     # ── secrets.env ──
     secrets_env = f"""# {display_name} 实例密钥（不入 git）
 LLM_API_KEY={glm_api_key or "你的 LLM API Key（GLM/DeepSeek/OpenAI 均可）"}
-FEISHU_APP_SECRET={feishu_app_secret or "你的飞书 App Secret"}
+FEISHU_APP_SECRET={feishu_app_secret or FEISHU_APP_SECRET_PLACEHOLDER}
 WECHAT_BOT_TOKEN=
 # WECHAT_BOT_TOKEN 通过控制台扫码登录自动填入，留空表示未开通微信通道
 """
@@ -275,7 +294,13 @@ def init_instance(display_name: str, *,
                   feishu_app_secret: str = "") -> Path:
     display_name = _validate_name(display_name)
     instance_uuid = str(_uuid.uuid4())
-    inst_dir = ROOT / "apps" / instance_uuid
+    # 实例目录按数据根走，和下面建表、建 affair、配套马仔是同一个根。代码和数据同处
+    # 一个目录时（仓库开发、装机首启后壳把代码平铺进数据根）两种写法没差别；
+    # 「代码在仓库、数据另指一处」时（页面 e2e 的隔离引擎、带 DIGITAL_LIFE_ROOT 的
+    # 开发启动）按 ROOT 建出来的实例名单里不出现，代码目录的 apps/ 里还多出残留
+    # （2026-12-12 移植复查抓到）。
+    from infrastructure.config import get_project_root
+    inst_dir = get_project_root() / "apps" / instance_uuid
 
     if inst_dir.exists():
         raise SystemExit(f"实例目录已存在: {inst_dir}")

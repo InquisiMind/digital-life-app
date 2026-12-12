@@ -55,7 +55,7 @@ def test_config_entries_merge_and_priority(monkeypatch, tmp_path):
           pandoc:
             command: pandoc
             desc: 文档转换
-    """).strip())
+    """).strip(), encoding="utf-8")   # 显式 UTF-8：Windows 默认 cp1252/cp936 写中文会炸
     import domain.capability.cli_index as ci
     from infrastructure.config import get_project_root
     monkeypatch.setattr(ci, "configured_clis", lambda: {

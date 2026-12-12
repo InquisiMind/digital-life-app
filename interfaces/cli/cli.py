@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -30,25 +29,13 @@ IS_WINDOWS = os.name == "nt"
 
 
 def _is_running(pid: int) -> bool:
-    """检查进程是否存活。Windows 和 Unix 路径不同。"""
-    if IS_WINDOWS:
-        # Windows: os.kill(pid, 0) 不支持。
-        # 用 ctypes OpenProcess 检查进程是否还在。
-        import ctypes
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if handle:
-            kernel32.CloseHandle(handle)
-            return True
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    """pid 文件里记的进程是否还是自己人。探活收口在 platform_compat（Windows 上
+    os.kill(pid, 0) 是杀进程不是探活；兼容层的 ctypes 路径还看退出码，已退出的
+    句柄不算活）；ours=True：Windows 上再核进程映像——PID 复用后那个号可能是
+    无关进程，不能把它当引擎去停。"""
+    from infrastructure.platform_compat import pid_alive
+
+    return pid_alive(pid, ours=True)
 
 
 def _read_pid() -> int | None:
@@ -88,15 +75,12 @@ def _cleanup_instance_pid_files() -> None:
             except Exception:
                 pass
             continue
-        # 该 PID 还在跑？kill 它（先 TERM 后 KILL 兜底）
+        # 该 PID 还在跑？kill 它（先 TERM 后 KILL 兜底——发信号的写法住兼容层，
+        # 此前这里直接 os.killpg，Windows 上是 AttributeError）
         if _is_running(pid):
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            from infrastructure.platform_compat import term_tree
+
+            term_tree(pid)
             killed.append(pid)
         try:
             f.unlink()
@@ -109,23 +93,68 @@ def _cleanup_instance_pid_files() -> None:
             time.sleep(0.2)
         for pid in killed:
             if _is_running(pid):
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    print(f"killed stale instance worker: pid={pid}")
-                else:
-                    print(f"stopped stale instance worker: pid={pid}")
+                from infrastructure.platform_compat import term_tree
+
+                term_tree(pid, hard=True)
+                print(f"killed stale instance worker: pid={pid}")
+            else:
+                print(f"stopped stale instance worker: pid={pid}")
 
 
 def _tail_log(lines: int = 40) -> str:
     if not LOG_FILE.exists():
         return ""
-    content = LOG_FILE.read_text(errors="replace").splitlines()
+    # 日志固定按 UTF-8 写（gateway/main.py 的文件处理器）：读的一边也钉住。不指定的话
+    # Windows 上按系统代码页解，中文全是乱码（有 errors="replace" 不会崩，但没法看）
+    content = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
     return "\n".join(content[-lines:])
+
+
+def _follow_log(lines: int = 80, poll_s: float = 0.5, stop=None, out=None) -> int:
+    """`logs -f`：先给最后 lines 行，再跟着文件把新增内容打出来，直到 Ctrl+C。
+
+    tail -f 的跨平台实现——Windows 没有 tail（以前这里直接调，一敲就崩）。每一轮
+    都是「打开→读新增→关上」，不把文件攥在手里：Windows 上被别的进程攥着的文件
+    改不了名，日志半夜轮转（TimedRotatingFileHandler 重命名当前文件）会失败。
+    文件被轮转或截短时从头跟。
+
+    stop：给出「该停了」的回调（测试用；缺省一直跟）。
+    """
+    import codecs
+
+    out = sys.stdout if out is None else out
+    if hasattr(out, "reconfigure"):
+        # 输出被重定向时按系统代码页编码：编不出的字用 ? 顶替，看日志不能自己崩掉
+        out.reconfigure(errors="replace")
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")   # 一个汉字可能被拆在两轮读取之间
+    pos = 0
+    if LOG_FILE.exists():
+        with open(LOG_FILE, "rb") as f:
+            data = f.read()
+            pos = f.tell()
+        head = decoder.decode(data).splitlines()[-lines:]
+        if head:
+            out.write("\n".join(head) + "\n")
+            out.flush()
+    while stop is None or not stop():
+        chunk = b""
+        try:
+            with open(LOG_FILE, "rb") as f:
+                if f.seek(0, os.SEEK_END) < pos:      # 轮转成了新文件，或被截短
+                    pos = 0
+                    decoder.reset()
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+        except OSError:
+            pass                                        # 还没建出来，或正在轮转：下一轮再看
+        if chunk:
+            text = decoder.decode(chunk)
+            if text:
+                out.write(text)
+            out.flush()
+        time.sleep(poll_s)
+    return 0
 
 
 def _prepare_runtime_home() -> None:
@@ -181,6 +210,11 @@ def _base_env(api_port: int | None = None, cwd: Path | None = None) -> dict[str,
     if api_port is not None:
         env["API_SERVER_ENABLED"] = "true"
         env["API_SERVER_PORT"] = str(api_port)
+    # 引擎子进程的平台环境（Windows=Python UTF-8 模式；POSIX 空操作）——
+    # 与桌面壳拉起引擎时同一份约定，住 platform_compat
+    from infrastructure.platform_compat import engine_child_env
+
+    env.update(engine_child_env())
     # 合并 SSL 证书：certifi 公共 CA + ZCode 代理 CA
     combined_cert = Path.home() / ".zcode" / "v2" / "acp-traffic-proxy" / "combined-ca.pem"
     try:
@@ -226,25 +260,25 @@ def _launchd_keepalive() -> bool:
 
 
 def _find_running_masters() -> list[int]:
-    """本仓库正在运行的 master 进程（gateway/main.py，不含 --instance worker）。"""
-    try:
-        out = subprocess.run(
-            ["ps", "-eo", "pid=,command="], capture_output=True, text=True, timeout=5
-        ).stdout
-    except Exception:
-        return []
+    """本仓库正在运行的 master 进程（gateway/main.py，不含 --instance worker）。
+
+    进程清单经兼容层取（POSIX=ps；Windows 没有 ps，走 CIM）。以前这里直接调 ps、
+    失败就返回空——Windows 上等于「永远找不到在跑的 master」，pid 文件丢了就会
+    再起一个（2026-12-12 复查补通）。"""
+    from infrastructure.platform_compat import iter_process_command_lines
+
     root_marker = str(ROOT / "gateway" / "main.py")
     pids: list[int] = []
-    for line in (out or "").splitlines():
-        line = line.strip()
-        if root_marker not in line or "--instance" in line:
+    for pid, cmdline in iter_process_command_lines():
+        if "--instance" in cmdline:
             continue
-        head = line.split(None, 1)
-        if head:
-            try:
-                pids.append(int(head[0]))
-            except ValueError:
-                pass
+        if IS_WINDOWS:
+            # 路径大小写/斜杠不敏感：命令行里的写法未必和这里拼出来的一致
+            cmdline, root_marker_cmp = os.path.normcase(cmdline), os.path.normcase(root_marker)
+        else:
+            root_marker_cmp = root_marker
+        if root_marker_cmp in cmdline:
+            pids.append(pid)
     return pids
 
 
@@ -307,7 +341,8 @@ def _adopt_master(api_port: int | None, *, wait_s: float, reason: str) -> int | 
                     },
                     indent=2,
                     ensure_ascii=False,
-                )
+                ),
+                encoding="utf-8",    # 编码见 _start 里写 META_FILE 的那一处
             )
             return pid
         time.sleep(1.0)
@@ -322,7 +357,7 @@ def _adopt_respawned_master(api_port: int | None) -> int | None:
 
 def _meta_api_port() -> int | None:
     try:
-        return json.loads(META_FILE.read_text()).get("api_port")
+        return json.loads(META_FILE.read_text(encoding="utf-8")).get("api_port")
     except Exception:
         return None
 
@@ -384,6 +419,10 @@ def _start(args: argparse.Namespace) -> int:
         **popen_kwargs,
     )
     PID_FILE.write_text(str(process.pid))
+    # META_FILE 一律按 UTF-8 写、按 UTF-8 读（读的两处：_meta_api_port、_status）。
+    # 不指定编码 = Windows 上按系统代码页：路径里有代码页外的字符（中文用户名配英文系统、
+    # 或 GBK 认不了的生僻字）就在这里 UnicodeEncodeError——而进程上一步已经拉起来了。
+    # 2026-12-12 推送前独立审查抓到。
     META_FILE.write_text(
         json.dumps(
             {
@@ -395,7 +434,8 @@ def _start(args: argparse.Namespace) -> int:
             },
             indent=2,
             ensure_ascii=False,
-        )
+        ),
+        encoding="utf-8",
     )
 
     time.sleep(args.health_wait)
@@ -440,25 +480,13 @@ def _stop(args: argparse.Namespace) -> int:
         return 0
 
     print(f"stopping digital-life: pid={pid}")
-    if IS_WINDOWS:
-        # Windows: 没有 killpg / SIGTERM / SIGKILL
-        # 用 taskkill /T /PID 杀进程树（master + 所有子进程）
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/PID", str(pid)],
-                capture_output=True, timeout=10,
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            _cleanup_pid_files()
-            _cleanup_instance_pid_files()
-            return 0
-        except PermissionError:
-            os.kill(pid, signal.SIGTERM)
+    # 先软后硬、Windows 换 taskkill 收树——都住兼容层（term_tree），这里不分平台
+    from infrastructure.platform_compat import term_tree
+
+    if not term_tree(pid):
+        _cleanup_pid_files()
+        _cleanup_instance_pid_files()
+        return 0
 
     # master 收到 SIGTERM 后会通过 InstanceSupervisor 优雅 stop 所有子进程，
     # 这可能需要 5-15 秒（每个实例 FeishuAdapter.stop + cron join）
@@ -477,21 +505,7 @@ def _stop(args: argparse.Namespace) -> int:
         time.sleep(0.25)
 
     if args.kill:
-        if IS_WINDOWS:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    capture_output=True, timeout=10,
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                os.kill(pid, signal.SIGKILL)
+        term_tree(pid, hard=True)
         _cleanup_pid_files()
         print("digital-life killed after timeout")
         respawned = _adopt_respawned_master(_meta_api_port())
@@ -516,9 +530,9 @@ def _status(_args: argparse.Namespace) -> int:
     api_port = None
     if META_FILE.exists():
         try:
-            meta = json.loads(META_FILE.read_text())
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
             api_port = meta.get("api_port")
-        except json.JSONDecodeError:
+        except (OSError, ValueError):    # 读不了 / 不是 JSON / 旧版本按系统代码页写的：只是少报一个端口
             pass
     suffix = f", api_port={api_port}" if api_port else ""
     print(f"digital-life running: pid={pid}{suffix}")
@@ -586,8 +600,13 @@ def _restart(args: argparse.Namespace) -> int:
 
 
 def _logs(args: argparse.Namespace) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")        # 同 _follow_log：编不出的字不炸
     if args.follow:
-        return subprocess.call(["tail", "-n", str(args.lines), "-f", str(LOG_FILE)])
+        try:
+            return _follow_log(args.lines)
+        except KeyboardInterrupt:
+            return 0                                    # Ctrl+C 结束跟踪是正常退出
     tail = _tail_log(args.lines)
     if tail:
         print(tail)

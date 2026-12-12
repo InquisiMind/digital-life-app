@@ -173,7 +173,8 @@ class TestWorkspaceMultiRoot:
     def test_data_root_apps_dir_allowed(self, guard_env):
         from infrastructure.security.guard import workspace_roots
         roots = workspace_roots("iid-x")
-        assert any(str(r).endswith("apps/iid-x") for r in roots)
+        # 按路径段比对，不按字符串后缀（Windows 分隔符是反斜杠）
+        assert any(Path(r).parts[-2:] == ("apps", "iid-x") for r in roots)
 
     def test_workspace_resolver_included(self, guard_env, monkeypatch):
         import infrastructure.config as cfg

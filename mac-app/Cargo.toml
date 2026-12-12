@@ -33,8 +33,9 @@ tokio = { version = "1", features = ["io-util"] }
 # 平台专属依赖收口（Windows 构建不编译任何 CoreAudio/AEC C++）：
 # - macos：原生语音全家（sys-voice/cpal/hound/webrtc-audio-processing）+
 #   libc（信号/进程组/dup2 探活）
-# - windows：windows-sys（探活 OpenProcess/GetExitCodeProcess；收树走
-#   taskkill 子进程，无需额外 crate）
+# - windows：windows-sys（探活 OpenProcess/GetExitCodeProcess；Job Object
+#   引擎树随壳共存亡；SetStdHandle 壳日志）+ 单实例插件（Windows 没有
+#   LaunchServices 那样的天然单实例）。收树走 taskkill 子进程，无需额外 crate
 [target.'cfg(target_os = "macos")'.dependencies]
 sys-voice = "0.2"
 # 原生音频 I/O + 云端 WS 客户端（I/O 下沉到原生，webview 只渲染）
@@ -53,7 +54,11 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Console",
+    "Win32_Security",
 ] }
+tauri-plugin-single-instance = "2"
 
 [features]
 default = ["custom-protocol"]

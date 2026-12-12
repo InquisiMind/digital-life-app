@@ -6,8 +6,14 @@
 // 声音会话控制：页面 emit "shell-ctl" 事件桥 → 壳 → cloud_voice（ws 连本地引擎）
 // 平台（2026-11-13 Windows v0.1）：原生语音链（AEC3/VPIO/cpal）仅 macOS 编译；
 //   Windows 走 WebView 页面链路（getUserMedia→引擎 web_voice），cloud_voice 用 stub 门面
+// 双端解耦（2026-12-12 zhp）：本文件只写一份主流程，不出现平台分支——
+//   进程/日志/窗口/菜单/单实例等差异全部收在 platform 模块（mac/windows 同一套
+//   接口各一份实现），语音链差异收在 cloud_voice（原生/stub）。
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Windows：release 构建是窗口程序（无控制台黑窗）。测试构建要排除在外——`cargo test
+// --release` 编出来的测试程序若也是窗口程序，就没有控制台可挂：跑了没跑、过没过，
+// 外面一概看不见（云端「跑壳单测」这一步会变成没有证据的绿）。
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,14 +28,12 @@ mod cloud_voice;
 #[path = "cloud_voice_stub.rs"]
 mod cloud_voice;
 
+mod platform;
+
 const DEFAULT_API_PORT: u16 = 8765;  // 单机版独立端口（dev 项目引擎用 8642）
 const ENGINE_MAX_RESTARTS: usize = 3; // 5 分钟窗口内最多重启 3 次
 const ENGINE_RESTART_WINDOW_SECS: u64 = 300;
 const HEALTH_TIMEOUT_SECS: u64 = 60;
-
-/// Windows spawn/杀树用的 creationflags（不闪控制台黑窗）
-#[cfg(target_os = "windows")]
-const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 引擎子进程句柄（monitor 线程 spawn/try_wait；退出钩子 kill）。
 /// adopt 模式（壳硬杀后的遗留引擎）没有 Child 句柄，只有 pid。
@@ -41,34 +45,11 @@ static ENGINE_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 /// 测试/多开：API_SERVER_PORT=<port>（壳读取后同传引擎与页面 URL；
 /// 默认 8765（与 dev 项目引擎 8642 分离）；API_SERVER_PORT 可覆盖）
-fn api_port() -> u16 {
+pub(crate) fn api_port() -> u16 {
     std::env::var("API_SERVER_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_API_PORT)
-}
-
-/// 用户数据根：
-///   macOS  $HOME/Library/Application Support/DigitalLife/root
-///   Windows %APPDATA%\DigitalLife\root
-/// （DL_SHELL_ROOT 覆盖：测试隔离用；DL_SHELL_RESET=1 首启前清空重建）
-pub(crate) fn shell_root() -> PathBuf {
-    if let Ok(p) = std::env::var("DL_SHELL_ROOT") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        PathBuf::from(home).join("Library/Application Support/DigitalLife/root")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let appdata = std::env::var("APPDATA")
-            .unwrap_or_else(|_| std::env::var("USERPROFILE").unwrap_or_default());
-        PathBuf::from(appdata).join("DigitalLife").join("root")
-    }
 }
 
 /// 首启初始化（root/gateway 不存在时）：bundle 只读，运行数据写 root
@@ -101,7 +82,7 @@ fn sync_config_defaults(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn ensure_root(res_dir: &Path) -> Result<PathBuf, String> {
-    let root = shell_root();
+    let root = platform::shell_root();
     // 升级模型（全本地：代码更新=装新包，无热更新通道）：
     // bundle VERSION > ROOT .installed_version → 覆盖代码目录（gateway/domain/…），
     // 用户数据（apps/config/var）严格保留。首启（无标记）全量拷贝。
@@ -188,22 +169,15 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 平台解释器相对路径（bundle 内）。Windows 打包布局=embeddable python 平铺
-/// （runtime/python/python.exe，见 package 脚本）；macOS=uv venv 布局。
-#[cfg(target_os = "macos")]
-const PYTHON_REL: &str = "runtime/python/bin/python3";
-#[cfg(target_os = "windows")]
-const PYTHON_REL: &str = "runtime/python/python.exe";
-
 /// spawn 引擎：bundle 解释器 + root 代码，cwd={ROOT}
 /// env：PYTHONPATH={bundle deps}{sep}{ROOT} · DIGITAL_LIFE_ROOT · API_SERVER_PORT ·
 ///      API_BIND_ADDR=127.0.0.1 · DIGITAL_LIFE_PARENT_PID（parent_watch Windows 判据）
+///      + 平台补充（platform::engine_env）
 /// stdout/stderr → {ROOT}/var/logs/shell-engine.log
-/// 进程隔离：macOS=process_group(0)（壳被硬杀时信号处理器可 kill(-pgid) 端整树）；
-/// Windows=CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW（独立 Ctrl 组+不弹黑窗），
-/// 收树语义由 taskkill /T 提供（Windows 无进程组 kill）。
+/// 进程隔离（另起进程组 / creationflags）与「引擎树随壳共存亡」的绑定
+/// （platform::tie_engine_to_shell）都是平台的事，这里只管调。
 fn spawn_engine(res_dir: &Path, root: &Path, port: u16) -> Result<u32, String> {
-    let python = res_dir.join(PYTHON_REL);
+    let python = res_dir.join(platform::PYTHON_REL);
     if !python.is_file() {
         return Err(format!("python missing: {}", python.display()));
     }
@@ -230,125 +204,44 @@ fn spawn_engine(res_dir: &Path, root: &Path, port: u16) -> Result<u32, String> {
         .env("API_BIND_ADDR", "127.0.0.1")
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+    for (k, v) in platform::engine_env() {
+        cmd.env(k, v);
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x200 | WIN_CREATE_NO_WINDOW); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-    }
+    platform::configure_engine_command(&mut cmd);
     let child = cmd.spawn().map_err(|e| format!("spawn engine: {e}"))?;
     let pid = child.id();
+    if !platform::tie_engine_to_shell(&child) {
+        eprintln!("[engine] WARN: 引擎树未绑到壳（壳被强杀时引擎可能留活；正常退出仍会收树）");
+    }
     eprintln!("[engine] spawned pid={pid} port={port} root={}", root.display());
     *ENGINE_CHILD.lock().unwrap() = Some(child);
     ENGINE_PID.store(pid, Ordering::SeqCst);
     Ok(pid)
 }
 
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        // kill(pid, 0)：0=存活（含未 reap 的 zombie，zombie 由 try_wait 收割）
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Windows 无信号探活——OpenProcess+GetExitCodeProcess（STILL_ACTIVE 判活）
-        // （windows-sys 0.59：HANDLE=*mut c_void 用 is_null 判；STILL_ACTIVE 在
-        //   Foundation 且为 i32——探针仓实证，CI cargo 失败的真因之一）
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                return false;
-            }
-            let mut code: u32 = 0;
-            let ok = GetExitCodeProcess(h, &mut code);
-            CloseHandle(h);
-            ok != 0 && code != STILL_ACTIVE as u32
-        }
-    }
-}
-
 /// root 里是否已有活着的引擎 master（壳被硬杀后的遗留进程）→ 收编（adopt）
-/// 而不是再 spawn 一个（后者会撞 pid 文件后立即退出，白烧重启次数）
-fn existing_master_pid(root: &Path) -> Option<u32> {
+/// 而不是再 spawn 一个（后者会撞 pid 文件后立即退出，白烧重启次数）。
+/// 「活着」由平台判（platform::recorded_engine_alive）：Windows 上 PID 回收快，
+/// 还得核一眼那个号确实是我们的解释器（`python` = bundle 里的解释器路径）。
+fn existing_master_pid(root: &Path, python: &Path) -> Option<u32> {
     let pf = root.join("var/run/digital-life-master.pid");
     let pid: u32 = std::fs::read_to_string(&pf).ok()?.trim().parse().ok()?;
-    (pid != 0 && pid_alive(pid)).then_some(pid)
+    (pid != 0 && platform::recorded_engine_alive(pid, python)).then_some(pid)
 }
 
-/// Windows 收树：taskkill /T /F（数据全部实时落盘——事件/记忆/sqlite WAL 崩溃安全；
-/// macOS 的 0.5s TERM 优雅窗在 Windows 无进程组信号等价物，一步硬收）。
-#[cfg(target_os = "windows")]
-fn hard_kill_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(WIN_CREATE_NO_WINDOW)
-        .output();
-}
-
-/// SIGTERM/SIGINT 处理器：只做 async-signal-safe 的事——
-/// SIGKILL 引擎进程组，不等收尾（kill_engine_blocking 的秒退版）。
+/// SIGTERM/SIGINT 处理器：只做 async-signal-safe 的事——给引擎进程组发 TERM，
+/// 不等收尾（kill_engine_blocking 的秒退版）。
 /// 子进程句柄不 wait——壳退出后 zombie 由 launchd 收割。
-#[cfg(target_os = "macos")]
-fn kill_engine_detached() {
-    ENGINE_SHUTDOWN.store(true, Ordering::SeqCst);
+/// （只有 macOS 真会装它；Windows GUI 子系统没有 SIGTERM/SIGINT，
+/// platform::install_signal_handlers 是 no-op——签名统一，调用点不分平台。
+/// 处理器正文只许原子读 + 平台的发信号/退出两个调用。）
+extern "C" fn on_signal(sig: i32) {
     let pid = ENGINE_PID.load(Ordering::SeqCst);
     if pid != 0 {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-        eprintln!("[shell] exit → SIGKILL engine group pid={pid} (detached)");
+        platform::term_engine_tree(pid);
     }
+    platform::exit_now(128 + sig)
 }
-
-/// Windows 秒退版：taskkill /T /F。
-#[cfg(target_os = "windows")]
-fn kill_engine_detached() {
-    ENGINE_SHUTDOWN.store(true, Ordering::SeqCst);
-    let pid = ENGINE_PID.load(Ordering::SeqCst);
-    if pid != 0 {
-        hard_kill_tree(pid);
-        eprintln!("[shell] exit → taskkill /T engine tree pid={pid} (detached)");
-    }
-}
-
-/// kill 整个引擎进程组（-pgid，TERM 让 aiohttp/supervisor 优雅收尾），然后硬退。
-/// （默认处置只杀壳进程，引擎会变孤儿——2026-11-04 pkill 实证）
-#[cfg(target_os = "macos")]
-extern "C" fn on_signal(sig: libc::c_int) {
-    let pid = ENGINE_PID.load(Ordering::SeqCst);
-    if pid != 0 {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-        }
-    }
-    unsafe { libc::_exit(128 + sig) }
-}
-
-#[cfg(target_os = "macos")]
-fn install_signal_handlers() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-    }
-}
-
-/// Windows：GUI 子系统无 SIGTERM/SIGINT（无控制台），清理全走
-/// RunEvent::Exit → kill_engine_detached。no-op 保持调用点零分支。
-#[cfg(target_os = "windows")]
-fn install_signal_handlers() {}
 
 /// 引擎监护线程：spawn（或收编遗留 master）→ 等退出 → 崩溃重启（5 分钟窗口最多 3 次）
 fn engine_monitor(res_dir: PathBuf, root: PathBuf, port: u16) {
@@ -357,7 +250,7 @@ fn engine_monitor(res_dir: PathBuf, root: PathBuf, port: u16) {
         if ENGINE_SHUTDOWN.load(Ordering::SeqCst) {
             return;
         }
-        if let Some(pid) = existing_master_pid(&root) {
+        if let Some(pid) = existing_master_pid(&root, &res_dir.join(platform::PYTHON_REL)) {
             // adopt 模式：无 Child 句柄，轮询存活
             eprintln!("[engine] adopt existing master pid={pid}");
             ENGINE_PID.store(pid, Ordering::SeqCst);
@@ -366,7 +259,7 @@ fn engine_monitor(res_dir: PathBuf, root: PathBuf, port: u16) {
                 if ENGINE_SHUTDOWN.load(Ordering::SeqCst) {
                     return;
                 }
-                if !pid_alive(pid) {
+                if !platform::pid_alive(pid) {
                     break;
                 }
             }
@@ -434,9 +327,10 @@ fn engine_monitor(res_dir: PathBuf, root: PathBuf, port: u16) {
     }
 }
 
-/// 壳退出联动：macOS=进程组 TERM → 有界等 0.5s → SIGKILL（秒退体感）。
-/// spawn 模式有 Child 句柄（try_wait 收割）；adopt 模式只有 pid（kill(-pgid) 同样生效）。
-#[cfg(target_os = "macos")]
+/// 壳退出联动（阻塞版，体感秒退）：先藏窗由调用方管（RunEvent::ExitRequested），
+/// 这里优雅停引擎树——TERM→有界等→KILL 的节奏各平台自己定
+/// （platform::stop_engine_tree），收完再收割 Child 句柄。
+/// spawn 模式有 Child 句柄（try_wait 收割）；adopt 模式只有 pid（回查存活）。
 fn kill_engine_blocking() {
     ENGINE_SHUTDOWN.store(true, Ordering::SeqCst);
     let owned = ENGINE_CHILD.lock().unwrap().as_ref().map(|c| c.id());
@@ -446,39 +340,13 @@ fn kill_engine_blocking() {
     });
     let Some(pid) = pid else { return };
     eprintln!("[shell] exit → stopping engine pid={pid}");
-    // -pgid：master + supervisor 的 instance worker 一起收
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-    }
-    // zhp 2026-11-06："退出应该 1 秒"——数据全部实时落盘，TERM 只给 0.5s
-    // sqlite flush 余地，到点 SIGKILL；窗口先藏（RunEvent::ExitRequested），
-    // 用户体感秒退。
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        {
-            let mut g = ENGINE_CHILD.lock().unwrap();
-            match g.as_mut() {
-                Some(ch) => {
-                    if ch.try_wait().map(|s| s.is_some()).unwrap_or(false) {
-                        break; // 已退出
-                    }
-                }
-                None => {
-                    if !pid_alive(pid) {
-                        break;
-                    }
-                }
-            }
+    platform::stop_engine_tree(pid, &|| {
+        let mut g = ENGINE_CHILD.lock().unwrap();
+        match g.as_mut() {
+            Some(ch) => ch.try_wait().map(|s| s.is_some()).unwrap_or(false),
+            None => !platform::pid_alive(pid),
         }
-        if Instant::now() >= deadline {
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-            eprintln!("[shell] engine SIGKILL after 0.5s");
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    });
     let mut g = ENGINE_CHILD.lock().unwrap();
     if let Some(mut ch) = g.take() {
         let _ = ch.wait();
@@ -487,24 +355,15 @@ fn kill_engine_blocking() {
     eprintln!("[shell] engine stopped");
 }
 
-/// Windows：taskkill /T /F 一步收树（语义见 hard_kill_tree 注释）。
-#[cfg(target_os = "windows")]
-fn kill_engine_blocking() {
+/// 壳退出联动（秒退版，RunEvent::Exit）：直接硬杀引擎树，不等收尾。
+/// 只认 ENGINE_PID——spawn/adopt 两种模式都成立。杀法的平台差异与日志措辞
+/// 见 platform::kill_engine_tree_now。
+fn kill_engine_detached() {
     ENGINE_SHUTDOWN.store(true, Ordering::SeqCst);
-    let owned = ENGINE_CHILD.lock().unwrap().as_ref().map(|c| c.id());
-    let pid = owned.or_else(|| {
-        let p = ENGINE_PID.load(Ordering::SeqCst);
-        (p != 0).then_some(p)
-    });
-    let Some(pid) = pid else { return };
-    eprintln!("[shell] exit → taskkill /T engine tree pid={pid}");
-    hard_kill_tree(pid);
-    let mut g = ENGINE_CHILD.lock().unwrap();
-    if let Some(mut ch) = g.take() {
-        let _ = ch.wait();
+    let pid = ENGINE_PID.load(Ordering::SeqCst);
+    if pid != 0 {
+        platform::kill_engine_tree_now(pid);
     }
-    ENGINE_PID.store(0, Ordering::SeqCst);
-    eprintln!("[shell] engine stopped");
 }
 
 /// 健康探针：GET /health 直到 200（raw TCP，HTTP/1.0+Connection: close 读首行即断）
@@ -541,21 +400,21 @@ fn open_panel(app: &tauri::AppHandle, port: u16) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut builder = WebviewWindowBuilder::new(
-        app,
-        "panel",
-        WebviewUrl::External(format!("http://127.0.0.1:{port}/app?t={ts}").parse().unwrap()),
-    )
-    .title("")
-    .inner_size(980.0, 680.0)
-    .min_inner_size(760.0, 560.0)
-    .resizable(true)
-    .visible(true);
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay);
-    }
+    let url = format!("http://127.0.0.1:{port}/app?t={ts}");
+    let builder = platform::prepare_window(
+        WebviewWindowBuilder::new(
+            app,
+            "panel",
+            WebviewUrl::External(url.parse().unwrap()),
+        )
+        .inner_size(980.0, 680.0)
+        .min_inner_size(760.0, 560.0)
+        .resizable(true)
+        .visible(true),
+    );
     builder
+        // 壳→页面能力握手：页面照 window.__DL_SHELL__ 的声明选语音路径/窗口样式
+        .initialization_script(platform::page_init_script())
         .build()
         .expect("panel window");
     // 关窗=隐藏（进程常驻托盘；点托盘图标重新呼出）
@@ -570,7 +429,8 @@ fn open_panel(app: &tauri::AppHandle, port: u16) {
     }
 }
 
-/// 资源目录（macOS=Contents/Resources；Windows=exe 同目录，NSIS 安装布局）。
+/// 资源目录（bundle 内 engine/runtime/deps 所在；各平台布局见
+/// platform::resource_dir_fallback）。
 /// tauri 的 resource_dir 在启动路径含符号链接祖先时会拒绝（其 STARTING_BINARY
 /// 出于安全对 macOS 拒 symlink，如直接运行 /tmp/… 而 /tmp 是 /private/tmp 的
 /// 软链）——这里手动从 exe 位置解析兜底。
@@ -582,61 +442,7 @@ fn resource_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("current_exe: {e}"))?
         .canonicalize()
         .map_err(|e| format!("canonicalize exe: {e}"))?;
-    #[cfg(target_os = "macos")]
-    {
-        let res = exe
-            .parent()
-            .and_then(|c| c.parent())
-            .map(|c| c.join("Resources"))
-            .ok_or_else(|| "exe 不在 Contents/MacOS 下".to_string())?;
-        if res.is_dir() {
-            Ok(res)
-        } else {
-            Err(format!("Resources 不存在: {}", res.display()))
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let res = exe
-            .parent()
-            .map(|c| c.to_path_buf())
-            .ok_or_else(|| "exe 无父目录".to_string())?;
-        if res.is_dir() {
-            Ok(res)
-        } else {
-            Err(format!("资源目录不存在: {}", res.display()))
-        }
-    }
-}
-
-/// 壳自身 stderr → {ROOT}/var/logs/shell-stderr.log（1.5.9 zhp"壳崩溃排障无门"）
-/// dup2 整体重定向：一处接线管全部 eprintln（Rust panic 钩子/系统库 stderr 同落），
-/// 失败静默保持原样（排障通道不能反过来变成启动故障）。
-/// Windows：GUI 子系统无 fd 语义，跳过（引擎侧有 shell-engine.log 兜底）。
-fn redirect_shell_stderr(root: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let log_dir = root.join("var/logs");
-        if std::fs::create_dir_all(&log_dir).is_err() {
-            return;
-        }
-        let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("shell-stderr.log"))
-        else {
-            return;
-        };
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::dup2(f.as_raw_fd(), 2);
-        }
-        eprintln!("── shell start {} ──", chrono_like_ts());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = root;
-    }
+    platform::resource_dir_fallback(&exe)
 }
 
 fn chrono_like_ts() -> String {
@@ -660,9 +466,10 @@ fn main() {
             else { "<non-str payload>".into() };
         cloud_voice::log_voice_pub(&format!("PANIC thread={th} at {loc}: {msg}"));
     }));
-    install_signal_handlers();
-    redirect_shell_stderr(&shell_root());   // 先于一切：首启/升级 eprintln 也要有去处
-    tauri::Builder::default()
+    platform::install_signal_handlers(on_signal);
+    // 先于一切：首启/升级 eprintln 也要有去处（macOS=dup2；Windows=SetStdHandle）
+    platform::redirect_stderr_to_log(&platform::shell_root());
+    platform::prime_builder(tauri::Builder::default())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -678,11 +485,12 @@ fn main() {
             };
             let port = api_port();
 
-            // 标准菜单栏（2026-11-14 粘贴根修：Tauri 2 不再自动建默认菜单——
-            // 无 Edit 菜单则 Cmd+C/V/X/A/Z 加速器到不了 WKWebView，输入框
-            // 粘贴文本全废；Menu::default 即 macOS 全套标准项）
-            let menu = tauri::menu::Menu::default(app.handle())?;
-            app.set_menu(menu)?;
+            // 应用菜单栏：macOS 建默认菜单（2026-11-14 粘贴根修：Tauri 2 不再自动
+            // 建——无 Edit 菜单则 Cmd+C/V/X/A/Z 加速器到不了 WKWebView，输入框粘贴
+            // 全废）；Windows 不建（WebView2 原生支持，菜单栏白占一条）——见 platform
+            if let Some(menu) = platform::app_menu(app.handle())? {
+                app.set_menu(menu)?;
+            }
 
             // 关窗=隐藏（菜单栏应用：进程常驻托盘，点托盘图标重新呼出）
             // （panel 此刻尚不存在，等健康探针通过后开窗；关闭钩子在 open_panel 里挂）
@@ -701,10 +509,18 @@ fn main() {
                 std::thread::spawn(move || engine_monitor(res, r, port));
             }
 
-            // 托盘
-            let _tray = tauri::tray::TrayIconBuilder::with_id("main")
+            // 托盘（双端一致：左键点击呼出/收起面板；右键菜单有无、给什么项
+            // 由平台决定——Windows 没有 Cmd+Q，菜单里的「退出」就是正牌退出入口）。
+            // 托盘只在这里建：tauri.conf.json 里不再声明 app.trayIcon——框架是
+            // 「来一个建一个、不去重」，配置里那枚（id 默认也是 "main"）会和这里
+            // 这枚并存，菜单栏/通知区出两个图标，配置那枚没有菜单也没有点击处理
+            // （2026-12-12 移植复查抓到；tests/test_shell_tray.py 守着）。
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Digital Life")
+                .on_menu_event(move |tray_app, event| {
+                    platform::on_tray_menu_event(tray_app, &event, port)
+                })
                 .on_tray_icon_event(move |tray, event| {
                     if let tauri::tray::TrayIconEvent::Click {
                         button: tauri::tray::MouseButton::Left,
@@ -714,8 +530,12 @@ fn main() {
                     {
                         toggle_panel(tray.app_handle(), port);
                     }
-                })
-                .build(app)?;
+                });
+            if let Some(menu) = platform::tray_menu(app.handle())? {
+                // 左键保留「呼出/收起面板」，菜单只在右键弹出
+                tray = tray.menu(&menu).show_menu_on_left_click(false);
+            }
+            let _tray = tray.build(app)?;
             let _ = _tray;
 
             // 健康探针线程：/health 200 后开窗（窗口创建必须在主线程）
@@ -792,6 +612,8 @@ fn main() {
             match event {
                 // macOS Dock 图标点击 / Finder 重新打开 → 唤回面板窗口（2026-11-06 zhp
                 // "没有最小化"补齐：关窗=hide 后 Dock 点击原本无反应，只能靠托盘小图标）
+                // （这个事件类型本身只在 macOS 存在——Tauri 的 API 就是按平台 cfg 的，
+                // 所以这一处 cfg 留在主流程里，不另起平台函数）
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
                     if let Some(w) = _app.get_webview_window("panel") {
@@ -890,50 +712,46 @@ fn handle_shell_ctl(h: &tauri::AppHandle, payload: &str) {
             }
         }
         // 电脑控制 TCC 授权引导：直开对应系统设置面板（2026-11-11 zhp"类似
-        // zcode 引导用户赋权"）。target=screen(屏幕录制)|ax(辅助功能)|privacy
+        // zcode 引导用户赋权"）。target=screen(屏幕录制)|ax(辅助功能)|privacy；
+        // 面板地址按平台给（platform::system_settings_url），打开动作两端同一份
         "open_system_settings" => {
-            #[cfg(target_os = "macos")]
-            {
-                use tauri_plugin_shell::ShellExt;
-                let url = match c.target.as_str() {
-                    "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                    "ax" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                    _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
-                };
-                match h.shell().open(url, None) {
-                    Ok(_) => ack(true, serde_json::json!({})),
-                    Err(e) => ack(false, serde_json::json!({"err": e.to_string()})),
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = &c.target;
-                ack(false, serde_json::json!({"err": "macOS only"}));
+            use tauri_plugin_shell::ShellExt;
+            let opened = platform::system_settings_url(&c.target)
+                .and_then(|url| h.shell().open(url.as_str(), None).map_err(|e| e.to_string()));
+            match opened {
+                Ok(()) => ack(true, serde_json::json!({})),
+                Err(e) => ack(false, serde_json::json!({"err": e})),
             }
         }
         // 打开外部链接（系统默认浏览器；WebView 内 window.open 无效——
         // 2026-12-02 飞书用户授权引导实锤，与 open_system_settings 同机制）
         "open_url" => {
-            #[cfg(target_os = "macos")]
-            {
-                use tauri_plugin_shell::ShellExt;
-                let url = c.url.trim().to_string();
-                if !url.starts_with("https://") && !url.starts_with("http://") {
-                    ack(false, serde_json::json!({"err": "url 需 http(s)"}));
-                } else {
-                    match h.shell().open(url.as_str(), None) {
-                        Ok(_) => ack(true, serde_json::json!({})),
-                        Err(e) => ack(false, serde_json::json!({"err": e.to_string()})),
-                    }
+            use tauri_plugin_shell::ShellExt;
+            let url = c.url.trim().to_string();
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                ack(false, serde_json::json!({"err": "url 需 http(s)"}));
+            } else {
+                match h.shell().open(url.as_str(), None) {
+                    Ok(_) => ack(true, serde_json::json!({})),
+                    Err(e) => ack(false, serde_json::json!({"err": e.to_string()})),
                 }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = &c.url;
-                ack(false, serde_json::json!({"err": "macOS only"}));
             }
         }
         _ => ack(false, serde_json::json!({"err": "unknown cmd"})),
+    }
+}
+
+/// 呼出面板：已有窗口=显示并聚焦；没有=新建。
+/// （托盘菜单「显示主窗口」、单实例回调经 platform 模块调它——那边是「用户想看窗口」，
+/// 不做隐藏。macOS 目前没有调用方：Dock 重开走上面的 RunEvent::Reopen，且只在
+/// 窗口已存在时唤回——引擎还没起来就开窗，用户只会看到连接失败页。）
+#[allow(dead_code)]
+pub(crate) fn show_panel(app: &tauri::AppHandle, port: u16) {
+    if let Some(win) = app.get_webview_window("panel") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    } else {
+        open_panel(app, port);
     }
 }
 

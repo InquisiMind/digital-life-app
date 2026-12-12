@@ -10,22 +10,32 @@
   显示投影按结构化附件把它剥掉（FR-016：不再靠前端正则抠正文）
 - attachment_views：附件记录 → 附件视图（url 三级解析，data-model §3；
   页面只按登记结果读取，FR-032）
-- local_image_paths：Markdown 里的本机图片路径提取（发送侧登记用，
-  contracts/send-message-format.md R-MarkdownImages）
+- local_image_paths / replace_local_image：Markdown 里的本机图片——提取路径
+  （发送侧登记用）、把某一处换成别的写法（飞书换成 image_key）。
+  contracts/send-message-format.md R-MarkdownImages
 """
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 FORMAT_TEXT = "text"
 FORMAT_MARKDOWN = "markdown"
 
 _KNOWN_FORMATS = {FORMAT_TEXT, FORMAT_MARKDOWN}
 
-_IMG_MD_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
+# `![说明](目标 标题)` 的「目标」有两种写法（markdown 的规矩，页面用的解析器同此）：
+#   裸串   —— 不含空白和括号，如 (/abs/a.png)
+#   尖括号 —— < > 包住，里面可以带空格、括号，如 (<C:/Users/me/a b.png>)
+# 目标按网址的写法做过百分号转义（空格 %20、中文 %E5…），取路径时还原。
+_IMG_MD_RE = re.compile(
+    r"!\[(?P<alt>[^\]]*)\]\(\s*(?:<(?P<angle>[^<>\n]*)>|(?P<bare>[^\s()<][^\s()]*))"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?\s*\)"
+)
 _FENCE_RE = re.compile(r"```.*?```", re.S)
+_REMOTE_PREFIXES = ("http://", "https://", "data:", "file:")
 
 
 def normalize_format(raw) -> tuple[str, str | None]:
@@ -121,19 +131,41 @@ def attachment_views(atts: list[dict] | None, instance_id: str) -> list[dict]:
     return out
 
 
+def _iter_local_images(markdown: str):
+    """→ (整处匹配, 还原后的路径)，只给本机图片：围栏代码块里的、外链的都不算。"""
+    text = markdown or ""
+    fenced = [m.span() for m in _FENCE_RE.finditer(text)]
+    for m in _IMG_MD_RE.finditer(text):
+        target = m.group("angle") if m.group("angle") is not None else m.group("bare")
+        if not target or target.lower().startswith(_REMOTE_PREFIXES):
+            continue
+        if any(a <= m.start() < b for a, b in fenced):
+            continue
+        yield m, unquote(target)
+
+
 def local_image_paths(markdown: str) -> list[str]:
     """Markdown 里的本机图片路径（发送侧登记为附件后以附件卡显示）。
 
     围栏代码块内不取（代码示例不是图片）；http(s)/data:/file: 不算本机
-    路径（外链按纯文本走，FR-027 外链图片不内嵌）。切片A 仅提供提取，
-    发送侧接线随 US1 接入。
+    路径（外链按纯文本走，FR-027 外链图片不内嵌）。路径带空格或括号时得写成
+    尖括号包住的 `![说明](<C:/Users/me/a b.png>)`——裸串里出现空白就不算图片，
+    这是 markdown 的规矩，页面用的解析器也不会把它当图片。
     """
-    md = _FENCE_RE.sub("", markdown or "")
     out: list[str] = []
-    for m in _IMG_MD_RE.finditer(md):
-        target = m.group(1)
-        if target.lower().startswith(("http://", "https://", "data:", "file:")):
-            continue
-        if target and target not in out:
-            out.append(target)
+    for _m, path in _iter_local_images(markdown):
+        if path and path not in out:
+            out.append(path)
     return out
+
+
+def replace_local_image(markdown: str, path: str, make: Callable[[str], str]) -> str:
+    """把 Markdown 里指向 ``path`` 的本机图片（整处 ``![说明](…)``）换成 ``make(说明)``。
+
+    只换对得上的图片引用本身，别的一个字不动：围栏里的、别的路径的、外链的都不碰。
+    """
+    text = markdown or ""
+    edits = [(m.span(), make(m.group("alt"))) for m, p in _iter_local_images(text) if p == path]
+    for (start, end), new in reversed(edits):
+        text = text[:start] + new + text[end:]
+    return text

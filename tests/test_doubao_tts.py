@@ -14,13 +14,20 @@
 from __future__ import annotations
 
 import json
+import sys
 import wave
 
+import pytest
 import yaml
 
 import application.console.config_center as cc
 import infrastructure.config as ic
 import infrastructure.perception.voice_output as vo
+
+# 终点兜底配音（/usr/bin/say）只有 macOS 有：Windows/Linux 上 kokoro 未起时
+# _terminal_fallback 直接抛错（设计如此——宁可该段可观测失败，不静默无声）。
+say_fallback_only = pytest.mark.skipif(
+    sys.platform != "darwin", reason="本机兜底配音=say 仅 macOS（Windows 无等价物，见 docs/porting）")
 
 
 def _write_yaml(path, cfg: dict) -> None:
@@ -341,6 +348,7 @@ def test_synth_one_doubao_routes(monkeypatch):
     assert captured["section_id"] == "sec-9"   # 同轮全段共用的会话 ID 透传（2026-11-11 音色一致性）
 
 
+@say_fallback_only
 def test_synth_one_doubao_falls_back_local(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("doubao down")

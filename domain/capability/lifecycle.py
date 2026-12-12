@@ -450,9 +450,13 @@ def install_skill_from_source(
             else:  # git 仓库（.git 结尾或 github 形态）→ 浅克隆取 SKILL.md
                 tmp_root = tempfile.mkdtemp(prefix="skill_install_")
                 repo_dir = Path(tmp_root) / "repo"
+                # 域内懒引兼容层（同 domain/app_groups 的先例）：Windows 打包版里
+                # 裸拉 git 会弹黑窗
+                from infrastructure.platform_compat import hidden_console_kwargs
+
                 proc = subprocess.run(
                     ["git", "clone", "--depth", "1", source, str(repo_dir)],
-                    capture_output=True, text=True, timeout=90,
+                    capture_output=True, text=True, timeout=90, **hidden_console_kwargs(),
                 )
                 if proc.returncode != 0:
                     return {"ok": False, "reason": f"git clone failed: {proc.stderr.strip()[:200]}"}

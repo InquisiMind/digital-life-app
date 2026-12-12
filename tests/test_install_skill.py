@@ -25,7 +25,7 @@ def _write_skill(d, name="demo_skill", desc="演示技能包"):
         ---
 
         # 演示正文
-    """).strip())
+    """).strip(), encoding="utf-8")   # 显式 UTF-8：Windows 默认 cp1252/cp936 写中文会炸
 
 
 def test_local_dir_install_ok(sandbox_root):
@@ -42,7 +42,7 @@ def test_local_dir_install_ok(sandbox_root):
 def test_missing_description_rejected(sandbox_root):
     src = sandbox_root / "pkg" / "bad"
     src.mkdir(parents=True)
-    (src / "SKILL.md").write_text("---\nname: bad\n---\n\n正文无描述\n")
+    (src / "SKILL.md").write_text("---\nname: bad\n---\n\n正文无描述\n", encoding="utf-8")
     out = lifecycle.install_skill_from_source(source=str(src), scope="shared")
     assert out["ok"] is False
     assert "description" in out["reason"]
@@ -62,7 +62,7 @@ def test_single_md_file_dir_accepted(sandbox_root):
     src = sandbox_root / "pkg" / "solo"
     src.mkdir(parents=True)
     (src / "my_skill.md").write_text(
-        "---\nname: solo\ndescription: 单文件包\n---\n\n正文\n"
+        "---\nname: solo\ndescription: 单文件包\n---\n\n正文\n", encoding="utf-8"
     )
     out = lifecycle.install_skill_from_source(source=str(src), scope="shared")
     assert out["ok"] is True, out

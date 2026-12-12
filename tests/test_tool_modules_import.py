@@ -178,4 +178,5 @@ def test_dangling_import_checker_catches_the_real_case(tmp_path: Path):
     )
     (tmp_path / "domain" / "capability_tools.py").write_text(source, encoding="utf-8")
     found = _dangling_imports(tmp_path)
-    assert found == ["domain/capability_tools.py:1 from domain.sense_tools import _burn"], found
+    # 相对路径按本平台分隔符拼（Windows 上是反斜杠）——断言的是"抓到了且只抓这一条"
+    assert found == [f"{Path('domain') / 'capability_tools.py'}:1 from domain.sense_tools import _burn"], found

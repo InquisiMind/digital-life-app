@@ -1,10 +1,28 @@
-# Digital Life · Windows 构建 + 引擎 Windows 语义验证（2026-11-13 v0.1）
-# 两个 job：
+# Digital Life · Windows 引擎验证 + 出包 + 壳单测 + 装包体检
+# （2026-11-13 v0.1；2026-12-12 v0.2/v0.3 改造）
+# 三个 job：
 #   engine-windows-test —— windows runner 跑引擎 pytest（平台兼容层/进程模型的真实
-#                          Windows 语义验证；本机是 macOS 无法覆盖的面）
-#   windows-build      —— 备料（package-windows.sh）→ tauri build → NSIS 安装包 artifact
-# 结果回路：两 job 终态都把报告 force-push 到 ci-report 分支（内置 GITHUB_TOKEN）——
-# 本地 `git fetch origin ci-report` 即读，无需 API 鉴权。
+#                          Windows 语义验证；本机是 macOS 无法覆盖的面）。有失败即红；
+#                          测试红了，「开发态引擎能不能起」那一步照样跑。
+#   windows-build      —— 备料（package-windows.sh，自带备料自检+出机安检）→ cargo →
+#                          壳单测（cargo test --release：平台模块里只在 Windows 上有意义的
+#                          用例在这里真跑）→ NSIS 安装包 → 「装上真跑」体检，两种安装
+#                          路径各一遍（installer_smoke.py lifecycle：启动/接口/页面/截图/
+#                          硬杀不留孤儿/单实例/卸载残留）。任一步红了这个 job 就红。
+#   release-gate       —— 一眼看清结论：上面两个都绿，这次出的安装包才算「可用」。
+# 「红一步不挡后面」：下面两处是第一次在 Windows 上真跑、最可能红的地方。它们红了，
+# job 该红还是红（红绿放到各自 job 的最后一步定），但后面互相独立的检查照跑、报告
+# 照常产出——一次运行把能看到的都看到，不为同一批问题来回推：
+#   · 引擎测试红了 → 开发态引擎起不起得来照样看；
+#   · 壳单测红了 → 主程序上一步已经编好，出包、体检照样跑（产物名会标明不可用）。
+# 报告回路：各 job 终态把报告推到 ci-report 分支（内置 GITHUB_TOKEN）。报告写不上去
+# 不改变结论——「包可用」只看测试和体检，报告只是给人看的。本地
+# `git fetch <远端> ci-report` 即读，无需 API 鉴权：
+#   reports/engine-test.md          引擎测试（失败用例逐条列在结尾）
+#   reports/windows-build.md        出包日志 + 阶段结果 + 壳单测结论 + 装包体检
+#   reports/windows-shell-tests.md  壳单测输出（尾部；失败的用例名在结尾）
+#   reports/windows-smoke.md        装包体检报告（两种安装路径各一张逐项 ✅/❌ 表）
+# 读的时候对一眼报告头里的提交号是不是本次的——不是就说明报告没写上来。
 name: windows
 
 on:
@@ -19,13 +37,14 @@ permissions:
 jobs:
   engine-windows-test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install engine + capabilities + dev
+        id: deps
         shell: bash
         run: |
           python -m pip install --upgrade pip
@@ -33,16 +52,28 @@ jobs:
       - name: Run engine test suite
         shell: bash
         run: |
-          # step shell 默认 bash -e：失败命令后置语句不会执行——用 || true 落盘
-          # 完整日志再统一判定，continue-on-error 兜住探底（报告回写 ci-report 分支）
-          # --continue-on-collection-errors：单个模块 import 失败不再中断全量（探底清单更全）
-          python -m pytest tests -q --tb=short --continue-on-collection-errors > pytest-win.log 2>&1 || true
-          tail -30 pytest-win.log
-        continue-on-error: true   # 首轮探底：失败清单驱动平台守卫轮次
+          # 有失败就让这个 job 红（此前是「首轮探底」的 continue-on-error，现在收口）。
+          # --continue-on-collection-errors：单个模块 import 失败不中断全量（失败清单更全）
+          # -rf：失败用例逐条列在日志结尾，报告直接可读
+          python -m pytest tests -q -rf --tb=short --continue-on-collection-errors > pytest-win.log 2>&1 \
+            || { echo "── 引擎测试有失败（结尾为逐条清单）──"; tail -80 pytest-win.log; exit 1; }
+          tail -8 pytest-win.log
       - name: Engine smoke (/health)
+        # 测试红了也照跑（依赖装好了就行）：引擎在 Windows 上起不起得来，和测试过不过
+        # 是两个结论，一次运行都拿到。job 的红绿不变——上面失败的步骤已经让它红了。
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         shell: bash
         run: |
+          # 开发态引擎（仓库源码 + 系统 python）在 Windows 上能不能起——与安装包体检互为印证
           # gateway/main.py 无 start 子命令（那是 CLI 的）——无参即 run_master 前台
+          # 起引擎之前先看一眼端口：测试挂掉时可能留下占着端口的进程。不先查的话，
+          # 下面那句「/health 通了」可能是它答的，不是这次起的引擎。
+          pre=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8642/health || true)
+          if [ "$pre" = "200" ]; then
+            { echo "── smoke 作废：起引擎之前 8642 端口上已经有东西在应答（多半是测试留下的进程）──"; } >> pytest-win.log
+            echo "── smoke 作废：起引擎之前 8642 端口上已经有东西在应答 ──"
+            exit 1
+          fi
           python gateway/main.py > smoke-start.log 2>&1 &
           ok=0
           for i in $(seq 1 60); do
@@ -57,8 +88,16 @@ jobs:
             { echo "── smoke: /health 超时 ──"; tail -40 smoke-start.log; } >> pytest-win.log
             exit 1
           fi
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-windows-test-log
+          path: pytest-win.log
+          if-no-files-found: warn
       - name: Publish report to ci-report branch
         if: always()
+        continue-on-error: true    # 报告写不上去不改变「包可用」的结论
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,7 +105,7 @@ jobs:
 
   windows-build:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -79,28 +118,22 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: mac-app
-      - name: Package resources (runtime/deps/engine)
+      - name: Package resources (runtime/deps/engine + 备料自检 + 出机安检)
         shell: bash
         run: |
+          # 脚本自带三道闸：verify（用包里那个解释器真 import 一遍依赖）、check（隐私/
+          # 清洗残留/必备文件）、出错即非零退出——步骤 shell 默认 -e -o pipefail，
+          # 失败直接红，不再靠事后查产物存在性来猜。
           cd mac-app
-          bash package-windows.sh > build-win.log 2>&1 || true
-          tail -25 build-win.log
-          # 产物存在性判定（脚本 -e 退出时 tail 也得走完再判失败）
-          # ⚠️ R5-R9 连续判红的真根因：VERSION 写在 resources/VERSION，这里曾查
-          # mac-app/VERSION——路径错一层，备料绿而步骤恒红、cargo/NSIS 恒 skip。
+          bash package-windows.sh 2>&1 | tee build-win.log
           test -f resources/VERSION && test -f resources/runtime/python/python.exe \
-            && test -d resources/engine/gateway || {
-            echo "── packaging FAILED（诊断落盘供报告抓取）──" >> build-win.log
-            { echo "FAIL diag: pwd=$(pwd)"; \
-              ls -la resources/ 2>&1 | head -10; \
-              ls -la resources/VERSION resources/runtime/python/python.exe resources/engine/gateway 2>&1; } >> build-win.log
-            exit 1
-          }
-          echo "PACKAGE_RESULT=OK (cwd=$(pwd))" >> build-win.log
+            && test -d resources/engine/gateway \
+            || { echo "── packaging FAILED：备料产物不全（诊断见上）──" | tee -a build-win.log; exit 1; }
+          echo "PACKAGE_RESULT=OK" >> build-win.log
       # R7 实锤：rust 编译 tauri 全家 ~10min 被外部强杀且无 error 输出（日志干净
       # 停在 Compiling 行）——最大嫌疑 runner 内存 OOM（7GB 编 tauri+windows crate
       # 并行 rustc）。拆步骤：cargo 单独跑（CARGO_BUILD_JOBS=2 限并行防 OOM，
-      # 失败输出全可见）→ tauri --no-build 只打 NSIS 包。
+      # 失败输出全可见）→ tauri 打 NSIS 包。
       - name: Cargo build (release, limited jobs)
         shell: bash
         run: |
@@ -108,13 +141,39 @@ jobs:
           touch cargo-build.log
           export CARGO_BUILD_JOBS=2
           { echo "── 磁盘起态 ──"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
-          set -o pipefail
           if cargo build --release 2>&1 | tee -a cargo-build.log; then
             { echo "CARGO_OK"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
           else
             { echo "CARGO_FAIL(见上方 cargo 真实输出)"; df -h . 2>/dev/null | tail -2; } >> cargo-build.log
             exit 1
           fi
+      - name: Shell unit tests (cargo test --release)
+        id: shell_tests
+        # 红了不挡后面：主程序上一步已经编好，出包、体检、报告照跑——一次运行把能看到的
+        # 都看到。这个 job 的红绿放到最后一步按这里的结论定（该红还是红）。
+        continue-on-error: true
+        shell: bash
+        run: |
+          # 壳的平台模块里有一批只在 Windows 上有意义的单测（探活方向、pid 号核进程
+          # 映像、缓存目录拼接）——那部分代码在 macOS 上根本不编译，只能在这里真跑。
+          # --release：接着上一步的 release 产物增量编测试程序（debug 另起一套太吃磁盘
+          # 和时间）。main.rs 的「窗口程序」声明已把测试构建排除在外，所以这里输出看得见。
+          # 输出单独存一份（shell-tests.log）：报告 windows-shell-tests.md 用它。
+          cd mac-app
+          export CARGO_BUILD_JOBS=2
+          if cargo test --release 2>&1 | tee shell-tests.log | tee -a cargo-build.log; then
+            { grep -E '^test result' shell-tests.log | tail -2; echo "SHELL_TEST_OK"; } > shell-tests.txt
+          else
+            echo "SHELL_TEST_FAIL(失败的用例见 reports/windows-shell-tests.md，或产物 windows-build-logs)" > shell-tests.txt
+            exit 1
+          fi
+      - name: Built binary carries no builder identity
+        shell: bash
+        env:
+          PYTHONUTF8: "1"    # 包里的解释器默认按代码页输出，中文路径/提示会乱码或直接炸——安检输出要能读
+        run: |
+          cd mac-app
+          resources/runtime/python/python.exe packaging/stage_common.py residue --path target/release/digital-life.exe
       - name: Build NSIS installer
         shell: bash
         run: |
@@ -124,8 +183,11 @@ jobs:
           # R11 教训：tauri v2 CLI 没有 --no-build（unexpected argument）——
           # 裸 build 即可：cargo 步骤已编译完，这里增量 no-op 直进 NSIS 打包；
           # targets 由 tauri.windows.conf.json 收口为 nsis。
-          set -o pipefail
-          if npx --yes @tauri-apps/cli@latest build 2>&1 | tee -a build-nsis.log; then
+          # 打包工具锁版本、不用 @latest：它的大版本、小版本要和工程里的框架（Cargo.lock
+          # 里的 tauri）对上。npm 上的「最新」已经比框架新了一个小版本，新大版本的预览版
+          # 也在排队——哪天它变成「最新」，这条产线会在这一步莫名其妙地红。
+          # 这条对应关系由 tests/test_windows_workflow.py 守着。
+          if npx --yes @tauri-apps/cli@2.12.5 build 2>&1 | tee -a build-nsis.log; then
             echo NSIS_OK > build-stage.txt
           else
             echo "NSIS_FAIL(打包阶段; 见 build-nsis.log 尾部)" > build-stage.txt
@@ -134,19 +196,106 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: digital-life-windows-x64
+          # 壳单测没过的那一份，产物名直接写明不可用——不能让它和能用的那个同名
+          name: ${{ steps.shell_tests.outcome == 'failure' && 'digital-life-windows-x64-UNUSABLE-shell-tests-failed' || 'digital-life-windows-x64' }}
           path: mac-app/target/release/bundle/nsis/*.exe
           if-no-files-found: error
-      - name: Publish report to ci-report branch
+      - name: Install + smoke test（真装真跑，两种安装路径各一遍）
+        shell: bash
+        run: |
+          # 体检用包里自带的解释器和依赖（websocket-client 在 deps 里）——不另装任何东西。
+          # 两个场景（定义在 installer_smoke.py 的 SCENARIOS）：
+          #   plain —— 纯英文短路径
+          #   zh    —— 中文用户名的电脑：安装目录带空格 + 中文，数据根/缓存/临时目录也带中文
+          # 默认安装目录本来就带空格（"Digital Life"），中文用户名下整条路径带中文——
+          # 这两样只有真装真跑才现形。两个场景端口错开、顺序跑；一个红了另一个照常跑。
+          cd mac-app
+          SETUP=$(ls target/release/bundle/nsis/*_x64-setup.exe 2>/dev/null | head -1)
+          test -n "$SETUP" || { echo "找不到安装包产物"; exit 1; }
+          export PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1
+          rc=0
+          n=0
+          for s in plain zh; do
+            n=$((n + 1))
+            echo "════════════ 装包体检 · 安装路径场景：$s ════════════"
+            PYTHONPATH="$PWD/resources/deps" "$PWD/resources/runtime/python/python.exe" tests/installer_smoke.py lifecycle \
+              --scenario "$s" --base-dir "${RUNNER_TEMP:-$PWD}/dl-smoke" --installer "$SETUP" \
+              --port $((8764 + n)) --cdp-port $((9221 + n)) --out "smoke-out/$s" || rc=1
+          done
+          exit $rc
+      - name: Upload smoke report + screenshots
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: digital-life-windows-smoke-report
+          path: mac-app/smoke-out
+          if-no-files-found: warn
+      - name: Upload build logs
+        # 报告里只有各段日志的尾部；完整日志另存一份产物，要深挖时取
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-logs
+          path: |
+            mac-app/build-win.log
+            mac-app/cargo-build.log
+            mac-app/shell-tests.log
+            mac-app/shell-tests.txt
+            mac-app/build-stage.txt
+            mac-app/build-nsis.log
+          if-no-files-found: warn
+      - name: Publish reports to ci-report branch
+        if: always()
+        continue-on-error: true    # 报告写不上去不改变「包可用」的结论
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPORT_TAIL_LINES: "400"    # 体检报告两种路径各一张表，默认的 150 行截不下
         run: |
+          SMOKE=smoke-combined.md
+          { for s in plain zh; do
+              echo; echo "---"; echo
+              cat "mac-app/smoke-out/$s/smoke-report.md" 2>/dev/null \
+                || echo "## 安装路径场景 ${s}：体检没跑到（看上面哪一步断了）"
+            done; } > "$SMOKE"
           LOG=mac-app/build-nsis.log
           [ -f "$LOG" ] || LOG=mac-app/cargo-build.log
           [ -f "$LOG" ] || LOG=mac-app/build-win.log
           [ -f "$LOG" ] || { echo "BUILD OK (no log captured)" > result.log; LOG=result.log; }
           { echo "── 阶段结果 ──"; cat mac-app/build-stage.txt 2>/dev/null || echo "(NSIS 步骤未启动)"; \
-            echo "── exe 产物 ──"; ls -la mac-app/target/release/bundle/nsis/ 2>/dev/null || echo "(无)"; } >> "$LOG"
+            echo "── 壳单测 ──"; cat mac-app/shell-tests.txt 2>/dev/null || echo "(没跑到)"; \
+            echo "── exe 产物 ──"; ls -la mac-app/target/release/bundle/nsis/ 2>/dev/null || echo "(无)"; \
+            echo "── 装包体检 ──"; cat "$SMOKE"; } >> "$LOG"
           bash .github/workflows/publish-report.sh windows-build "$LOG"
+          bash .github/workflows/publish-report.sh windows-smoke "$SMOKE"
+          # 壳单测的输出单独一份：windows-build.md 的正文是出包日志，装不下它
+          if [ -f mac-app/shell-tests.log ]; then
+            bash .github/workflows/publish-report.sh windows-shell-tests mac-app/shell-tests.log
+          fi
+      - name: Verdict：壳单测有失败 → 这次出的包不可用
+        # 壳单测那一步设了「失败也继续」，所以红绿在这里补上（报告已在上一步发完）
+        if: always() && steps.shell_tests.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "── 壳单测有失败：这次出的安装包不可用（release-gate 会红）。失败的用例见 reports/windows-shell-tests.md ──"
+          exit 1
+
+  release-gate:
+    # 一眼看结论：引擎测试 + 出包/壳单测/装包体检都绿，这次产出的安装包才标「可用」
+    needs: [engine-windows-test, windows-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verdict
+        run: |
+          echo "引擎测试（engine-windows-test）: ${{ needs.engine-windows-test.result }}"
+          echo "出包+壳单测+装包体检（windows-build）: ${{ needs.windows-build.result }}"
+          test "${{ needs.engine-windows-test.result }}" = success
+          test "${{ needs.windows-build.result }}" = success
+          echo "✅ 这次产出的 Windows 安装包可用（产物在本次运行的 artifact：digital-life-windows-x64）"
+          echo ""
+          echo "读报告：先 git fetch <远端> ci-report，再"
+          echo "  git show <远端>/ci-report:reports/windows-smoke.md    装包体检（两种安装路径各一张表）"
+          echo "  git show <远端>/ci-report:reports/windows-build.md    出包日志 + 壳单测结果"
+          echo "  git show <远端>/ci-report:reports/engine-test.md      引擎测试"
+          echo "报告头里的提交号应是 ${GITHUB_SHA::7}；不是的话说明报告没写上来（到 Actions 页面看）。"

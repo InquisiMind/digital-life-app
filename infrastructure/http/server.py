@@ -935,7 +935,11 @@ async def run_master_gateway() -> None:
     def _knock_instance(instance_id: str) -> bool:
         # 透传送达结果（2026-11-07 假阳性教训：丢弃返回值时 knocked=True 只表示
         # 「钩子没抛异常」，信号发给已死 Popen 也报 True——快路死了整天无人知）
-        return supervisor.signal_process(instance_id, signal.SIGUSR2)
+        # 信号号走兼容层常量：Windows 没有 SIGUSR2（引用即 AttributeError），
+        # 敲门由 supervisor 换 stdin-KNOCK 通道
+        from infrastructure.platform_compat import KNOCK_SIGNUM
+
+        return supervisor.signal_process(instance_id, KNOCK_SIGNUM)
 
     register_knock_hook(_knock_instance)
 

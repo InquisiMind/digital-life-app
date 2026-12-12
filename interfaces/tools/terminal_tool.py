@@ -7,22 +7,19 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
 import re
 import subprocess
 import uuid
 from typing import Any
 
+from infrastructure.platform_compat import hidden_console_kwargs, kill_child, shell_command
+
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 50_000
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-# POSIX=zsh -l（登录态 PATH）；Windows=powershell -Command（无 zsh 概念）
-SHELL_ARGV = (
-    ["powershell.exe", "-NoProfile", "-Command"]
-    if sys.platform == "win32"
-    else ["/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh", "-lc"]
-)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07")   # CSI 序列 + OSC…BEL（终端集成/标题类）
+# 用哪个 shell、输出怎么解码、退出码怎么回传——见 shell_command（平台差异
+# 只住兼容层：POSIX=zsh -l 登录态；Windows=PowerShell+UTF-8 声明+退出码带回）
 
 
 def _strip_ansi(text: str) -> str:
@@ -71,12 +68,15 @@ def terminal_tool(
         if background:
             _start_cleanup()
             session_id = uuid.uuid4().hex[:12]
+            # 后台进程的输出不回收（只报状态），保持二进制管道；Windows 上要的是
+            # 「不弹黑窗」这一项（hidden_console_kwargs），解码参数用不上
             proc = subprocess.Popen(
-                [*SHELL_ARGV, command],
+                shell_command(command)[0],
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                **hidden_console_kwargs(),
             )
             with _bg_lock:
                 _bg_processes[session_id] = proc
@@ -93,17 +93,32 @@ def terminal_tool(
                 "error": f"Foreground timeout {effective_timeout}s exceeds 600s max. Use background=true.",
             }, ensure_ascii=False)
 
-        result = subprocess.run(
-            [*SHELL_ARGV, command],
+        argv, decode_kwargs = shell_command(command)
+        # 不用 subprocess.run(timeout=…)：它超时后只杀直接子进程、再无上限地读管道——
+        # Windows 上命令经 PowerShell 包装，真占着管道的是孙进程（ping/git/服务器…），
+        # 子进程杀了、孙进程还在，这里就永久挂住。改成：超时 → kill_child 连树收掉 → 只等
+        # 直接子进程落定（POSIX 的收尾行为与此前一致：杀直接子进程、不等管道关）
+        proc = subprocess.Popen(
+            argv,
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
+            **decode_kwargs,
         )
+        try:
+            stdout, _ = proc.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired:
+            kill_child(proc)
+            _reap(proc)
+            return json.dumps({
+                "output": "",
+                "exit_code": 124,
+                "error": f"Command timed out after {effective_timeout}s",
+            }, ensure_ascii=False)
 
-        output = (result.stdout or "") + (result.stderr or "")
-        exit_code = result.returncode
+        output = stdout or ""
+        exit_code = proc.returncode
 
         # Truncate
         if len(output) > MAX_OUTPUT_CHARS:
@@ -141,6 +156,14 @@ def terminal_tool(
             "exit_code": -1,
             "error": f"Failed to execute command: {e}",
         }, ensure_ascii=False)
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    """收直接子进程的退出状态（已 kill 之后调用）。带上限：万一没杀掉也不能挂住。"""
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        logger.warning("terminal_tool: killed process pid=%s did not exit within 10s", proc.pid)
 
 
 def _bg_process_status(session_id: str) -> dict | None:
@@ -184,7 +207,7 @@ def process_tool(
         if proc is None:
             return json.dumps({"error": f"No process with session_id {session_id}"}, ensure_ascii=False)
         try:
-            proc.kill()
+            kill_child(proc)
             return json.dumps({"status": "killed", "session_id": session_id}, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"error": str(e)}, ensure_ascii=False)

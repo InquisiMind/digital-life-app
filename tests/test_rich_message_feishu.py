@@ -111,7 +111,8 @@ def test_feishu_markdown_sends_post_with_image_key(fake_feishu, two_instances):
     from interfaces.tools import action_tools as at
 
     png = _png(two_instances / "apps" / "i-a" / "uploads")
-    md = (f'<at user_id="ou_z"></at>对比\n\n![内联]({png})\n\n'
+    # 路径用尖括号包住：临时目录本身可能带空格，裸串写法在那种路径下不算图片
+    md = (f'<at user_id="ou_z"></at>对比\n\n![内联](<{png}>)\n\n'
           "![外图](https://a.b/c.png)\n\n| 项 | 值 |\n|---|---|\n| A | 1 |")
     tok = ic.set_current_instance_id("i-a")
     try:
@@ -142,6 +143,56 @@ def test_feishu_markdown_sends_post_with_image_key(fake_feishu, two_instances):
     assert "| 项 | 值 |" in text, "表格源码原样（md 标签整段吃 GFM）"
     # 账本/回执侧：image_key 不外泄——由 send_text=原始 md 保证（群聚合面，
     # 账本写入在 _express_one 下游，这里锁发出的不含路径即可）
+
+
+def test_feishu_markdown_finds_a_local_image_whose_path_has_spaces(fake_feishu, two_instances):
+    """路径带空格、带中文的本机图（Windows 上用户名带空格、中文用户名时，上传目录就在
+    这种路径下）：源码里用尖括号包住才合规；上传后那一处要换成 image_key——原来按
+    原串硬替，尖括号包住的替不到，发出去的还是本机路径。"""
+    import infrastructure.config as ic
+    from interfaces.tools import action_tools as at
+
+    png = _png(two_instances / "apps" / "i-a" / "uploads" / "张三 的图")
+    md = f"看这张\n\n![内联](<{png}>)\n\n![外图](https://a.b/c.png)"
+    tok = ic.set_current_instance_id("i-a")
+    try:
+        out = at._express_one({"format": "markdown", "text": md}, "feishu:dm:ou_target")
+    finally:
+        ic.reset_current_instance_id(tok)
+    assert json.loads(out)["sent"] is True
+    assert len(_md_img_uploads()) == 1, "带空格、中文路径的本机图也必须先传"
+    text = json.loads(_md_posts()[0][1]["json"]["content"])["zh_cn"]["content"][0][0]["text"]
+    assert "![内联](img_v2_fake)" in text, text
+    assert str(png) not in text, "本机路径不得出现在发出的 md 里"
+
+
+def test_feishu_markdown_image_that_fails_to_upload_becomes_a_note(
+        fake_feishu, two_instances, monkeypatch):
+    """上传没拿到 image_key：那一处退化成文字占位（说明文字带过去），别处原样。"""
+    import infrastructure.config as ic
+    from interfaces.tools import action_tools as at
+
+    orig_post = _FakeHttpx.post
+
+    async def post_without_key(self, url, **kw):
+        if url.endswith("/im/v1/images"):
+            _FakeHttpx.posts.append((url, kw))
+            return _Resp({"code": 0, "data": {}})      # 上传端点没给 image_key
+        return await orig_post(self, url, **kw)
+
+    monkeypatch.setattr(_FakeHttpx, "post", post_without_key)
+
+    png = _png(two_instances / "apps" / "i-a" / "uploads" / "张三 的图")
+    md = f"看这张\n\n![内联](<{png}>)\n\n![外图](https://a.b/c.png)"
+    tok = ic.set_current_instance_id("i-a")
+    try:
+        out = at._express_one({"format": "markdown", "text": md}, "feishu:dm:ou_target")
+    finally:
+        ic.reset_current_instance_id(tok)
+    assert json.loads(out)["sent"] is True
+    assert len(_md_img_uploads()) == 1
+    text = json.loads(_md_posts()[0][1]["json"]["content"])["zh_cn"]["content"][0][0]["text"]
+    assert text == "看这张\n\n[图片：内联（上传失败）]\n\n[外图](https://a.b/c.png)", text
 
 
 def test_feishu_text_path_untouched(fake_feishu, two_instances):

@@ -207,3 +207,39 @@ def test_local_image_paths_skips_fences_and_remote():
     )
     paths = rc.local_image_paths(md)
     assert paths == ["/Users/me/a.png"], paths
+
+
+def test_local_image_paths_accepts_paths_with_spaces_and_non_ascii():
+    """本机图的路径带空格、中文、括号时，要写成尖括号包住的 `![说明](<路径>)`（markdown 的
+    规矩：裸串里出现空白就不算图片，页面的解析器也这么认）；路径按网址规矩做过百分号
+    转义的，按还原后的算。Windows 上用户名带空格、中文用户名，上传目录就在这种路径下。"""
+    from domain.messages import rich_content as rc
+
+    md = "\n".join([
+        "![裸串](/abs/a.png)",
+        "![带空格和中文](</Users/张三/Library/Application Support/x/屏幕 截图 (1).png>)",
+        "![转义过](</tmp/%E5%BC%A0%E4%B8%89/a%20b.png>)",
+        '![带标题](</abs/c d.png> "说明")',
+        "![裸串带空格](/abs/g h.png)",     # 不合规的写法：不算图片
+        "![没闭合](</abs/e.png)",          # 同上
+        "![尖括号外链](<https://a.b/c d.png>)",
+    ])
+    assert rc.local_image_paths(md) == [
+        "/abs/a.png",
+        "/Users/张三/Library/Application Support/x/屏幕 截图 (1).png",
+        "/tmp/张三/a b.png",
+        "/abs/c d.png",
+    ]
+
+
+def test_replace_local_image_touches_only_that_path():
+    """把本机图换掉（飞书换成 image_key）：同一路径的各处都换、说明文字带过去；
+    别的路径、围栏里的、外链的一个字不动。"""
+    from domain.messages import rich_content as rc
+
+    md = ("甲 ![一](</tmp/a b.png>) 乙 ![二](</tmp/a%20b.png> \"标题\") 丙 ![三](/tmp/c.png)\n\n"
+          "```md\n![四](</tmp/a b.png>)\n```\n![五](<https://a.b/c d.png>)")
+    out = rc.replace_local_image(md, "/tmp/a b.png", lambda alt: f"![{alt}](img_key)")
+    assert out == ("甲 ![一](img_key) 乙 ![二](img_key) 丙 ![三](/tmp/c.png)\n\n"
+                   "```md\n![四](</tmp/a b.png>)\n```\n![五](<https://a.b/c d.png>)")
+    assert rc.replace_local_image(md, "/tmp/nope.png", lambda alt: "x") == md

@@ -76,6 +76,9 @@ capabilities = [
 dev = [
     "pytest>=8.0",
     "soundfile>=0.12",   # tests/test_e2e_kws_pipeline 读 WAV（收集中断=全量不跑）
+    "websockets>=14",    # tests/test_installer_smoke.py 的假调试口（用了新版连接对象的写法）。
+                         # 以前只是 lark-oapi 顺手带进来、没登记——哪天它不带了，页面体检
+                         # 的十几条单测会被 importorskip 悄悄跳过（2026-12-12 移植复查抓到）
 ]
 
 [project.scripts]

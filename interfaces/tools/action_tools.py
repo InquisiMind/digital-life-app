@@ -1121,18 +1121,21 @@ def _express_one(args: Dict[str, Any], channel: str, **context) -> str:
                         r'<at (?:user_)?id="(ou_[a-zA-Z0-9_-]+)"></at>',
                         _strip_md_at, md_src)
 
-                # 本机图 → image_key 内联；传失败的退化为文字占位
-                from domain.messages.rich_content import local_image_paths
+                # 本机图 → image_key 内联；传失败的退化为文字占位。
+                # 怎么认「哪一处是这个路径的图片」交给 replace_local_image：路径在源码里
+                # 可能是尖括号包住的、也可能是百分号转义过的，按原串硬替会替不到。
+                from domain.messages.rich_content import (
+                    local_image_paths,
+                    replace_local_image,
+                )
 
                 for p in local_image_paths(md_src):
                     key = await _feishu_upload_image(c, token, p)
                     if key:
-                        md_src = md_src.replace(f"]({p})", f"]({key})")
+                        md_src = replace_local_image(md_src, p, lambda alt: f"![{alt}]({key})")
                     else:
-                        md_src = _re_md.sub(
-                            r"!\[([^\]]*)\]\(" + _re_md.escape(p) + r"\)",
-                            lambda m: f"[图片：{m.group(1) or '未命名'}（上传失败）]",
-                            md_src)
+                        md_src = replace_local_image(
+                            md_src, p, lambda alt: f"[图片：{alt or '未命名'}（上传失败）]")
                 md_src = external_images_to_links(md_src)
 
                 send_text = text   # 账本/群聚合用原始 md（image_key 不外泄）
@@ -1673,6 +1676,8 @@ registry.register(
                         "'markdown'：只显示不朗读——支持表格、代码块、列表、链接、图片；"
                         "语音通道收到 markdown 只上屏不出声，需要口头说明时另发一条 text。"
                         "微信通道不支持 markdown（直接报错、不送达）。"
+                        "引用本机图片写成 ![说明](<绝对路径>)：路径用尖括号包住、用正斜杠"
+                        "（Windows 也写 C:/…），这样带空格、带中文、带括号的路径也认得。"
                     ),
                 },
                 "text": {

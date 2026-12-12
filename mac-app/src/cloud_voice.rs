@@ -230,7 +230,7 @@ pub(crate) fn log_voice_pub(msg: &str) {
 fn log_voice(msg: &str) {
     use std::io::Write;
     let _g = LOG_LOCK.lock().unwrap();
-    let path = crate::shell_root().join("var/logs/shell-voice.log");
+    let path = crate::platform::shell_root().join("var/logs/shell-voice.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let _ = writeln!(f, "{ts} [shell] {msg}");

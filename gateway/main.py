@@ -142,9 +142,11 @@ def _check_pid_alive(pid_file: Path) -> bool:
     try:
         existing = int(pid_file.read_text().strip())
         if existing and existing != os.getpid():
-            # Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层
+            # Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层；
+            # ours=True：号还得属于同一解释器的进程才算（防 PID 复用把无关进程
+            # 当成「已在跑的 master」而拒绝启动）
             from infrastructure.platform_compat import pid_alive
-            return pid_alive(existing)
+            return pid_alive(existing, ours=True)
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         pass
     return False

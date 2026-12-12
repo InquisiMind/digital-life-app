@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 
 from infrastructure.scheduler.event_gc import (
@@ -20,6 +21,14 @@ from infrastructure.scheduler.event_gc import (
 
 def _mk_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 日期一律相对 now 生成（2026-12-11 修日期炸弹：旧版写死 2026-12-04 当
+    # "窗内"，今天正好满 7 天被判过期，断言 1 实际 2——测试自己会随时间烂掉）
+    from domain.lifecycle.clock import now_dt
+
+    now = now_dt()
+    old = (now - timedelta(days=30)).isoformat(timespec="seconds")
+    recent = (now - timedelta(days=2)).isoformat(timespec="seconds")
+    ancient = (now - timedelta(days=60)).isoformat(timespec="seconds")
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE IF NOT EXISTS events ("
@@ -32,14 +41,11 @@ def _mk_db(path: Path) -> None:
         " VALUES (?, ?, ?, ?, ?, ?)",
         [
             # 已消费且远超 7 天窗 → 删
-            ("voice", "ch", "{}", "2026-11-10T09:00:00+08:00",
-             "2026-11-10T09:00:00+08:00", "2026-11-10T09:00:05+08:00"),
+            ("voice", "ch", "{}", old, old, old),
             # 已消费但在窗内 → 留
-            ("voice", "ch", "{}", "2026-12-04T09:00:00+08:00",
-             "2026-12-04T09:00:00+08:00", "2026-12-04T09:00:05+08:00"),
+            ("voice", "ch", "{}", recent, recent, recent),
             # 未消费再老也不删
-            ("routine", "ch", "{}", "2026-11-01T09:00:00+08:00",
-             "2026-11-01T09:00:00+08:00", None),
+            ("routine", "ch", "{}", ancient, ancient, None),
         ],
     )
     conn.commit()
@@ -52,9 +58,12 @@ def test_sweep_keeps_unconsumed_and_recent(tmp_path):
     removed = sweep_instance_events(db, retention_days=7)
     assert removed == 1
     conn = sqlite3.connect(str(db))
+    from domain.lifecycle.clock import now_dt
+    cutoff = (now_dt() - timedelta(days=7)).isoformat(timespec="seconds")
     left = conn.execute(
         "SELECT COUNT(*) FROM events WHERE consumed_at IS NULL OR "
-        "consumed_at >= '2026-12-01'"
+        "consumed_at >= ?",
+        (cutoff,),
     ).fetchone()[0]
     total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     conn.close()

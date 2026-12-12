@@ -284,7 +284,9 @@ def test_floor_rest_of_the_yielded_reply_is_void(cfg):
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     hub = _hub(s)
-    reply_ts = time.time()
+    # 回复严格早于随后的让位水位 1ms：Windows 的 time.time() 精度约 15ms，不拉开
+    # 会让 reply_ts 与水位相等，"旧回复余段作废"的判定退化成放行（2026-12-12 Windows CI）
+    reply_ts = time.time() - 0.001
     s._on_partial("我想问一下")
     assert hub.push_tts_audio(IID, b"w", "第一段", 1, 0.0, reply_ts) is False
     s._core_event("other_done")                 # 对方说完了，发言权归还

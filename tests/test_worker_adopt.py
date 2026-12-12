@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.instance_supervisor import InstanceSupervisor, _InstanceProc
+from gateway.instance_supervisor import InstanceSupervisor
 
 
 @pytest.fixture
@@ -49,16 +49,20 @@ def _launch_fake_worker(tmp_path: Path, iid: str):
 
 class TestAdopt:
     def test_adopt_orphan_from_pid_file(self, sup, tmp_path):
-        """活孤儿 → 收养：不 spawn、knock pid 直发送达、_adopted_pids 登记。"""
-        import signal
+        """活孤儿 → 收养：不 spawn、knock 直发、_adopted_pids 登记。
 
+        两个平台都真跑：进程命令行的查法在兼容层（POSIX=ps，Windows=CIM），
+        这里验的就是「Windows 上也认得出遗留 worker」。"""
         proc = _launch_fake_worker(tmp_path, "iid-adopt")
         try:
             assert sup._try_adopt("iid-adopt") is True
             assert sup._adopted_pids["iid-adopt"] == proc.pid
             assert sup._procs["iid-adopt"].process is None
-            # knock 直发送达（真进程收得到，不抛错）
-            assert sup.signal_process("iid-adopt", signal.SIGUSR2) is True
+            # knock：POSIX 信号直发、真进程收得到。Windows 没有 SIGUSR2，收养的进程
+            # 又不是自己拉起的、没有 stdin 管道 → 敲不到（False），事件由 worker
+            # 巡队列 tick 兜底。信号号一律引兼容层常量（Windows 上是 None）
+            from infrastructure.platform_compat import IS_WINDOWS, KNOCK_SIGNUM
+            assert sup.signal_process("iid-adopt", KNOCK_SIGNUM) is (not IS_WINDOWS)
             # _spawn 走收养短路：不创建新 Popen
             import asyncio
             assert asyncio.run(sup._spawn("iid-adopt")) is True
@@ -86,6 +90,19 @@ class TestAdopt:
         (tmp_path / "digital-life-iid-dead.pid").write_text("999999999")
         assert sup._try_adopt("iid-dead") is False
         assert "iid-dead" not in sup._adopted_pids
+
+    def test_dead_pid_costs_no_command_line_query(self, sup, tmp_path, monkeypatch):
+        """pid 文件指向死进程 → 根本不去查命令行。
+
+        查命令行在 Windows 上要起一次 PowerShell（冷启动数秒），而硬杀留下的
+        pid 文件是常态——每次启动都白等这几秒。先用便宜的探活挡掉。"""
+        import gateway.instance_supervisor as isup
+
+        asked = []
+        monkeypatch.setattr(isup, "process_command_line", lambda pid: asked.append(pid))
+        (tmp_path / "digital-life-iid-dead2.pid").write_text("999999999")
+        assert sup._try_adopt("iid-dead2") is False
+        assert asked == []
 
     def test_stop_instance_kills_adopted(self, sup, tmp_path):
         """adopted worker 可被 stop_instance 停掉（前端删实例路径）。"""

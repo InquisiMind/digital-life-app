@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import signal
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -665,10 +664,14 @@ def _read_channel_status(iid: str) -> list[dict[str, str]]:
     ch_feishu = (cfg.get("channels") or {}).get("feishu") or {}
     feishu_app_id = str(ch_feishu.get("app_id") or "").strip()
     feishu_secret = secrets.get("FEISHU_APP_SECRET", "").strip()
+    # 还是 init_instance 模板的占位值 = 用户没填，不算配好（判法和起适配器那边同源）
+    from infrastructure.bootstrap.instance import is_template_placeholder
+    _feishu_set = bool(feishu_app_id and feishu_secret) and not (
+        is_template_placeholder(feishu_app_id) or is_template_placeholder(feishu_secret))
     channels.append({
         "platform": "feishu",
         "label": "飞书",
-        "status": "connected" if feishu_app_id and feishu_secret else "unconfigured",
+        "status": "connected" if _feishu_set else "unconfigured",
         "identity": feishu_app_id[:16] + "…" if len(feishu_app_id) > 16 else feishu_app_id,
     })
 
@@ -1350,7 +1353,12 @@ async def _handle_knock_instance(request: web.Request) -> web.Response:
             {"ok": False, "reason": "supervisor not available in app context"},
             status=503,
         )
-    ok = sup.signal_process(iid, signal.SIGUSR2)
+    # 信号号走兼容层常量：Windows 没有 SIGUSR2（引用即 AttributeError），
+    # 敲门由 supervisor 换 stdin-KNOCK 通道——此前这里直接写 signal.SIGUSR2，
+    # Windows 上本接口恒 500
+    from infrastructure.platform_compat import KNOCK_SIGNUM
+
+    ok = sup.signal_process(iid, KNOCK_SIGNUM)
     return web.json_response({"ok": bool(ok)})
 
 
@@ -1700,10 +1708,9 @@ async def _handle_instance_export(request: web.Request) -> web.StreamResponse:
             final = desktop / f"dl-instance-{iid[:8]}-{_dt.now():%Y%m%d-%H%M}.tgz"
             os.replace(tmp_path, final)
             if open_reveal:
-                import sys as _sys
-                import subprocess as _sp
-                if _sys.platform == "darwin":
-                    _sp.Popen(["open", "-R", str(final)])
+                from infrastructure.platform_compat import reveal_in_file_manager
+
+                reveal_in_file_manager(str(final))
             logger.info("实例导出落桌面 %s → %s（%s 文件）",
                         iid[:8], final.name, summary.get("files"))
             return web.json_response({
@@ -2233,7 +2240,7 @@ async def _handle_skill_content(request: web.Request) -> web.Response:
 
 
 async def _handle_skill_reveal(request: web.Request) -> web.Response:
-    """POST /api/system/skills/reveal —— 在访达中定位技能目录（仅 macOS）。"""
+    """POST /api/system/skills/reveal —— 在系统文件管理器里定位技能目录。"""
     try:
         body = await request.json()
     except json.JSONDecodeError:
@@ -2242,14 +2249,11 @@ async def _handle_skill_reveal(request: web.Request) -> web.Response:
     skill_dir = _find_skill_by_key(gkey)
     if skill_dir is None:
         return web.json_response({"error": "skill not found"}, status=404)
-    import sys as _sys
-    if _sys.platform != "darwin":
-        return web.json_response(
-            {"error": f"open local path unsupported on {_sys.platform}; path: {skill_dir}"},
-            status=400,
-        )
-    import subprocess as _sp
-    _sp.Popen(["open", "-R", str(skill_dir)])
+    # 各平台的文件管理器定位收口在兼容层（访达 / 资源管理器）——此前非 macOS
+    # 直接拒绝，Windows 上这个入口是死的
+    from infrastructure.platform_compat import reveal_in_file_manager
+
+    reveal_in_file_manager(str(skill_dir))
     return web.json_response({"ok": True, "path": str(skill_dir)})
 
 
@@ -2704,6 +2708,7 @@ async def _handle_cli_auto_register(request: web.Request) -> web.Response:
     import subprocess
 
     from domain.capability.cli_index import cli_env, resolve_cli_path
+    from infrastructure.platform_compat import hidden_console_kwargs
 
     try:
         data = await request.json()
@@ -2722,7 +2727,8 @@ async def _handle_cli_auto_register(request: web.Request) -> web.Response:
         try:
             proc = await asyncio.to_thread(
                 subprocess.run, parts,
-                capture_output=True, text=True, timeout=timeout, env=cli_env())
+                capture_output=True, text=True, timeout=timeout, env=cli_env(),
+                **hidden_console_kwargs())
         except subprocess.TimeoutExpired:
             return False, f"安装超时（{timeout}s）", ""
         except FileNotFoundError as exc:
@@ -2814,6 +2820,7 @@ async def _handle_cli_install(request: web.Request) -> web.Response:
     import subprocess
 
     from domain.capability.cli_index import cli_env
+    from infrastructure.platform_compat import hidden_console_kwargs
 
     key = request.match_info["key"]
     cfg = _read_clis().get(key) or next(
@@ -2831,7 +2838,8 @@ async def _handle_cli_install(request: web.Request) -> web.Response:
         try:
             proc = await asyncio.to_thread(
                 subprocess.run, parts,
-                capture_output=True, text=True, timeout=timeout, env=cli_env())
+                capture_output=True, text=True, timeout=timeout, env=cli_env(),
+                **hidden_console_kwargs())
         except subprocess.TimeoutExpired:
             return False, f"{label}超时（{timeout}s）"
         except FileNotFoundError as exc:
@@ -3546,10 +3554,12 @@ def _lark_user_authorized() -> bool:
 
     try:
         from domain.capability.cli_index import cli_env
+        from infrastructure.platform_compat import hidden_console_kwargs
 
         proc = subprocess.run(
             [_lark_cli_bin(), "auth", "status"],
-            capture_output=True, text=True, timeout=15, env=cli_env())
+            capture_output=True, text=True, timeout=15, env=cli_env(),
+            **hidden_console_kwargs())
         data = json.loads(proc.stdout or "{}")
         user = (data.get("identities") or {}).get("user") or {}
         return bool(user.get("available")) or user.get("status") == "ready"
@@ -3571,11 +3581,13 @@ async def _lark_flow_start() -> dict[str, Any]:
     if _LARK_AUTH["status"] == "pending" and time.time() - _LARK_AUTH["started_at"] < 540:
         return {"ok": True, "url": _LARK_AUTH["url"], "user_code": _LARK_AUTH["user_code"]}
     from domain.capability.cli_index import cli_env
+    from infrastructure.platform_compat import hidden_console_kwargs
 
     bin_path = _lark_cli_bin()
     proc = await asyncio.to_thread(
         subprocess.run, [bin_path, "auth", "login", "--no-wait", "--json"],
-        capture_output=True, text=True, timeout=30, env=cli_env())
+        capture_output=True, text=True, timeout=30, env=cli_env(),
+        **hidden_console_kwargs())
     if proc.returncode != 0:
         tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-200:]
         return {"ok": False, "reason": f"lark-cli 发起失败: {tail or '无输出'}"}
@@ -3605,12 +3617,14 @@ def _start_waiter(bin_path: str, device_code: str) -> None:
     import threading
 
     from domain.capability.cli_index import cli_env as _ce
+    from infrastructure.platform_compat import hidden_console_kwargs
 
     def _wait() -> None:
         try:
             p = subprocess.run(
                 [bin_path, "auth", "login", "--device-code", device_code, "--json"],
-                capture_output=True, text=True, timeout=660, env=_ce())
+                capture_output=True, text=True, timeout=660, env=_ce(),
+                **hidden_console_kwargs())
             if p.returncode == 0:
                 _LARK_AUTH["status"] = "done"
             else:

@@ -2283,7 +2283,10 @@ def test_ledger_stuck_ban_once_per_episode(cfg, monkeypatch):
     session._stuck_ban_used = False
     session._stuck_warned_at -= 3.1
     session._log_stuck_if_any()
-    assert session._retranscribe_until > first_until
+    # 断言"重新开了一次窗"看状态标记，不比时间戳大小：Windows 的 time.time()
+    # 精度约 15ms，三次调用落在同一刻时新旧窗截止时间会相等（2026-12-12 Windows CI）
+    assert session._stuck_ban_used is True
+    assert session._retranscribe_until >= first_until
 
 
 def test_tts_hold_freeze_preserves_order(cfg, monkeypatch):

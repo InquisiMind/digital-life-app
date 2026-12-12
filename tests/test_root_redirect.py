@@ -107,6 +107,31 @@ def test_voice_sense_autogenerate_safe_default(monkeypatch, tmp_path):
     assert isinstance(wv["ambient"], bool)
 
 
+def test_voice_sense_example_fallback_when_live_config_absent(monkeypatch, tmp_path):
+    """bundle 里只有入库的出厂基线副本（voice_sense.example.yaml，没有活配置——
+    干净 checkout / 云端出包就是这个形态）→ 骨架照抄它，凭据清空。
+    此前第二候选的文件名写成 voice_sense.yaml.example（仓库里没有），这一层
+    兜底是死的，直接掉到内置骨架。"""
+    root = tmp_path / "dlroot"
+    monkeypatch.setenv("DIGITAL_LIFE_ROOT", str(root))
+    code_root = tmp_path / "bundle"
+    (code_root / "config").mkdir(parents=True)
+    (code_root / "config" / "voice_sense.example.yaml").write_text(
+        "enabled: true\nweb_voice:\n  default_instance: iid-from-example\n  attention: user\n"
+        "  stream_asr:\n    provider: iflytek_rtasr\n    app_id: placeholder-id\n"
+        "  voxcpm:\n    url: ws://internal/ws\n    api_key: placeholder-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ic, "_code_root", lambda: code_root)
+
+    cfg = yaml.safe_load(ic.ensure_voice_sense_config().read_text(encoding="utf-8"))
+    assert cfg["enabled"] is False                       # 永不自启语音采集
+    wv = cfg["web_voice"]
+    assert wv["attention"] == "user" and wv["stream_asr"]["provider"] == "iflytek_rtasr"
+    assert wv["default_instance"] == ""                  # 实例绑定不照抄
+    assert wv["stream_asr"]["app_id"] == "" and wv["voxcpm"] == {"url": "", "api_key": ""}
+
+
 def test_voice_sense_builtin_fallback_without_templates(monkeypatch, tmp_path):
     """bundle 模板都不在时退内置骨架，字段结构与仓库模板对齐。"""
     root = tmp_path / "dlroot"

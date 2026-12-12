@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import signal
 import subprocess
 import time
 from pathlib import Path
@@ -80,11 +79,12 @@ def _proc_cmdline(pid: int) -> str:
 def _is_alive(pid: int, expected_cmdline: str = "") -> bool:
     """内核级核对：pid 存在且命令行匹配（防 pid 复用，R-5）。
 
-    Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层
-    （探活语义一致；cmdline 核对在 Windows 无 ps，跳过视为通过）。
+    Windows 上 os.kill(pid, 0) 是 TerminateProcess 不是探活——走兼容层；
+    Windows 没有 ps，cmdline 核对换成「进程映像是本解释器」（pid_alive 的
+    ours=True），同样是防 pid 复用。
     """
     from infrastructure.platform_compat import IS_WINDOWS, pid_alive
-    if not pid_alive(pid):
+    if not pid_alive(pid, ours=True):
         return False
     if IS_WINDOWS:
         return True
@@ -132,17 +132,17 @@ def control_stop(name: str) -> bool:
         rec = json.loads(p.read_text(encoding="utf-8"))
         pid = rec.get("pid", 0)
         if pid and _is_alive(pid):
-            os.kill(pid, signal.SIGTERM)
+            # 软/硬两发住兼容层：Windows 上 SIGTERM=硬杀、没有 SIGKILL 这个常量
+            from infrastructure.platform_compat import hard_kill_pid, term_pid
+
+            term_pid(pid)
             # 等最多 5s
             for _ in range(20):
                 if not _is_alive(pid):
                     break
                 time.sleep(0.25)
             else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                hard_kill_pid(pid)
         p.unlink(missing_ok=True)
         return True
     except Exception as exc:

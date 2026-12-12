@@ -864,7 +864,9 @@ def ensure_voice_sense_config(path: str | Path | None = None) -> Path:
 
     skeleton: dict | None = None
     code_cfg_dir = _code_root() / "config"
-    for candidate in (code_cfg_dir / _VOICE_SENSE_FILENAME, code_cfg_dir / f"{_VOICE_SENSE_FILENAME}.example"):
+    # 第二候选是入库的出厂基线副本 config/voice_sense.example.yaml——此前写成
+    # voice_sense.yaml.example（仓库里没有这个名字），这一层兜底一直是死的
+    for candidate in (code_cfg_dir / _VOICE_SENSE_FILENAME, code_cfg_dir / "voice_sense.example.yaml"):
         try:
             if candidate.is_file():
                 data = yaml.safe_load(candidate.read_text(encoding="utf-8"))
