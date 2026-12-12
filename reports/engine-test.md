@@ -1,5 +1,5 @@
-# engine-test @ 8afb9a0 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48509066075
+# engine-test @ 5566af2 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/48930549118
 
 ## job/step 结论
 ```
@@ -8,100 +8,96 @@ job: engine-windows-test -> in_progress
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> success
+  step: Run engine test suite -> failure
   step: Engine smoke (/health) -> success
+  step: Upload test log -> success
   step: Publish report to ci-report branch -> in_progress
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> success
+job: windows-build -> failure
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run astral-sh/setup-uv@v5 -> success
   step: Run actions/setup-node@v4 -> success
   step: Run dtolnay/rust-toolchain@stable -> success
   step: Run swatinem/rust-cache@v2 -> success
-  step: Package resources (runtime/deps/engine) -> success
-  step: Cargo build (release, limited jobs) -> success
-  step: Build NSIS installer -> success
-  step: Upload installer -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run swatinem/rust-cache@v2 -> success
-  step: Post Run actions/setup-node@v4 -> success
-  step: Post Run astral-sh/setup-uv@v5 -> success
+  step: Package resources (runtime/deps/engine + 备料自检 + 出机安检) -> failure
+  step: Cargo build (release, limited jobs) -> skipped
+  step: Shell unit tests (cargo test --release) -> skipped
+  step: Built binary carries no builder identity -> skipped
+  step: Build NSIS installer -> skipped
+  step: Upload installer -> skipped
+  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> skipped
+  step: Upload smoke report + screenshots -> success
+  step: Upload build logs -> success
+  step: Publish reports to ci-report branch -> success
+  step: Verdict：壳单测有失败 → 这次出的包不可用 -> skipped
+  step: Post Run swatinem/rust-cache@v2 -> skipped
+  step: Post Run actions/setup-node@v4 -> skipped
+  step: Post Run astral-sh/setup-uv@v5 -> skipped
   step: Post Run actions/checkout@v4 -> success
   step: Complete job -> success
 ```
-## 日志尾部（pytest-win.log）
+## 日志尾部（pytest-win.log，最后 150 行）
 ```
-OSError: [WinError 193] %1 is not a valid Win32 application
-WARNING  digital_life.connector_supervisor:connector_supervisor.py:297 connector spawn failed: demo
-Traceback (most recent call last):
-  File "D:\a\digital-life-app\digital-life-app\infrastructure\connector_supervisor.py", line 288, in _spawn
-    proc = subprocess.Popen(
-           ^^^^^^^^^^^^^^^^^
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1026, in __init__
-    self._execute_child(args, executable, preexec_fn, close_fds,
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1538, in _execute_child
-    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
-                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-OSError: [WinError 193] %1 is not a valid Win32 application
-WARNING  digital_life.connector_supervisor:connector_supervisor.py:297 connector spawn failed: demo
-Traceback (most recent call last):
-  File "D:\a\digital-life-app\digital-life-app\infrastructure\connector_supervisor.py", line 288, in _spawn
-    proc = subprocess.Popen(
-           ^^^^^^^^^^^^^^^^^
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1026, in __init__
-    self._execute_child(args, executable, preexec_fn, close_fds,
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1538, in _execute_child
-    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
-                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-OSError: [WinError 193] %1 is not a valid Win32 application
-WARNING  digital_life.connector_supervisor:connector_supervisor.py:297 connector spawn failed: demo
-Traceback (most recent call last):
-  File "D:\a\digital-life-app\digital-life-app\infrastructure\connector_supervisor.py", line 288, in _spawn
-    proc = subprocess.Popen(
-           ^^^^^^^^^^^^^^^^^
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1026, in __init__
-    self._execute_child(args, executable, preexec_fn, close_fds,
-  File "C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py", line 1538, in _execute_child
-    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
-                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-OSError: [WinError 193] %1 is not a valid Win32 application
-___________ TestWorkspaceMultiRoot.test_data_root_apps_dir_allowed ____________
-tests\test_tool_guard.py:176: in test_data_root_apps_dir_allowed
-    assert any(str(r).endswith("apps/iid-x") for r in roots)
-E   assert False
-E    +  where False = any(<generator object TestWorkspaceMultiRoot.test_data_root_apps_dir_allowed.<locals>.<genexpr> at 0x0000016A69E172A0>)
-_____________ test_dangling_import_checker_catches_the_real_case ______________
-tests\test_tool_modules_import.py:181: in test_dangling_import_checker_catches_the_real_case
-    assert found == ["domain/capability_tools.py:1 from domain.sense_tools import _burn"], found
-E   AssertionError: ['domain\\capability_tools.py:1 from domain.sense_tools import _burn']
-E   assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
-E     
-E     At index 0 diff: 'domain\\capability_tools.py:1 from domain.sense_tools import _burn' != 'domain/capability_tools.py:1 from domain.sense_tools import _burn'
-E     
-E     Full diff: (-: missing in left side, +: extra in left side)
-E       [
-E     -     'domain/capability_tools.py:1 from domain.sense_tools import _burn',
-E     ?            ^
-E     +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
-E     ?            ^^
-E       ]
-________________ test_floor_rest_of_the_yielded_reply_is_void _________________
-tests\test_voice_gates_adapter.py:290: in test_floor_rest_of_the_yielded_reply_is_void
-    assert hub.push_tts_audio(IID, b"w", "\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5", 2, 0.0, reply_ts) is False
-E   AssertionError: assert True is False
-E    +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796893246.853515)
-E    +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x0000016A6DA60620>.push_tts_audio
------------------------------- Captured log call ------------------------------
-WARNING  infrastructure.perception.vad:vad.py:73 silero VAD model not found at D:\\a\\digital-life-app\\digital-life-app\\models\\vad\\silero_vad.onnx \u2014 fallback energy gate\nWARNING  infrastructure.perception.voice.ns:ns.py:55 ns denoiser init failed \u2014 \u5265\u79bb\u524d\u7aef\u9000\u56de\u539f\u8def\u5f84\nTraceback (most recent call last):\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 45, in init_denoiser\n    den = make()\n          ^^^^^^\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 31, in <lambda>\n    lambda: sherpa_onnx.OfflineSpeechDenoiser(\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: Load model from C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_floor_rest_of_the_yielded0\\models\\ns\\gtcrn_simple.onnx failed:Load model C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_floor_rest_of_the_yielded0\\models\\ns\\gtcrn_simple.onnx failed. File doesn't exist
-___________________ test_ledger_stuck_ban_once_per_episode ____________________
-tests\test_web_voice.py:2227: in test_ledger_stuck_ban_once_per_episode
-    assert session._retranscribe_until > first_until
-E   assert 1796893276.9406326 > 1796893276.9406326
-E    +  where 1796893276.9406326 = <infrastructure.perception.web_voice.WebVoiceSession object at 0x0000016A6D978410>._retranscribe_until
------------------------------- Captured log call ------------------------------
-WARNING  infrastructure.perception.vad:vad.py:73 silero VAD model not found at D:\\a\\digital-life-app\\digital-life-app\\models\\vad\\silero_vad.onnx \u2014 fallback energy gate\nWARNING  infrastructure.perception.voice.ns:ns.py:55 ns denoiser init failed \u2014 \u5265\u79bb\u524d\u7aef\u9000\u56de\u539f\u8def\u5f84\nTraceback (most recent call last):\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 45, in init_denoiser\n    den = make()\n          ^^^^^^\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 31, in <lambda>\n    lambda: sherpa_onnx.OfflineSpeechDenoiser(\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: Load model from C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_ledger_stuck_ban_once_per0\\models\\ns\\gtcrn_simple.onnx failed:Load model C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_ledger_stuck_ban_once_per0\\models\\ns\\gtcrn_simple.onnx failed. File doesn't exist\nWARNING  infrastructure.perception.web_voice:web_voice.py:3965 web-voice STUCK 9.0s: pending=True tail='\u7136\u540e\u5c31\u662f\u7535\u8111\u4e0d\u662f\u6838\u5fc3\u903b\u8f91\uff0c\u662f\u8e6d\u7535\u8111\uff0c\u662f\u73a9\u6e38\u620f' sent=0 conf=0 age=9.0 silence=N/A window=1.00 last_speech=-1.0s_ago hold=1.2 partial_new=-1.0s_ago vad=False tts_suspect=False gate_silence=-1.0 gate_open=0.0\nWARNING  infrastructure.perception.web_voice:web_voice.py:3965 web-voice STUCK 9.0s: pending=True tail='\u7136\u540e\u5c31\u662f\u7535\u8111\u4e0d\u662f\u6838\u5fc3\u903b\u8f91\uff0c\u662f\u8e6d\u7535\u8111\uff0c\u662f\u73a9\u6e38\u620f' sent=0 conf=0 age=9.0 silence=N/A window=1.00 last_speech=-1.0s_ago hold=1.2 partial_new=-1.0s_ago vad=False tts_suspect=False gate_silence=-1.0 gate_open=0.0\nWARNING  infrastructure.perception.web_voice:web_voice.py:3965 web-voice STUCK 9.0s: pending=True tail='\u7136\u540e\u5c31\u662f\u7535\u8111\u4e0d\u662f\u6838\u5fc3\u903b\u8f91\uff0c\u662f\u8e6d\u7535\u8111\uff0c\u662f\u73a9\u6e38\u620f' sent=0 conf=0 age=9.0 silence=N/A window=1.00 last_speech=-1.0s_ago hold=1.2 partial_new=-1.0s_ago vad=False tts_suspect=False gate_silence=-1.0 gate_open=0.0
+s....................................................................... [  2%]
+........s....................ssssssssssss............................... [  5%]
+..sssssss............................................................... [  8%]
+........................................................................ [ 11%]
+............................................s........................... [ 14%]
+...................................s.................................... [ 17%]
+........................................................................ [ 20%]
+........................................................................ [ 23%]
+.............................................F.....s.................... [ 26%]
+...........sssssssss...................................ss.............s. [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 35%]
+........................................................................ [ 38%]
+........................s...ssss........................................ [ 41%]
+.....ss.ss.s...s......s..s...s..s..sssss.s.....F........................ [ 44%]
+........................................................................ [ 47%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+........................................................................ [ 56%]
+........................................................................ [ 59%]
+...............................................sssss.................... [ 62%]
+........................................................................ [ 65%]
+........................................................................ [ 68%]
+........................................................................ [ 71%]
+........................................................................ [ 74%]
+..................ss.................................................... [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+................................................F....................... [ 89%]
+........................................................................ [ 92%]
+........................................................................ [ 95%]
+.............................................s....X........F............ [ 98%]
+..........................                                               [100%]
+================================== FAILURES ===================================
+__________ test_lifecycle_reports_files_left_behind_after_uninstall ___________
+tests\test_installer_smoke.py:732: in test_lifecycle_reports_files_left_behind_after_uninstall
+    assert "1 \u4e2a\u6587\u4ef6" in failed[0]["detail"] and "deps/pkg/__pycache__/mod.cpython-312.pyc" in failed[0]["detail"]
+E   AssertionError: assert ('1 \u4e2a\u6587\u4ef6' in '\u8fd8\u5269 1 \u4e2a\u6587\u4ef6\u30010.0 MB\uff08\u88c5\u5b8c\u65f6 1 \u4e2a\uff09\uff0c\u4f8b\u5982\uff1adeps\\\\pkg\\\\__pycache__\\\\mod.cpython-312.pyc' and 'deps/pkg/__pycache__/mod.cpython-312.pyc' in '\u8fd8\u5269 1 \u4e2a\u6587\u4ef6\u30010.0 MB\uff08\u88c5\u5b8c\u65f6 1 \u4e2a\uff09\uff0c\u4f8b\u5982\uff1adeps\\\\pkg\\\\__pycache__\\\\mod.cpython-312.pyc')
+---------------------------- Captured stdout call -----------------------------
+  \u2705 \u9759\u9ed8\u5b89\u88c5\u5b8c\u6210\uff08\u4e3b\u7a0b\u5e8f\u5c31\u4f4d\uff09 \u2014\u2014 C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_lifecycle_reports_files_l0\\Users\\\u5f20\u4e09\\AppData\\Local\\Digital Life\\digital-life.exe\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u5f15\u64ce\u5065\u5eb7\uff08/health\uff09 \u2014\u2014 status=ok\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u51fa\u5382\u9884\u7f6e\u5df2\u5efa\uff08\u5c0f\u6ee1 + \u5c0f\u529b\uff09 \u2014\u2014 \u5c0f\u6ee1\u3001\u5c0f\u529b\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u4e3b\u9875\u9762\u80fd\u53d6\uff08/app\uff09 \u2014\u2014 \u72b6\u6001 200\uff0c80,026 \u5b57\u7b26\n  \u2705 \u6307\u6807\u63a5\u53e3\uff08/api/app/metrics\uff09 \u2014\u2014 \u5f15\u64ce\u5e38\u9a7b\u5185\u5b58 123.4 MB\n  \u2705 \u9875\u9762\u4f53\u68c0\uff08\u58f3\u7684\u80fd\u529b\u58f0\u660e + \u622a\u56fe\uff09 \u2014\u2014 os=windows\uff0c\u8bed\u97f3 native=False\uff0c\u53ef\u89c1\u6587\u5b57 800 \u5b57\uff0c\u622a\u56fe smoke-app.png\n  \u2705 shell-stderr.log \u6ca1\u6709\u786c\u4f24 \u2014\u2014 2 \u884c\uff0c\u6ca1\u6709\u5d29\u6e83/\u7f3a\u6a21\u5757/\u7f16\u7801\u9519\n  \u2705 shell-engine.log \u6ca1\u6709\u786c\u4f24 \u2014\u2014 1 \u884c\uff0c\u6ca1\u6709\u5d29\u6e83/\u7f3a\u6a21\u5757/\u7f16\u7801\u9519\n  \u26a0\ufe0f stdout.log \u843d\u76d8 \u2014\u2014 \u5b9e\u4f8b\u8f93\u51fa\u65e5\u5fd7\u8fd8\u6ca1\u6709\u2014\u2014\u6ca1\u6709\u5b9e\u4f8b\u8d77\u8fc7\uff0c\u6216 supervisor \u6ca1\u628a\u8f93\u51fa\u843d\u76d8\n  \u2705 \u58f3\u65e5\u5fd7\u6709\u300c\u2500\u2500 shell start\u300d \u2014\u2014 \u6709\n  \u2705 \u58f3\u65e5\u5fd7\u6709\u300c[engine] spawned pid=\u300d \u2014\u2014 \u6709\n  \u2705 \u786c\u6740\u58f3\u540e\u5f15\u64ce\u6811\u8ddf\u7740\u6536\u6389\uff08\u4e0d\u7559\u5b64\u513f\uff09 \u2014\u2014 \u4e00\u4e2a\u8fdb\u7a0b\u90fd\u4e0d\u5269\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u518d\u6b21\u542f\u52a8\uff1a\u5f15\u64ce\u6062\u590d \u2014\u2014 ok\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u5355\u5b9e\u4f8b\uff1a\u5f00\u7b2c\u4e8c\u4efd\u81ea\u5df1\u9000\u51fa\u3001\u7b2c\u4e00\u4efd\u4e0d\u53d7\u5f71\u54cd \u2014\u2014 \u7b2c\u4e8c\u4efd\u9000\u51fa\u7801 0\uff1b\u7b2c\u4e00\u4efd\u5065\u5728\n  \u2705 \u6536\u5c3e\uff1a\u5f15\u64ce\u6811\u5168\u90e8\u9000\u51fa \u2014\u2014 \u4e00\u4e2a\u8fdb\u7a0b\u90fd\u4e0d\u5269\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 \u6536\u5c3e\uff1a\u6d4f\u89c8\u5668\u5185\u6838\u8fdb\u7a0b\uff08WebView2\uff09\u4e5f\u9000\u51fa \u2014\u2014 \u6d4f\u89c8\u5668\u5185\u6838\u8fdb\u7a0b\u4e5f\u90fd\u9000\u4e86\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u2705 shell-stderr.log \u6ca1\u6709\u786c\u4f24\xb7 \u542b\u518d\u6b21\u542f\u52a8 \u2014\u2014 2 \u884c\uff0c\u6ca1\u6709\u5d29\u6e83/\u7f3a\u6a21\u5757/\u7f16\u7801\u9519\n  \u2705 shell-engine.log \u6ca1\u6709\u786c\u4f24\xb7 \u542b\u518d\u6b21\u542f\u52a8 \u2014\u2014 1 \u884c\uff0c\u6ca1\u6709\u5d29\u6e83/\u7f3a\u6a21\u5757/\u7f16\u7801\u9519\n  \u26a0\ufe0f stdout.log \u843d\u76d8\xb7 \u542b\u518d\u6b21\u542f\u52a8 \u2014\u2014 \u5b9e\u4f8b\u8f93\u51fa\u65e5\u5fd7\u8fd8\u6ca1\u6709\u2014\u2014\u6ca1\u6709\u5b9e\u4f8b\u8d77\u8fc7\uff0c\u6216 supervisor \u6ca1\u628a\u8f93\u51fa\u843d\u76d8\n  \u2705 \u58f3\u65e5\u5fd7\u6709\u300c\u2500\u2500 shell start\u300d\xb7 \u542b\u518d\u6b21\u542f\u52a8 \u2014\u2014 \u6709\n  \u2705 \u58f3\u65e5\u5fd7\u6709\u300c[engine] spawned pid=\u300d\xb7 \u542b\u518d\u6b21\u542f\u52a8 \u2014\u2014 \u6709\n  \u2705 \u9759\u9ed8\u5378\u8f7d\u5b8c\u6210\uff08\u4e3b\u7a0b\u5e8f\u79fb\u9664\uff09 \u2014\u2014 \u4e3b\u7a0b\u5e8f\u5df2\u79fb\u9664\uff08\u7b2c 1 \u6b21\u8be2\u95ee\uff09\n  \u274c \u5378\u8f7d\u540e\u5b89\u88c5\u76ee\u5f55\u5df2\u6e05\u7a7a \u2014\u2014 \u8fd8\u5269 1 \u4e2a\u6587\u4ef6\u30010.0 MB\uff08\u88c5\u5b8c\u65f6 1 \u4e2a\uff09\uff0c\u4f8b\u5982\uff1adeps\\pkg\\__pycache__\\mod.cpython-312.pyc\n  \u2705 \u5378\u8f7d\u540e\u6ca1\u6709\u6b8b\u7559\u8fdb\u7a0b \u2014\u2014 \u65e0
+__________________ test_posix_names_really_absent_on_windows __________________
+tests\test_platform_compat_boundary.py:231: in test_posix_names_really_absent_on_windows
+    with pytest.raises(ModuleNotFoundError):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE ModuleNotFoundError
+__________________________ test_stage_accumulates_ms __________________________
+tests\test_wake_assemble_timing.py:20: in test_stage_accumulates_ms
+    assert ag._stage_times["recall"] >= 5        # ~10ms \u8ba1\u5165\uff08\u4e0b\u9650\u7559\u8c03\u5ea6\u4f59\u91cf\uff09
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   assert 0.0 >= 5
+_________________ TestAdopt.test_stop_instance_kills_adopted __________________
+tests\test_worker_adopt.py:114: in test_stop_instance_kills_adopted
+    assert proc.poll() is not None  # \u5df2\u9000\u51fa
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AssertionError: assert None is not None
+E    +  where None = poll()
+E    +    where poll = <Popen: returncode: None args: ['C:\\hostedtoolcache\\windows\\Python\\3.12....>.poll
 ============================== warnings summary ===============================
 tests/test_attachment_multimodal.py::test_register_attachment_local_png_file
   D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:139: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
@@ -115,72 +111,17 @@ tests/test_channel_config_convergence.py::test_build_feishu_reads_app_id_from_ch
   C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\site-packages\lark_oapi\ws\client.py:35: DeprecationWarning: There is no current event loop
     loop = asyncio.get_event_loop()
 
+tests/test_platform_compat_boundary.py::test_posix_names_really_absent_on_windows
+  C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\importlib\__init__.py:90: DeprecationWarning: 'pipes' is deprecated and slated for removal in Python 3.13
+    return _bootstrap._gcd_import(name[level:], package, level)
+
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ===========================
-FAILED tests/test_cli_index.py::test_config_entries_merge_and_priority - UnicodeEncodeError: 'charmap' codec can't encode characters in position 49-50: character maps to <undefined>
-FAILED tests/test_connector_supervisor.py::test_a_managed_process_sees_the_engine_interpreter - AssertionError: assert False
- +  where False = wait_until(exists, timeout=6.0)
- +    where exists = WindowsPath('C:/Users/runneradmin/AppData/Local/Temp/pytest-of-runneradmin/pytest-0/test_a_managed_process_sees_th0/seen.txt').exists
-FAILED tests/test_doubao_tts.py::test_synth_one_doubao_falls_back_local - RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
-FAILED tests/test_install_skill.py::test_local_dir_install_ok - UnicodeEncodeError: 'charmap' codec can't encode characters in position 36-40: character maps to <undefined>
-FAILED tests/test_install_skill.py::test_missing_description_rejected - UnicodeEncodeError: 'charmap' codec can't encode characters in position 23-27: character maps to <undefined>
-FAILED tests/test_install_skill.py::test_single_md_file_dir_accepted - UnicodeEncodeError: 'charmap' codec can't encode characters in position 30-33: character maps to <undefined>
-FAILED tests/test_local_speech.py::test_synth_one_qwen3_fallback_when_unavailable - RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
-FAILED tests/test_local_speech.py::test_synth_one_qwen3_broken_engine_fallback - RuntimeError: tts \u7ec8\u70b9\u515c\u5e95\u4e0d\u53ef\u7528\uff08say \u7f3a\u5931\u4e14 kokoro \u672a\u8d77\uff09
-FAILED tests/test_module_install.py::test_load_manifest_resolves_relative_paths - assert {'kind': 'ext...emo\\run.sh'"} == {'kind': 'ext...demo\\run.sh'}
-  
-  Omitting 2 identical items, use -vv to show
-  Differing items:
-  {'run': "'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_load_manifest_resolves_re0\\mods\\demo\\run.sh'"} != {'run': 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_load_manifest_resolves_re0\\mods\\demo\\run.sh'}
-  
-  Full diff: (-: missing in left side, +: extra in left side)
-    {
-        'kind': 'external',
-        'run_mode': 'managed',
-  -     'run': 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_load_manifest_resolves_re0\\mods\\demo\\run.sh',
-  +     'run': "'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_load_manifest_resolves_re0\\mods\\demo\\run.sh'",
-  ?            +                                                                                                                                    +
-    }
-FAILED tests/test_module_install.py::test_manifest_allows_empty_events_and_emit_alias - assert ('manual' == 'manual'
-  
-    manual and False)
- +  where False = <built-in method endswith of str object at 0x0000016A6B49E340>('run.sh')
- +    where <built-in method endswith of str object at 0x0000016A6B49E340> = "'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_manifest_allows_empty_eve0\\mods\\quiet\\run.sh'".endswith
-FAILED tests/test_module_install.py::test_data_dir_files_are_private - assert 438 == 384
-FAILED tests/test_module_install.py::test_install_launches_managed_process_with_credentials - assert False
- +  where False = wait_until(<function test_install_launches_managed_process_with_credentials.<locals>.<lambda> at 0x0000016A6B51D580>)
-FAILED tests/test_module_install.py::test_enable_switch_reconciles_process - assert False
- +  where False = wait_until(<function test_enable_switch_reconciles_process.<locals>.<lambda> at 0x0000016A6B51E5C0>)
-FAILED tests/test_module_install.py::test_crashed_process_is_restarted - assert False
- +  where False = wait_until(<function test_crashed_process_is_restarted.<locals>.<lambda> at 0x0000016A6B51F2E0>)
-FAILED tests/test_module_install.py::test_rotate_restarts_with_new_token - assert False
- +  where False = wait_until(<function test_rotate_restarts_with_new_token.<locals>.<lambda> at 0x0000016A6B51F060>)
-FAILED tests/test_module_install.py::test_revoke_stops_process_and_blocks_launch - assert False
- +  where False = wait_until(<function test_revoke_stops_process_and_blocks_launch.<locals>.<lambda> at 0x0000016A6B51FE20>)
-FAILED tests/test_module_install.py::test_config_save_writes_file_and_restarts - assert False
- +  where False = wait_until(<function test_config_save_writes_file_and_restarts.<locals>.<lambda> at 0x0000016A6B51FCE0>)
-FAILED tests/test_module_install.py::test_uninstall_cleans_everything - assert False
- +  where False = wait_until(<function test_uninstall_cleans_everything.<locals>.<lambda> at 0x0000016A6B51C900>)
-FAILED tests/test_module_install.py::test_logs_restart_and_discover_endpoints - assert False
- +  where False = wait_until(<function test_logs_restart_and_discover_endpoints.<locals>.<lambda> at 0x0000016A6B51D260>)
-FAILED tests/test_module_install.py::test_list_carries_process_state_tool_counts_and_skills - assert False
- +  where False = wait_until(<function test_list_carries_process_state_tool_counts_and_skills.<locals>.<lambda> at 0x0000016A6B4EEB60>)
-FAILED tests/test_tool_guard.py::TestWorkspaceMultiRoot::test_data_root_apps_dir_allowed - assert False
- +  where False = any(<generator object TestWorkspaceMultiRoot.test_data_root_apps_dir_allowed.<locals>.<genexpr> at 0x0000016A69E172A0>)
-FAILED tests/test_tool_modules_import.py::test_dangling_import_checker_catches_the_real_case - AssertionError: ['domain\\capability_tools.py:1 from domain.sense_tools import _burn']
-assert ['domain\\cap...import _burn'] == ['domain/capa...import _burn']
-  
-  At index 0 diff: 'domain\\capability_tools.py:1 from domain.sense_tools import _burn' != 'domain/capability_tools.py:1 from domain.sense_tools import _burn'
-  
-  Full diff: (-: missing in left side, +: extra in left side)
-    [
-  -     'domain/capability_tools.py:1 from domain.sense_tools import _burn',
-  ?            ^
-  +     'domain\\capability_tools.py:1 from domain.sense_tools import _burn',
-  ?            ^^
-    ]
-FAILED tests/test_voice_gates_adapter.py::test_floor_rest_of_the_yielded_reply_is_void - AssertionError: assert True is False\n +  where True = push_tts_audio('iid-x', b'w', '\u540c\u4e00\u6761\u56de\u590d\u7684\u7b2c\u4e8c\u6bb5', 2, 0.0, 1796893246.853515)\n +    where push_tts_audio = <infrastructure.perception.web_voice.WebVoiceHub object at 0x0000016A6DA60620>.push_tts_audio
-FAILED tests/test_web_voice.py::test_ledger_stuck_ban_once_per_episode - assert 1796893276.9406326 > 1796893276.9406326
- +  where 1796893276.9406326 = <infrastructure.perception.web_voice.WebVoiceSession object at 0x0000016A6D978410>._retranscribe_until
-24 failed, 2092 passed, 49 skipped, 3 warnings in 294.11s (0:04:54)
+FAILED tests/test_installer_smoke.py::test_lifecycle_reports_files_left_behind_after_uninstall - AssertionError: assert ('1 \u4e2a\u6587\u4ef6' in '\u8fd8\u5269 1 \u4e2a\u6587\u4ef6\u30010.0 MB\uff08\u88c5\u5b8c\u65f6 1 \u4e2a\uff09\uff0c\u4f8b\u5982\uff1adeps\\\\pkg\\\\__pycache__\\\\mod.cpython-312.pyc' and 'deps/pkg/__pycache__/mod.cpython-312.pyc' in '\u8fd8\u5269 1 \u4e2a\u6587\u4ef6\u30010.0 MB\uff08\u88c5\u5b8c\u65f6 1 \u4e2a\uff09\uff0c\u4f8b\u5982\uff1adeps\\\\pkg\\\\__pycache__\\\\mod.cpython-312.pyc')
+FAILED tests/test_platform_compat_boundary.py::test_posix_names_really_absent_on_windows - Failed: DID NOT RAISE ModuleNotFoundError
+FAILED tests/test_wake_assemble_timing.py::test_stage_accumulates_ms - assert 0.0 >= 5
+FAILED tests/test_worker_adopt.py::TestAdopt::test_stop_instance_kills_adopted - AssertionError: assert None is not None
+ +  where None = poll()
+ +    where poll = <Popen: returncode: None args: ['C:\\hostedtoolcache\\windows\\Python\\3.12....>.poll
+4 failed, 2332 passed, 65 skipped, 1 xpassed, 4 warnings in 335.67s (0:05:35)
 ```
