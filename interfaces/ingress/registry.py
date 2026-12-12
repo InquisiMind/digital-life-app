@@ -41,31 +41,38 @@ def _feishu_credentials(cfg: dict[str, Any], secrets_env: dict[str, str]) -> tup
 
 
 def _build_feishu(cfg: dict[str, Any], secrets_env: dict[str, str]) -> Any:
-    """飞书 adapter 工厂。凭证不全返回 None（跳过，不报错）。"""
-    from interfaces.ingress.feishu import FeishuAdapter
+    """飞书 adapter 工厂。凭证不全返回 None（跳过，不报错）。
 
+    导入（adapter 模块连带 lark_oapi → pycryptodome 一串原生依赖）必须排在
+    判据之后：没配凭据的实例（全新装机的出厂预置就是占位值）根本不该碰这串
+    依赖——2026-12-13 Windows 装包体检实证，导入先炸（Crypto 原生模块加载
+    失败）时，占位凭据的门来不及拦，没配飞书的机器天天刷 ERROR。"""
     app_id, app_secret = _feishu_credentials(cfg, secrets_env)
-    domain = str(cfg.get("feishu_domain") or "").strip() or None
     if not app_id or not app_secret:
         logger.info("feishu channel skipped: missing app_id or app_secret")
         return None
+    from interfaces.ingress.feishu import FeishuAdapter
+
+    domain = str(cfg.get("feishu_domain") or "").strip() or None
     return FeishuAdapter(app_id=app_id, app_secret=app_secret, domain=domain)
 
 
 def _build_wechat_clawbot(cfg: dict[str, Any], secrets_env: dict[str, str]) -> Any:
-    """微信 ClawBot adapter 工厂。凭证不全返回 None（跳过，不报错）。"""
-    from interfaces.ingress.wechat_clawbot import WeChatClawBotAdapter
+    """微信 ClawBot adapter 工厂。凭证不全返回 None（跳过，不报错）。
 
+    导入排在判据之后，理由同 _build_feishu。"""
     bot_token = (
         secrets_env.get("WECHAT_BOT_TOKEN")
         or os.getenv("WECHAT_BOT_TOKEN")
         or ""
     ).strip()
-    domain = str(cfg.get("domain") or "").strip() or None
-    bot_id = str(cfg.get("bot_id") or "").strip()
     if not bot_token:
         logger.info("wechat channel skipped: no WECHAT_BOT_TOKEN (待扫码登录)")
         return None
+    from interfaces.ingress.wechat_clawbot import WeChatClawBotAdapter
+
+    domain = str(cfg.get("domain") or "").strip() or None
+    bot_id = str(cfg.get("bot_id") or "").strip()
     return WeChatClawBotAdapter(bot_token=bot_token, domain=domain, bot_id=bot_id)
 
 

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -824,6 +825,83 @@ def _declares_dependencies(dist_info: Path) -> bool:
     return any(line.startswith("Requires-Dist:") for line in metadata.splitlines())
 
 
+def _is_native_ext(path: Path) -> bool:
+    """是不是「当前这个解释器」认得的原生扩展（后缀清单两端不同：Windows .pyd、
+    macOS .so）。只认认得的后缀，找得到与否的判定才和 import 同一套规矩。"""
+    return any(path.name.endswith(s) for s in importlib.machinery.EXTENSION_SUFFIXES)
+
+
+def _in_package(pyd: Path, deps: Path) -> bool:
+    """祖先链（deps 以内）里有没有任何一层是包（有 __init__.py）。"""
+    rel = pyd.relative_to(deps).parts
+    return any((deps.joinpath(*rel[: i + 1]) / "__init__.py").is_file()
+               for i in range(len(rel) - 1))
+
+
+def _native_module_name(pyd: Path, deps: Path) -> str | None:
+    """盘上一个原生扩展 → 它的模块路径（只定位不执行）。父目录链里有 __init__.py
+    的才算包的层级；没有的（pywin32 的 win32/、win32/lib/ 是 .pth 挂的 sys.path 根，
+    不是包）就按「该根下的顶层模块」算。__init__ 本体当扩展的极罕见，跳过。"""
+    rel = pyd.relative_to(deps).parts
+    stem = rel[-1].split(".")[0]
+    if not stem or stem.startswith("__init__"):
+        return None
+    comps: list[str] = []
+    for i in range(len(rel) - 1):
+        if (deps.joinpath(*rel[: i + 1]) / "__init__.py").is_file():
+            comps.append(rel[i])
+        else:
+            comps.clear()
+    return ".".join([*comps, stem])
+
+
+def _native_find_gaps(deps: Path) -> tuple[list[str], int]:
+    """盘上原生扩展的「找得到吗」核对 → (定位不到的, 总数)。
+
+    只核「根层」的（祖先链里没有任何包）：它的目录必须是查找路径上的一根
+    （deps 本身，或 .pth 挂进来的——pywin32 的 win32/），find_spec 按模块名
+    定位得到才算数；定位不到 = 那些原生模块永远加载不了。
+    包内层的（祖先里有一层是包）跳过不查：find_spec 对带点路径会先 import 父包
+    ——pyobjc 那种一拉一串框架的重导入、sherpa_onnx 从非包子目录自己加载的
+    摆法都会误伤（2026-12-13 拿真实 mac deps 撞出来的）。包内原生文件「在不在」
+    由 _native_record_gaps 核对，「OS 加载得动吗」只能真机 import，归运行时的
+    体检报告管。"""
+    gaps: list[str] = []
+    total = 0
+    for pyd in sorted(p for p in deps.rglob("*")
+                      if p.is_file() and _is_native_ext(p)):
+        total += 1
+        if _in_package(pyd, deps):
+            continue                      # 包内层的不查（理由见 docstring）
+        dotted = _native_module_name(pyd, deps)
+        if dotted is None:
+            continue
+        try:
+            ok = importlib.util.find_spec(dotted) is not None
+        except (ImportError, ValueError, OSError):
+            ok = False
+        if not ok:
+            gaps.append(f"{dotted} <- {pyd.relative_to(deps).as_posix()}")
+    return gaps, total
+
+
+def _native_record_gaps(dists: list) -> list[str]:
+    """RECORD 里登记的原生扩展，盘上必须真的有 → 缺的（「包名: 相对路径」）。
+    装坏了/截断了的原生部分，光看顶层模块是看不见的。"""
+    gaps: list[str] = []
+    for dist_info in dists:
+        record = dist_info / "RECORD"
+        if not record.is_file():
+            continue
+        for line in record.read_text(encoding="utf-8", errors="replace").splitlines():
+            rel = line.split(",", 1)[0].strip()
+            if not rel or rel.startswith("..") or not _is_native_ext(Path(rel)):
+                continue
+            if not (dist_info.parent / rel).exists():
+                gaps.append(f"{dist_info.name}: {rel}")
+    return gaps
+
+
 def _drop_site_packages() -> int:
     """把解释器自带的 site-packages 从查找路径里摘掉，→ 摘掉了几项。"""
     try:
@@ -927,6 +1005,20 @@ def cmd_verify(res: Path) -> int:
         _log(f"⚠️ {len(empty)} 个包的 RECORD 没登记任何包内文件、无从核对: " + ", ".join(empty[:8]))
     if alias_only:
         _log(f"{len(alias_only)} 个包只声明依赖、自己不带文件（无需核对）: " + ", ".join(alias_only[:8]))
+
+    # ④ 原生扩展（.pyd/.so）核对：RECORD 登记的必须在盘上（装坏/截断——顶层模块
+    # 核对③看不见这一层）；盘上「根层」的必须在查找路径上定位得到（目录得真的
+    # 是一根，.pth 没生效就会在这现形）。
+    record_gaps = _native_record_gaps(dists)
+    if record_gaps:
+        problems.append(f"RECORD 登记的原生扩展不在盘上（{len(record_gaps)} 个）: "
+                        + ", ".join(record_gaps[:10]))
+    find_gaps, native_total = _native_find_gaps(deps)
+    if find_gaps:
+        problems.append(f"原生扩展定位不到（{len(find_gaps)}/{native_total}）: "
+                        + ", ".join(find_gaps[:10]))
+    else:
+        _log(f"原生扩展 {native_total} 个核对通过（登记的在盘、根层的可达）")
 
     if problems:
         return _report_failed("备料自检", problems)

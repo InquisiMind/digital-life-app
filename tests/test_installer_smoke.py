@@ -467,6 +467,72 @@ def test_log_lines_reads_only_the_tail(smoke, tmp_path):
     assert smoke._log_lines(small) == ["a", "b"]
 
 
+def test_check_logs_reports_several_error_lines_in_full(smoke, tmp_path):
+    """ERROR 的全文就是归因材料（报错串常在 200 字开外）：多行、长行都要进报告。"""
+    logs = tmp_path / "root" / "var" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "shell-stderr.log").write_text("── shell start ──\n[engine] spawned pid=1\n", encoding="utf-8")
+    (logs / "shell-engine.log").write_text("ok\n", encoding="utf-8")
+    long_error = "x" * 350
+    (logs / "stdout.log").write_text(
+        "1 [a] ERROR first: " + long_error + "\n"
+        "2 [b] ERROR second\n"
+        "3 [c] ERROR third\n"
+        "4 [d] ERROR fourth\n", encoding="utf-8")
+    report = smoke.Report("t")
+    smoke.check_logs(report, tmp_path / "root", "windows")
+    item = next(i for i in report.items if i["name"].startswith("stdout.log 的 ERROR 行"))
+    assert item["status"] == smoke.WARN
+    assert "4 行；前 3 行" in item["detail"] and long_error in item["detail"] and "second" in item["detail"]
+    assert "fourth" not in item["detail"]
+
+
+def test_collect_logs_copies_the_engine_logs_into_the_artifact(smoke, tmp_path):
+    """报告里的行有截断，原始日志要跟着产物走——归因不靠猜。"""
+    logs = tmp_path / "root" / "var" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "shell-stderr.log").write_text("── shell start ──\n", encoding="utf-8")
+    (logs / "stdout.log").write_text("a" * 50, encoding="utf-8")
+    out = tmp_path / "out"
+    smoke._collect_logs(tmp_path / "root", out)
+    copied = {p.name for p in (out / "logs").iterdir()}
+    assert copied == {"shell-stderr.log", "stdout.log"}
+    assert (out / "logs" / "stdout.log").read_text(encoding="utf-8") == "a" * 50
+
+
+def test_collect_logs_tolerates_a_missing_log_dir(smoke, tmp_path):
+    """数据根还没有（首启失败得更早）：安静跳过，不影响体检结论。"""
+    smoke._collect_logs(tmp_path / "nowhere", tmp_path / "out")
+    assert list((tmp_path / "out" / "logs").iterdir()) == []
+
+
+# ──────────────────── 调试口连不上时的归因材料 ────────────────────
+
+
+def test_webview_state_tells_a_missing_kernel_from_a_missing_argument(smoke, monkeypatch):
+    """调试口连不上要能分清两种病：内核没起来 / 起来了但参数没传到
+    （2026-12-13 云端两个场景 60s 全拒连，当时只有一句 refused 什么都推不出来）。"""
+    monkeypatch.setattr(smoke, "IS_WINDOWS", True)
+    monkeypatch.setattr(smoke, "processes_under", lambda _needle: [
+        {"Name": "msedgewebview2.exe", "ProcessId": 1, "CommandLine": "--remote-debugging-port=9222"},
+        {"Name": "msedgewebview2.exe", "ProcessId": 2, "CommandLine": "--type=gpu-process"},
+    ])
+    assert smoke._webview_state_text() == "内核进程 2 个，命令行带调试口的 1 个"
+    monkeypatch.setattr(smoke, "processes_under", lambda _needle: [])
+    assert smoke._webview_state_text() == "内核进程 0 个（WebView2 没起来）"
+    def broken(_needle):
+        raise RuntimeError("PowerShell 没给出结果（退出码 1）：CIM 挂了")
+    monkeypatch.setattr(smoke, "processes_under", broken)
+    text = smoke._webview_state_text()
+    assert "内核进程查不了" in text and "CIM 挂了" in text
+
+
+def test_webview_state_is_windows_only(smoke):
+    if smoke.IS_WINDOWS:
+        pytest.skip("Windows 上走真查询——由云端验证")
+    assert smoke._webview_state_text() == ""          # 别的平台不硬查（PowerShell 没有）
+
+
 def test_check_logs_keeps_the_first_and_the_final_scan_apart(smoke, tmp_path):
     """末轮再扫一遍：同一份日志扫两次，条目名要能区分（tag 追加在名字后面）。"""
     logs = tmp_path / "root" / "var" / "logs"
@@ -500,6 +566,13 @@ def test_report_lists_failures_and_writes_both_files(smoke, tmp_path):
     assert "## 没通过的项" in text and "**坏的一项**：原因 A" in text
     assert [i["name"] for i in data["items"]] == ["好的一项", "提醒一项", "坏的一项", "等不到的一项"]
     assert [i["name"] for i in report.failed] == ["坏的一项", "等不到的一项"]
+
+
+def test_report_table_survives_pipes_in_log_lines(smoke):
+    """日志行里常有竖线（分隔符、管道），不转义会把 markdown 表拆了。"""
+    report = smoke.Report("t")
+    report.add("ERROR 行", smoke.WARN, "Cannot load 'a': err | other")
+    assert "err \\| other" in report.render_markdown()
 
 
 def test_report_wait_records_a_broken_check_as_a_failure_of_that_item(smoke):

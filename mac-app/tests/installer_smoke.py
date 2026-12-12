@@ -116,17 +116,24 @@ class Report:
     def failed(self) -> list:
         return [i for i in self.items if i["status"] == FAIL]
 
+    @staticmethod
+    def _cell(text: str) -> str:
+        """进 markdown 表格的格子：日志行里常有竖线，不转义就把表拆了。"""
+        return str(text).replace("|", "\\|")
+
     def render_markdown(self) -> str:
         counts = {s: sum(1 for i in self.items if i["status"] == s) for s in (PASS, WARN, FAIL)}
         head = "✅ 全部通过" if not counts[FAIL] else f"❌ {counts[FAIL]} 项未通过"
         lines = [f"# {self.title}", "",
                  f"**结论：{head}**（通过 {counts[PASS]} · 提醒 {counts[WARN]} · 失败 {counts[FAIL]}）", ""]
         if self.info:
-            lines += ["## 基本信息", ""] + [f"- {k}：{v}" for k, v in self.info.items()] + [""]
+            lines += ["## 基本信息", ""] + [f"- {k}：{self._cell(v)}" for k, v in self.info.items()] + [""]
         lines += ["## 逐项", "", "| 结果 | 检查项 | 说明 |", "| --- | --- | --- |"]
-        lines += [f"| {_ICON[i['status']]} | {i['name']} | {i['detail']} |" for i in self.items]
+        lines += [f"| {_ICON[i['status']]} | {self._cell(i['name'])} | {self._cell(i['detail'])} |"
+                  for i in self.items]
         if self.failed:
-            lines += ["", "## 没通过的项", ""] + [f"- **{i['name']}**：{i['detail']}" for i in self.failed]
+            lines += ["", "## 没通过的项", ""] + [f"- **{self._cell(i['name'])}**：{self._cell(i['detail'])}"
+                                                  for i in self.failed]
         return "\n".join(lines) + "\n"
 
     def write(self, out: Path) -> None:
@@ -178,7 +185,11 @@ def page_snapshot(cdp_base: str, url_prefix: str, shot_path: Path | None = None)
     try:
         code, text = http_get(f"{cdp_base}/json/list", timeout=5)
         if code != 200:
-            return False, f"远程调试口没开（{cdp_base}/json/list 状态 {code}，{text}）"
+            detail = f"远程调试口没开（{cdp_base}/json/list 状态 {code}，{text}）"
+            wv = _webview_state_text()
+            if wv:
+                detail += f"；{wv}"     # 内核起没起、参数有没有带到位，一并说清
+            return False, detail
         targets = json.loads(text)
         pages = [t for t in targets if t.get("type") == "page" and str(t.get("url", "")).startswith(url_prefix)]
         if not pages:
@@ -225,7 +236,7 @@ def scan_log(lines: list):
             # 实例进程的「[logger] ERROR …」（stdout.log）
             if (" - ERROR - " in line or up.startswith(("ERROR", "[ERROR]"))
                     or "] ERROR " in line or "] CRITICAL " in line or "[CRITICAL]" in line):
-                soft.append(line.strip()[:200])
+                soft.append(line.strip()[:400])
         i += 1
     return hard, soft
 
@@ -273,7 +284,11 @@ def check_logs(report: Report, root: Path, expect_os: str, tag: str = "", strict
         report.add(f"{name} 没有硬伤{tag}", verdict,
                    f"{len(hard)} 处；第一处：{hard[0]}" if hard else f"{len(lines)} 行，没有崩溃/缺模块/编码错")
         if soft:
-            report.add(f"{name} 的 ERROR 行{tag}", WARN, f"{len(soft)} 行；第一行：{soft[0]}")
+            # ERROR 的全文就是归因材料（报错串常在 200 字开外），多放几行进报告；
+            # 产物里的 logs/ 目录另有原始日志兜底
+            shown = "；".join(soft[:3])
+            report.add(f"{name} 的 ERROR 行{tag}", WARN,
+                       f"{len(soft)} 行；前 {min(len(soft), 3)} 行：{shown}")
 
     if expect_os == "windows":
         for marker in SHELL_OK_MARKERS:
@@ -389,6 +404,23 @@ def probe(report: Report, base_url: str, root: Path | None, cdp_port: int, expec
     return not report.failed
 
 
+def _collect_logs(root: Path, out: Path) -> None:
+    """把引擎/壳日志的尾部收进体检产物：报告里的行有截断，真要归因时
+    （尤其 stdout.log 里 ERROR 的完整报错串）没有原始日志就只能猜。
+    收不进不改变体检结论——这是归因材料，不是结论依据。"""
+    logs_dir = out / "logs"
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("shell-stderr.log", "shell-engine.log", "digital-life.log", "stdout.log"):
+            path = root / "var" / "logs" / name
+            if not path.is_file():
+                continue
+            text = path.read_bytes()[-_LOG_TAIL_BYTES:].decode("utf-8", "replace")
+            (logs_dir / name).write_text(text, encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ⚠️ 日志没收进产物（{exc.__class__.__name__}: {exc}）", flush=True)
+
+
 # ── 全流程（仅 Windows）：装 → 跑 → 杀 → 再跑 → 卸 ─────────────────────────
 
 
@@ -435,6 +467,23 @@ def processes_under(needle: str) -> list:
 
 def _names(procs: list) -> str:
     return "、".join(f"{p['Name']}({p['ProcessId']})" for p in procs)
+
+
+def _webview_state_text() -> str:
+    """浏览器内核（msedgewebview2）简报：起没起、命令行里带没带调试口。
+    调试口连不上时这一句话就能分清「内核没起来」「起来了但参数没传到」两种病。
+    仅 Windows 有意义（PowerShell 查询），其余平台返回空串。"""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        procs = processes_under("msedgewebview2")
+    except Exception as exc:  # noqa: BLE001 — 简报拿不到就明说，别让页面体检的红少一块信息
+        return f"内核进程查不了（{exc.__class__.__name__}: {exc}）"
+    if not procs:
+        return "内核进程 0 个（WebView2 没起来）"
+    with_port = sum(1 for p in procs
+                    if "remote-debugging-port" in str(p.get("CommandLine") or ""))
+    return f"内核进程 {len(procs)} 个，命令行带调试口的 {with_port} 个"
 
 
 def _kill(pids, tree: bool = False) -> None:
@@ -618,6 +667,7 @@ def lifecycle(a, report: Report) -> bool:
         report.wait("收尾：浏览器内核进程（WebView2）也退出", 40.0, webviews_gone)
         # 末轮再扫一遍日志：首轮体检只扫到当时为止，之后「硬杀 → 再启动」那一段新出的崩不抓就漏了
         check_logs(report, root, "windows", tag="· 含再次启动")
+        _collect_logs(root, Path(a.out))
         _run_uninstaller(install_dir)
         report.wait("静默卸载完成（主程序移除）", 180.0, uninstalled)
         _leftover_install(report, install_dir, count)

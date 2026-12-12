@@ -412,6 +412,12 @@ fn open_panel(app: &tauri::AppHandle, port: u16) {
         .resizable(true)
         .visible(true),
     );
+    // 环境变量型浏览器参数（调试/自动化接 CDP 的正路）由平台函数并进
+    // additional_browser_args——wry 无条件显式传参会让装载器无视该变量。
+    let builder = match platform::panel_browser_args_from_env() {
+        Some(args) => builder.additional_browser_args(&args),
+        None => builder,
+    };
     builder
         // 壳→页面能力握手：页面照 window.__DL_SHELL__ 的声明选语音路径/窗口样式
         .initialization_script(platform::page_init_script())

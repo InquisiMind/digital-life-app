@@ -735,6 +735,99 @@ def test_verify_refuses_an_incomplete_staging_dir(stage, tmp_path, capsys):
     assert "备料目录不完整" in capsys.readouterr().err
 
 
+# ──────────────────── 原生扩展（.pyd/.so）逐个核对 ────────────────────
+# 顶层模块核对（③）看不见这一层：Windows 上 pycryptodome 的报错就出在子模块
+# （Crypto.Util._cpuid_c），顶层 Crypto 一直是好的。两个半边：RECORD 登记的
+# 原生文件必须真在盘上（装坏/截断）；盘上的必须按模块路径定位得到（摆错位置）。
+
+
+def _ext_suffix() -> str:
+    import importlib.machinery
+
+    return importlib.machinery.EXTENSION_SUFFIXES[0]
+
+
+def test_verify_passes_with_well_placed_native_extensions(stage, tmp_path):
+    """Crypto 形状的包：原生扩展在包层级里（包内层不做可达性核对——find_spec 会
+    import 父包，pyobjc/sherpa_onnx 那些真实摆法会误伤）→ 通过。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    _write(res, "deps/cryptopkg/__init__.py", "")
+    _write(res, "deps/cryptopkg/Util/__init__.py", "")
+    _write(res, f"deps/cryptopkg/Util/_cpuid_c{_ext_suffix()}", "fake native bytes")
+
+    rc, out = _run_verify(res)
+    assert rc == 0, out
+    assert "原生扩展 1 个核对通过" in out
+
+
+def test_verify_flags_a_root_level_native_extension_nobody_can_reach(stage, tmp_path):
+    """「根层」的原生扩展（所在目录不是包、也不在查找路径上）→ 红：这些模块永远
+    加载不了。报错里带文件相对路径，一眼看到该修哪。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    _write(res, f"deps/lostpkg/_hidden{_ext_suffix()}", "fake")   # lostpkg 不是包：
+    # deps 根上没有 _hidden.*，lostpkg 又没有 .pth 挂进来 → 定位不到
+
+    rc, out = _run_verify(res)
+    assert rc == 1, out
+    assert "原生扩展定位不到（1/1）" in out
+    assert f"_hidden <- lostpkg/_hidden{_ext_suffix()}" in out
+
+
+def test_verify_passes_a_pth_attached_root_of_native_extensions(stage, tmp_path):
+    """pywin32 形状：win32/ 不是包，靠 .pth 挂进查找路径——挂上了就可达，不误伤
+    （deps 里的 .pth 由 deps-site 的启动钩子在本轮自检里生效）。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    _write(res, f"deps/win32/win32api{_ext_suffix()}", "fake")
+    _write(res, "deps/zz-test.pth", "win32\n")           # .pth 一行一个目录，相对 deps
+
+    rc, out = _run_verify(res)
+    assert rc == 0, out
+
+
+def test_verify_flags_a_native_root_that_no_pth_attached(stage, tmp_path):
+    """同一摆法、.pth 没了：win32/ 不在查找路径上，那些原生模块永远加载不了——
+    必须红。这正是 2026-12-12 云端「import 缺 pywintypes」的家族：顶层包都在，
+    靠 .pth 挂的目录不可达。"""
+    res = _fake_res_for_verify(stage, tmp_path)          # deps 已按 site 目录登记，里面没有 .pth
+    _write(res, f"deps/win32/win32api{_ext_suffix()}", "fake")
+
+    rc, out = _run_verify(res)
+    assert rc == 1, out
+    assert f"win32api <- win32/win32api{_ext_suffix()}" in out
+
+
+def test_verify_flags_a_record_claimed_native_file_that_is_missing(stage, tmp_path):
+    """RECORD 登记了原生扩展、盘上没有（装了一半/截断）→ 红。顶层核对看不见它：
+    顶层 .py 都在，包照样「找得到」。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    _write(res, "deps/partialpkg/__init__.py", "")
+    _dist(res, "partial", f"partialpkg/__init__.py,,\n"
+                          f"partialpkg/_core{_ext_suffix()},,\n"
+                          f"partial-1.0.dist-info/METADATA,,\n")
+
+    rc, out = _run_verify(res)
+    assert rc == 1, out
+    assert f"RECORD 登记的原生扩展不在盘上（1 个）: partial-1.0.dist-info: partialpkg/_core{_ext_suffix()}" in out
+
+
+def test_native_module_name_walks_package_dirs_but_treats_path_roots_as_roots(stage, tmp_path):
+    """pywin32 形状：win32/ 不是包（没有 __init__.py），是 .pth 挂的 sys.path 根——
+    它下面的扩展按顶层模块名算，不能拼成 win32.win32api 这种不存在的路径。"""
+    res = tmp_path / "res"
+    _write(res, f"deps/win32/win32api{_ext_suffix()}", "fake")
+    _write(res, "deps/realpkg/__init__.py", "")
+    _write(res, "deps/realpkg/sub/__init__.py", "")
+    _write(res, f"deps/realpkg/sub/_thing{_ext_suffix()}", "fake")
+
+    assert stage._native_module_name(res / "deps" / f"win32/win32api{_ext_suffix()}",
+                                     res / "deps") == "win32api"
+    assert stage._native_module_name(res / "deps" / f"realpkg/sub/_thing{_ext_suffix()}",
+                                     res / "deps") == "realpkg.sub._thing"
+    # __init__ 本体不当扩展算
+    assert stage._native_module_name(res / "deps" / f"realpkg/__init__{_ext_suffix()}",
+                                     res / "deps") is None
+
+
 # ──────────────────── deps 是 site 目录：.pth 要生效 ────────────────────
 # 包里的依赖装在 deps/ 一个目录、靠 PYTHONPATH 指给解释器——PYTHONPATH 上的目录不处理
 # .pth。Windows 上的 pywin32 全靠 .pth 才能用，不补这一下，mcp 一导入就报缺 pywintypes

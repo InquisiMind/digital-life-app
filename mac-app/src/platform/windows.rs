@@ -262,6 +262,20 @@ mod windows_tests {
         foreign.wait().expect("wait cmd");
         assert!(!recorded_engine_alive(pid, &python), "已退出：判死");
     }
+
+    /// 环境变量型浏览器参数必须并进 wry 的默认串，而不是裸传环境值——裸传会
+    /// 丢掉 wry 加的两条 disable-features。没有变量/空白 → None（不接管）。
+    #[test]
+    fn panel_browser_args_merge_env_into_wry_defaults() {
+        const WRY_DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+        assert_eq!(panel_browser_args(None), None);
+        assert_eq!(panel_browser_args(Some("   ")), None);
+        let merged = panel_browser_args(Some("--remote-debugging-port=9222")).unwrap();
+        assert!(merged.starts_with(WRY_DEFAULT), "wry 的默认串必须保留: {merged}");
+        assert!(merged.ends_with("--remote-debugging-port=9222"), "环境值必须在末尾: {merged}");
+        assert_eq!(panel_browser_args(Some("  --remote-debugging-port=9222  ")).unwrap(), merged,
+                   "前后空白要剪掉");
+    }
 }
 
 /// 收树：taskkill /T /F（数据全部实时落盘——事件/记忆/sqlite WAL 崩溃安全；
@@ -299,6 +313,28 @@ pub fn exit_now(code: i32) -> ! {
 /// Windows：GUI 子系统无 SIGTERM/SIGINT（无控制台），清理全走
 /// RunEvent::Exit → kill_engine_tree_now。no-op 保持调用点零分支。
 pub fn install_signal_handlers(_on_signal: extern "C" fn(i32)) {}
+
+/// 面板 WebView2 的浏览器参数（开窗时并进 additional_browser_args）。
+///
+/// wry 是无条件显式传参的（不传它也塞自己的默认），WebView2 装载器于是不会
+/// 再读 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`——而这份文档承诺的覆盖口正是
+/// 调试/自动化接 CDP 的正路（提权运行的应用还明文忽略环境变量型标志，微软
+/// 「WebView2 browser flags」文档）。壳自己把这段语义补回来：带了变量就把值
+/// 并进参数，同时保留 wry 的默认串——那两条 disable-features 是 wry 为修
+/// tauri#1345 / wry#535 加的，不能丢。没带变量 → None（wry 原样默认，行为
+/// 不变）。2026-12-13：装包体检的 CDP 调试口两个场景 60s 全连不上，就是它。
+/// 默认串与 wry 0.57.1 一致；升级 wry 时对一眼 wry/src/webview2/mod.rs。
+pub fn panel_browser_args(env_value: Option<&str>) -> Option<String> {
+    let value = env_value.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection {value}"
+    ))
+}
+
+pub fn panel_browser_args_from_env() -> Option<String> {
+    let env = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+    panel_browser_args(env.as_deref())
+}
 
 /// 壳自身 stderr → {ROOT}/var/logs/shell-stderr.log（与 macOS 同一文件名，
 /// 排障入口两端一致）。失败静默保持原样（排障通道不能反过来变成启动故障）。

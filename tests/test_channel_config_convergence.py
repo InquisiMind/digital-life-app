@@ -112,6 +112,23 @@ def test_build_feishu_reads_app_id_from_channels(monkeypatch):
     assert builder({}, {}) is None  # 全空
 
 
+def test_gate_runs_before_the_adapter_import(monkeypatch):
+    """凭证不全时连 adapter 模块都不能碰：导入链带着 lark→pycryptodome 一串
+    原生依赖，先导入后判据的话，导入炸在没配飞书的机器上（2026-12-13 Windows
+    装包体检实证：占位凭据根本轮不到门去拦）。凭据对得上时才允许走到构造。"""
+    import interfaces.ingress.feishu as feishu_mod
+    from interfaces.ingress import registry as reg
+
+    class _Boom:
+        def __init__(self, **_kw):
+            raise AssertionError("凭证不全时不应构造 adapter")
+
+    monkeypatch.setattr(feishu_mod, "FeishuAdapter", _Boom)
+    assert reg._build_feishu(
+        {"app_id": "cli_xxxxxxxxx"}, {"FEISHU_APP_SECRET": "你的飞书 App Secret"}) is None
+    assert reg._build_wechat_clawbot({}, {}) is None
+
+
 # ─────────────────────────────────────────────────────────────────────
 # ConfigCenter 写入侧：path 已对齐 channels.<type>.<field>
 # ─────────────────────────────────────────────────────────────────────

@@ -152,8 +152,10 @@ def test_master_endpoint_passes_payload(monkeypatch):
         {"instance": _IID, "text": "你好", "voice": "doubao:x",
          "rate": "+20%", "reply_ts": 42.5})))
     assert json.loads(resp.text) == {"ok": True}
+    # local_master=True：master 进程内的请求必须直调本地合成——转交回自己的
+    # /internal/voice/speak 会双向等锁（f1c3923 修的全哑教训，端点行为要钉住）
     assert captured == {"text": "你好", "voice": "doubao:x", "rate": "+20%",
-                        "instance_id": _IID, "reply_ts": 42.5}
+                        "instance_id": _IID, "reply_ts": 42.5, "local_master": True}
     # reply_ts 缺省=0.0（falsy 处理对齐 push_tts 端点的 seq=0 教训：不能 `or 0` 吞 0）
     captured.clear()
     asyncio.run(_handle_voice_speak(_FakeRequest({"instance": _IID, "text": "再来"})))

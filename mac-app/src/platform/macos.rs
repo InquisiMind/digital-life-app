@@ -108,6 +108,16 @@ pub fn install_signal_handlers(on_signal: extern "C" fn(libc::c_int)) {
     }
 }
 
+/// 面板浏览器参数（对齐 Windows 的 panel_browser_args 接口）：WKWebView 没有
+/// 这套环境变量/浏览器参数语义，恒 None——开窗处不接管。
+pub fn panel_browser_args(_env_value: Option<&str>) -> Option<String> {
+    None
+}
+
+pub fn panel_browser_args_from_env() -> Option<String> {
+    None
+}
+
 /// 壳自身 stderr → {ROOT}/var/logs/shell-stderr.log（1.5.9 zhp"壳崩溃排障无门"）
 /// dup2 整体重定向：一处接线管全部 eprintln（Rust panic 钩子/系统库 stderr 同落），
 /// 失败静默保持原样（排障通道不能反过来变成启动故障）。
