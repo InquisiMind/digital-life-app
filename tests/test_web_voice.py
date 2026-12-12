@@ -1921,7 +1921,9 @@ def test_interrupt_sets_voice_end_anchor_to_now(cfg, marker):
     session = _make_session(cfg, pushed)
     session.note_agent_reply("正在播报的长句。")
     before = session._last_agent_spoke_at
-    time.sleep(0.01)
+    # 要保证墙钟真的往前走了一格：Python 3.12 在 Windows 上 time.time() 约 15.6ms 才跳一次，
+    # 睡 10ms 有三分之一的机会两次读到同一个值，「晚于」就不成立（一到 Windows 就偶发红）
+    time.sleep(0.05)
     session.note_playback_stopped_at(3, "被打断的半句")
     assert session._last_agent_spoke_at > before
 

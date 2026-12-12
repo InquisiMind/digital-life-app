@@ -8,13 +8,16 @@
 - 自检清单里点名的依赖必须是产线真装的那两档（核心 + capabilities）；
 - 权重目录只带白名单里的文件（models/ 不过 git 闸，白名单就是它的闸）；
 - 「没扫到」不算通过：路径不存在、空目录、读不了的文件、指向包外的软链；
-- 自检（verify）三条分支各自真能报错：编译失败 / 关键包 import 不了 / 装了却找不到。
+- 自检（verify）三条分支各自真能报错：编译失败 / 关键包 import 不了 / 装了却找不到；
+- deps 是 site 目录：靠 PYTHONPATH 指过去的依赖目录不处理 .pth，启动钩子补这一下
+  （Windows 上 pywin32 全靠它）——自检走同一条路验，壳的拉法一变就拦。
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -556,8 +559,19 @@ def test_voice_template_drift_quiet_when_only_one_side_exists(stage, tmp_path):
 @pytest.mark.parametrize("script", ["package-local.sh", "package-windows.sh"])
 def test_packaging_scripts_delegate_to_the_shared_module(stage, script):
     text = (REPO / "mac-app" / script).read_text(encoding="utf-8")
-    for step in ("deps-filter", "engine", "templates", "version", "scrub", "verify", "check"):
+    for step in ("deps-filter", "deps-site", "engine", "templates", "version", "scrub", "verify", "check"):
         assert step in text, f"{script} 没走公共步骤 {step}"
+    # deps-site 紧跟依赖安装（deps 从零装，钩子每轮都要重新放）、赶在自检之前
+    # （verify 发现 deps 没登记会直接判失败）。比的是「真正调用那一行」的位置：
+    # 脚本开头的大段注释里也提这些名字，按子串找会找串。
+
+    def called_at(step: str) -> int:
+        m = re.search(rf'(?:\$STAGE"|\bstage) {re.escape(step)}(?![\w-])', text)
+        assert m, f"{script} 里没有真正调用 {step} 的那一行"
+        return m.start()
+
+    assert called_at("deps-filter") < called_at("deps-site") < called_at("verify")
+    assert text.index("--target") < called_at("deps-site")
     # 清洗表只住模块一处，而且值不入库；脚本里再出现构建机身份 = 又有人把表抄回脚本
     for old, _new in stage.load_identity(PACKAGING_DIR / "identity.local.txt"):
         assert old.decode("utf-8", "replace") not in text
@@ -642,9 +656,11 @@ def test_dist_toplevels_reads_record_and_top_level(stage, tmp_path):
     assert stage._dist_toplevels(res / "deps" / "bare-1.0.dist-info") == (set(), 0, 0)
 
 
-def _fake_res_for_verify(stage: Any, tmp_path: Path, *, syntax_error=False, drop=None, broken_dist=False) -> Path:
+def _fake_res_for_verify(stage: Any, tmp_path: Path, *, syntax_error=False, drop=None, broken_dist=False,
+                         site_hook=True) -> Path:
     """一份够跑 verify 的备料目录：引擎一方顶层包 + 关键包都放空壳模块（只验「找得到、
-    import 得动」）。drop=拿掉某个关键包；broken_dist=装了个 RECORD 里有、盘上没有的包。"""
+    import 得动」）。drop=拿掉某个关键包；broken_dist=装了个 RECORD 里有、盘上没有的包；
+    site_hook=False=deps-site 那一步没跑（deps 里没有启动钩子）。"""
     res = tmp_path / "res"
     for mod in stage.ENGINE_PACKAGES:
         _write(res, f"engine/{mod}/__init__.py", "")
@@ -657,6 +673,8 @@ def _fake_res_for_verify(stage: Any, tmp_path: Path, *, syntax_error=False, drop
         _dist(res, "bar", "bar.py,,\nbar-1.0.dist-info/METADATA,,\n")   # 没有 bar.py
     if syntax_error:
         _write(res, "engine/gateway/broken.py", "def (:\n")
+    if site_hook:
+        assert stage.cmd_deps_site(res) == 0
     return res
 
 
@@ -715,6 +733,106 @@ def test_verify_ignores_packages_the_interpreter_itself_has_installed(stage, tmp
 def test_verify_refuses_an_incomplete_staging_dir(stage, tmp_path, capsys):
     assert stage.cmd_verify(tmp_path / "nope") == 1
     assert "备料目录不完整" in capsys.readouterr().err
+
+
+# ──────────────────── deps 是 site 目录：.pth 要生效 ────────────────────
+# 包里的依赖装在 deps/ 一个目录、靠 PYTHONPATH 指给解释器——PYTHONPATH 上的目录不处理
+# .pth。Windows 上的 pywin32 全靠 .pth 才能用，不补这一下，mcp 一导入就报缺 pywintypes
+# （2026-12-12 云端出包实锤）。deps-site 步骤放进 deps 的启动钩子补的就是这一下。
+
+
+def _hide_pkg_behind_a_pth(res: Path, mod: str) -> None:
+    """把 deps/{mod} 挪进子目录，由 deps/zz.pth 把子目录挂上查找路径——这个包从此
+    只能经 .pth 找到（同 pywin32 的形状：包文件都在盘上，不走 .pth 就是导入不了）。"""
+    (res / "deps" / "lib_extra").mkdir(parents=True, exist_ok=True)
+    shutil.move(str(res / "deps" / mod), str(res / "deps" / "lib_extra" / mod))
+    (res / "deps" / "zz_extra.pth").write_text("lib_extra\n", encoding="utf-8")
+
+
+def test_deps_site_puts_the_startup_hook_into_deps(stage, tmp_path, capsys):
+    res = tmp_path / "res"
+    (res / "deps").mkdir(parents=True)
+    assert stage.cmd_deps_site(res) == 0
+    # 源文件原样拷进去：钩子只有一份，改就改源文件那一份
+    assert (res / "deps" / "sitecustomize.py").read_bytes() \
+        == (PACKAGING_DIR / "deps_sitecustomize.py").read_bytes()
+    # 依赖还没装：点名「先装依赖」，不凭空造出一个空的 deps 让后面以为装过了
+    missing = tmp_path / "not-yet"
+    assert stage.cmd_deps_site(missing) == 1 and not (missing / "deps").exists()
+    assert "deps 目录不在" in capsys.readouterr().err
+
+
+def test_verify_names_a_deps_dir_that_is_not_a_site_dir(stage, tmp_path):
+    """deps-site 那一步没跑：自检当场点名缺什么，而不是留到 import 失败时报一句
+    看不出所以然的「No module named …」。"""
+    res = _fake_res_for_verify(stage, tmp_path, site_hook=False)
+    rc, out = _run_verify(res)
+    assert rc == 1 and "deps 没按 site 目录登记：缺 sitecustomize.py（deps-site 这一步没跑）" in out
+
+
+def test_verify_does_not_cry_wolf_over_a_dependency_alias_package(stage, tmp_path):
+    """只声明依赖、自己不带文件的包（pypiwin32：pyttsx3 在 Windows 上带进来的旧式别名）
+    是正常形状——不进 ⚠️（每轮出包都亮一次的警告，久了就没人看了）。连依赖声明都没有
+    的，才提示「无从核对」。两种都不算失败：没有可核对的模块，不等于有模块找不到。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    alias = res / "deps" / "pypiwin32-223.dist-info"
+    alias.mkdir()
+    (alias / "RECORD").write_text("pypiwin32-223.dist-info/METADATA,,\n", encoding="utf-8")
+    (alias / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: pypiwin32\nRequires-Dist: pywin32\n", encoding="utf-8")
+    _dist(res, "mystery", "mystery-1.0.dist-info/METADATA,,\n")     # 没文件，也没写依赖谁
+
+    rc, out = _run_verify(res)
+    assert rc == 0, out
+    assert "1 个包只声明依赖、自己不带文件（无需核对）: pypiwin32-223.dist-info" in out
+    assert "⚠️ 1 个包的 RECORD 没登记任何包内文件、无从核对: mystery-1.0.dist-info" in out
+
+
+def test_verify_goes_through_the_startup_hook_so_pth_takes_effect(stage, tmp_path):
+    """关键包只能经 .pth 找到：自检必须靠「启动钩子那一条路」把它验成能导入——只把
+    deps 塞进查找路径不算验过（2026-12-12 的坏包就是这么漏过去的：文件都在盘上）。"""
+    res = _fake_res_for_verify(stage, tmp_path)
+    _hide_pkg_behind_a_pth(res, "mcp")
+    rc, out = _run_verify(res)
+    assert rc == 0, out
+    (res / "deps" / "sitecustomize.py").unlink()
+    rc, out = _run_verify(res)
+    assert rc == 1 and "import 失败 mcp（mcp）" in out
+
+
+def test_bundled_interpreter_registers_deps_as_a_site_dir_at_startup(stage, tmp_path):
+    """按壳拉引擎的原样起一个**真**解释器（PYTHONPATH=deps、-s -P）：deps 里有启动钩子
+    时 .pth 生效，没有时不生效——后者就是那个坏包，前者是修好的样子。"""
+    res = tmp_path / "res"
+    _write(res, "deps/lib_extra/via_pth.py", "VALUE = 1\n")
+    _write(res, "deps/zz_extra.pth", "lib_extra\n")
+    probe = "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('via_pth') else 1)"
+    env = {**os.environ, "PYTHONPATH": str(res / "deps"), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def launches_with_pth_active() -> bool:
+        r = subprocess.run([sys.executable, "-s", "-P", "-c", probe], env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=120, check=False)
+        assert r.returncode in (0, 1), r.stderr
+        return r.returncode == 0
+
+    # 对照：没有钩子时 .pth 确实不生效。这条不成立，后面的「生效」就证明不了是钩子的功劳
+    assert not launches_with_pth_active()
+    assert stage.cmd_deps_site(res) == 0
+    assert launches_with_pth_active()
+
+
+def test_shell_launch_recipe_is_what_the_startup_hook_relies_on():
+    """启动钩子靠两件事成立：壳把 deps 放进 PYTHONPATH；解释器启动照常走 site（不带
+    -S / -E / -I——带了，PYTHONPATH 或 sitecustomize 就被忽略了，deps 的 .pth 静默失效，
+    又是一个装不出来的包）。壳哪天改拉法，在这里当场拦下。"""
+    src = (REPO / "mac-app" / "src" / "main.rs").read_text(encoding="utf-8")
+    spawn = src[src.index("fn spawn_engine("):]
+    spawn = spawn[: spawn.index("\n}\n")]
+    assert 'res_dir.join("deps")' in spawn and '.env("PYTHONPATH"' in spawn
+    assert '"-s", "-P"' in spawn
+    for flag in ('"-S"', '"-E"', '"-I"'):
+        assert flag not in spawn, f"壳拉引擎带了 {flag}：deps 的启动钩子会失效"
 
 
 # ──────────────────── 身份表：值不入库，机制才入库 ────────────────────

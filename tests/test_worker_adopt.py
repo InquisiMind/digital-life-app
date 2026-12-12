@@ -111,8 +111,63 @@ class TestAdopt:
         proc = _launch_fake_worker(tmp_path, "iid-stop")
         sup._try_adopt("iid-stop")
         assert asyncio.run(sup.stop_instance("iid-stop")) is True
-        assert proc.poll() is not None  # 已退出
+        # 走完了才报的「已停」：紧接着问，进程确实已经退出。Windows 上终止是发起即返回、
+        # 退出码先写上、收尾在后——报成功之前要等的是收完尾（platform_compat.pid_gone），
+        # 这条断言就是它的端到端
+        assert proc.poll() is not None, "报了「已停」，进程却还在"
         assert "iid-stop" not in sup._adopted_pids
+
+
+class TestStopWaitsForRealExit:
+    """停实例：进程「真走完」才报成功。Windows 上终止是发起即返回——退出码先写上、
+    进程还在收尾（文件、端口还在它名下），报早了，紧接着删实例目录就撞上。
+    这里把「走没走完」交给用例说了算；真 Windows 上的端到端见上面 test_stop_instance_kills_adopted。"""
+
+    @pytest.fixture
+    def win(self, sup, monkeypatch):
+        import gateway.instance_supervisor as isup
+        import infrastructure.platform_compat as pc
+
+        state = {"gone": False, "sent": []}
+
+        async def _no_sleep(_seconds):      # 等待不真睡：每一段照样走满轮数，只是不等钟
+            return None
+
+        monkeypatch.setattr(pc, "IS_WINDOWS", True)
+        monkeypatch.setattr(isup, "term_pid", lambda pid: state["sent"].append("term") or True)
+        monkeypatch.setattr(isup, "hard_kill_tree", lambda pid: state["sent"].append("kill") or True)
+        monkeypatch.setattr(isup, "pid_gone", lambda pid: state["gone"])
+        monkeypatch.setattr(isup.asyncio, "sleep", _no_sleep)
+        sup._adopted_pids["iid-x"] = 4242
+        return state
+
+    def test_reports_stopped_only_once_the_process_is_really_gone(self, sup, win):
+        import asyncio
+
+        assert asyncio.run(sup.stop_instance("iid-x")) is False     # 两发都发了，人还在：不虚报
+        assert win["sent"] == ["term", "kill"]
+        assert "iid-x" in sup._adopted_pids                          # 登记留着：下次还能再停
+
+        win["gone"] = True
+        assert asyncio.run(sup.stop_instance("iid-x")) is True
+        assert "iid-x" not in sup._adopted_pids
+
+    def test_escalates_to_hard_kill_only_if_term_does_not_finish(self, sup, win, monkeypatch):
+        """TERM 之后走完了就不用硬杀；迟迟不走完才升级成整树硬杀。"""
+        import asyncio
+
+        import gateway.instance_supervisor as isup
+
+        win["gone"] = True
+        assert asyncio.run(sup.stop_instance("iid-x")) is True
+        assert win["sent"] == ["term"]
+
+        win.update(sent=[], gone=False)
+        monkeypatch.setattr(isup, "pid_gone", lambda pid: "kill" in win["sent"])   # 硬杀之后才走完
+        sup._adopted_pids["iid-x"] = 4242
+        assert asyncio.run(sup.stop_instance("iid-x")) is True
+        assert win["sent"] == ["term", "kill"]
+        assert "iid-x" not in sup._adopted_pids
 
 
 class TestKnockTruth:

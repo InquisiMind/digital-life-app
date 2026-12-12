@@ -105,6 +105,9 @@ uv pip compile "$REPO_ROOT/pyproject.toml" --extra capabilities \
 uv pip install --no-deps --python "$PY" \
     --target "$RES/deps" -r "$TMP/reqs.filtered.txt" --quiet
 echo "  ✅ deps installed: $(du -sh "$RES/deps" | cut -f1)"
+# deps 靠 PYTHONPATH 指给解释器，.pth 不会被自动处理——放进启动钩子，按 site 目录登记
+# （Windows 上 pywin32 全靠 .pth；为什么必须有见 packaging/deps_sitecustomize.py）
+"$PY" "$STAGE" deps-site --res "$RES"
 # 清语音骨架、核对凭据要 PyYAML：依赖装好了才找得到
 export PYTHONPATH="$PWD/$RES/deps"
 

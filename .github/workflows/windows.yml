@@ -193,14 +193,8 @@ jobs:
             echo "NSIS_FAIL(打包阶段; 见 build-nsis.log 尾部)" > build-stage.txt
             exit 1
           fi
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
-        with:
-          # 壳单测没过的那一份，产物名直接写明不可用——不能让它和能用的那个同名
-          name: ${{ steps.shell_tests.outcome == 'failure' && 'digital-life-windows-x64-UNUSABLE-shell-tests-failed' || 'digital-life-windows-x64' }}
-          path: mac-app/target/release/bundle/nsis/*.exe
-          if-no-files-found: error
       - name: Install + smoke test（真装真跑，两种安装路径各一遍）
+        id: smoke
         shell: bash
         run: |
           # 体检用包里自带的解释器和依赖（websocket-client 在 deps 里）——不另装任何东西。
@@ -223,6 +217,18 @@ jobs:
               --port $((8764 + n)) --cdp-port $((9221 + n)) --out "smoke-out/$s" || rc=1
           done
           exit $rc
+      - name: Upload installer
+        # 放在装包体检之后：产物名要写得出「体检没过」。体检那一步失败了也照传——
+        # 那一份正是要拿来看问题的（名字里标明不可用）
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          # 壳单测没过、或装包体检没过的那一份，产物名直接写明不可用和原因——不能让它
+          # 和能用的那个同名（2026-12-12 复查：此前只有壳单测会改名，体检没过的照样叫
+          # 可用的名字）。体检按「没明确通过」算：失败了、没跑到，都不许叫可用的名字
+          name: ${{ steps.shell_tests.outcome == 'failure' && 'digital-life-windows-x64-UNUSABLE-shell-tests-failed' || steps.smoke.outcome != 'success' && 'digital-life-windows-x64-UNUSABLE-smoke-not-passed' || 'digital-life-windows-x64' }}
+          path: mac-app/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
       - name: Upload smoke report + screenshots
         if: always()
         uses: actions/upload-artifact@v4

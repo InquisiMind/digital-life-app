@@ -26,11 +26,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from infrastructure.platform_compat import (
     hard_kill_tree,
     pid_alive,
+    pid_gone,
     process_command_line,
     send_knock,
     spawn_kwargs,
@@ -112,6 +113,33 @@ def write_last_active(instance_ids: list[str]) -> None:
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+async def _wait_until(exited: Callable[[], bool], tries: int) -> bool:
+    """每 0.25s 问一次 ``exited()``，最多 tries 次（40 次=10 秒）。等的过程中让出事件循环。"""
+    for _ in range(tries):
+        if exited():
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
+async def _stop_windows(pid: int, exited: Callable[[], bool]) -> bool:
+    """Windows 上停一个 worker：TERM → 等 10 秒 → 整树硬杀 → 再等 4 秒。
+
+    收编的和自拉的同一条路，差别只在「怎么算走完」（``exited``）：收编的手里只有 pid，
+    问兼容层的 pid_gone；自拉的手里有句柄，Popen.poll() 等的本来就是「真走完」。
+    两段等的都必须是「真走完」——Windows 的终止是发起即返回，退出码随即写上，进程却
+    还在收尾；此刻报「已停」，紧接着删实例目录就撞上还占着的文件
+    （platform_compat 模块 docstring 陷阱 8）。两发都没收掉就如实报失败。"""
+    term_pid(pid)
+    if await _wait_until(exited, tries=40):
+        return True
+    hard_kill_tree(pid)
+    if await _wait_until(exited, tries=16):
+        return True
+    logger.warning("worker pid=%s：发了终止、又整树硬杀，仍在运行", pid)
+    return False
 
 
 @dataclass
@@ -449,20 +477,15 @@ class InstanceSupervisor:
         # adopted worker：pid 直发 TERM→KILL（worker 是独立进程组，kill 单进程
         # 即可——worker 自身无孩子；组内孤儿场景见 _try_adopt）
         # Windows：SIGTERM=TerminateProcess 硬杀、os.kill(pid,0) 是杀进程——
-        # 探活走兼容层，SIGKILL 阶段直接 taskkill /T 收树
+        # 探活走兼容层；手里只有 pid，「走完没有」问兼容层的 pid_gone
         if instance_id in self._adopted_pids:
             pid = self._adopted_pids[instance_id]
             from infrastructure.platform_compat import IS_WINDOWS
             if IS_WINDOWS:
-                term_pid(pid)
-                for _ in range(40):
-                    if not pid_alive(pid):
-                        self._adopted_pids.pop(instance_id, None)
-                        return True
-                    await asyncio.sleep(0.25)
-                hard_kill_tree(pid)
-                self._adopted_pids.pop(instance_id, None)
-                return True
+                if await _stop_windows(pid, lambda: pid_gone(pid)):
+                    self._adopted_pids.pop(instance_id, None)
+                    return True
+                return False      # 没收掉：登记留着，下次还能再停
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -490,14 +513,9 @@ class InstanceSupervisor:
         from infrastructure.platform_compat import IS_WINDOWS
         if IS_WINDOWS:
             # 无进程组语义 → 单杀（worker spawn 用 CREATE_NEW_PROCESS_GROUP，
-            # 子树由 parent_watch 收拢；兜底 taskkill /T）
-            term_pid(proc.pid)
-            for _ in range(40):
-                if proc.poll() is not None:
-                    return True
-                await asyncio.sleep(0.25)
-            hard_kill_tree(proc.pid)
-            return True
+            # 子树由 parent_watch 收拢；兜底 taskkill /T）。手里有句柄：Popen.poll()
+            # 等的就是「真走完」
+            return await _stop_windows(proc.pid, lambda: proc.poll() is not None)
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:

@@ -23,9 +23,15 @@ CODE_TOPS = ("gateway", "domain", "application", "infrastructure", "interfaces")
 COMPAT = "infrastructure/platform_compat.py"
 
 # Windows 上不存在的标准库模块
+# 只列「真没有」的，每个都对着 CPython 3.12 的源码核过（2026-12-12 云端首跑后复查；
+# 下面那条真机断言守的就是这张表）：
+#   不列 pipes / sched / crypt —— 它们在 Windows 上导得了：pipes 到 3.13 才删、sched
+#     本来就是跨平台的、crypt 导入时找不到 _crypt 只是把它置空。「废弃」「用不上」
+#     都不等于「平台专属」。首跑那次清单里带着 pipes，真 Windows 上当场红
+#   tty / pty 是纯 Python 文件、Windows 上也装了，但一导入就要 termios（没有）→ 导不了
 POSIX_ONLY_MODULES = frozenset({
     "fcntl", "termios", "tty", "pty", "pwd", "grp", "resource", "posix", "readline",
-    "syslog", "nis", "ossaudiodev", "spwd", "crypt", "sched", "pipes",
+    "syslog", "nis", "ossaudiodev", "spwd",
 })
 # Windows 上不存在的属性（模块 → 名字）
 POSIX_ONLY_ATTRS = {
@@ -224,12 +230,18 @@ def test_platform_branch_allowed_matches_reality():
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 真机断言：这些名字确实不存在")
 def test_posix_names_really_absent_on_windows():
     """清单不是拍脑袋：在真 Windows 上，这些模块/属性确实缺失——清单若写错，
-    Windows 跑测试时会在这里暴露。"""
+    Windows 跑测试时会在这里暴露。一次报全：清单是集合，遇到第一个错的就停，
+    后面还有没有写错的就看不到了。"""
     import importlib
 
-    for module in POSIX_ONLY_MODULES:
-        with pytest.raises(ModuleNotFoundError):
+    importable = []
+    for module in sorted(POSIX_ONLY_MODULES):
+        try:
             importlib.import_module(module)
+        except ModuleNotFoundError:
+            continue
+        importable.append(module)
+    assert not importable, f"这些模块在 Windows 上其实导得了，不该列进 POSIX 专属清单：{importable}"
     import os
     import signal
 

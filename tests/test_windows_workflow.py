@@ -9,7 +9,9 @@
 - 两处「红一步不挡后面」：引擎测试红了，开发态引擎的冒烟照跑；壳单测红了，出包和
   体检照跑。这两处是第一次在 Windows 上真跑、最可能红的地方，红了要一次看全。
 - 该红的时候仍然红：这两处没有把失败吞掉（引擎测试那一步不许「失败也继续」；
-  壳单测的结论必须由 job 的最后一步接回去；壳单测没过的安装包，产物名写明不可用）。
+  壳单测的结论必须由 job 的最后一步接回去；装包体检那一步不许「失败也继续」）。
+- 产物名说实话：壳单测没过、或装包体检没过的安装包，产物名写明不可用和原因——
+  所以安装包要在体检之后才传。
 - 每段 run 脚本都是合法的 bash。
 """
 from __future__ import annotations
@@ -76,7 +78,12 @@ def test_shell_tests_do_not_hide_the_stages_after_them():
     after = steps[steps.index(tests) + 1:]
     for fragment in ("Built binary carries no builder identity", "Build NSIS installer",
                      "Upload installer", "Install + smoke test"):
-        assert "if" not in _named(after, fragment), f"「{fragment}」挂了条件，壳单测红了就不跑了"
+        # 「上传安装包」只许带「没被取消就传」这一个条件（体检失败了，那一份正要拿来看
+        # 问题）；其余步骤不许挂任何条件
+        allowed = ("!cancelled()",) if fragment == "Upload installer" else ()
+        cond = str(_named(after, fragment).get("if", ""))
+        assert cond == "" or (allowed and all(a in cond for a in allowed)), \
+            f"「{fragment}」挂了条件，壳单测红了就不跑了"
     upload = _named(after, "Upload installer")
     assert "steps.shell_tests.outcome == 'failure'" in upload["with"]["name"], (
         "壳单测没过的安装包，产物名要和能用的那个区分开")
@@ -85,6 +92,25 @@ def test_shell_tests_do_not_hide_the_stages_after_them():
     verdict_if = str(verdict.get("if", ""))
     assert "always()" in verdict_if and "steps.shell_tests.outcome == 'failure'" in verdict_if, (
         "job 的最后一步没有接回壳单测的结论——壳单测红了 job 也会是绿的")
+
+
+def test_installer_artifact_name_tells_when_the_smoke_test_did_not_pass():
+    """装包体检没过的安装包，产物名同样写明不可用——而且要排在体检之后才传，不然
+    名字里写不出体检的结论（2026-12-12 复查：此前排在体检前，体检没过的照样叫
+    「可用」的名字）。体检失败不许被「失败也继续」吞掉：它自己就让 job 红。"""
+    steps = _jobs()["windows-build"]["steps"]
+    smoke = _by_id(steps, "smoke")
+    assert not smoke.get("continue-on-error"), "装包体检失败必须让 job 红"
+    upload = _named(steps, "Upload installer")
+    assert steps.index(upload) > steps.index(smoke), "安装包要在体检之后才传"
+    # 取成字符串再比：YAML 对 ${{ … }} 里的引号、竖线很敏感，裸读会变样
+    cond = str(upload.get("if", ""))
+    assert "!cancelled()" in cond and "success" not in cond, (
+        "体检失败时安装包也要传上去（那一份正是要拿来看问题的）：条件只能是「没被取消就传」")
+    name = str(upload["with"]["name"])
+    assert "steps.smoke.outcome != 'success'" in name, (
+        "体检的结论没有进产物名——按「没明确通过」算，没跑到的也不许叫可用的名字")
+    assert "UNUSABLE-smoke-not-passed" in name and "'digital-life-windows-x64'" in name
 
 
 def test_engine_smoke_runs_even_when_tests_fail():

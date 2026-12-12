@@ -6,6 +6,7 @@
 
 子命令（都能单独跑，方便排查）：
   deps-filter   --reqs 编译产物 --out 过滤结果       单机版瘦身排除表
+  deps-site     --res 备料目录                       把 deps 登记成 site 目录的启动钩子放进 deps（紧跟依赖安装）
   engine        --repo 仓库根 --res 备料目录 [--with-scripts] [--models-dir 权重目录]
                                                      引擎代码（含出厂配置）拷进 {res}/engine；
                                                      models/ 只带白名单里的权重文件
@@ -17,9 +18,13 @@
   check         --repo 仓库根 --res 备料目录 [--python 自带解释器]
                                                      出机安检：隐私/清洗残留/必备文件，有问题非零退出
 
-备料目录里的顺序：engine → templates → version → scrub → verify → check
-（verify 会真 import 引擎，可能落缓存；check 放最后，顺便把这类落盘产物拦下来）。
-整包出机前再对成品（.app / 安装目录 / 主程序二进制）跑一次 scrub + residue。
+备料目录里的顺序：deps（装完接 deps-site）→ engine → templates → version → scrub →
+verify → check（verify 会真 import 引擎，可能落缓存；check 放最后，顺便把这类落盘
+产物拦下来）。整包出机前再对成品（.app / 安装目录 / 主程序二进制）跑一次 scrub + residue。
+
+依赖目录 deps/ 是靠 PYTHONPATH 指给解释器的，不是解释器自己的 site-packages——
+里面的 .pth 不会被自动处理。deps-site 放进去的那个启动钩子补的就是这一下
+（为什么必须有、靠什么生效：见 deps_sitecustomize.py 开头）。verify 走同一条路验。
 
 verify 必须用包里那个解释器跑（依赖是按它装的）；其余子命令只用标准库，系统
 python3 即可（兼容 3.9）。例外是 templates / check 里清点和核对语音骨架要
@@ -33,6 +38,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -432,6 +438,31 @@ def cmd_deps_filter(reqs: Path, out: Path) -> int:
     return 0
 
 
+# ── deps-site：把 deps 登记成 site 目录 ────────────────────────────────────
+
+# 启动钩子的源文件（与 stage_common.py 同目录）；出包时拷成 deps/sitecustomize.py
+DEPS_SITECUSTOMIZE = Path(__file__).resolve().with_name("deps_sitecustomize.py")
+
+
+def cmd_deps_site(res: Path) -> int:
+    """把「deps 按 site 目录登记」的启动钩子放进 {res}/deps（紧跟依赖安装之后跑）。
+
+    依赖装在 deps/ 一个目录里、由壳用 PYTHONPATH 指给解释器——PYTHONPATH 上的目录
+    不处理 .pth。pywin32 这类全靠 .pth 才能用的依赖，不补这一步整个不可导入。
+    钩子 = deps/sitecustomize.py，解释器启动时由 site 模块自动导入（为什么必须有、
+    靠什么生效：见 deps_sitecustomize.py 开头）。每轮出包 deps 都是重装的，这一步
+    也每轮都要跑。"""
+    deps = (res / "deps").resolve()
+    if not deps.is_dir():
+        return _die(f"deps 目录不在：{deps}（先装依赖，再跑 deps-site）")
+    if not DEPS_SITECUSTOMIZE.is_file():
+        return _die(f"缺 {DEPS_SITECUSTOMIZE.name}（应与 stage_common.py 同目录）")
+    target = deps / "sitecustomize.py"
+    shutil.copyfile(DEPS_SITECUSTOMIZE, target)
+    _log(f"deps 已按 site 目录登记（{target.name} 就位：deps 里的 .pth 生效）")
+    return 0
+
+
 # ── templates ──────────────────────────────────────────────────────────────
 
 
@@ -784,6 +815,15 @@ def _dist_toplevels(dist_info: Path) -> tuple[set, int, int]:
     return {t for t in tops if t and t.replace("_", "a").isalnum()}, listed, present
 
 
+def _declares_dependencies(dist_info: Path) -> bool:
+    """这个包自己不带文件，只在元数据里声明了对别的包的依赖（纯依赖别名包）。"""
+    try:
+        metadata = (dist_info / "METADATA").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(line.startswith("Requires-Dist:") for line in metadata.splitlines())
+
+
 def _drop_site_packages() -> int:
     """把解释器自带的 site-packages 从查找路径里摘掉，→ 摘掉了几项。"""
     try:
@@ -804,6 +844,25 @@ def _drop_site_packages() -> int:
     return before - len(sys.path)
 
 
+def _register_deps_site(deps: Path) -> list[str]:
+    """补上「解释器启动那一刻 deps/sitecustomize.py 做的事」；→ 问题描述（空=没问题）。
+
+    壳拉引擎：deps 在 PYTHONPATH 上 → 解释器启动时 site 自动导入 deps 里的
+    sitecustomize.py → 它把 deps 登记成 site 目录，deps 里的 .pth 这才生效（Windows 上
+    pywin32 全靠它，见 deps_sitecustomize.py）。本进程是起来之后才接手验的，那一下没
+    发生——在这里补跑同一个文件，不另抄一份逻辑。文件不在就是备料断了，直接点名：
+    少了它，靠 .pth 的依赖在这里会报成一句看不出所以然的「import 失败」。"""
+    hook = deps / "sitecustomize.py"
+    if not hook.is_file():
+        return [f"deps 没按 site 目录登记：缺 {hook.name}（deps-site 这一步没跑）——"
+                "deps 里的 .pth 不生效，靠它才能用的依赖整个不可导入（如 Windows 上的 pywin32）"]
+    try:
+        runpy.run_path(str(hook), run_name="sitecustomize")
+    except Exception as exc:  # noqa: BLE001 — .pth 里有执行不了的行，等于依赖起不来
+        return [f"deps 的 {hook.name} 执行出错（deps 里的 .pth 有问题）: {exc.__class__.__name__}: {exc}"]
+    return []
+
+
 def cmd_verify(res: Path) -> int:
     res = res.resolve()
     deps, engine = res / "deps", res / "engine"
@@ -818,7 +877,7 @@ def cmd_verify(res: Path) -> int:
         _log(f"已把解释器自带的 site-packages 摘出查找路径（{dropped} 项）——只认包里的依赖")
     sys.path[:0] = [str(deps), str(engine)]
     importlib.invalidate_caches()
-    problems: list = []
+    problems: list = _register_deps_site(deps)
 
     # ① 引擎代码用包里这个解释器全量编译一遍（只编译不执行）
     count = 0
@@ -838,11 +897,14 @@ def cmd_verify(res: Path) -> int:
 
     # ③ 清单里每个装进来的包，至少有一个顶层模块找得到（只定位不执行）
     dists = sorted(deps.glob("*.dist-info"))
-    no_module, absent, empty = [], [], []
+    no_module, absent, empty, alias_only = [], [], [], []
     for dist_info in dists:
         tops, listed, present = _dist_toplevels(dist_info)
         if not listed:
-            empty.append(dist_info.name)             # 没登记任何包内文件：无从核对，只提示
+            # 自己不带文件、只在元数据里声明依赖的包是正常形状（pypiwin32：pyttsx3 在
+            # Windows 上带进来的旧式依赖别名），没什么可核对；连依赖声明都没有才是
+            # 「装了却无从核对」——每轮出包都亮一次的⚠️，久了就没人看了
+            (alias_only if _declares_dependencies(dist_info) else empty).append(dist_info.name)
             continue
         if not present:
             absent.append(dist_info.name)            # 登记的文件盘上一个都没有
@@ -863,6 +925,8 @@ def cmd_verify(res: Path) -> int:
         problems.append("装了却找不到顶层模块（包装坏了/装错位置）: " + ", ".join(no_module))
     if empty:
         _log(f"⚠️ {len(empty)} 个包的 RECORD 没登记任何包内文件、无从核对: " + ", ".join(empty[:8]))
+    if alias_only:
+        _log(f"{len(alias_only)} 个包只声明依赖、自己不带文件（无需核对）: " + ", ".join(alias_only[:8]))
 
     if problems:
         return _report_failed("备料自检", problems)
@@ -886,6 +950,9 @@ def main(argv: list | None = None) -> int:
     p = sub.add_parser("deps-filter", help="应用单机版瘦身排除表")
     p.add_argument("--reqs", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
+
+    p = sub.add_parser("deps-site", help="把 deps 登记成 site 目录的启动钩子放进 deps（紧跟依赖安装）")
+    p.add_argument("--res", required=True, type=Path)
 
     p = sub.add_parser("engine", help="拷引擎代码进 {res}/engine")
     p.add_argument("--repo", required=True, type=Path)
@@ -920,6 +987,8 @@ def main(argv: list | None = None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "deps-filter":
         return cmd_deps_filter(a.reqs, a.out)
+    if a.cmd == "deps-site":
+        return cmd_deps_site(a.res)
     if a.cmd == "engine":
         return cmd_engine(a.repo, a.res, a.with_scripts, a.models_dir)
     if a.cmd == "templates":

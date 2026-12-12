@@ -1477,14 +1477,17 @@ class AIAgent:
         属——本埋点是拆它的眼睛。零行为变化，异常绝不外漏。"""
         import time as _t
 
-        _t0 = _t.monotonic()
+        # 量「一小段过了多久」用 perf_counter：Python 3.12 在 Windows 上 monotonic 走的是
+        # 约 15.6ms 一跳的时钟（GetTickCount64），十几毫秒的段量出来是 0（2026-12-12
+        # 云端首跑实锤）；perf_counter 才是高精度的那个，macOS/Linux 上两者同一个时钟
+        _t0 = _t.perf_counter()
         try:
             yield
         finally:
             try:
                 book = getattr(self, "_stage_times", None)
                 if book is not None:
-                    book[name] = book.get(name, 0.0) + (_t.monotonic() - _t0) * 1000
+                    book[name] = book.get(name, 0.0) + (_t.perf_counter() - _t0) * 1000
             except Exception:
                 pass
 

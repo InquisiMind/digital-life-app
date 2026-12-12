@@ -28,6 +28,11 @@ Windows 语义陷阱（移植期踩过的坑，写死在此防复发）：
 7. PID 复用：Windows 的 PID 回收很快，pid 文件里记的号下次启动很可能已经属于
    别的进程——「记在 pid 文件里的进程还在吗」一律走 :func:`pid_alive` 的
    ``ours=True``（再核一眼进程映像），不能只看活着。
+8. TerminateProcess 是**异步**的：它一返回，退出码就已经写上，可进程还在收尾
+   （线程撤场、挂起的 I/O 撤销、句柄关闭）——这段时间 :func:`pid_alive` 判「没了」，
+   文件、端口却还在它名下。发了终止信号**等它走完**一律用 :func:`pid_gone`
+   （等进程对象被系统置为「已终止」），拿 ``pid_alive`` 轮询会提前报成功
+   （2026-12-12 云端首跑实锤：收编的 worker 刚发完 TERM 就报「已停止」）。
 
 双端同步约定（zhp 2026-12-12：平台差异尽量模块化）：新代码需要分平台时，
 先在本层加函数、调用点薄引用——这样一次改动两端同时生效；不要在业务
@@ -101,6 +106,9 @@ def pid_alive(pid: int, *, ours: bool = False) -> bool:
     一眼进程映像和本进程是不是同一个可执行文件（PID 回收快，号很容易已被别的
     进程占用；只看活着就会把无关进程当引擎：收编它、或者杀掉它）。POSIX 忽略
     这个参数，行为不变。
+
+    「还在不在」用它；「发了终止信号之后走完没有」用 :func:`pid_gone`——Windows 上
+    这两件事有差别（模块 docstring 陷阱 8）。
     """
     if pid <= 1:
         return False
@@ -120,6 +128,8 @@ def pid_alive(pid: int, *, ours: bool = False) -> bool:
 
 
 _WIN_QUERY_LIMITED = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+_WIN_SYNCHRONIZE = 0x00100000          # 等「进程已终止」这个信号需要这个权限
+_WIN_WAIT_OBJECT_0 = 0x0               # WaitForSingleObject 的返回值：对象已有信号
 
 
 def _win_k32():
@@ -135,6 +145,7 @@ def _win_k32():
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     return k32
 
 
@@ -155,6 +166,45 @@ def _win_pid_alive(pid: int) -> bool:
         return code.value == 259
     finally:
         k32.CloseHandle(h)
+
+
+def _win_pid_gone(pid: int) -> bool:
+    """Windows：进程是不是已经走完退出（系统把进程对象置为「已终止」）。
+
+    拿带 SYNCHRONIZE 的句柄问一句「有信号了吗」（WaitForSingleObject，等 0 毫秒）：
+    有=已终止，这时它打开的文件、占着的端口都已经放掉。退出码在 TerminateProcess
+    一发起时就写上了，比这早得多——所以这里不看退出码（看它就是 :func:`pid_alive`）。
+    拿不到这种句柄（别人的、受保护的进程）时退回只看退出码；问失败按「还没走完」算
+    ——宁可多等，不提前报成功。"""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _win_k32()
+    h = k32.OpenProcess(_WIN_SYNCHRONIZE | _WIN_QUERY_LIMITED, False, pid)
+    if not h:
+        return not _win_pid_alive(pid)
+    try:
+        return k32.WaitForSingleObject(h, 0) == _WIN_WAIT_OBJECT_0
+    finally:
+        k32.CloseHandle(h)
+
+
+def pid_gone(pid: int) -> bool:
+    """进程是不是真的走完了——发了终止信号之后「等它退出」用这个。
+
+    和 :func:`pid_alive` 的差别只在 Windows：那个看退出码，TerminateProcess 一发起就
+    判「没了」；这个等的是系统把进程对象置为「已终止」，那之后它打开的文件、占着的
+    端口才真放干净。停完实例紧接着删它的目录、起它的继任，等的必须是这个（模块
+    docstring 陷阱 8）。POSIX 上两者一回事。
+
+    给的是「手里只有 pid」的场合（收编来的 worker）。自己拉起的子进程手里有句柄，
+    ``Popen.poll()`` / ``wait()`` 等的本来就是「真走完」，不必绕到这里来。
+    """
+    if pid <= 1:
+        return True
+    if IS_WINDOWS:
+        return _win_pid_gone(pid)
+    return not pid_alive(pid)
 
 
 def _win_image_path(pid: int) -> str | None:
@@ -301,6 +351,17 @@ def hard_kill_pid(pid: int) -> bool:
     return hard_kill_tree(pid)
 
 
+def _console_text(raw: bytes) -> str:
+    """Windows 命令行工具的输出转成文本（它按系统的 OEM 代码页输出，中文系统上是 GBK）；
+    认不出的字符留着位置，不因为转码再抛一个错。"""
+    for encoding in ("oem", "utf-8"):
+        try:
+            return raw.decode(encoding, errors="replace").strip()
+        except LookupError:      # 非 Windows 主机上没有 oem 这个编码名
+            continue
+    return ""
+
+
 def hard_kill_tree(pid: int) -> bool:
     """强杀整棵进程树。
 
@@ -321,10 +382,15 @@ def hard_kill_tree(pid: int) -> bool:
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True, timeout=10, **hidden_console_kwargs(),
         )
-        return r.returncode == 0
     except Exception as exc:
-        logger.debug("hard_kill_tree(%s) failed: %s", pid, exc)
+        logger.warning("hard_kill_tree(%s): taskkill 没跑起来: %s", pid, exc)
         return False
+    if r.returncode != 0:
+        # 为什么没杀掉（「找不到这个号」「拒绝访问」……）只写在 taskkill 自己的输出里。
+        # 吞掉它，日志上就只剩一个「说停了、进程还在」的谜
+        logger.warning("hard_kill_tree(%s): taskkill 退出码 %s：%s", pid, r.returncode,
+                       _console_text(r.stderr or r.stdout))
+    return r.returncode == 0
 
 
 def stop_process_tree(proc: subprocess.Popen, *, grace_s: float) -> None:
@@ -458,14 +524,7 @@ def term_tree(pid: int, *, hard: bool = False) -> bool:
             return True
         except (ProcessLookupError, PermissionError):
             return False
-    args = ["taskkill", "/PID", str(pid), "/T", "/F"]
-    try:
-        return (
-            subprocess.run(args, capture_output=True, timeout=10, **hidden_console_kwargs()).returncode == 0
-        )
-    except Exception as exc:
-        logger.debug("term_tree(%s) failed: %s", pid, exc)
-        return False
+    return hard_kill_tree(pid)
 
 
 def hidden_console_kwargs() -> dict[str, Any]:

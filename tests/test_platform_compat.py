@@ -84,6 +84,103 @@ def test_pid_alive_windows_branch_monkeypatched(monkeypatch):
 
 
 @skip_posix
+def test_pid_gone_posix_real_paths():
+    """POSIX：走完没有 = 进程在不在。自己拉起的子进程没收割之前是僵尸——算没走完。"""
+    from infrastructure.platform_compat import pid_gone
+
+    assert pid_gone(os.getpid()) is False
+    assert pid_gone(999999) is True
+    # 0 / 1 永远不当成「一个要等的进程」
+    assert pid_gone(0) is True and pid_gone(1) is True
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        assert pid_gone(proc.pid) is False
+        proc.kill()
+        proc.wait(timeout=5)              # 收割了才算走完
+        assert pid_gone(proc.pid) is True
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _fake_kernel32(monkeypatch, *, wait_result, exit_code, waitable=True, exists=True):
+    """装一个够用的 kernel32 替身（Windows 分支在 mac 上没有 windll）；→ 状态字典，
+    用例里可以直接改。waitable=False：拿得到只读句柄、拿不到能等的（SYNCHRONIZE）句柄。"""
+    import infrastructure.platform_compat as pc
+
+    state = {"wait": wait_result, "exit_code": exit_code, "access": None}
+
+    class _K32:
+        def OpenProcess(self, access, _inherit, _pid):
+            state["access"] = access
+            if not exists or (access != pc._WIN_QUERY_LIMITED and not waitable):
+                return 0
+            return object()
+
+        def WaitForSingleObject(self, _handle, _ms):
+            return state["wait"]
+
+        def GetExitCodeProcess(self, _handle, out):
+            out._obj.value = state["exit_code"]
+            return 1
+
+        def CloseHandle(self, _handle):
+            return 1
+
+    monkeypatch.setattr(pc, "IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_win_k32", lambda: _K32())
+    return state
+
+
+def test_pid_gone_windows_waits_for_the_process_object_not_the_exit_code(monkeypatch):
+    """TerminateProcess 一发起，退出码就写上，进程却还在收尾（线程撤场、挂起的 I/O、
+    句柄）——文件、端口还在它名下。这时 pid_alive 已经说「没了」，pid_gone 必须说
+    「还没走完」：停实例、删目录等的是后者（2026-12-12 云端首跑实锤）。"""
+    import infrastructure.platform_compat as pc
+
+    state = _fake_kernel32(monkeypatch, wait_result=0x102, exit_code=15)   # 退出码已写、对象还没信号
+    assert pc.pid_alive(4242) is False            # 只看退出码：已经「没了」
+    assert pc.pid_gone(4242) is False             # 等的是系统收完尾：还没走完
+    assert state["access"] == pc._WIN_SYNCHRONIZE | pc._WIN_QUERY_LIMITED   # 要的是能等的句柄
+
+    state["wait"] = pc._WIN_WAIT_OBJECT_0         # 系统收完尾了
+    assert pc.pid_gone(4242) is True
+
+
+def test_pid_gone_windows_falls_back_to_the_exit_code_without_a_waitable_handle(monkeypatch):
+    """拿不到能等的句柄（别人的、受保护的进程）：退回只看退出码，不在这种进程上卡死。"""
+    import infrastructure.platform_compat as pc
+
+    state = _fake_kernel32(monkeypatch, wait_result=0x102, exit_code=259, waitable=False)
+    assert pc.pid_gone(4242) is False             # STILL_ACTIVE：还活着
+    state["exit_code"] = 0
+    assert pc.pid_gone(4242) is True
+    assert pc.pid_gone(1) is True and pc.pid_gone(0) is True
+
+
+def test_hard_kill_tree_says_why_taskkill_did_not_kill(monkeypatch, caplog):
+    """taskkill 没杀掉：原因（「找不到这个号」「拒绝访问」……）只在它自己的输出里。
+    吞掉它，日志上就只剩一个「说停了、进程还在」的谜。"""
+    import infrastructure.platform_compat as pc
+
+    monkeypatch.setattr(pc, "IS_WINDOWS", True)
+
+    class _R:
+        returncode = 128
+        stderr = b'ERROR: The process "4242" not found.\r\n'
+        stdout = b""
+
+    monkeypatch.setattr(pc.subprocess, "run", lambda *a, **k: _R())
+    with caplog.at_level("WARNING"):
+        assert pc.hard_kill_tree(4242) is False
+    assert "退出码 128" in caplog.text and 'process "4242" not found' in caplog.text
+    # 同一条路：CLI 的整树硬杀在 Windows 上也是它，不再另抄一份
+    with caplog.at_level("WARNING"):
+        assert pc.term_tree(4242, hard=True) is False
+
+
+@skip_posix
 def test_send_knock_posix_uses_signal(monkeypatch):
     """POSIX send_knock：SIGUSR2 直发路径（探活失败返回 False）。"""
     import infrastructure.platform_compat as pc

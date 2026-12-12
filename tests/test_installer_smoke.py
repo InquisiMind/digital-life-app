@@ -729,7 +729,9 @@ def test_lifecycle_reports_files_left_behind_after_uninstall(dry_lifecycle):
     assert box.result is False
     failed = box.report.failed
     assert [i["name"] for i in failed] == ["卸载后安装目录已清空"]
-    assert "1 个文件" in failed[0]["detail"] and "deps/pkg/__pycache__/mod.cpython-312.pyc" in failed[0]["detail"]
+    # 残留路径按本平台的写法报（Windows 上是反斜杠）——对照的那条也按本平台拼
+    left = str(Path("deps") / "pkg" / "__pycache__" / "mod.cpython-312.pyc")
+    assert "1 个文件" in failed[0]["detail"] and left in failed[0]["detail"]
 
 
 def test_lifecycle_cleanup_failure_does_not_cover_the_verdict(dry_lifecycle, capsys):

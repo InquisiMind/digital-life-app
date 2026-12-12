@@ -96,6 +96,12 @@ uv pip install --no-deps "${UV_TARGET[@]}" \
     --target "$RES/deps" -r "$RES/.pkg/reqs.filtered.txt" --quiet
 rm -rf "$RES/.pkg"
 echo "  ✅ deps installed: $(du -sh "$RES/deps" | cut -f1)"
+# deps 靠 PYTHONPATH 指给解释器，.pth 不会被自动处理——放进启动钩子，按 site 目录登记
+# （Windows 上 pywin32 全靠 .pth，不补这一步 mcp 都导入不了；见 packaging/deps_sitecustomize.py）
+# 干跑（非 Windows 主机）时后面每一步开头会多一段 pywin32.pth 的 Error processing line：
+# pywin32 是 Windows 专属依赖，它的 .pth 里写的是反斜杠目录，在 mac 上引导不起来——
+# 这正说明钩子在干活；云端 Windows 上没有这一段
+stage deps-site --res "$RES"
 # 清语音骨架、核对凭据要 PyYAML：依赖装好了才找得到
 export PYTHONPATH="$RES/deps"
 
