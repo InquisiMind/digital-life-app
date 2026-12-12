@@ -596,7 +596,7 @@ async def _handle_voice_speak(request: web.Request) -> web.Response:
         from infrastructure.perception import voice_output as _vo
         ok = await asyncio.to_thread(
             _vo.speak, text, voice=voice, rate=rate,
-            instance_id=iid, reply_ts=reply_ts,
+            instance_id=iid, reply_ts=reply_ts, local_master=True,
         )
         return web.json_response({"ok": bool(ok)})
     except Exception as exc:

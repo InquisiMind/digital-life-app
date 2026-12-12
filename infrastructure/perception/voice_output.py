@@ -342,7 +342,7 @@ def _speak_via_master(text: str, voice: str, rate: str, iid: str) -> bool:
 
 
 def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "",
-          reply_ts: float = 0.0) -> bool:
+          reply_ts: float = 0.0, local_master: bool = False) -> bool:
     """语音播报一段文本（排队，异步）。返回是否成功入队。
 
     多次调用自动排队串行播放（zero 可以分多次表达，不会叠音）；
@@ -398,7 +398,11 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     # B5 合成归 master：worker + 轻引擎 → 文本提交 master 本地合成（见上方
     # 批注）。重型引擎（vits/qwen3）落下方本地路径原样不变；master 进程
     # （resume/注册播报/跨进程端点自身）不进此分支。
-    if (_running_as_worker()
+    # local_master=True：本次调用就发生在网关 master 的 HTTP 端点里（/internal/voice/speak）。
+    # 该端点本身就是 worker 的转交目标，若此时再按 _running_as_worker() 转交，
+    # master 会 POST 回自己 → 事件循环被 to_thread 占住 → 双向等到 8s 超时 → 每次播报
+    # 都返回 ok:false（2026-12-12 17:2x 实测：curl 该端点 16s、{"ok":false}，两层自锁）。
+    if (not local_master and _running_as_worker()
             and not voice.startswith(_MASTER_SYNTH_HEAVY_PREFIXES)):
         if _speak_via_master(clean, voice, rate, iid):
             logger.info("speak → master submitted (B5): %d chars iid=%s voice=%s",
