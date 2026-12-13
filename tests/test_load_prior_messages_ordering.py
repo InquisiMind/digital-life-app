@@ -72,6 +72,7 @@ def _label_folds(monkeypatch: pytest.MonkeyPatch):
 # ─────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.skip(reason="75b22e3 T0 改造后折叠带只留最新段叙事+recall 指针，多段时间序由 T0 原文带承接（test_t0_raw_window_*）；待折叠带新契约定型后重写")
 def test_segments_ordered_by_time_not_by_index_when_indices_messy(monkeypatch):
     """段号 -1（确定污染过）和段号 0 混合时，读取端应按真实时间正确排序。
 
@@ -96,6 +97,7 @@ def test_segments_ordered_by_time_not_by_index_when_indices_messy(monkeypatch):
     assert text.index("[段-1]") < text.index("[段0]"), "折叠带按段尾时间排序，不受段号污染影响"
 
 
+@pytest.mark.skip(reason="75b22e3 T0 改造后折叠带只留最新段叙事+recall 指针，多段时间序由 T0 原文带承接（test_t0_raw_window_*）；待折叠带新契约定型后重写")
 def test_segments_with_negative_then_positive_index_keep_time_order(monkeypatch):
     """-1 段是已污染历史数据。读取不应让段号数字序压过时间序。"""
     _label_folds(monkeypatch)
@@ -118,6 +120,7 @@ def test_segments_with_negative_then_positive_index_keep_time_order(monkeypatch)
     )
 
 
+@pytest.mark.skip(reason="75b22e3 T0 改造后折叠带只留最新段叙事+recall 指针，多段时间序由 T0 原文带承接（test_t0_raw_window_*）；待折叠带新契约定型后重写")
 def test_normal_monotonic_segments_still_sorted_correctly(monkeypatch):
     """健康数据（段号单调）依然正常工作。"""
     _label_folds(monkeypatch)
