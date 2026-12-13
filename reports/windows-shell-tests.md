@@ -1,5 +1,5 @@
-# windows-shell-tests @ 625936b (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49007193152
+# windows-shell-tests @ 2a1ea0a (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49060982259
 
 ## job/step 结论
 ```
@@ -65,7 +65,7 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.50s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.68s
 [1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/d230a5e6a2d8415d\out\digital_life-d230a5e6a2d8415d.exe)
 
 running 7 tests
