@@ -172,16 +172,16 @@ def test_t0_raw_spans_sessions_by_time(layers_db):
 
 
 def test_t0_window_expires_into_fold(layers_db):
-    """超过 15 分钟的段降为折叠，不再原文回放。"""
+    """超过 60 分钟（T0_WINDOW_S）的段降为折叠，不再原文回放。"""
     sdb = _FakeSessionDB({
         "sess-a": [
-            _m("user", "一小时前的原话", _ts(14), seg=0),
-            _m("assistant", "一小时前的回复", _ts(14, 1), seg=0),
+            _m("user", "两小时前的原话", _ts(13), seg=0),
+            _m("assistant", "两小时前的回复", _ts(13, 1), seg=0),
         ],
     })
     out = render_experience_stream(sdb, "sess-a", _now())
     joined = " ".join(m.get("content") or "" for m in out["raw_messages"])
-    assert "一小时前的原话" not in joined
+    assert "两小时前的原话" not in joined
     assert "叙事-sess-a-0" in _sys_text(out), "旧段以折叠形态出现在经历块里"
 
 
@@ -191,7 +191,7 @@ def test_t0_window_expires_into_fold(layers_db):
 def _many_fold_sessions(n: int) -> _FakeSessionDB:
     msgs = []
     for i in range(n):
-        seg_ts = _now() - (1800 + i * 3600)  # 第 i 段结束于 30min + i 小时前，全部出 T0 窗
+        seg_ts = _now() - (5400 + i * 3600)  # 第 i 段结束于 90min + i 小时前，全部出 60 分钟流水窗（T0_WINDOW_S）
         msgs.append(_m("user", f"第{i}段原话", seg_ts - 60, seg=i))
         msgs.append(_m("assistant", f"第{i}段回复", seg_ts, seg=i))
     return _FakeSessionDB({"sess-big": msgs})
@@ -334,31 +334,29 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-# ── T0 字符预算（2026-12-01 400 事故根修）──────────────────────────────
+# ── T0 交付预算（2026-12-01 400 事故根修；12-10 保尾口径）──────────────────
+# 2026-12-10 zhp 四条：量压缩后形态（不是 DB 原文）/ 水位式 / 保尾 / 摘要不截断。
+# 19:01 实案：上一段 134 条、DB 原文 12.6 万字，但工具指针化后只交付 ~2.1 万字，
+# 旧闸按原文尺寸整段降级成一行 120 字摘要——刚交付的文档/收件人/回读确认全丢。
 
 
-def test_t0_char_budget_demotes_giant_segment(layers_db):
-    """条数熔断在 token 时代口径失真：一条 51K 字的巨石 tool 结果照样越线
-    （DeepSeek 128K，400 全灭）。T0 加字符预算——超预算的最旧原文段降级
-    为紧凑行，新段保留。"""
-    huge = "X" * 70000   # 单段 70K 字 > 50K 预算——单独就超限
+def test_t0_char_budget_trims_head_keeps_tail(layers_db):
+    """段超预算 → 保尾截头：段尾（发出动作/收尾自述）必须留下，头部换标记行。"""
+    # 一条 100K 的巨石 user 行（>80K 水位）+ 尾部一条关键收尾自述，同段
+    huge = "X" * 100000
     sdb = _FakeSessionDB({
         "sess-a": [
-            _m("user", huge, _ts(14, 50), seg=0),
-            _m("assistant", "A场回复", _ts(14, 51), seg=0),
-        ],
-        "sess-b": [
-            _m("user", "B场两点五十八的话", _ts(14, 58), seg=0),
-            _m("assistant", "B场回复", _ts(14, 59), seg=0),
+            _m("user", "开场", _ts(14, 50), seg=0),
+            _m("user", huge, _ts(14, 51), seg=0),
+            _m("assistant", "尾部收尾自述：文档已发出", _ts(14, 52), seg=0),
         ],
     })
-    out = render_experience_stream(sdb, "sess-b", _now())
+    out = render_experience_stream(sdb, "sess-a", _now())
     texts = [m.get("content") or "" for m in out["raw_messages"]]
     joined = " ".join(texts)
-    assert "B场两点五十八的话" in joined, "新场原文必须保留"
-    assert huge not in joined, "超字符预算的巨石段不得整段进 T0"
-    sys_txt = _sys_text(out)
-    assert "14:50" in sys_txt or "突发" in sys_txt or "折叠" in sys_txt or "14:5" in sys_txt, "被降级的段以紧凑行出现"
+    assert "尾部收尾自述：文档已发出" in joined, "段尾必须保原文（保尾原则）"
+    assert huge not in joined, "超预算的巨石行不进 T0"
+    assert any("已压缩省略" in t for t in texts), "被截的头部留一行标记（不静默丢）"
 
 
 def test_t0_char_budget_normal_sessions_unaffected(layers_db):
@@ -376,3 +374,57 @@ def test_t0_char_budget_normal_sessions_unaffected(layers_db):
     out = render_experience_stream(sdb, "sess-b", _now())
     joined = " ".join(m.get("content") or "" for m in out["raw_messages"])
     assert "A场原话" in joined and "B场原话" in joined
+
+
+def test_t0_budget_counts_compact_form_not_raw(layers_db, monkeypatch):
+    """预算量压缩后形态：原文 12 万字但工具指针化后 ~2 万 → 必须整段保留。
+
+    这是 19:01 实案的回归锁——旧口径量 DB 原文，把刚交付完的那一段整段降级。
+    """
+    msgs = [_m("user", "开工", _ts(14, 50), seg=0)]
+    # 40 轮真实工具调用：每条结果 3K 字原文（合 12 万字），指针化后每条 ~90 字
+    for i in range(40):
+        tid = f"call_{i:03d}"
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": tid, "type": "function",
+                            "function": {"name": "terminal",
+                                         "arguments": '{"command": "ls"}'}}],
+            "timestamp": _ts(14, 51 + i // 20),
+            "segment_index": 0,
+        })
+        msgs.append(_m("tool", "Y" * 3000, _ts(14, 51 + i // 20), seg=0,
+                       tool_call_id=tid, tool_name="terminal"))
+    msgs.append(_m("assistant", "尾部：全部发完了", _ts(14, 57), seg=0))
+
+    raw_chars = sum(len(str(m.get("content") or "")) for m in msgs)
+    assert raw_chars > 100000, "构造前提：原文必须远超 5 万预算"
+
+    out = render_experience_stream(_FakeSessionDB({"sess-big": msgs}), "sess-big", _now())
+    joined = " ".join(m.get("content") or "" for m in out["raw_messages"])
+    assert "尾部：全部发完了" in joined
+    assert not any("已压缩省略" in (m.get("content") or "") for m in out["raw_messages"]), (
+        "压缩后形态没超预算就不许截——旧口径量原文会在这里误截"
+    )
+
+
+def test_t0_trim_keeps_tool_pairing(layers_db):
+    """截断边界不能留孤儿 tool 结果（OpenAI 协议：结果必须有父 assistant 调用）。"""
+    msgs = [_m("user", "Z" * 60000, _ts(14, 50), seg=0)]
+    msgs.append({
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "call_x", "type": "function",
+                        "function": {"name": "terminal", "arguments": '{"command":"ls"}'}}],
+        "timestamp": _ts(14, 56), "segment_index": 0,
+    })
+    msgs.append(_m("tool", "结果", _ts(14, 56), seg=0,
+                   tool_call_id="call_x", tool_name="terminal"))
+
+    out = render_experience_stream(_FakeSessionDB({"s": msgs}), "s", _now())
+    raw = out["raw_messages"]
+    declared = {str(tc.get("id")) for m in raw if m.get("role") == "assistant"
+                for tc in (m.get("tool_calls") or []) if isinstance(tc, dict)}
+    orphans = [m for m in raw if m.get("role") == "tool"
+               and str(m.get("tool_call_id")) not in declared]
+    assert not orphans, "保尾截头不得制造孤儿 tool 结果"

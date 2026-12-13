@@ -30,19 +30,51 @@ logger = logging.getLogger(__name__)
 
 # ── 预算常量（单一事实源；scheduler 的熔断从本模块导入）────────────────
 
-T0_WINDOW_S = 15 * 60            # 工作集：最近 15 分钟原文
+T0_WINDOW_S = 60 * 60            # 流水窗口：最近 60 分钟原文（原文就该在流水里，
+                                  # 不靠摘要保管——zhp 2026-12-12 18:00 口径）
 T1_MAX_ITEMS = 6                 # 个体折叠封顶（溢出即被 slot 行吸收）
 T1_ITEM_MAX_CHARS = 400          # 单条折叠截断
 T2_MAX_BLOCKS = 4                # 今天已封时段块数上限
 SLOT_BLOCK_MAX_CHARS = 800       # 时段块截断
 DAY_BLOCK_MAX_CHARS = 800        # 日块截断
-SESSION_CONTEXT_HARD_LIMIT = 160  # 原文条数熔断（与延续长度闸同一数字）
-# T0 字符预算（2026-12-01 zhp"一直没处理事情"事故根修）：条数熔断在 token
-# 时代口径失真——167 条 ≈106K tokens（单条巨石 tool 结果可 51K 字）+工具
-# schema ≈20-30K → 越过 DeepSeek 128K，每场 wake 400 全灭。T0 是上下文的
-# 大头，直接按字符封顶：50K 字 ≈33K tokens，加上工具/系统/提示词余量充足。
-# 超预算的最旧原文段降级为紧凑行（与条数熔断同一出口）。
-T0_CHAR_BUDGET = 50000
+# 原文条数熔断——纯病态防护（2026-12-10 zhp：轮次不是上下文的边界，预算才是）。
+# 旧值 160 与已退役的「延续长度闸」同源；当时字符口径量的是 DB 原文（失真），
+# 条数当保险。现在字符按交付形态精确计，条数就该退回"防病"角色：一天确实
+# 会攒出几百条小消息（voice 逐句一行），而几百条 × 几十字远不到字符水位——
+# 拿 160 条砍它们是拿错的尺子。放开到 400，只拦真正的失控。
+SESSION_CONTEXT_HARD_LIMIT = 400
+# T0 交付预算（2026-12-01 400 事故根修；2026-12-10 zhp 口径重定）：
+#   · 事故本体：条数熔断在 token 时代口径失真——167 条 ≈106K tokens（单条
+#     巨石 tool 结果可 51K 字）+工具 schema ≈20-30K → 越过 DeepSeek 128K。
+#   · 旧口径错在「量 DB 原文」：wake 内的旧工具结果在 agent 层早已被指针化
+#     （只改 payload 不动 DB），拿 12.6 万字的原文尺寸去卡 4.2 万字的实际
+#     payload → 2026-12-10 19:01 实案：上一段（飞书 73 会话汇总，134 条）被
+#     整段降级成一行摘要再砍到 120 字，刚交付的文档/收件人/回读确认全丢，
+#     而那段真实进模型的形态才 2.3 万 token，离折叠线还差两倍多。
+#   现口径（zhp 拍板四条）：
+#     1. 量「压缩后」——_delivery_costs_by_segment 走
+#        infrastructure.ai.tool_compaction，镜像 agent 三层工具压缩后的形态
+#        再计数，与模型真实负担对齐（口径单一事实源，两边永不各算各的）；
+#     2. 水位式——后文长到水位才回头替换前文，没到就让它继续长；
+#     3. 保尾——真超预算也只截段头、保留段尾（发出动作/rest 自述都在尾部），
+#        绝不整段丢弃；
+#     4. 摘要不截断——降级行按 T1 同口径 400 字，不再砍 120。
+#   水位取值：80K 交付字符 ≈44K tokens；加工具 schema（≈14K）+ system（≈1.2K）
+#   仍远低于 agent 折叠线（76.8K tokens）。T0 只当病态防护，**不该抢在折叠层
+#   之前动手**——zhp 口径："宁可它继续长着，长到一定程度才回头替换前文"，
+#   那个"一定程度"是折叠层的水位，不是这里。
+T0_CHAR_BUDGET = 80000
+# 段内保尾后被截掉的头部的标记文案（进 raw_messages 的 user 行；框架口吻，
+# 不冒充人类发言）
+# 段内「我的话」预留额度上限（见 _trim_segment_tail：保尾前先给发言留一块）
+SPEECH_RESERVE_MAX_CHARS = 4000
+# 流水里「话」的额度：先预算发言（我的话 + 人的话），工具行用剩下的。
+SPEECH_FLOW_SHARE = 0.45          # 最多占流水预算的 45%
+SPEECH_FLOW_MAX_CHARS = 40000
+SPEECH_FLOW_MAX_ROWS = 240
+SPEECH_DIGEST_ITEM_CHARS = 160      # 折叠带里单句发言的上限
+SPEECH_DIGEST_TOTAL_CHARS = 6000    # 折叠带里「我说过」的总预算（新→旧分配）
+T0_TRIM_NOTE = "（此前 {minutes} 分钟共 {n} 条已压缩省略，原文在库；需要细节调 recall_tool_result / recall_memory 查。）"
 
 THOUGHT_MAX_AGE_S = 6 * 3600     # 思绪新鲜度：超过 6 小时视为陈旧
 THOUGHT_EXCLUDED_TAGS = ("first_boot", "trading_wait", "system_wait", "final_status")
@@ -137,6 +169,392 @@ def seg_to_api(messages: List[dict], *, strip_directives: bool = False) -> List[
         else:
             out.append({"role": role, "content": m.get("content") or ""})
     return out
+
+
+def _delivery_costs_by_segment(
+    segments: List[Tuple[str, int, List[dict]]]
+) -> Dict[Tuple[str, int], List[int]]:
+    """每行的「交付字符数」（agent 三层工具压缩后的形态），按 (sid, seg) 归段。
+
+    near-end 窗口跨段全局计算——agent 的 _compact_old_tool_messages 数的是
+    整个 payload；逐段各算一遍会把每段都当成"最近 depth 条"，全量原文虚高。
+    never-throw：估算失败退回 DB 原始尺寸（宁可多算，不可漏算）。
+    """
+    try:
+        from infrastructure.ai.tool_compaction import estimate_segments_delivery_chars
+
+        matrix = estimate_segments_delivery_chars([seg for _sid, _i, seg in segments])
+        out: Dict[Tuple[str, int], List[int]] = {}
+        for (sid, idx, _seg), costs in zip(segments, matrix):
+            out[(sid, idx)] = costs
+        return out
+    except Exception:
+        logger.debug("delivery-cost estimation failed; fallback to raw sizes", exc_info=True)
+        return {
+            (sid, idx): [len(str(m.get("content") or ""))
+                         + len(json.dumps(m.get("tool_calls") or "", ensure_ascii=False))
+                         for m in seg]
+            for sid, idx, seg in segments
+        }
+
+
+def _seg_to_api_with_costs(
+    seg: List[dict], costs: List[int]
+) -> Tuple[List[dict], List[int]]:
+    """seg_to_api + 与 API 行对齐的交付字符数（system 行两处都跳过）。"""
+    out: List[dict] = []
+    api_costs: List[int] = []
+    for i, m in enumerate(seg):
+        if m.get("role") == "system":
+            continue
+        out.extend(seg_to_api([m], strip_directives=True))
+        api_costs.append(costs[i] if i < len(costs) else (
+            len(str(m.get("content") or ""))
+            + len(json.dumps(m.get("tool_calls") or "", ensure_ascii=False))))
+    return out, api_costs
+
+
+# ── 「我的话」守护（2026-12-12 zhp 口径）────────────────────────────────
+# zhp 原话：「你的原话会被动，因为你的原话是工具调用」——但压缩的目标不该是
+# 把我说的话抹掉，而是把参数剃掉、把正文留下来。段内保尾只从尾部往前装，
+# 于是段头一旦装不下，我说过的整段发言会连行消失（12-12 实测 wake 里出现
+# 「此前 10 分钟共 164 条已压缩省略」而其中含我自己的汇报）。故补这一步：
+# 被丢掉的段头里，凡是「我的话」/「人的话」都捞回来，预算不够就压成短句
+# 摘要并显式标注省略条数（宁可见地少，不可无声消失）。
+SPEECH_TOOL_NAMES = frozenset({
+    "send_message",        # 对外发言（语音/飞书/微信/群）
+    "send_chat_message",   # 兼容旧名
+})
+
+
+def _speech_atom(api: List[dict], i: int) -> Optional[List[int]]:
+    """从第 i 行起切一个完整协议原子（assistant 调用 + 它的 tool 结果）。
+
+    不是「我的话」就返回 None。user 行 = 人的话；assistant 带正文 = 我的话；
+    assistant 调用发言类工具 = 我说的那句（正文在入参里）。
+    """
+    m = api[i]
+    role = m.get("role")
+    if role == "user":
+        return [i] if str(m.get("content") or "").strip() else None
+    if role != "assistant":
+        return None
+    tcs = m.get("tool_calls")
+    if not tcs:
+        return [i] if str(m.get("content") or "").strip() else None
+    names = []
+    for tc in tcs if isinstance(tcs, list) else []:
+        fn = (tc or {}).get("function") or {}
+        names.append(str(fn.get("name") or ""))
+    if not any(n in SPEECH_TOOL_NAMES for n in names):
+        return None
+    atom = [i]
+    declared = {str((tc or {}).get("id") or "") for tc in tcs if isinstance(tc, dict)}
+    j = i + 1
+    while j < len(api) and api[j].get("role") == "tool":
+        if str(api[j].get("tool_call_id") or "") not in declared:
+            break
+        atom.append(j)
+        j += 1
+    return atom
+
+
+def _segment_speech_digest(segment: List[dict], budget: int) -> Tuple[str, int]:
+    """段内「我说过的话」原文摘要：返回 (一行文本, 占用字符数)。
+
+    折叠带的摘要只说「做了什么」，不说「我说了什么」——人被压缩后最先丢的
+    就是上一句回的话是什么。这里把发言类调用的正文按时间排一行，参数剃掉，
+    整体受 budget 限制（超了从旧句丢，最近的优先留）。
+    """
+    if budget <= 0:
+        return "", 0
+    said: List[str] = []
+    for m in segment:
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, str):
+            try:
+                tcs = json.loads(tcs)
+            except Exception:
+                continue
+        hhmm = ""
+        ts = m.get("timestamp")
+        try:
+            if ts is not None:
+                hhmm = datetime.fromtimestamp(float(ts)).strftime("%H:%M")
+        except (TypeError, ValueError):
+            hhmm = ""
+        for tc in tcs if isinstance(tcs, list) else []:
+            fn = (tc or {}).get("function") or {}
+            if str(fn.get("name") or "") not in SPEECH_TOOL_NAMES:
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            text = str(args.get("text") or args.get("message") or "").strip()
+            if not text:
+                continue
+            if len(text) > SPEECH_DIGEST_ITEM_CHARS:
+                text = text[:SPEECH_DIGEST_ITEM_CHARS] + "…"
+            said.append((f"{hhmm} {text}".strip()) if hhmm else text)
+    if not said:
+        return "", 0
+    prefix = "  ▸ 我说过："
+    out = prefix + " ／ ".join(said)
+    while said and len(out) > budget:
+        said.pop(0)  # 丢最旧的一句
+        out = prefix + " ／ ".join(said)
+    return (out, len(out)) if said else ("", 0)
+
+
+def _slim_speech_row(m: dict) -> dict:
+    """发言类调用压成「只留正文」的形态：剃掉 wait_reply/channel/附件等参数。
+
+    仍然是一条合法的 assistant tool_calls（id 不变），所以配对不乱；省下的是
+    参数体积，保住的是我到底说了什么。
+    """
+    tcs = m.get("tool_calls")
+    new_tcs = []
+    for tc in tcs if isinstance(tcs, list) else []:
+        fn = (tc or {}).get("function") or {}
+        name = str(fn.get("name") or "")
+        if name not in SPEECH_TOOL_NAMES:
+            new_tcs.append(dict(tc))
+            continue
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            args = {}
+        text = str(args.get("text") or args.get("message") or "").strip()
+        slim: Dict[str, Any] = {"text": text}
+        ch = args.get("channel") or args.get("chat")
+        if ch:
+            slim["channel"] = ch if isinstance(ch, str) else str(ch)
+        new_tcs.append({
+            "id": tc.get("id"),
+            "type": "function",
+            "function": {"name": name,
+                         "arguments": json.dumps(slim, ensure_ascii=False)},
+        })
+    out = dict(m)
+    out["tool_calls"] = new_tcs
+    return out
+
+
+def _rescue_head_speech(
+    api: List[dict], costs: List[int], head_end: int, budget: int, rows_left: int
+) -> Tuple[List[dict], List[int]]:
+    """把被丢段头里的「话」捞回来，返回 (行, 成本)。预算/条数都不超。"""
+    if budget <= 0 or rows_left <= 0 or head_end <= 0:
+        return [], []
+    picked: List[dict] = []
+    used = 0
+    i = 0
+    while i < head_end:
+        atom = _speech_atom(api, i)
+        if not atom:
+            i += 1
+            continue
+        i = atom[-1] + 1
+        cand: List[dict] = []
+        est = 0
+        for idx in atom:
+            row = api[idx]
+            if row.get("role") == "assistant" and row.get("tool_calls"):
+                row = _slim_speech_row(row)
+                c = len(json.dumps(row, ensure_ascii=False))
+            elif row.get("role") == "tool":
+                body = str(row.get("content") or "")
+                # 结果行只留成败与编号，正文不必占位（原文在库可按 id 召回）
+                row = {"role": "tool",
+                       "tool_call_id": row.get("tool_call_id"),
+                       "name": row.get("name"),
+                       "content": body[:24]}
+                c = len(body[:24])
+            else:
+                c = costs[idx] if idx < len(costs) else len(str(row.get("content") or ""))
+            cand.append(row)
+            est += c
+        if used + est > budget or len(picked) + len(cand) > rows_left:
+            continue  # 这一句装不下：宁可少装，不超预算（标记行交代省略条数）
+        used += est
+        picked.extend(cand)
+    if not picked:
+        return [], []
+    return picked, [len(json.dumps(r, ensure_ascii=False)) for r in picked]
+
+
+def _slim_atom_rows(api: List[dict], atom: List[int]) -> Tuple[List[Tuple[int, dict]], int]:
+    """把一个发言原子压成最省的行：正文保留，工具结果只留前 24 字。
+
+    返回 [(行下标, 行), ...] 与总估算成本。
+    """
+    rows: List[Tuple[int, dict]] = []
+    est = 0
+    for idx in atom:
+        row = api[idx]
+        if row.get("role") == "assistant" and row.get("tool_calls"):
+            row = _slim_speech_row(row)
+            est += len(json.dumps(row, ensure_ascii=False))
+        elif row.get("role") == "tool":
+            body = str(row.get("content") or "")
+            row = {
+                "role": "tool",
+                "tool_call_id": row.get("tool_call_id"),
+                "name": row.get("name"),
+                "content": body[:24],
+            }
+            est += len(body[:24]) + 48
+        else:
+            row = dict(row)
+            est += len(str(row.get("content") or ""))
+        rows.append((idx, row))
+    return rows, est
+
+
+def _assemble_rows(
+    api: List[dict],
+    costs: List[int],
+    budget_left: int,
+    max_rows: int,
+    must_keep: set,
+) -> Tuple[List[dict], List[int], int]:
+    """在预算内挑行：必保行（我的话/人的话）优先装，余量再从段尾往前装。
+
+    返回 (保留行, 每行成本, 丢弃条数)。协议配对强制收拢——孤儿 tool 结果会让
+    OpenAI 报 400，缺了 tool 结果的 assistant 调用同样非法。
+    """
+    if not api or budget_left <= 0 or max_rows <= 0:
+        return [], [], len(api)
+    chosen: Dict[int, dict] = {}
+    chosen_cost: Dict[int, int] = {}
+    used = 0
+    # 1) 必保发言（瘦身后成本极小，先占额度）
+    for start in sorted(must_keep):
+        atom = _speech_atom(api, start) or [start]
+        rows, est = _slim_atom_rows(api, atom)
+        if len(chosen) + len(rows) > max_rows or used + est > budget_left:
+            continue
+        per = max(est // max(len(rows), 1), 1)
+        for i, row in rows:
+            chosen[i] = row
+            chosen_cost[i] = per
+        used += est
+    # 2) 余量：段尾往前装满（段尾是刚做完的事）
+    for i in range(len(api) - 1, -1, -1):
+        if i in chosen:
+            continue
+        c = costs[i] if i < len(costs) else len(str(api[i].get("content") or ""))
+        if len(chosen) + 1 > max_rows or used + c > budget_left:
+            continue
+        chosen[i] = api[i]
+        chosen_cost[i] = c
+        used += c
+    if not chosen:
+        return [], [], len(api)
+    # 3) 配对收拢
+    parent: Dict[str, int] = {}
+    for i, m in enumerate(api):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            tcs = m["tool_calls"]
+            if isinstance(tcs, str):
+                try:
+                    tcs = json.loads(tcs)
+                except Exception:
+                    tcs = []
+            for tc in tcs if isinstance(tcs, list) else []:
+                cid = str((tc or {}).get("id") or "")
+                if cid:
+                    parent[cid] = i
+    changed = True
+    while changed:
+        changed = False
+        tool_ids = {
+            str(api[j].get("tool_call_id") or "")
+            for j in chosen
+            if api[j].get("role") == "tool"
+        }
+        for i in list(chosen):
+            m = api[i]
+            drop = False
+            if m.get("role") == "tool":
+                p = parent.get(str(m.get("tool_call_id") or ""))
+                if p is not None and p not in chosen:
+                    drop = True
+            elif m.get("role") == "assistant" and m.get("tool_calls"):
+                tcs = m["tool_calls"]
+                if isinstance(tcs, str):
+                    try:
+                        tcs = json.loads(tcs)
+                    except Exception:
+                        tcs = []
+                ids = [str((tc or {}).get("id") or "") for tc in tcs if isinstance(tc, dict)]
+                if any(cid and cid not in tool_ids for cid in ids):
+                    drop = True
+            if drop:
+                chosen.pop(i, None)
+                chosen_cost.pop(i, None)
+                changed = True
+    if not chosen:
+        return [], [], len(api)
+    order = sorted(chosen)
+    return [chosen[i] for i in order], [chosen_cost[i] for i in order], len(api) - len(chosen)
+
+
+def _trim_segment_tail(
+    api: List[dict], costs: List[int], budget_left: int, *, max_rows: int | None = None
+) -> Tuple[List[dict], List[int], int]:
+    """段内保尾：在本段预算内从尾部往前装，返回 (保留行, 保留行成本, 丢弃条数)。
+
+    保留集合永远从段尾取——刚做完的事（发出动作、rest 自述）在尾部；
+    头部被丢弃的条数进标记行。tool 配对被撞断时向前收拢到 assistant 调用行，
+    防止孤儿 tool 结果（协议 400）。
+    """
+    if budget_left <= 0 or not api:
+        return [], [], len(api)
+    limit = len(api) if max_rows is None else min(len(api), max(max_rows, 0))
+    if limit <= 0:
+        return [], [], len(api)
+    # 「我的话」预备额度：保尾只从尾部往前装，预算被工具结果吃满时段头的发言
+    # 一句都捞不回来（实测 24K 预算下 rescue 颗粒无收）。故先划出一小块给发言，
+    # 尾部让出这部分——宁可少留两条工具结果，也不让我说过的话无声消失。
+    reserve = min(budget_left // 5, SPEECH_RESERVE_MAX_CHARS)
+    tail_budget = max(budget_left - reserve, 0)
+    keep_from = len(api)
+    used = 0
+    for i in range(len(api) - 1, len(api) - 1 - limit, -1):
+        if i < 0:
+            break
+        c = costs[i] if i < len(costs) else 0
+        if used + c > tail_budget:
+            break
+        used += c
+        keep_from = i
+    if keep_from >= len(api):
+        return [], [], len(api)
+    # 配对整理：保留区首行若是 tool 结果，它的 assistant 父行落在被截区 →
+    # 要么把父行带进来（有配额时），要么把这行孤儿结果丢掉。OpenAI 协议
+    # 要求 tool 结果有父 assistant 调用，残缺配对直接 400。
+    floor = len(api) - limit
+    while keep_from > floor and api[keep_from].get("role") == "tool":
+        keep_from -= 1
+    while keep_from < len(api) and api[keep_from].get("role") == "tool":
+        keep_from += 1
+    if keep_from >= len(api):
+        return [], [], len(api)
+    kept = api[keep_from:]
+    kept_costs = [costs[i] if i < len(costs) else 0
+                  for i in range(keep_from, len(api))]
+    # 段头被丢弃的部分里，把「我的话 / 人的话」捞回来（预算与条数共享）
+    rescue_rows, rescue_costs = _rescue_head_speech(
+        api, costs, keep_from, budget_left - used, limit - len(kept))
+    if rescue_rows:
+        kept = rescue_rows + kept
+        kept_costs = rescue_costs + kept_costs
+        return kept, kept_costs, max(keep_from - len(rescue_rows), 0)
+    return kept, kept_costs, keep_from
 
 
 def segment_rest_digest(segment: List[dict]) -> str:
@@ -373,29 +791,113 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
         else:
             fold_segments.append(entry)
 
-    # 3. T0 原文（新→旧扫描，条数+字符双熔断：超限的最旧原文段降级为紧凑行）
+    # 3. T0 流水（新→旧扫描；条数熔断 + 交付字符水位）。
+    #    预算口径（zhp 2026-12-10 四条）：量压缩后的交付形态（工具结果按 agent
+    #    指针化后的尺寸算，见 infrastructure.ai.tool_compaction）、水位式触发、
+    #    超了只截段头保段尾（截断处留标记行，绝不整段丢弃）、降级摘要不截断。
+    #    外加一条硬约束（zhp 2026-12-12 18:00）：流水先保「话」——我的话和人的
+    #    话是原文里最不该丢的部分，工具行才是可牺牲的噪音。摘要只写「这段发生了
+    #    什么」，不替原文保管逐句内容。
     raw_messages: List[dict] = []
     burst_lines: List[str] = []
     used_chars = 0
-    for sid, idx, seg in reversed(raw_segments):
-        api = seg_to_api(seg, strip_directives=True)
-        seg_chars = sum(
-            len(str(m.get("content") or ""))
-            + len(json.dumps(m.get("tool_calls") or "", ensure_ascii=False))
-            for m in api
-        )
-        if (
-            len(raw_messages) + len(api) > SESSION_CONTEXT_HARD_LIMIT
-            or used_chars + seg_chars > T0_CHAR_BUDGET
+    # 预算口径是「整条经历流的交付尺寸」，near-end 窗口必须跨段全局数
+    # （agent._compact_old_tool_messages 也是数整个 payload）——所以先把该窗口
+    # 内全部段的原始消息摊平，一次估算出每行的交付尺寸。
+    costs_by_seg = _delivery_costs_by_segment(raw_segments)
+    seg_api: List[Tuple[str, int, List[dict], List[int]]] = []
+    for sid, idx, seg in reversed(raw_segments):  # 新→旧
+        api, api_costs = _seg_to_api_with_costs(seg, costs_by_seg.get((sid, idx)) or [])
+        seg_api.append((sid, idx, api, api_costs))
+
+    # 3a. 发言预占（跨段全局，新→旧）：每段哪些「话」必须留成原文行
+    speech_budget = min(int(T0_CHAR_BUDGET * SPEECH_FLOW_SHARE), SPEECH_FLOW_MAX_CHARS)
+    speech_used_chars = 0
+    speech_rows = 0
+    must_keep: Dict[Tuple[str, int], set] = {}
+    reserved_cost: Dict[Tuple[str, int], int] = {}
+    reserved_rows: Dict[Tuple[str, int], int] = {}
+    for sid, idx, api, api_costs in seg_api:
+        keep_here: set = set()
+        cost_here = 0
+        rows_here = 0
+        i = 0
+        while i < len(api):
+            atom = _speech_atom(api, i)
+            if not atom:
+                i += 1
+                continue
+            i = atom[-1] + 1
+            rows, est = _slim_atom_rows(api, atom)
+            if speech_used_chars + est > speech_budget:
+                continue
+            if speech_rows + len(rows) > SPEECH_FLOW_MAX_ROWS:
+                continue
+            keep_here.add(atom[0])
+            cost_here += est
+            rows_here += len(rows)
+            speech_used_chars += est
+            speech_rows += len(rows)
+        must_keep[(sid, idx)] = keep_here
+        reserved_cost[(sid, idx)] = cost_here
+        reserved_rows[(sid, idx)] = rows_here
+    # 还没轮到的旧段，它们预占的额度必须先从预算里扣出来，否则新段段尾
+    # 会把老段的话挤掉（预占就成了一句空话）。
+    remaining_reserved_cost = sum(reserved_cost.values())
+    remaining_reserved_rows = sum(reserved_rows.values())
+
+    for sid, idx, api, api_costs in seg_api:
+        remaining_reserved_cost -= reserved_cost.get((sid, idx), 0)
+        remaining_reserved_rows -= reserved_rows.get((sid, idx), 0)
+        seg_chars = sum(api_costs)
+        if len(raw_messages) + len(api) <= SESSION_CONTEXT_HARD_LIMIT and (
+            used_chars + seg_chars + remaining_reserved_cost <= T0_CHAR_BUDGET
         ):
+            raw_messages = api + raw_messages  # 保持时间正序
+            used_chars += seg_chars
+            continue
+        # 超预算：保尾截头（不是整段丢弃）。段尾是刚做完的事——发出动作、
+        # rest 自述都在这里。头部换成一行标记，正文永在 DB。
+        # 标记行自己占 1 条配额，先扣掉，条数熔断才守得住。
+        rows_left = max(
+            SESSION_CONTEXT_HARD_LIMIT - len(raw_messages) - 1 - remaining_reserved_rows, 0)
+        budget_left = max(T0_CHAR_BUDGET - used_chars - remaining_reserved_cost, 0)
+        kept_api, kept_costs, dropped_n = _assemble_rows(
+            api, api_costs, budget_left, rows_left, must_keep.get((sid, idx)) or set())
+        if kept_api:
             st = datetime.fromtimestamp(seg_start_ts(seg) or now_ts)
             et = datetime.fromtimestamp(seg_end_ts(seg) or now_ts)
-            burst_lines.append(
-                f"{st.strftime('%H:%M')}-{et.strftime('%H:%M')} {fold_of_segment(seg, sid, idx)[:120]}"
+            note = T0_TRIM_NOTE.format(
+                minutes=max(int((seg_end_ts(seg) - seg_start_ts(seg)) // 60), 1),
+                n=dropped_n,
+            )
+            # 不加 _sys_tool：这是历史里的一行框架说明，保持 user 原样即可
+            # （打 tag 会被 _convert_user_to_tool 转成假工具对，等于凭空多一个
+            # 工具名教模型去调）。
+            head_row = {"role": "user", "content": note}
+            raw_messages = [head_row, *kept_api] + raw_messages
+            used_chars += sum(kept_costs) + len(note)
+            # 不另写「突发窗口压缩」折叠行：段尾原文已带记忆，再加一条同段
+            # 摘要等于同一段内容出现两遍（重复=噪音，浪费 token）。
+            logger.info(
+                "T0 tail-keep: segment %s#%s kept=%d dropped_head=%d "
+                "(delivered=%s chars, budget_left=%s)",
+                sid, idx, len(kept_api), dropped_n, seg_chars, budget_left,
             )
             continue
-        raw_messages = api + raw_messages  # 保持时间正序
-        used_chars += seg_chars
+        # 预算被前文吃光 / 条数已满：整段进折叠带，摘要只说「这一段发生了什么」。
+        # 我的话不靠摘要保管——流水窗口内已保成原文行（见 3a 发言预占），
+        # 这里若再贴逐句清单就是把同一批话以「摘要」的名义复述一遍
+        # （zhp 2026-12-12 18:00 明确否掉这个形状）。
+        st = datetime.fromtimestamp(seg_start_ts(seg) or now_ts)
+        et = datetime.fromtimestamp(seg_end_ts(seg) or now_ts)
+        block = (
+            f"{st.strftime('%H:%M')}-{et.strftime('%H:%M')} "
+            f"{fold_of_segment(seg, sid, idx)}"
+        )
+        # 整块 append（含换行）：外层按块 reverse，拆两行会把顺序倒过来
+        burst_lines.append(block)
+    # 新增：窗口里丢掉的话，兜底再补一轮（预占被条数/预算卡掉时）
     burst_lines.reverse()
 
     # 4. 折叠带：T1 个体（最新 ≤6）+ 其余由 slot 行吸收
@@ -405,6 +907,7 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
             "key": f"{sid}#{idx}",
             "end_ts": seg_end_ts(seg) or seg_start_ts(seg),
             "body": fold_of_segment(seg, sid, idx),
+            "seg": seg,   # 供「我说过」原文行使用（正文在入参里，摘要读不到）
         })
     folds.sort(key=lambda f: f["end_ts"])
     t1_folds = folds[-T1_MAX_ITEMS:] if folds else []
@@ -412,7 +915,11 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
     t1_entries: List[str] = []
     for f in t1_folds:
         tr = datetime.fromtimestamp(f["end_ts"]).strftime("%H:%M") if f["end_ts"] else ""
-        t1_entries.append(f"── {tr} ──\n{f['body']}")
+        body = f["body"]
+        # 摘要=经历（这一段发生了什么），不替原文记账——我的原话归近期对话流水
+        # 保原文，见 T0 段（zhp 2026-12-12 18:00 口径：「原文应该维护在近期对话
+        # 流水，那里应该是这一段里比较重要的事、比较重要的经历」）。
+        t1_entries.append(f"── {tr} ──\n{body}")
 
     # 5. slot 档位：T1.5 当前时段 + T2 已封时段
     now_dt = datetime.fromtimestamp(now_ts)
