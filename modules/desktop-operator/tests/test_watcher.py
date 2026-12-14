@@ -28,7 +28,7 @@ def row(name: str, unread: int = 0, preview: str = "", time_text: str = "12:00")
 
 
 def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool = False,
-          wake_on_own_chats: frozenset[str] = frozenset(), ledger_path=None):
+          ledger_path=None):
     clock = Clock()
     state = {"poll": Poll(rows=[], chat=None, messages=[])}
     inbox = Inbox(tmp_path / "inbox.jsonl", clock=clock)
@@ -37,7 +37,7 @@ def build(tmp_path, *, debounce_s: float = 1.5, allowed=(FTS,), baseline: bool =
     watcher = SessionWatcher(lambda: state["poll"], inbox, policy=EventPolicy(debounce_s=debounce_s),
                              allowed=lambda name: name in allowed, on_emit=emitted.append, clock=clock, sleep=clock.advance,
                              baseline_path=tmp_path / "watch_baseline.json" if baseline else None,
-                             wake_on_own_chats=wake_on_own_chats, ledger=ledger)
+                             ledger=ledger)
     return watcher, inbox, state, clock, emitted
 
 
@@ -396,10 +396,13 @@ def test_a_stale_baseline_file_is_discarded(tmp_path) -> None:
     assert watcher.tick() == [] and emitted == []  # 过期基线被丢：这一轮先立新基线
 
 
-def test_right_bubbles_wake_only_in_the_test_chat(tmp_path) -> None:
-    """监控要的是别人的消息：本账号发的（right）在真实会话不叫醒；
-    测试通道（FTZ）例外——它全是自发言（right），人类干预也算动静，照常叫醒。"""
-    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+def test_right_bubbles_never_wake_anywhere_including_the_test_chat(tmp_path) -> None:
+    """本账号发的（right，任何来源——人手打、手机、模块）任何会话都不叫醒。
+
+    曾给 FTZ 留「测试通道」例外：人手打的字照常叫醒。12-14 实证它是持续的
+    噪声源——主人在 FTS 里发的三条长文被当事件重复推给 agent（自己看到的
+    「自己发送的消息被重复显示」）。摘掉例外：right 一律不报，left 照报。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
     watcher.tick()
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
@@ -408,7 +411,8 @@ def test_right_bubbles_wake_only_in_the_test_chat(tmp_path) -> None:
     watcher.tick()
     clock.advance(2.0)
     events = watcher.tick()
-    assert [(e.kind, e.text) for e in events] == [("message", "手机上发的\n对方说的")]
+    assert [(e.kind, e.text) for e in events] == [("message", "对方说的")]
+    assert watcher.stats["own_bubble_filtered"] >= 1
 
 
 def test_right_bubbles_in_a_real_chat_never_wake(tmp_path) -> None:
@@ -503,7 +507,7 @@ def test_own_send_that_outlives_a_long_blind_gap_never_wakes(tmp_path) -> None:
     time_forward 门重新武装，把自家旧消息当新动静。台账没有时间窗，隔多久都认得
     （12-11 实证：02:47 自家测试消息，10:25 窗口重新可读后被当 preview 叫醒了 agent，
     隔了 7.6 小时——旧发件箱两分钟就过期，拦不住）。"""
-    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(rows=[row(FTS, 0, "昨晚的消息", "昨天")])
     watcher.tick()  # 盲区前最后一次可读：行状态停在昨天
     watcher.note_sent(FTS, "三处修复部署后的回归一发，请忽略")
@@ -534,7 +538,7 @@ def test_a_same_text_repeat_is_swallowed_on_the_row_leg(tmp_path) -> None:
 
 def test_a_left_bubble_repeating_our_text_still_wakes_but_a_right_one_does_not(tmp_path) -> None:
     """气泡路同文碰撞：明确是对方（left）就报；right 或判不出就按台账当自家回声。"""
-    watcher, _, state, clock, emitted = build(tmp_path, wake_on_own_chats=frozenset({FTS}))
+    watcher, _, state, clock, emitted = build(tmp_path)
     state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
     watcher.tick()
     watcher.note_sent(FTS, "好的，就这么办")
@@ -553,6 +557,32 @@ def test_a_left_bubble_repeating_our_text_still_wakes_but_a_right_one_does_not(t
     clock.advance(3.0)
     events = watcher.tick()
     assert any("好的，就这么办" in e.text for e in events)
+
+
+def test_a_noisy_reread_of_the_same_message_never_refires(tmp_path) -> None:
+    """同一条消息的下一帧 OCR 有字符噪声时，不再重报一遍（12-14 双报实证）。
+
+    主人在 FTS 发了一条 307 字长文，10 秒后同一文本又出树一遍：中间某拍的
+    噪声让列表精确对不上，走 resets 路，而旧的模糊比对（0.88 原文比）认不出
+    「自己的上一帧」。归一化（大小写/空白/标点）后再比才对准噪声形态。"""
+    watcher, _, state, clock, emitted = build(tmp_path)
+    first = "Codex CLI 接入 AIHubMix·第3页/共3页--四、验证：终端执行 codex（引号里随便一句话），能回答即通。参考：docs.aihubmix.com 的 Codex-CLI 页。"
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)], messages=[{"kind": "text", "text": "早"}])
+    watcher.tick()
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                         messages=[{"kind": "text", "text": "早"}, {"kind": "text", "text": first, "role": "left"}])
+    watcher.tick()          # 第一帧：新消息，进去抖队列
+    clock.advance(3.0)
+    watcher.tick()
+    assert len(emitted) == 1
+    noisy = "Cadex CLI 接入 AIHubMIx·第3页/共3页--四、验证：终端执行 codex（引 号里随便 一句话），能回答即通。参考：docs.aihuomix.com 的 Coslex-CLI 页。"
+    state["poll"] = Poll(chat=FTS, rows=[row(FTS)],
+                         messages=[{"kind": "text", "text": "早".replace("早", "Early")}, {"kind": "text", "text": noisy, "role": "left"}])
+    watcher.tick()
+    clock.advance(3.0)
+    watcher.tick()
+    assert len(emitted) == 1 and emitted[0].seq == 1  # 噪声帧不再出第二条
+    assert watcher.stats["resets"] >= 1               # 确实走的 resets 路（对不上一帧才靠记忆拦）
 
 
 def test_badge_noise_never_becomes_a_message(tmp_path) -> None:

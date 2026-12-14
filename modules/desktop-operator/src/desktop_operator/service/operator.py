@@ -221,7 +221,6 @@ class Operator:
             baseline_path=self.home / "watch_baseline.json",
             ledger=self._ledger,
             # 测试通道（FTZ）：人手打的字是干预，本账号发的也照常叫醒；真实会话只认别人
-            wake_on_own_chats=frozenset(ch for ch in config.send.allowlist if ch == "文件传输助手"),
         )
         self._sync_event_allowlist()  # 盘上已有的绑定：启动时就把它们的会话并进事件名单
         # 监不监控由启动方式决定，不由构造参数决定：带了引擎凭据启动、人 deskop monitor on、或托管的进程转交过来。

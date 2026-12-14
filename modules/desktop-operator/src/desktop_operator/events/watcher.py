@@ -152,7 +152,6 @@ class SessionWatcher:
                  guard: Any = None, after_tick: Callable[[], None] | None = None,
                  interval: Callable[[], float] | None = None,
                  baseline_path: Path | None = None,
-                 wake_on_own_chats: frozenset[str] = frozenset(),
                  ledger: SentLedger | None = None) -> None:
         self._source = source
         self._interval = interval
@@ -161,12 +160,12 @@ class SessionWatcher:
         self.inbox = inbox
         self.policy = policy
         self._allowed = allowed
-        self._wake_on_own_chats = wake_on_own_chats
         self._on_emit = on_emit
         self._clock = clock
         self._sleep = sleep
         self._rows: dict[str, tuple[int, str, str]] = {}
         self._pending: dict[str, _Pending] = {}
+        self._emitted: dict[str, list[str]] = {}
         self._baseline_path = baseline_path
         self._last_chat, self._last_messages = _load_baseline(baseline_path)
         self._ledger = ledger if ledger is not None else SentLedger(None)
@@ -297,8 +296,10 @@ class SessionWatcher:
             if last is None or chat is None or not self._allowed(chat):
                 return
             text = str(last.get("text") or "")
-            if not text or _fuzzy_in(text, prev):
-                return
+            if not text or _fuzzy_in(text, prev) or _fuzzy_in(text, self._emitted.get(chat, [])):
+                return  # 对不上上一帧多半是 OCR 噪声（12-14 双报实证：同一条 307 字长文
+                #          隔 10 秒又出树一遍）——报过的（本会话最近 8 条出树文本）不再报，
+                #          和台账同一个无时间窗的身份逻辑
             fresh = [last]
         else:
             fresh = messages[kept:]
@@ -307,7 +308,6 @@ class SessionWatcher:
         texts: list[str] = []
         role = None
         time_text = ""
-        wake_own = chat in self._wake_on_own_chats
         for message in fresh:
             if message.get("kind") not in ("text", "media"):
                 continue
@@ -324,10 +324,11 @@ class SessionWatcher:
             if self._is_own(chat, text) and message.get("role") != "left":
                 self.stats["self_filtered"] += 1
                 continue
-            # 监控要的是别人的消息：本账号发的（right，任何设备——人手打、手机、小满）
-            # 不叫醒，测试通道例外（FTZ 里人手打的字是干预，测试期照常叫醒；
-            # 发件箱滤掉小满自己的）。识别不出的（role=None）宁滥勿缺，照报。
-            if message.get("role") == "right" and not wake_own:
+            # 监控要的是别人的消息：本账号发的（right，任何来源——人手打、手机、
+            # 小满、其他设备）一律不叫醒。曾给 FTS 留过「测试通道」例外（人手打的字
+            # 照常叫醒），12-14 实证它是持续的噪声源：自己发的三条长文被当事件重复
+            # 推给 agent。识别不出的（role=None）宁滥勿缺，照报。
+            if message.get("role") == "right":
                 self.stats["own_bubble_filtered"] = self.stats.get("own_bubble_filtered", 0) + 1
                 continue
             texts.append(text)
@@ -357,6 +358,9 @@ class SessionWatcher:
         for name in [n for n, p in self._pending.items() if now - p.last_ts >= self.policy.debounce_s]:
             pending = self._pending.pop(name)
             if pending.texts:
+                seen = self._emitted.setdefault(pending.chat, [])
+                seen.extend(pending.texts)
+                self._emitted[pending.chat] = seen[-8:]
                 self._emit(MESSAGE, chat=pending.chat, text="\n".join(pending.texts), role=pending.role,
                            time_text=pending.time_text, preview=pending.texts[-1],
                            unread=pending.unread, unread_delta=pending.delta)
@@ -432,13 +436,21 @@ class SessionWatcher:
             self._thread.join(timeout=timeout_s)
             self._thread = None
 
+_NOISE = str.maketrans("", "", " \t\n·.,，。:：;；!！?？()（）\'""\'』」【】[]、")
+
+
 def _fuzzy_same(a: str, b: str) -> bool:
-    """CV 识别的字符级噪声容差：长度门按长度缩放，序列相似度 0.88。"""
+    """CV 识别的字符级噪声容差：大小写、空白、标点先抹掉再比（12-14 实证噪声形态
+    就是这些——Codex 读成 Cadex/Coslex、aihubmix 读成 aihuomix、点号逗号乱插），
+    长度门放宽到 15%、序列相似度 0.85：长气泡每帧的行切分和边缘杂字都在抖。"""
     import difflib
 
-    if abs(len(a) - len(b)) > max(2, max(len(a), len(b)) // 10):
+    a, b = a.translate(_NOISE).casefold(), b.translate(_NOISE).casefold()
+    if not a or not b:
+        return a == b
+    if abs(len(a) - len(b)) > max(2, max(len(a), len(b)) // 7):
         return False
-    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
 def _fuzzy_in(text: str, texts: list[str]) -> bool:
