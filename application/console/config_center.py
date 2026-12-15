@@ -240,9 +240,9 @@ FIELDS: tuple[ConfigField, ...] = (
     # ════════════ 语音对话（网页全双工控制台 /voice）════════════
     # 三档框架（2026-11-07 zhp 定案）：最简（系统合成 0 下载）/ 开源版（免费
     # 好用）/ API 版（豆包=推荐极致）。TTS 与 ASR 两卡独立选档不耦合；选豆包
-    # API 档的两卡共用同一豆包应用授权（perception.doubao 两件套）。运行时由
-    # perception.load_config(ASR) 与 voice_output._doubao_creds(TTS) 读取；
-    # 全局 config/voice_sense.yaml（不入库）作为未配置实例的兜底。
+    # API 档的两卡共用同一把单钥匙（perception.doubao.api_key，2026-12-12
+    # zhp 单钥匙收口：两件套 app_id/access_token 退役）。运行时由
+    # voice_output._doubao_tts3_key（TTS3/ASR/热词同一解析口）读取。
     ConfigField(
         "voice.asr_provider", "ASR 引擎", "voice", "sysyaml",
         path="perception.stream_asr.provider", default="volc_sauc",
@@ -253,16 +253,10 @@ FIELDS: tuple[ConfigField, ...] = (
         description="声音转写引擎：豆包 API（实时流式，需凭据）或本地开源 SenseVoice（免费，说完整段转写，需下载 229MB 模型）。",
     ),
     ConfigField(
-        "voice.doubao_app_id", "豆包 App ID", "voice", "sysyaml",
-        path="perception.doubao.app_id",
+        "voice.doubao_api_key", "豆包 API Key", "voice", "sysyaml", secret=True,
+        path="perception.doubao.api_key",
         restart_required=False,
-        description="豆包（火山）应用 ID。TTS 与 ASR（流式听写）共用同一应用授权。系统级凭据（config/local.yaml，唯一归属：ASR/TTS 凭据不按实例配，实例层只配音色等行为项），换号后保存即对新语音会话生效。",
-    ),
-    ConfigField(
-        "voice.doubao_access_token", "豆包 Access Token", "voice", "sysyaml", secret=True,
-        path="perception.doubao.access_token",
-        restart_required=False,
-        description="豆包 Access Token（敏感）。留空保存 = 保留当前值。Secret Key 不参与 WS 鉴权，无需配置。系统级凭据（config/local.yaml，唯一归属：ASR/TTS 凭据不按实例配）。",
+        description="豆包（火山）单串 API Key（敏感，X-Api-Key 一把通吃 TTS 3.0 / 云端听写 / 热词——2026-12-12 单钥匙收口，两件套退役）。留空保存 = 保留当前值。系统级凭据（config/local.yaml，唯一归属：语音凭据不按实例配），换号后保存即对新语音会话生效。",
     ),
     ConfigField(
         "voice.tts_voice", "TTS 音色", "voice", "sysyaml",

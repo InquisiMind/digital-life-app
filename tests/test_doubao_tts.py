@@ -149,11 +149,18 @@ def test_written_key_roundtrip_via_yaml(tmp_path, monkeypatch):
     assert vo._doubao_tts3_key(None) == "rt-key"
 
 
-@pytest.mark.skip(reason="两件套实例写入面随实例层退役删除；等设置页补 "
-                         "voice.doubao_api_key（sysyaml）字段后按单钥匙重写 roundtrip")
-def test_written_creds_flow_into_doubao_key(tmp_path, monkeypatch):
-    """占位：管理台写入 → _doubao_tts3_key 读到的端到端（等 config_center
-    补 api_key 字段；config_center 两件套字段退役是同一场收口的另一半）。"""
+def test_written_key_roundtrip_via_settings(tmp_path, monkeypatch):
+    """写→读 roundtrip：设置页（voice.doubao_api_key → sysyaml）落盘的
+    perception.doubao.api_key，_doubao_tts3_key 必须原样读回。
+    同族回归（11-11 上午「供应商装脑两连败」）：写入入口≠读取源。"""
+    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
+    wf = cc.ConfigCenterWorkflow()
+    result = wf.update_config({"voice.doubao_api_key": "rt-key"}, employee_id=None)
+    assert result.status_code == 200, result.payload
+    assert not result.payload.get("error"), result.payload
+    assert vo._doubao_tts3_key("iid") == "rt-key"
+    assert vo._doubao_tts3_key(None) == "rt-key"
 
 
 def test_voice_system_field_registered():
@@ -199,11 +206,13 @@ def test_tts_voice_roundtrip_via_settings(tmp_path, monkeypatch):
 
 
 def test_voice_section_has_doubao_fields():
+    """单钥匙字段就位 + 两件套退役锁（2026-12-12 收口的设置页一半）。"""
     fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
-    assert "voice.doubao_app_id" in fields
-    assert fields["voice.doubao_access_token"].secret is True
-    assert fields["voice.doubao_app_id"].path == "perception.doubao.app_id"
-    assert fields["voice.doubao_access_token"].path == "perception.doubao.access_token"
+    assert "voice.doubao_api_key" in fields
+    assert fields["voice.doubao_api_key"].secret is True
+    assert fields["voice.doubao_api_key"].path == "perception.doubao.api_key"
+    assert "voice.doubao_app_id" not in fields
+    assert "voice.doubao_access_token" not in fields
 
 
 # ────────────────────────── _doubao_synth_v3 请求与 SSE ──────────────────────────

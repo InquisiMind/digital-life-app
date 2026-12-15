@@ -44,29 +44,33 @@ def _top_keys(text: str) -> list[str]:
 
 def test_repeated_saves_do_not_duplicate_top_level_segments(tmp_path, monkeypatch):
     """连续两次保存后文件不得出现重复顶层键（11-11 现场：16 个 perception 段）。"""
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-one"})
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-two"})
+    _wf_update(tmp_path, monkeypatch, {"voice.doubao_api_key": "k-one"})
+    _wf_update(tmp_path, monkeypatch, {"voice.doubao_api_key": "k-two"})
     text = (tmp_path / "config" / "local.yaml").read_text(encoding="utf-8")
     keys = _top_keys(text)
     assert keys.count("perception") == 1, keys
     data = yaml.safe_load(text)
-    assert data["perception"]["doubao"]["app_id"] == "app-two"
+    assert data["perception"]["doubao"]["api_key"] == "k-two"
 
 
 def test_secret_kept_when_omitted_and_existing_segment_merged(tmp_path, monkeypatch):
-    """留空保存=保留当前值：带 token 存一次、再只存 app_id，token 不丢。"""
+    """留空保存=保留当前值：带 api_key 存一次、再只存别的叶子，密钥不丢。
+
+    （原契约载体是 app_id/token 两件套；2026-12-12 单钥匙收口后同段叶子
+    换 barge_in_scope 演同一件事——secret 不在本次 payload = 保留现值。）"""
     _wf_update(
         tmp_path, monkeypatch,
-        {"voice.doubao_app_id": "app-a", "voice.doubao_access_token": "tok-a"},
+        {"voice.doubao_api_key": "k-a", "voice.barge_in_scope": "anyone"},
     )
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-b"})
+    _wf_update(tmp_path, monkeypatch, {"voice.barge_in_scope": "user"})
     data = yaml.safe_load((tmp_path / "config" / "local.yaml").read_text(encoding="utf-8"))
-    assert data["perception"]["doubao"] == {"app_id": "app-b", "access_token": "tok-a"}
+    assert data["perception"]["doubao"] == {"api_key": "k-a"}
+    assert data["perception"]["barge_in_scope"] == "user"
 
 
 def test_duplicate_segments_collapsed_and_dropped_key_healed(tmp_path, monkeypatch):
     """已被旧写入器写坏的文件自愈：重复 perception 段收敛为一段，
-    且最后一次保存丢掉的 access_token 从前段补回（后者胜、前者补缺）。"""
+    且最后一次保存丢掉的 api_key 从前段补回（后者胜、前者补缺）。"""
     path = _sysyaml_path(tmp_path, monkeypatch)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -74,8 +78,7 @@ def test_duplicate_segments_collapsed_and_dropped_key_healed(tmp_path, monkeypat
         "  theme: light\n"
         "perception:\n"
         "  doubao:\n"
-        "    app_id: '8021-old'\n"
-        "    access_token: tok-kept\n"
+        "    api_key: key-kept\n"
         "  barge_in_scope: registered\n"
         "security:\n"
         "  policy: loose\n"
@@ -87,16 +90,15 @@ def test_duplicate_segments_collapsed_and_dropped_key_healed(tmp_path, monkeypat
         "  barge_in_scope: registered\n",
         encoding="utf-8",
     )
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-new"})
+    _wf_update(tmp_path, monkeypatch, {"voice.barge_in_scope": "user"})
     text = path.read_text(encoding="utf-8")
     keys = _top_keys(text)
     assert keys.count("perception") == 1, keys
     data = yaml.safe_load(text)
-    assert data["perception"]["doubao"]["app_id"] == "app-new"
-    # 前段有、尾段被旧写入器丢掉的 token 自愈补回
-    assert data["perception"]["doubao"]["access_token"] == "tok-kept"
+    assert data["perception"]["doubao"]["api_key"] == "key-kept"
+    # 前段有、尾段被旧写入器丢掉的 api_key 自愈补回（barge 更新不伤邻段叶子）
     assert data["perception"]["stream_asr"]["provider"] == "volc_sauc"
-    assert data["perception"]["barge_in_scope"] == "registered"
+    assert data["perception"]["barge_in_scope"] == "user"
     assert data["appearance"] == {"theme": "light"}
     assert data["security"] == {"policy": "loose"}
 
@@ -116,18 +118,18 @@ def test_comments_of_untouched_segments_preserved(tmp_path, monkeypatch):
         "  theme: light\n"
     )
     path.write_text(original, encoding="utf-8")
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-c"})
+    _wf_update(tmp_path, monkeypatch, {"voice.doubao_api_key": "k-c"})
     text = path.read_text(encoding="utf-8")
     assert "# custom_providers：自定义供应商档案（手工维护区）" in text
     assert "custom_providers:\n  - name: provider-x\n    api_key: sk-x" in text
     assert "# 外观：跟随系统" in text
     data = yaml.safe_load(text)
-    assert data["perception"]["doubao"]["app_id"] == "app-c"
+    assert data["perception"]["doubao"]["api_key"] == "k-c"
 
 
 def test_new_top_level_key_appended_once(tmp_path, monkeypatch):
     """新顶层键只追加一次，不重复。"""
-    _wf_update(tmp_path, monkeypatch, {"voice.doubao_app_id": "app-d"})
+    _wf_update(tmp_path, monkeypatch, {"voice.doubao_api_key": "k-d"})
     _wf_update(tmp_path, monkeypatch, {"security.policy": "ask"})
     text = (tmp_path / "config" / "local.yaml").read_text(encoding="utf-8")
     keys = _top_keys(text)

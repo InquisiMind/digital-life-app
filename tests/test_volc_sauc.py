@@ -777,7 +777,8 @@ def test_hub_volc_validation_fails_without_doubao_key(tmp_path, monkeypatch):
 def test_admin_provider_options_and_doubao_paths():
     fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
     assert "voice.stream_asr_provider" not in fields   # 讯飞通道下线，字段随删
-    assert fields["voice.doubao_app_id"].path == "perception.doubao.app_id"
+    assert fields["voice.doubao_api_key"].path == "perception.doubao.api_key"
+    assert "voice.doubao_app_id" not in fields         # 两件套退役锁（2026-12-12 单钥匙收口）
 
 
 # ────────────────────────── 节拍闸（ASR_PACE_MODE，2026-12-04） ──────────────────────────

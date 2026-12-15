@@ -964,9 +964,8 @@ svg.ic{width:14px;height:14px}
           <div class="trow"><span class="ti">引擎</span>
             <span class="dl-seg"><label><input type="radio" name="asrSeg" value="volc_sauc" checked><span>API · 豆包<small class="segsub">推荐</small></span></label><label><input type="radio" name="asrSeg" value="sensevoice"><span>本地开源<small class="segsub">免费</small></span></label></span></div>
           <div data-asr="volc_sauc">
-            <div class="fvrow"><label>App ID</label><input id="vcAsrAppId" placeholder="火山控制台 · 豆包语音应用 ID"></div>
-            <div class="fvrow"><label>Access Token</label><input id="vcAsrApiKey" type="password" placeholder="豆包 Access Token（留空 = 保留当前）" autocomplete="off"></div>
-            <div class="pnote">火山控制台开通「豆包语音识别」拿上面两项；TTS 同选 API 档共用这一份授权。</div>
+            <div class="fvrow"><label>API Key</label><input id="vcAsrApiKey" type="password" placeholder="豆包 API Key（留空 = 保留当前）" autocomplete="off"></div>
+            <div class="pnote">火山控制台拿单串 API Key（X-Api-Key 一把通吃 TTS/听写，2026-12-12 单钥匙收口）；TTS 同选 API 档共用这一把。</div>
           </div>
           <div data-asr="sensevoice" style="display:none">
             <div class="trow"><span class="ti">模型 229MB · 本地转写零外发</span>
@@ -1457,8 +1456,7 @@ async function initSettingsPanel(){
       const cc=await fetch("/api/employee/config").then(r=>r.json());
       const vals={};
       for(const sec of (cc.sections||[]))for(const f of (sec.fields||[]))vals[f.key]=f.value;
-      $("vcAsrAppId").value=vals["voice.doubao_app_id"]||"";
-      $("vcAsrApiKey").value=vals["voice.doubao_access_token"]||"";
+      $("vcAsrApiKey").value=vals["voice.doubao_api_key"]||"";
       $("vcTtsVoice").value=vals["voice.tts_voice"]||"";   // 系统级音色（2026-11-11 起写 local.yaml，实例未配置时全局生效）
       $("vcBargeScope").value=vals["voice.barge_in_scope"]||"user";
       $("secPolicy").value=vals["security.policy"]||"loose";
@@ -1498,8 +1496,7 @@ $("sysSave").addEventListener("click",async()=>{
   // 一 PATCH 的 EMBEDDING_API_KEY secret 字段，不再写实例 secrets.env）
   const voiceBody={
     "voice.asr_provider": _segVal("asrSeg")||"volc_sauc",
-    "voice.doubao_app_id": ($("vcAsrAppId").value||"").trim()||undefined,
-    "voice.doubao_access_token": ($("vcAsrApiKey").value||"").trim()||undefined,
+    "voice.doubao_api_key": ($("vcAsrApiKey").value||"").trim()||undefined,
     // TTS 三档 → tts_voice 单一真源（豆包档保留手填音色；vits/say 档固定值）。
     // 系统级落 config/local.yaml（voice.tts_voice，2026-11-11 zhp 拍板——
     // 此前写实例 app.yaml 造成「系统设置改了别的实例才生效」遮蔽坑）
