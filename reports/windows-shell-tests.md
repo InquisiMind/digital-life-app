@@ -1,20 +1,8 @@
-# windows-shell-tests @ 2a1ea0a (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49060982259
+# windows-shell-tests @ cd38aac (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49448441542
 
 ## job/step 结论
 ```
-job: engine-windows-test -> failure
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run actions/setup-python@v5 -> success
-  step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
-  step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> skipped
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -37,6 +25,18 @@ job: windows-build -> in_progress
   step: Post Run actions/setup-node@v4 -> pending
   step: Post Run astral-sh/setup-uv@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
+job: engine-windows-test -> failure
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run actions/setup-python@v5 -> success
+  step: Install engine + capabilities + dev -> success
+  step: Run engine test suite -> failure
+  step: Engine smoke (/health) -> success
+  step: Upload test log -> success
+  step: Publish report to ci-report branch -> success
+  step: Post Run actions/setup-python@v5 -> skipped
+  step: Post Run actions/checkout@v4 -> success
+  step: Complete job -> success
 ```
 ## 日志尾部（mac-app/shell-tests.log，最后 400 行）
 ```
@@ -65,7 +65,7 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.68s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.43s
 [1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/d230a5e6a2d8415d\out\digital_life-d230a5e6a2d8415d.exe)
 
 running 7 tests
