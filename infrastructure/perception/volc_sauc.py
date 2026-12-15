@@ -226,8 +226,7 @@ class VolcSaucStream:
     def __init__(
         self,
         *,
-        app_id: str,
-        access_key: str,   # Access Token（语音技术控制台，非 IAM AK）
+        api_key: str,   # 单钥匙（2026-12-12 zhp 收口：X-Api-Key 一把，TTS3/ASR/热词同源，两件套退役）
         resource_id: str = RESOURCE_ID,
         endpoint: str = ENDPOINT,
         on_partial: Callable[[str], None] | None = None,
@@ -236,7 +235,7 @@ class VolcSaucStream:
         hotword_id: str = "",
         pace_mode: str = "",   # 空=归 _pace_mode 落 env/缺省 enforce
     ) -> None:
-        self._creds = (app_id, access_key)
+        self._api_key = str(api_key or "").strip()
         self._resource_id = resource_id
         self._endpoint = endpoint
         self._on_partial = on_partial
@@ -335,15 +334,13 @@ class VolcSaucStream:
     # ── 内部：连接管理 ──────────────────────────────────────────────────────
 
     def _open(self) -> bool:
-        app_id, token = self._creds
         try:
             ws = websocket.create_connection(
                 self._endpoint,
                 timeout=10,
                 enable_multithread=True,
                 header={
-                    "X-Api-App-Key": app_id,
-                    "X-Api-Access-Key": token,
+                    "X-Api-Key": self._api_key,
                     "X-Api-Resource-Id": self._resource_id,
                 },
             )
@@ -364,7 +361,7 @@ class VolcSaucStream:
             self._started.clear()
         try:
             ws.send_binary(make_frame(_HDR_FULL_CLIENT, full_request(
-                app_id, boosting_table_id=self._hotword_id)))
+                "", boosting_table_id=self._hotword_id)))   # uid 非凭据，单钥匙下落缺省 digital-life
         except Exception as exc:
             err = f"sauc send full-request: {exc}"
             self._error = err
