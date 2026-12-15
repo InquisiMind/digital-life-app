@@ -9,7 +9,7 @@ lifecycle 工具通过 get_current_affair() 拿到 aid 并把 WaitIntent 绑定�
 from __future__ import annotations
 
 from contextvars import ContextVar
-from typing import Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 _current: ContextVar[Optional[str]] = ContextVar("digital_life_affair_id", default=None)
 
@@ -189,3 +189,36 @@ def reset_current_wake_id(token) -> None:
         _current_wake_id.reset(token)
     except Exception:
         pass
+
+
+# 模型可见上下文（2026-12-12 zhp：rest 睡前提示卡改按「上下文里还有没有卡」判定）。
+# agent._chat 每次把压缩、清洗之后真正发给模型的 messages 按 session_id 发布；
+# rest 工具分派时按分派用的同一个 session_id 读回，判断提示卡是否还在模型的
+# 可见上下文里。旧做法按 session 记「弹过没有」——卡被压缩掉之后模型没看到
+# 却照样直接睡，睡前待办忘了更新。
+# 读侧 session_id 对不上 = 当没发布过（宁可多弹一次卡，不拿别的会话的上下文放行）。
+_model_context: ContextVar[Optional[Tuple[str, Tuple[Dict[str, Any], ...]]]] = ContextVar(
+    "digital_life_model_context", default=None
+)
+
+
+def set_model_context(session_id: str, messages: Sequence[Dict[str, Any]]) -> object:
+    """发布该 session 本次真正发给模型的 messages（压缩后；只存行引用）。返回 token。"""
+    return _model_context.set((str(session_id or ""), tuple(messages or ())))
+
+
+def get_model_context(session_id: str) -> Optional[Tuple[Dict[str, Any], ...]]:
+    """读回该 session 的模型可见上下文；不是本 session 或没发布过返回 None。"""
+    held = _model_context.get()
+    if not held or held[0] != str(session_id or ""):
+        return None
+    return held[1]
+
+
+def reset_model_context(token) -> None:
+    """与 set_model_context 配对使用。"""
+    try:
+        _model_context.reset(token)
+    except Exception:
+        pass
+

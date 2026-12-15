@@ -27,6 +27,7 @@ from wechat_perception.scene_pack import N, inventory, render_pack
 
 from desktop_operator.click import post_click, post_drag, post_scroll
 from desktop_operator.errors import OperatorError, Unsupported
+from desktop_operator.front import SystemFront
 from desktop_operator.keys import SystemKeys
 
 logger = logging.getLogger(__name__)
@@ -34,13 +35,16 @@ logger = logging.getLogger(__name__)
 
 def resolve_frontmost_candidates() -> list[target_module.WindowTarget]:
     """前台应用层 0 的在屏窗口，面积大的排前。第一扇不一定是真窗：有的应用
-    挂一扇从没画过内容、比真窗还大的假窗（网易云实测），拍出来全黑。"""
-    import AppKit
-
-    app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-    pid = int(app.processIdentifier()) if app is not None else -1
-    if pid in (-1, os.getpid()):
+    挂一扇从没画过内容、比真窗还大的假窗（网易云实测），拍出来全黑。
+    前台判定复用 front 的窗口列表路（front.py）：在屏普通层窗按前后序取最前，
+    读 kCGWindowOwnerPID。不走 NSWorkspace frontmostApplication——它给的是
+    窗口服务器层面的前台，不是真拿键盘焦点的 app；Automation 授权进程和
+    controller 不是同一个时高频误报 app_changed，screen_enter 永远进不去
+    （实测 33 连拒）。Electron 系前后两个进程，也唯有真前台窗的属主 PID 才对。"""
+    front_app = SystemFront().current()
+    if front_app is None or front_app.pid == os.getpid():
         raise OperatorError("现在没有别的前台应用可操作", code="no_frontmost")
+    pid = front_app.pid
     candidates = []
     for info in target_module._window_infos():
         if int(info.get("kCGWindowOwnerPID", -1)) != pid or int(info.get("kCGWindowLayer", -1)) != 0:

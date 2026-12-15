@@ -257,3 +257,69 @@ def test_is_tripped_respects_empty_key_safe():
     tripped, info = cb.is_tripped("")
     assert tripped is False
     assert info == {}
+
+
+# ── 告警（2026-12-11 zhp：拦了必须告出来——触发与闸口两处上报告警中心）──────
+# 当天下午熔断把 4 次呼唤静默挡了 5 分钟：trip 与 is_tripped 都只写日志。
+
+
+@pytest.fixture
+def alert_db(tmp_path, monkeypatch):
+    from infrastructure.observability import alerts
+
+    monkeypatch.setattr(alerts, "_db_path", lambda: tmp_path / "alerts.db")
+    monkeypatch.setattr(cb, "_last_block_alert_at", {})
+    return alerts
+
+
+def test_trip_reports_rate_limit_alert(alert_db):
+    """软限流触发：一条告警，说清是限流、暂停到几点。"""
+    cb.trip("k-soft", retry_after_sec=300, instance_id="inst-a", reason="429:soft:1302")
+    rows = alert_db.recent_alerts()
+    assert len(rows) == 1 and rows[0]["kind"] == cb.ALERT_KIND
+    assert rows[0]["instance_id"] == "inst-a"
+    msg = rows[0]["last_message"]
+    assert "模型被限流" in msg and "已暂停到" in msg
+    assert "充值" not in msg
+
+
+def test_trip_reports_hard_failure_with_action(alert_db):
+    """欠费/套餐失效：要说清需要人处理。"""
+    cb.trip("k-hard", retry_after_sec=3600, reason="429:hard:1113")
+    msg = alert_db.recent_alerts()[0]["last_message"]
+    assert "欠费" in msg and "充值或续费" in msg
+
+
+def test_blocked_wake_reports_alert_throttled(alert_db):
+    """闸口挡下唤醒：告出来；熔断期内反复撞闸 60 秒内只报一条（带上自动重试的余量）。"""
+    cb.trip("k-block", retry_after_sec=300, reason="429:soft:1302")
+    assert len(alert_db.recent_alerts()) == 1                  # 触发那一条
+    for _ in range(5):
+        assert cb.is_tripped("k-block")[0] is True
+    rows = alert_db.recent_alerts()
+    assert len(rows) == 1 and rows[0]["count"] == 2            # 触发 1 + 挡唤醒 1，其余被节流
+    assert "排队" in rows[0]["last_message"] and "自动重试" in rows[0]["last_message"]
+
+
+def test_recovered_breaker_does_not_report_block(alert_db):
+    """已过期自动恢复：没拦就不报。"""
+    cb.trip("k-exp", retry_after_sec=300, reason="429:soft:1302")
+    conn = sqlite3.connect(str(cb.circuit_breaker_db_path()))
+    conn.execute(
+        "UPDATE circuit_breaker SET expires_at = ? WHERE api_key_fingerprint = ?",
+        ("2020-01-01T00:00:00+00:00", cb._fingerprint("k-exp")),
+    )
+    conn.commit()
+    conn.close()
+    assert cb.is_tripped("k-exp") == (False, {})
+    assert len(alert_db.recent_alerts()) == 1                  # 只有触发那一条
+
+
+def test_alert_failure_never_breaks_breaker(alert_db, monkeypatch):
+    """告警链路自己炸了：熔断照常生效、闸口照常拦。"""
+    def _boom(*_a, **_k):
+        raise RuntimeError("alerts db down")
+
+    monkeypatch.setattr(alert_db, "report_alert", _boom)
+    cb.trip("k-resilient", retry_after_sec=300, reason="429:soft:1302")
+    assert cb.is_tripped("k-resilient")[0] is True

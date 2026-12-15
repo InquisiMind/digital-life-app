@@ -1002,7 +1002,8 @@ def _choose_reason(events: list[dict]) -> str:
     return choose_reason(events)
 
 
-def pop_due_events(limit: int = 50, fresh_only: bool = False) -> List[Dict]:
+def pop_due_events(limit: int = 50, fresh_only: bool = False, *,
+                   quiet: bool = False) -> List[Dict]:
     """取出当前实例到期未消费的事件（只读不消费，用于 cron tick 和 sense 工具）。
 
     查询条件：consumed_at IS NULL AND (fire_at IS NULL OR fire_at <= now)
@@ -1010,15 +1011,18 @@ def pop_due_events(limit: int = 50, fresh_only: bool = False) -> List[Dict]:
     按 event_id ASC 排序，确保先入先出。
     fresh_only=True：只取从未被 wake 展示过的事件（2026-11-06 注入改制——
     展示过仍未消费的进库存，由 list_unconsumed_backlog 注入，不再重复驱动唤醒）。
+    quiet=True：不记 POP_DUE 那行日志——给高频的只读预判用（发送裁决在语音
+    回复每一句出声前问一次，2026-12-12）。
     """
     channel_prefix = _get_instance_channel()
     events = _event_bus.pop_due_events(limit=limit, channel_prefix=channel_prefix,
                                        fresh_only=fresh_only)
-    logger.info(
-        "POP_DUE channel_prefix=%r limit=%d returned=%d kinds=%s",
-        channel_prefix, limit, len(events),
-        [e.get("kind") for e in events][:10],  # 只丢 kind 列表，前 10
-    )
+    if not quiet:
+        logger.info(
+            "POP_DUE channel_prefix=%r limit=%d returned=%d kinds=%s",
+            channel_prefix, limit, len(events),
+            [e.get("kind") for e in events][:10],  # 只丢 kind 列表，前 10
+        )
     return events
 
 

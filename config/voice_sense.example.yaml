@@ -34,24 +34,31 @@ quiet_hours:
   end: 08:00
 default_instance: ''
 web_voice:
+  # 声纹开关：只有显式 false 才关（不写=开）
+  voiceprint_enabled: true
   # 网页语音控制台（http://localhost:8642/voice）绑定的实例 id；
   # 留空则用第一个 active 实例
   default_instance: ''
   ambient: true
   tts_voice: ''
-  barge_sensitivity: high
+  # 插话灵敏度档位 high / mid / low / custom（引擎缺省 mid）
+  barge_sensitivity: mid
   mode_note: ''
   # 注意力（2026-11-02）：user=只听注册用户（未识别句不进对话，喊实例名放行）
   # anyone=所有人放行进对话（旧行为）。嘈杂环境建议 user。
   attention: user
   # 流式 ASR 键骨架（控制台设置面板按此渲染）。流式 ASR 的引擎选择与
   # 凭据走系统设置语音 tab（voice.asr_provider + perception.doubao，落
-  # config/local.yaml）——这里通常保持空占位即可。
+  # config/local.yaml）——这里的凭据保持空占位即可。provider 是出厂基线；
+  # pace_mode 是流式节拍闸档位（enforce / shadow / off，引擎缺省 enforce）；
+  # hotword_id 是热词表 id。
   stream_asr:
-    provider: ''
+    provider: iflytek_rtasr
     app_id: ''
     api_key: ''
     api_secret: ''
+    hotword_id: ''
+    pace_mode: enforce
   # 可选：豆包（火山）应用凭据 —— TTS 与 ASR（provider=volc_sauc）共用同一
   # 应用授权；tts_voice 填 doubao:音色ID 时 TTS 生效，stream_asr.provider 配
   # volc_sauc 时 ASR 生效。Secret Key 不参与 WS 鉴权，无需配置。
@@ -65,10 +72,13 @@ web_voice:
     api_key: ''
     voice: cs_lora_refmix
     quality: standard
-  tts_rate: +0%
+  # 语速（出厂基线 +15%；引擎缺省 +0%）
+  tts_rate: +15%
   sens_min_chars: 2
   sens_imm_len: 6
   sens_imm_cov: 0.35
   sens_echo_cov: 0.6
   sens_hold_s: 0.8
   sens_energy_gate_db: -45.0
+  # 「说完了」判定：用户停话满这么多秒算一句结束（引擎缺省 3s）
+  done_silence_s: 3

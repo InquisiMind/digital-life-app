@@ -903,7 +903,14 @@ def _native_record_gaps(dists: list) -> list[str]:
 
 
 def _drop_site_packages() -> int:
-    """把解释器自带的 site-packages 从查找路径里摘掉，→ 摘掉了几项。"""
+    """把解释器自带的 site-packages 从查找路径里摘掉，→ 摘掉了几项。
+
+    只摘 site 目录本身不够：site 的 .pth 还会往查找路径里注 site-packages 的
+    子目录（pywin32.pth 挂的 win32/、win32/lib/ 就是），那些子目录里的真依赖
+    会顶替包里缺的/坏的——2026-12-13 云端实证：runner 装着真 pywin32，verify
+    的「win32api 可达」验的是 runner 的，不是包里的。所以 site-packages 的
+    子目录一并摘；site 目录本身照旧（prefix/DLLs/标准库不动，不然连解释器
+    自己都凑不齐）。"""
     try:
         import site
 
@@ -913,9 +920,20 @@ def _drop_site_packages() -> int:
     except (ImportError, AttributeError, OSError):
         return 0
     real = {os.path.normcase(os.path.realpath(d)) for d in site_dirs}
+    # site-packages 形状的目录才是「里面可能被 .pth 注了子目录」的根。prefix
+    # 也常在 getsitepackages() 里，但 prefix 下挂着 DLLs/标准库——拿它当根会把
+    # 解释器自己摘没，只认目录名收口的这两类。
+    sp_roots = {r for r in real
+                if r.replace("\\", "/").rstrip("/").lower()
+                .endswith(("site-packages", "dist-packages"))}
 
     def _is_site(entry: str) -> bool:
-        return bool(entry) and os.path.normcase(os.path.realpath(entry)) in real
+        if not entry:
+            return False
+        rp = os.path.normcase(os.path.realpath(entry))
+        if rp in real:
+            return True
+        return any(rp == root or rp.startswith(root + os.sep) for root in sp_roots)
 
     before = len(sys.path)
     sys.path[:] = [entry for entry in sys.path if not _is_site(entry)]

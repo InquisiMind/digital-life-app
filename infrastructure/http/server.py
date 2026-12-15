@@ -519,6 +519,19 @@ async def run_instance_gateway(instance_id: str) -> None:
     cron_thread.start()
     logger.info("Instance %s cron loop started", instance_id[:8])
 
+    # 启动记忆回顾 daemon（2026-12-11 zhp：回顾可以滞后——每半小时对「已安静」
+    # 的 session 跑一次段回顾（叙事+复述笔记合并调用），每 session 只回顾一次。
+    # 唤醒尾只做记账（record_session_digest），不再每醒一次重跑模型巩固。
+    review_stop = threading.Event()
+    review_thread = None
+    try:
+        from domain.memory.memory.summaries.consolidation_runtime import start_review_daemon
+
+        review_thread = start_review_daemon(review_stop)
+        logger.info("Instance %s memory review daemon started", instance_id[:8])
+    except Exception as exc:
+        logger.warning("Instance %s memory review daemon failed to start: %s", instance_id[:8], exc)
+
     # 启动 WAL checkpoint 循环（防 Mac 睡眠打断自动 checkpoint 导致主库损坏）
     ck_stop = threading.Event()
     ck_thread = threading.Thread(
@@ -554,6 +567,9 @@ async def run_instance_gateway(instance_id: str) -> None:
     cron_thread.join(timeout=5)
     ck_stop.set()
     ck_thread.join(timeout=5)
+    review_stop.set()
+    if review_thread is not None:
+        review_thread.join(timeout=5)
     if takeover:
         takeover.stop()
     logger.info("Instance %s stopped", instance_id[:8])

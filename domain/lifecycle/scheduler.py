@@ -317,6 +317,76 @@ def _session_started_at(session_id: str) -> float:
         return 0.0
 
 
+def _recent_traffic_chats(*, hours: float = 24.0, cap: int = 5) -> list[str]:
+    """近 N 小时内有真实往来的通道（按最后活跃倒序，封顶 cap 条）。
+
+    单一来源=messages.db 统一通道账本（与 _fetch_stream_msgs 同源）。
+    「真实往来」=有落账消息的 chat_id，双向都算——上次播报过的通道再次
+    播报同样合理（12-14 施工单二：timer/routine/initiative 唤醒装配时
+    预载近期往来流水，播报首条不再白挨关卡二一拦）。ts 是本地 tz-aware
+    ISO 串（_now_iso），字符串 cutoff 比较沿用本模块既有惯例（同偏移量
+    同格式=字典序即时间序）。
+    """
+    try:
+        from domain.lifecycle.clock import now_dt
+        from datetime import timedelta as _td
+        import sqlite3 as _sql
+
+        from domain.messages import _ensure_schema, messages_db_path
+
+        _ensure_schema()
+        cutoff = (now_dt() - _td(hours=hours)).isoformat(timespec="seconds")
+        conn = _sql.connect(str(messages_db_path()))
+        rows = conn.execute(
+            """SELECT chat_id, MAX(ts) AS last_ts FROM messages
+               WHERE chat_id != '' AND ts >= ?
+               GROUP BY chat_id ORDER BY last_ts DESC LIMIT ?""",
+            (cutoff, cap),
+        ).fetchall()
+        conn.close()
+        return [r[0] for r in rows if r[0]]
+    except Exception:
+        logger.debug("recent traffic chats lookup failed", exc_info=True)
+    return []
+
+
+def _inject_recent_traffic_chats(reason: str, session_id: str,
+                                 history: list) -> None:
+    """无事件源 chat 唤醒（timer/routine/initiative）装配近期往来流水。
+
+    2026-12-14 施工单二（zhp 拍板变体 A）：这类 session 天生什么都没看过，
+    模型一发播报必白挨关卡二一拦（12-14 实证：技术报首条被拦、重写重发
+    才过——设计内兜底的结构性误伤）。注入走既有 _inject_chat_stream_block，
+    展示即 mark_channel_viewed=真看过不是假账本；关卡二语义不动：近期
+    往来通道自然通过，冷目标通道仍被拦（「第一条就应该失败」对冷目标保留）。
+
+    WAKE_INJECT_RECENT=off|shadow|on：缺省 shadow 只记日志不注入（影子
+    先行收数，转正后 on）；off=现状。WAKE_INJECT_RECENT_HOURS 控时间窗
+    （缺省 24h；封顶/限幅在 _recent_traffic_chats 与
+    _inject_chat_stream_block 各自的 limit）。
+    """
+    mode = (os.environ.get("WAKE_INJECT_RECENT") or "shadow").strip().lower()
+    if mode == "off":
+        return
+    try:
+        hours = float(os.environ.get("WAKE_INJECT_RECENT_HOURS") or 24.0)
+    except ValueError:
+        hours = 24.0
+    chats = _recent_traffic_chats(hours=hours)
+    logger.info("WAKE_INJECT_RECENT mode=%s reason=%s hours=%.0f chats=%s",
+                mode, reason, hours, [c[:16] for c in chats])
+    if mode != "on" or not chats:
+        return
+    for chat in chats:
+        try:
+            if _inject_chat_stream_block(chat, session_id, history):
+                from domain.lifecycle.channel_views import mark_channel_viewed
+                mark_channel_viewed(chat)
+        except Exception as exc:
+            logger.debug("recent-chat stream injection failed for %s: %s",
+                         chat[:16], exc)
+
+
 def _inject_chat_stream_block(chat_id: str, session_id: str,
                               history: list, *, limit: int = 10) -> bool:
     """注入单通道近期流水 sys 块（会话域一次性，2026-12-02 zhp 收口改制）。
@@ -1006,14 +1076,8 @@ def _wake_digital_life_inner_safe(
         from infrastructure.config import set_current_session_id
         _session_id_token = set_current_session_id(session_id)
 
-        # 睡前提示卡随苏醒重新武装（2026-11-10 zhp：每次变更为苏醒状态后，
-        # rest 都要两段式——首调弹卡补待办，再调才真睡。session 延续<15min
-        # 复用同 id，不摘旧标记的话本次苏醒首次 rest 会直接睡、忘更新待办）。
-        try:
-            from interfaces.tools.action_tools import rearm_pre_rest_card
-            rearm_pre_rest_card(session_id)
-        except Exception:
-            pass
+        # 睡前提示卡不再在这里重新武装（2026-12-12 zhp）：弹不弹卡改由 rest 自己看
+        # 「模型可见上下文里有没有卡」判定（action_tools._should_show_pre_rest_card）。
 
         # Auto-consume events that the wake prompt inlines or resolves.
         # heartbeat returns covered_event_ids: the events whose content was inlined
@@ -1365,6 +1429,16 @@ def _wake_digital_life_inner_safe(
             except Exception as exc:
                 logger.debug("chat_stream injection failed for %s: %s", _stream_chat_id[:16], exc)
 
+        # 无事件源 chat 的唤醒（timer/routine/initiative）：装配时注入本实例
+        # 近期有真实往来的通道流水（2026-12-14 施工单二，zhp 拍板变体 A，
+        # 机制与开关见 _inject_recent_traffic_chats）。
+        if not _wake_chat_ids and reason in ("timer", "routine", "initiative"):
+            try:
+                _inject_recent_traffic_chats(reason, session_id, prev_history)
+            except Exception:
+                logger.debug("WAKE_INJECT_RECENT recent-chat injection failed",
+                             exc_info=True)
+
         # social_feed: zhp 的近况(社交接管拉取的消息摘要) — 不触发 wake, 只是上下文
         try:
             from domain.social.store import render_social_feed
@@ -1584,9 +1658,10 @@ def _wake_digital_life_inner_safe(
                 reset_current_wake_id(_wake_id_token)
             except Exception:
                 pass
-        # 记忆巩固：session 结束后生成 digest —— 后台线程，不占唤醒锁
-        # （2026-12-11 zhp：收尾里的辅助工作必须是异步的。此前同步跑在这里，
-        # 那时唤醒锁还没放，见 _spawn_post_wake_consolidation。）
+        # 记忆收尾记账：session 结束后写 digest 骨架（无模型调用）——后台线程，
+        # 不占唤醒锁（2026-12-11 zhp：收尾里的辅助工作必须是异步的）。模型回顾
+        # （认知裁判 + 段叙事/笔记金字塔）归实例进程的定时回顾 daemon，每半小时
+        # 扫已安静的 session 做一次（见 consolidation_runtime.start_review_daemon）。
         try:
             if _session_db and session_id:
                 _spawn_post_wake_consolidation(_session_db, session_id)
@@ -1644,32 +1719,32 @@ _post_wake_consolidation_threads: List[threading.Thread] = []
 
 
 def _spawn_post_wake_consolidation(session_db: Any, session_id: str) -> threading.Thread:
-    """session 结束后的记忆巩固丢到后台线程，不占唤醒锁。
+    """唤醒收尾只做记账（record_session_digest，无模型调用），丢后台线程不占唤醒锁。
 
-    2026-12-11 zhp：模型休息之后，收尾里的辅助工作必须是异步的，不能卡住
-    后面的输入。此前 consolidate_after_session 同步跑在 _wake_digital_life_inner_safe
-    的 finally 里——那时唤醒锁还没放。它内部带模型调用（认知评估裁判，超时
-    封顶 30s）和嵌入索引：模型已经 rest，锁却被记忆整理占着，期间到达的
-    语音事件要等放锁才被唤醒（当日 36 轮唤醒里 17 轮收尾 31s，逐条实测
-    语音事件等了 12~30s）。调用点在 _wake_digital_life_inner_safe 的 finally，
-    而 wake_digital_life 要等它返回才放锁。
+    2026-12-11 两次定调叠加：
+      · zhp 第一刀：模型休息之后，收尾里的辅助工作必须是异步的，不能卡住
+        后面的输入（此前 consolidate_after_session 同步跑在 finally 里，带着
+        30s 封顶的认知裁判——36 轮唤醒里 17 轮收尾 31s，语音事件等了 12~30s）；
+      · zhp 第二刀（定时回顾）：「这个跑的（模型回顾）可以滞后」——收尾只剩
+        记账（session 骨架行/向量/欠账补齐/旧摘要清理），认知裁判与经历金字塔
+        全部归 consolidation_runtime.start_review_daemon 每半小时扫已安静的
+        session 做一次（每 session 只回顾一次，不再每醒一次重跑）。
 
-    - 上下文整份拷贝（copy_context，与 _run_agent 同一写法）：线程里看到的
-      实例/会话/事务上下文与原同步调用时一致，日志仍带实例标签。
-    - 巩固之间串行：旧实现靠唤醒锁天然先后，这里用独立锁保持先后
-      （FTS 重建、旧摘要清理不互踩），但不再挡住下一轮唤醒。
+    - 上下文整份拷贝（copy_context）：线程里看到的实例/会话上下文与派发时一致。
+    - 记账之间串行（_post_wake_consolidation_lock）：FTS/旧摘要清理不互踩；
+      毫秒级，不挡任何路径。
     - 失败只记日志：后台收尾不能反过来影响已经结束的唤醒。
     """
-    from domain.memory.memory.summaries.consolidation_runtime import consolidate_after_session
+    from domain.memory.memory.summaries.consolidation_runtime import record_session_digest
 
     context = copy_context()
 
     def _run() -> None:
         with _post_wake_consolidation_lock:
             try:
-                context.run(consolidate_after_session, session_db, session_id)
+                context.run(record_session_digest, session_db, session_id)
             except Exception as e:
-                logger.warning("Memory consolidation failed for %s: %s", session_id, e)
+                logger.warning("Memory digest record failed for %s: %s", session_id, e)
 
     _post_wake_consolidation_threads[:] = [
         t for t in _post_wake_consolidation_threads if t.is_alive()

@@ -49,20 +49,37 @@ ATTACH_RE = re.compile(r"^  附件（调 sense_image\(attachment_id\) 或按需�
 REBUILD = {
     "voice_note": "👂 环境语音（没点名唤我）。\n我的听觉信号：{signal}\n{merged}",
     "perception_signal": "👁️ 语音消息（点名/对话延续）。\n我的听觉信号：{signal}\n{merged}",
-    "message": "💬 新消息（私聊）。\n窗口：{window}\n发言：{speaker}\n{delay}\n{atts}",
-    "group_message": "💬 群聊有新消息。\n窗口：{window}\n发言：{speaker}\n{delay}\n{merged}\n{atts}",
+    "message": "💬 新消息。\n窗口：{window}\n发言：{speaker}\n{delay}\n{atts}",
+    "group_message": "💬 有新消息。\n窗口：{window}\n发言：{speaker}\n{delay}\n{merged}\n{atts}",
 }
 
 
 def _classify(text: str) -> str | None:
-    """按结构锚点判 kind；认不出的返回 None（保持原样）。"""
+    """按结构锚点判 kind；认不出的返回 None（保持原样）。
+
+    消息两 kind 的头行 2026-12-11 改过措辞（去掉「私聊/群聊」标注）：新文按
+    头行认，旧文仍按窗口行里的类型标注认。
+    """
     has_signal = SIGNAL_RE.search(text) is not None
     has_window = WINDOW_RE.search(text) is not None
     if has_signal:
         return "voice_note" if ("没有点名" in text or "不点名" in text) else "perception_signal"
     if has_window:
+        if "💬 有新消息。" in text or "💬 群聊有新消息。" in text:
+            return "group_message"
+        if "💬 新消息" in text:
+            return "message"
         return "group_message" if ("，群）" in text or "（群" in text or "群）" in text) else "message"
     return None
+
+
+def _normalize_window(window: str) -> str:
+    """窗口行去掉上一代的类型标注尾（「（私聊）」「，群」）——窗口就是窗口。"""
+    if window.endswith("（私聊）"):
+        return window[: -len("（私聊）")]
+    if window.endswith("，群）"):
+        return window[: -len("，群）")] + "）"
+    return window
 
 
 def rewrite_wake_text(text: str) -> tuple[str, str] | None:
@@ -82,7 +99,7 @@ def rewrite_wake_text(text: str) -> tuple[str, str] | None:
         signal = SIGNAL_RE.search(text).group(1).strip()
         body = body.format(signal=signal, merged=("\n" + merged if merged else ""))
     else:
-        window = WINDOW_RE.search(text).group(1).strip()
+        window = _normalize_window(WINDOW_RE.search(text).group(1).strip())
         speaker = SPEAKER_RE.search(text).group(1).strip()
         parts = [body.format(window=window, speaker=speaker,
                              delay=("\n" + delay if delay else ""),

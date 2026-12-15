@@ -120,6 +120,27 @@ def is_voice_channel(channel: str) -> bool:
     return c.startswith("customer:") and c.endswith("_voice")
 
 
+def is_voice_window_channel(channel: str) -> bool:
+    """判定通道是否属于语音窗家族（customer:*，2026-12-12 zhp：语音通道只和
+    语音通道有关，会话不可能切到飞书去）。壳的语音窗口只渲染这一家族：
+    主人的语音窗（customer:{X}_voice）与客户来电挂的既有窗口（customer:{cid}）
+    都在内。语音会话挂载、语音行落账只认这一族——外部 IM 的会话 ID
+    （飞书/微信的 oc_、ou_…）与内部群（app:group:*）各有各的房间。
+
+    与 is_voice_channel 的分工：那个答「这条通道的话用嘴说吗」（只认
+    _voice 后缀，投递路由用）；这个答「这条通道属于语音窗口吗」（范围）。"""
+    return (channel or "").strip().startswith("customer:")
+
+
+def is_local_window_channel(channel: str) -> bool:
+    """判定通道是否是本机自己约定的窗口通道：语音窗家族（customer:*）或
+    内部群（app:group:*）。本机的入站落账入口只收这两种——外部 IM 的会话 ID
+    是别人家的房间号，不是本机通道（2026-12-12：飞书会话 ID 曾经入口被盖成
+    voice 行，会话重启后跟着它挂到了飞书私聊上）。"""
+    c = (channel or "").strip()
+    return is_voice_window_channel(c) or is_app_group_channel(c)
+
+
 def channel_chat_type(channel: str) -> str:
     """通道的会话类型是通道属性（单一来源=通道 ID 约定）：
     app:group:* → group，其余单聊窗口 → dm。"""
@@ -798,6 +819,8 @@ __all__ = [
     "group_channel_id",
     "group_id_from_channel",
     "is_voice_channel",
+    "is_voice_window_channel",
+    "is_local_window_channel",
     "channel_chat_type",
     "channel_platform",
 ]

@@ -735,6 +735,27 @@ def test_verify_refuses_an_incomplete_staging_dir(stage, tmp_path, capsys):
     assert "备料目录不完整" in capsys.readouterr().err
 
 
+def test_drop_site_packages_also_drops_pth_injected_subdirs(stage, monkeypatch, tmp_path):
+    """site 的 .pth 会把 site-packages 的子目录挂上查找路径（pywin32.pth 挂的
+    win32/、win32/lib/ 就是）——只摘 site 目录本身的话，那些子目录里的真依赖会
+    顶替包里缺的/坏的（2026-12-13 云端实证：runner 装着真 pywin32，verify 的
+    「win32api 可达」验的是 runner 的，不是包里的）。"""
+    import site as site_mod
+
+    fake_sp = tmp_path / "site-packages"
+    injected = fake_sp / "win32like"
+    injected.mkdir(parents=True)
+    for entry in (str(fake_sp), str(injected)):
+        monkeypatch.syspath_prepend(entry)      # 摆成「启动时 site 已经挂上」的样子
+    monkeypatch.setattr(site_mod, "getsitepackages", lambda: [str(fake_sp)])
+    monkeypatch.setattr(site_mod, "ENABLE_USER_SITE", False)
+
+    dropped = stage._drop_site_packages()
+
+    assert dropped == 2, "site 目录和它 .pth 注进来的子目录都要摘掉"
+    assert str(fake_sp) not in sys.path and str(injected) not in sys.path
+
+
 # ──────────────────── 原生扩展（.pyd/.so）逐个核对 ────────────────────
 # 顶层模块核对（③）看不见这一层：Windows 上 pycryptodome 的报错就出在子模块
 # （Crypto.Util._cpuid_c），顶层 Crypto 一直是好的。两个半边：RECORD 登记的

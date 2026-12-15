@@ -307,6 +307,13 @@ class EmployeeConsoleAPIService:
                 entry["tool_name"] = m["name"]
             if m.get("tool_calls"):
                 entry["tool_calls"] = m["tool_calls"]
+            # 思考内容透传（2026-12-11 zhp「执行过程看不到思考」）：存档行的 reasoning
+            # 与 DB 回落路径（session_detail）同名同形。此前这条主路径漏带该键——
+            # 会话存档一落盘，执行过程抽屉的「思考」行整段消失，只有存档尚未写出
+            # 的在飞会话（DB 回落）才看得到。
+            reasoning = m.get("reasoning")
+            if reasoning:
+                entry["reasoning"] = reasoning
             normalized.append(entry)
         return web.json_response({
             "session_id": session_id,

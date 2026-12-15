@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -56,6 +57,53 @@ MAX_RETRY_AFTER_SEC = float(os.getenv("DIGITAL_LIFE_CB_MAX_RETRY_AFTER", "3600")
 # 指纹长度。sha256 前 16 位 hex = 64 bit，区分同一部署里几把 key 绰绰有余，
 # 且明文不出本进程（只在内存里 sha256 一次，指纹落库）。
 _FINGERPRINT_LEN = 16
+
+
+# ── 告警（zhp 2026-12-11「告警最好能显示一下」）────────────────────────────────
+# 熔断是「拦」：触发（trip）让在飞的调用失败；闸口（is_tripped——只有即时唤醒
+# 与定时巡检两个调用方）把新来的事件挡在队列里。此前两处都只写日志，体感是
+# 「喊了没反应，也不说为什么」。告警放在这里=单一归属：谁拦谁报，经告警中心
+# 上壳告警条。告警链路自身出错只配 debug，绝不反过来影响熔断。
+ALERT_KIND = "llm_rate_limited"
+_BLOCK_ALERT_MIN_INTERVAL_S = 60.0   # 闸口告警节流（进程内）：熔断期内巡检每分钟都会撞闸
+_last_block_alert_at: dict[str, float] = {}
+
+
+def _is_hard_failure(reason: str | None) -> bool:
+    """reason 形如 "429:hard:1113"（欠费/套餐失效，等也没用）。"""
+    parts = (reason or "").split(":")
+    return len(parts) >= 2 and parts[1] == "hard"
+
+
+def _cause_text(reason: str | None) -> str:
+    """熔断原因的人话。"""
+    if _is_hard_failure(reason):
+        return "模型账号异常（欠费或套餐失效）"
+    return "模型被限流（并发或频率超限）"
+
+
+def _report(message: str, instance_id: str = "") -> None:
+    try:
+        from infrastructure.observability.alerts import report_alert
+
+        report_alert(ALERT_KIND, message, instance_id)
+    except Exception as exc:  # noqa: BLE001 - 告警是旁路，任何失败都不能影响熔断
+        logger.debug("circuit breaker alert failed: %s", exc)
+
+
+def _alert_blocked(fingerprint: str, reason: str | None, remain_s: float) -> None:
+    """闸口挡下了一次唤醒/巡检：告出来。同一把 key 每分钟至多一条（熔断期内
+    定时巡检每次都撞闸，逐条报只会刷屏；恢复时刻在变，下一条会带新的余量）。"""
+    now = time.monotonic()
+    last = _last_block_alert_at.get(fingerprint)
+    if last is not None and now - last < _BLOCK_ALERT_MIN_INTERVAL_S:
+        return
+    _last_block_alert_at[fingerprint] = now
+    remain = max(1, int(remain_s))
+    _report(
+        f"有新消息在排队，暂时不会回应：{_cause_text(reason)}，"
+        f"约 {remain // 60} 分 {remain % 60:02d} 秒后自动重试"
+    )
 
 
 # ── GLM 429 错误码分类（docs.bigmodel.cn/cn/api/api-code）──────────────────────
@@ -337,6 +385,12 @@ def trip(
             "circuit breaker TRIPPED (fp=%s retry_after=%.0fs expires_at=%s by=%s reason=%s)",
             fp, retry_after_sec, expires_iso, instance_id or "?", reason,
         )
+        _report(
+            f"{_cause_text(reason)}：已暂停到 "
+            f"{datetime.fromtimestamp(new_expires).strftime('%H:%M:%S')}"
+            + ("，需要充值或续费" if _is_hard_failure(reason) else ""),
+            instance_id,
+        )
     except Exception as exc:
         # 熔断是保护机制，自身故障不能阻断 LLM 流程（同 _record_token_usage 的 swallow 策略）。
         logger.debug("circuit breaker trip failed: %s", exc)
@@ -383,6 +437,7 @@ def is_tripped(api_key: str) -> tuple[bool, dict[str, Any]]:
                 fp, row["expires_at"],
             )
             return (False, {})
+        _alert_blocked(fp, row["reason"], expires_ts - now_ts)
         return (True, {
             "expires_at": row["expires_at"],
             "retry_after_sec": row["retry_after_sec"],

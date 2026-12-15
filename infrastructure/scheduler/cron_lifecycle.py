@@ -84,6 +84,15 @@ def _run_l4_tick_inner(instance_id: str, log) -> None:
 
             if _is_wake_in_progress(instance_id):
                 log.debug("L4: wake in progress for %s - skipping tick", instance_id)
+                # 通道收口影子（2026-12-13 zhp「通道提交事件后行为应一致」）：本函数
+                # 设计说明里的「RUNNING 正常 → 注入新事件到会话 + 返回」在这里被短路、
+                # 从未接线——跨进程发射的事件（语音）只能靠敲门+标记文件旁路，合并
+                # 永远不发生。影子只记录「这一拍本会走到收口交付点」，行为零变化；
+                # 转正时在此补交付分支（递进内存池 + 按 preempt_kinds 清单作废在飞）。
+                log.info(
+                    "UNIFIED-DELIVER shadow: wake in progress — unified tick would "
+                    "deliver due events here (shadow, no behavior change)"
+                )
                 raise _SkipL4()
         except ImportError:
             pass

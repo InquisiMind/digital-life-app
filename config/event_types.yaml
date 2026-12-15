@@ -18,9 +18,10 @@ event_types:
     # wake_prompt = 事件层：元数据+必要信息+完整环境，随唤醒 user 消息落会话历史
     # note       = 提示层：per-kind 行为引导 + {notes_block}（payload.notes 随带提示），
     #              装配时现算、不落历史；同类型下次出现旧提示自然消失
+    # 2026-12-11 zhp：去掉写死的「私聊」标注——窗口就是窗口，这个用词不对
     wake_prompt: |-
-      💬 新消息（私聊）。
-      窗口：{chat_id}（私聊）
+      💬 新消息。
+      窗口：{chat_id}
       发言：{sender_name}（{sender_id}）：{text}
       {spoken_delay_block}
       {attachments_block}
@@ -69,9 +70,10 @@ event_types:
     debounce_window_s: 45
     merge_policy: accumulate
     consumption_policy: on_trigger
+    # 2026-12-11 zhp：同 message——去掉写死的「群聊」「群」标注
     wake_prompt: |-
-      💬 群聊有新消息。
-      窗口：{chat_name}（{chat_id}，群）
+      💬 有新消息。
+      窗口：{chat_name}（{chat_id}）
       发言：{sender_name}{sender_position}（{sender_id}）：{text}
       {spoken_delay_block}
       {_merged_texts_block}

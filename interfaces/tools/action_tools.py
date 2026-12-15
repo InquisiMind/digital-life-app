@@ -607,6 +607,9 @@ def _send_feishu_file_messages(
         entry: dict = {"file": f}
         try:
             if not fp.is_file():
+                # 落日志（2026-12-14：此前只进回执不打日志、不发 HTTP——12-14
+                # 上午附件 0/2 判案时零痕迹，只能靠回执反推模型记错文件名）
+                logger.warning("feishu file send: 文件不存在 file=%r", f)
                 entry.update(ok=False, error=f"文件不存在: {fp}")
                 results.append(entry)
                 continue
@@ -2209,6 +2212,11 @@ def _summarize_current_session_outputs() -> str:
         return ""
 
 
+# 提示卡标题行。rest 闸靠它在模型可见上下文里认「提示卡还在不在」（见
+# _rest_card_in_context）——标题和判定必须同源，改文案只改这一处。
+PRE_REST_CARD_HEAD = "## 🌙 睡前提示卡（rest 前 30 秒扫一眼，决定要不要补一刀）"
+
+
 def _build_pre_rest_card() -> str:
     """睡前的简短提示卡：让模型在 rest 前扫一眼"是否还有该改/该记的事"。
 
@@ -2356,7 +2364,7 @@ def _build_pre_rest_card() -> str:
     if not parts:
         return ""
 
-    return "## 🌙 睡前提示卡（rest 前 30 秒扫一眼，决定要不要补一刀）\n\n" + "\n".join(parts)
+    return PRE_REST_CARD_HEAD + "\n\n" + "\n".join(parts)
 
 
 def _upcoming_alarm_lines() -> list[str]:
@@ -2390,13 +2398,13 @@ def _upcoming_alarm_lines() -> list[str]:
     return []
 
 
-# 每次苏醒后至多展示一次提示卡——第一次调 rest 弹卡让模型先看，
-# 第二次调（任意参数）视为已确认，直接进 sleep，不再二次打扰。
-# key = session_id；唤醒路径 rearm_pre_rest_card() 摘除当前 sid 的标记
-# （2026-11-10 zhp：session 延续<15min 复用同 id，旧闸"一次 session 一次"
-# 导致延续 session 里第二次起的 rest 直接睡、睡前忘了更新待办——
-# 正确语义是每次变更为苏醒状态后都重新武装，两段式休息）。
-_rest_card_shown_sessions: set[str] = set()
+# 睡前提示卡闸（2026-12-12 zhp 改判据）：弹不弹卡看「模型这次看到的上下文里
+# 有没有提示卡」——有（看过、且还没被压缩掉）就直接睡，没有就弹卡。
+# 不再按 session 记"弹过没有"：session 延续横跨多次苏醒，卡被压成 {CMP} 指针后
+# 模型其实看不到，旧标记却放行 → 睡前待办忘了更新（2026-11-10 的老问题，当时
+# 用"每次唤醒重新弹"兜，代价是频繁对话里每次唤醒都多一轮 + 一整张卡）。
+# 判定材料 = agent._chat 发布的压缩后上下文（runtime_context.get_model_context）；
+# 拿不到（不是从唤醒循环分派来的）一律弹卡。
 
 
 def _get_request_session_id(**kwargs) -> str:
@@ -2404,13 +2412,28 @@ def _get_request_session_id(**kwargs) -> str:
     return str(kwargs.get("session_id") or "")
 
 
-def rearm_pre_rest_card(session_id: str) -> None:
-    """苏醒时重置提示卡闸：摘除该 session 的"已展示"标记。
+PRE_REST_PREVIEW_MARK = '"preview": true'
 
-    由 scheduler 唤醒路径在确定 session_id 后调用（对齐 reset_exec_counter
-    先例）——session 延续复用同 id 时旧标记不再豁免本次苏醒的首次 rest。
+
+def _rest_card_in_context(session_id: str) -> bool:
+    """模型这次决定调 rest 时，它看到的上下文里是否已有提示卡。
+
+    两条认法，任一命中即算：
+      - 任意未压缩的工具结果正文里有提示卡标题（rest 预览、或 recall_tool_result
+        取回的原文都算）；
+      - 未压缩的 rest 结果是预览（``"preview": true``）——卡为空时预览结果里
+        没有卡文，靠它兜住，否则空卡会无限预览、永远睡不下去。
     """
-    _rest_card_shown_sessions.discard(str(session_id or ""))
+    from domain.lifecycle.runtime_context import get_model_context
+    from infrastructure.ai.tool_compaction import has_live_tool_result
+
+    ctx = get_model_context(session_id)
+    if not ctx:
+        return False
+    return (
+        has_live_tool_result(ctx, needle=PRE_REST_CARD_HEAD)
+        or has_live_tool_result(ctx, name="rest", needle=PRE_REST_PREVIEW_MARK)
+    )
 
 
 def _should_show_pre_rest_card(args: Dict[str, Any], **kwargs) -> bool:
@@ -2418,21 +2441,12 @@ def _should_show_pre_rest_card(args: Dict[str, Any], **kwargs) -> bool:
 
     逻辑：
       - 显式 confirm=true → 直接睡（不展示）
-      - 本次苏醒已展示过提示卡 → 直接睡（避免重复打扰）
-      - 其它 → 展示（本次苏醒首次调用；闸随每次唤醒 rearm）
+      - 模型可见上下文里已有提示卡 → 直接睡（不重复打扰）
+      - 其它 → 展示
     """
     if bool(args.get("confirm")):
         return False
-    sid = _get_request_session_id(**kwargs)
-    if sid and sid in _rest_card_shown_sessions:
-        return False
-    return True
-
-
-def _mark_pre_rest_card_shown(**kwargs) -> None:
-    sid = _get_request_session_id(**kwargs)
-    if sid:
-        _rest_card_shown_sessions.add(sid)
+    return not _rest_card_in_context(_get_request_session_id(**kwargs))
 
 
 def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
@@ -2440,8 +2454,8 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
 
     机制要点：
       - until/hours 新建闹钟；reuse 复用现有 timer（±10min 重叠检测会提示 id）
-      - 首次调用返睡前提示卡（per-session 一次，rearm_pre_rest_card 重设闸）；
-        再次任意调用或 confirm=true 真睡
+      - 模型可见上下文里没有提示卡时首调返提示卡（见 _should_show_pre_rest_card）；
+        上下文里已有卡、或 confirm=true → 直接真睡
       - 静眠 = 不设闹钟，WaitIntent(EVENT) 等外部事件
       - mental_context 落在闹钟 payload，写入方式由 mental_mode 决定
         （replace=整条替换 / append=忠实拼接，不带留言零写盘）
@@ -2455,8 +2469,8 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
     # 三种语义：
     #   until=<ISO8601>          新建/覆盖闹钟，到点唤醒
     #   reuse=<alarm_id>         复用现有 timer 闹钟（重叠场景）
-    #   都不传                   首次=提示卡预览；再次/confirm=true=静眠（无闹钟，
-    #                           等外部事件唤醒——事件到达时 _wake_or_inject 会拉起）
+    #   都不传                   上下文里没卡=提示卡预览；已有卡/confirm=true=静眠
+    #                           （无闹钟，等外部事件唤醒——事件到达时 _wake_or_inject 会拉起）
     until = (args.get("until") or "").strip()
     hours = args.get("hours")
     reuse_raw = args.get("reuse")
@@ -2469,10 +2483,11 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
     mental_mode = (args.get("mental_mode") or "replace").strip().lower()
     if mental_mode not in ("replace", "append"):
         mental_mode = "replace"
-    # 提示卡展示逻辑：每次苏醒至多展示一次（闸随唤醒 rearm，见 rearm_pre_rest_card）。
-    # 第一次调 rest（不管 until / reuse / 都重叠场景）→ 返回提示卡 + mark shown
-    # 第二次调（任意参数 / 甚至不带 confirm）→ 直接真睡
-    # 显式 confirm=true 视为"模型已确认"→ 直接睡，跳过预览
+    # 提示卡展示逻辑（见 _should_show_pre_rest_card）：模型可见上下文里还没有
+    # 提示卡时，第一次调 rest（until / reuse / 重叠场景都一样）→ 返回提示卡预览；
+    # 上下文里已有卡（本次苏醒看过、还没被压缩掉）→ 直接真睡。
+    # 显式 confirm=true 视为"模型已确认"→ 直接睡，跳过预览。
+    # 真睡的返回不带卡：模型睡下那一刻看不到这份返回，塞了只占历史。
     show_card = _should_show_pre_rest_card(args, **kwargs)
     # 处理 reuse（可能是 int 或 str）
     reuse_id: int = 0
@@ -2526,8 +2541,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
 
         target_fire_at = target_alarm.get("fire_at") or ""
         if show_card:
-            # 首次调用：预览模式，返回提示卡 + mark shown
-            _mark_pre_rest_card_shown(**kwargs)
+            # 上下文里还没有提示卡：预览模式，返回提示卡
             existing_payload_preview = {}
             try:
                 import json as _j_preview
@@ -2598,7 +2612,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "existing_reason": existing_payload.get("reason", ""),
             "mental_context": effective_mental,
             "message": f"复用 timer 闹钟 #{reuse_id}（{target_fire_at}），已结束 session",
-            "pre_rest_card": _build_pre_rest_card() or None,
         })
 
     # ─── 路径 B：解析 until/hours 设新闹钟 ───
@@ -2616,9 +2629,10 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
         except Exception:
             return registry.tool_error("hours must be a number")
 
-    # 设计: 第一次 rest() 无参 = 看"睡前提示卡", 模型拿到后处理再决定怎么睡。
-    # 之前这里永远只返 preview（把模型往 reuse/until 上逼——没事也得硬编个时间）；
-    # 现在第二次无参调用（或 confirm=true）→ 静眠真睡：不设闹钟，等外部事件唤醒。
+    # 设计: 上下文里还没有提示卡时 rest() 无参 = 看"睡前提示卡", 模型拿到后处理
+    # 再决定怎么睡。之前这里永远只返 preview（把模型往 reuse/until 上逼——没事也
+    # 得硬编个时间）；现在上下文里已有卡后的无参调用（或 confirm=true）→ 静眠
+    # 真睡：不设闹钟，等外部事件唤醒。
     if target_dt is None and not show_card:
         aid = get_current_affair()
         if aid:
@@ -2644,11 +2658,9 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                 "已进入休息（未设闹钟）。有新消息、任务指派或日程闹钟时会自然唤醒——"
                 "没事的时候不必硬给自己设一个时间。"
             ),
-            "pre_rest_card": _build_pre_rest_card() or None,
         })
 
     if target_dt is None:
-        _mark_pre_rest_card_shown(**kwargs)
         existing_timers = list_pending_alarms("timer")
         import json as _j_hint
         timer_lines = []
@@ -2718,7 +2730,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
         except Exception:
             continue
 
-    # 重叠 → 返回提示信息。若本 session 还没展示过提示卡，附带 pre_rest_card
+    # 重叠 → 返回提示信息。若模型上下文里还没有提示卡，附带 pre_rest_card
     # 让模型先扫一眼要不要补 todo/project，处理完再 reuse 或换时间。
     if overlap_alarm_id:
         overlap_msg = (
@@ -2730,7 +2742,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             f"→ 换个时间 → rest(until='')"
         )
         if show_card:
-            _mark_pre_rest_card_shown(**kwargs)
             return _j({
                 "preview": True,
                 "overlap": True,
@@ -2744,12 +2755,11 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
                     f"或 rest(until='换的时间')。"
                 ),
             })
-        # 已展示过提示卡 → 直接返 overlap error（让模型选 reuse 或换时间，重复调不会卡）
+        # 上下文里已有提示卡 → 直接返 overlap error（让模型选 reuse 或换时间，重复调不会卡）
         return registry.tool_error(overlap_msg)
 
-    # until 路径：首次调（未展示提示卡）→ 预览；显式 confirm=true / 已展示 → 真睡
+    # until 路径：上下文里还没有提示卡 → 预览；已有卡 / 显式 confirm=true → 真睡
     if show_card:
-        _mark_pre_rest_card_shown(**kwargs)
         return _j({
             "preview": True,
             "will_set_until": target_iso,
@@ -2757,7 +2767,7 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "message": (
                 f"⏸️ 预览：将在 {target_iso} 休息（新建 timer 闹钟）。"
                 "看完提示卡决定要不要补 todo/project 的事，处理完再调 "
-                f"rest(until='{target_iso}') 真睡——同一个 session 第二次调直接进入休息。"
+                f"rest(until='{target_iso}') 真睡。"
             ),
         })
 
@@ -2784,7 +2794,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "wake_at": target_iso,
             "mental_context": mental,
             "message": sleep_msg,
-            "pre_rest_card": _build_pre_rest_card() or None,
         })
 
     intent = WaitIntent(
@@ -2816,7 +2825,6 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
         "wake_at": target_iso,
         "mental_context": mental,
         "message": sleep_msg,
-        "pre_rest_card": _build_pre_rest_card() or None,
     })
 
 
@@ -2828,8 +2836,9 @@ registry.register(
         "description": (
             "休息——设闹钟或静眠 + 结束 session（闹钟走 until/reuse 参数，详见参数说明）。"
             "收尾动作：睡前先把待办状态修正到位（做完的勾掉、新后续补成待办），再休息。"
-            "两步式：首次调用返回睡前提示卡（待办/灵感/闹钟清单），处理完再次调用"
-            "（或 confirm=true）才真睡。设了闹钟到点醒（期间新消息/任务指派会提前醒）；"
+            "两步式：本次上下文里还没有睡前提示卡时，首次调用返回提示卡（待办/灵感/"
+            "闹钟清单），处理完再次调用（或 confirm=true）才真睡；上下文里已有提示卡"
+            "则直接真睡。设了闹钟到点醒（期间新消息/任务指派会提前醒）；"
             "静眠等新消息/任务/闹钟自然醒。"
         ),
         "parameters": {
@@ -2862,8 +2871,8 @@ registry.register(
                     "default": False,
                     "description": (
                         "显式跳过提示卡、直接真睡。default=false。一般不用传——"
-                        "第二次调 rest（任意参数）也会自动真睡（系统记忆同 session 已展示过）。"
-                        "仅在极少数场景（已处理完毕、希望一次调用直接睡）传 confirm=true。"
+                        "上下文里已有提示卡时再调 rest 会自动真睡。"
+                        "仅在还没看过提示卡、又确定已处理完毕时传 confirm=true。"
                     ),
                 },
             },

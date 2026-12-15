@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 
@@ -204,61 +206,212 @@ def test_card_header_always_starts_with_moon_emoji_when_nonempty(isolated_instan
         "domain.lifecycle.alarms.list_pending_alarms", lambda *a, **kw: [], raising=False
     )
 
-    from interfaces.tools.action_tools import _build_pre_rest_card
+    from interfaces.tools.action_tools import PRE_REST_CARD_HEAD, _build_pre_rest_card
     out = _build_pre_rest_card()
     assert "🌙 睡前提示卡" in out
+    # 闸靠这一行标题在模型上下文里认卡——建卡用的标题必须就是闸找的那一行
+    assert out.startswith(PRE_REST_CARD_HEAD)
 
 
-# ── 提示卡闸语义（2026-11-10 zhp：每次苏醒后两段式休息）───────────────────
-# 旧闸按 session_id 只弹一次；session 延续（上轮结束<15min 复用同 id）横跨
-# 多次苏醒，第二次起的 rest 直接睡 → 睡前提示卡不弹、待办忘了更新。
-# 终态：闸随每次唤醒 rearm——苏醒后首次 rest 弹卡，再调才真睡。
+# ── 提示卡闸语义（2026-12-12 zhp：按「模型可见上下文里有没有卡」判定）─────────
+# 旧闸按 session 记"弹过没有"（每次唤醒重置）：频繁对话里每次唤醒都要多跑一轮
+# + 重发一整张卡；更早的"一个 session 只弹一次"则会在卡被压缩掉之后照样放行
+# ——模型没看到卡就睡了。新判据 = agent._chat 发布的压缩后上下文
+# （runtime_context.get_model_context）里还有没有提示卡。
+
+
+def _card() -> str:
+    from interfaces.tools.action_tools import PRE_REST_CARD_HEAD
+
+    return PRE_REST_CARD_HEAD + "\n\n📋 待办：1 in_progress"
+
+
+def _preview_json() -> str:
+    """rest 预览结果的落库形态（与 handler 返回的字符串同形）。"""
+    return json.dumps({"preview": True, "pre_rest_card": _card()}, ensure_ascii=False)
+
+
+def _tool_row(content: str, *, name: str = "rest", tid: str = "call_1") -> dict:
+    return {"role": "tool", "tool_call_id": tid, "name": name, "content": content}
+
+
+def _pointer(content: str, *, name: str = "rest", tid: str = "call_1") -> str:
+    """把一条结果压成 agent 真实的 {CMP} 指针形态。"""
+    from infrastructure.ai.tool_compaction import render_tool_pointer
+
+    return render_tool_pointer(name, content, tid)
 
 
 @pytest.fixture
-def clean_gate(monkeypatch):
-    """隔离闸集合，防跨测试污染。"""
+def model_ctx(monkeypatch):
+    """隔离模型可见上下文（ContextVar）+ 固定提示卡正文；结束复位。"""
+    from domain.lifecycle import runtime_context as rc
     from interfaces.tools import action_tools as at
 
-    monkeypatch.setattr(at, "_rest_card_shown_sessions", set())
-    return at
+    token = rc.set_model_context("", ())
+    monkeypatch.setattr(at, "_build_pre_rest_card", _card)
+    yield rc
+    rc.reset_model_context(token)
 
 
-def test_gate_two_step_rest_within_one_wake(clean_gate):
-    """本次苏醒内：首次调 rest 弹卡，第二次不再打扰（防重复打扰保留）。"""
-    assert clean_gate._should_show_pre_rest_card({}, session_id="s1") is True
-    clean_gate._mark_pre_rest_card_shown(session_id="s1")
-    assert clean_gate._should_show_pre_rest_card({}, session_id="s1") is False
+@pytest.fixture
+def rest_env(monkeypatch, model_ctx):
+    """rest handler 的外围依赖全部打桩：不碰真实闹钟/事务库。"""
+    monkeypatch.setattr("domain.lifecycle.alarms.list_pending_alarms", lambda *a, **k: [])
+    monkeypatch.setattr("domain.lifecycle.alarms.set_alarm", lambda *a, **k: None)
+    monkeypatch.setattr("domain.lifecycle.affairs.runtime.update_affair", lambda *a, **k: None)
+    monkeypatch.setattr("domain.lifecycle.affairs.runtime.set_wait_intent", lambda *a, **k: None)
+    monkeypatch.setattr("domain.lifecycle.runtime_context.get_current_affair", lambda: None)
+    return model_ctx
 
 
-def test_gate_rearms_on_wake_for_continuation_session(clean_gate):
-    """回归核心：session 延续复用同 id，唤醒 rearm 后必须重新弹卡。"""
-    clean_gate._mark_pre_rest_card_shown(session_id="s1")
-    # 模拟 scheduler 唤醒路径（同 session_id 延续）
-    clean_gate.rearm_pre_rest_card("s1")
-    assert clean_gate._should_show_pre_rest_card({}, session_id="s1") is True, (
-        "苏醒 rearm 后同 session 的首次 rest 必须重新弹卡（否则延续 session 里"
-        "第二次起的 rest 直接睡、睡前忘了更新待办）"
+# …… 判定函数本身
+
+
+def test_gate_shows_card_when_context_unavailable(model_ctx):
+    """拿不到模型上下文（不是从唤醒循环分派来的）→ 一律弹卡。"""
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    assert _should_show_pre_rest_card({}, session_id="s-none") is True
+
+
+def test_gate_shows_card_when_context_has_no_card(model_ctx):
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    model_ctx.set_model_context("s1", [
+        {"role": "user", "content": "在吗"},
+        _tool_row("ok", name="todo", tid="call_7"),
+    ])
+    assert _should_show_pre_rest_card({}, session_id="s1") is True
+
+
+def test_gate_direct_sleep_while_card_live_in_context(model_ctx):
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    model_ctx.set_model_context("s1", [_tool_row(_preview_json())])
+    assert _should_show_pre_rest_card({}, session_id="s1") is False
+
+
+def test_gate_reprompts_when_card_is_compacted_to_pointer(model_ctx):
+    """回归核心：卡被压成 {CMP} 指针（模型已看不到）→ 必须重新弹卡。"""
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    pointer = _pointer(_preview_json())
+    assert _card().splitlines()[0] not in pointer      # 前提：指针里确实没有卡文
+    model_ctx.set_model_context("s1", [_tool_row(pointer)])
+    assert _should_show_pre_rest_card({}, session_id="s1") is True
+
+
+def test_gate_other_session_context_is_ignored(model_ctx):
+    """别的会话的上下文不能拿来放行本会话。"""
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    model_ctx.set_model_context("s1", [_tool_row(_preview_json())])
+    assert _should_show_pre_rest_card({}, session_id="s2") is True
+    assert _should_show_pre_rest_card({}, session_id="") is True
+
+
+def test_gate_confirm_always_skips_card(model_ctx):
+    from interfaces.tools.action_tools import _should_show_pre_rest_card
+
+    assert _should_show_pre_rest_card({"confirm": True}, session_id="nobody") is False
+    model_ctx.set_model_context("s1", [_tool_row(_preview_json())])
+    assert _should_show_pre_rest_card({"confirm": True}, session_id="s1") is False
+
+
+# …… rest 工具行为
+
+
+def test_rest_previews_once_then_sleeps_while_card_in_context(rest_env):
+    """同一次苏醒内：首调弹卡；卡还在模型上下文里时再调直接睡，不再弹。"""
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    first = json.loads(_handle_rest({}, session_id="s1"))
+    assert first["preview"] is True
+    assert first["pre_rest_card"] == _card()
+
+    # 模型看到了上面这条预览——这就是它决定再调 rest 时手里的上下文
+    rest_env.set_model_context("s1", [
+        {"role": "user", "content": "在吗"},
+        _tool_row(json.dumps(first, ensure_ascii=False)),
+    ])
+    second = json.loads(_handle_rest({}, session_id="s1"))
+    assert second.get(_BLOCK_SENTINEL) is True
+    assert second.get("silent") is True
+    assert "preview" not in second
+    assert "pre_rest_card" not in second
+
+
+def test_rest_reprompts_after_card_is_compacted_away(rest_env):
+    """回归核心：上次弹的卡已被压缩（模型看不到了）→ 这次 rest 重新弹卡。"""
+    from interfaces.tools.action_tools import _handle_rest
+
+    rest_env.set_model_context("s1", [
+        {"role": "user", "content": "在吗"},
+        _tool_row(_pointer(_preview_json())),
+    ])
+    out = json.loads(_handle_rest({}, session_id="s1"))
+    assert out.get("preview") is True
+    assert out["pre_rest_card"] == _card()
+
+
+def test_rest_empty_card_preview_does_not_loop(rest_env, monkeypatch):
+    """卡为空（没事可报）时预览结果里没有卡文——靠"这是 rest 预览"兜住，
+    否则空卡会无限预览、模型永远睡不下去。"""
+    from interfaces.tools import action_tools as at
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    monkeypatch.setattr(at, "_build_pre_rest_card", lambda: "")
+    first = json.loads(_handle_rest({}, session_id="s1"))
+    assert first["preview"] is True
+    assert first.get("pre_rest_card") is None
+
+    rest_env.set_model_context("s1", [_tool_row(json.dumps(first, ensure_ascii=False))])
+    second = json.loads(_handle_rest({}, session_id="s1"))
+    assert second.get(_BLOCK_SENTINEL) is True, "空卡预览之后必须放行真睡"
+
+
+def test_rest_counts_recalled_card_as_seen(rest_env):
+    """模型主动 recall_tool_result 取回过提示卡原文 = 看得到，不重复弹。"""
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    rest_env.set_model_context("s1", [
+        _tool_row(_preview_json(), name="recall_tool_result", tid="call_9"),
+    ])
+    out = json.loads(_handle_rest({}, session_id="s1"))
+    assert out.get(_BLOCK_SENTINEL) is True
+
+
+def test_rest_confirm_skips_card_without_context(rest_env):
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    out = json.loads(_handle_rest({"confirm": True}, session_id="nobody"))
+    assert out.get(_BLOCK_SENTINEL) is True
+
+
+def test_rest_real_sleep_results_carry_no_card(rest_env, monkeypatch):
+    """真睡的返回不再带卡：模型睡下那一刻看不到这份返回，带着只占历史
+    （真机主实例存量 2989 条、每条约 800 字）。"""
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    cases = {
+        "静眠": {"confirm": True},
+        "新建闹钟": {"until": "2099-01-01T09:00:00+08:00", "confirm": True},
+    }
+    for label, args in cases.items():
+        raw = _handle_rest(args, session_id="s1")
+        data = json.loads(raw)
+        assert data.get(_BLOCK_SENTINEL) is True, label
+        assert "pre_rest_card" not in data, label
+        assert "pre_rest_card" not in raw and _card().splitlines()[0] not in raw, label
+
+    # 复用闹钟路径
+    monkeypatch.setattr(
+        "domain.lifecycle.alarms.list_pending_alarms",
+        lambda *a, **k: [{"id": 171, "fire_at": "2099-01-01T09:00:00+08:00", "payload_json": "{}"}],
     )
-
-
-def test_gate_confirm_always_skips_card(clean_gate):
-    """显式 confirm=true 恒直睡，rearm 不影响。"""
-    clean_gate._mark_pre_rest_card_shown(session_id="s1")
-    clean_gate.rearm_pre_rest_card("s1")
-    assert clean_gate._should_show_pre_rest_card(
-        {"confirm": True}, session_id="s1") is False
-
-
-def test_gate_rearm_unknown_sid_is_harmless(clean_gate):
-    """rearm 未知/空 sid 不炸不误伤他 session。"""
-    clean_gate._mark_pre_rest_card_shown(session_id="s1")
-    clean_gate.rearm_pre_rest_card("s2")
-    clean_gate.rearm_pre_rest_card("")
-    assert clean_gate._should_show_pre_rest_card({}, session_id="s1") is False
-
-
-def test_gate_per_session_isolation(clean_gate):
-    """不同 session 互不影响。"""
-    clean_gate._mark_pre_rest_card_shown(session_id="s1")
-    assert clean_gate._should_show_pre_rest_card({}, session_id="s2") is True
+    raw = _handle_rest({"reuse": 171, "confirm": True}, session_id="s1")
+    data = json.loads(raw)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert data.get("reused_alarm_id") == 171
+    assert "pre_rest_card" not in data
