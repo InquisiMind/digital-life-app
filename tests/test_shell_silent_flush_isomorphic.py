@@ -12,11 +12,18 @@
 根修：提取共享 renderSilentFlush(sm,speaker,ts)，活帧改读 m.silent_meta，
 两条路径调用同一函数=同构有保证。
 
+2026-12-11 再进一步（zhp「走单入口」）：壳页面账本行上屏收成单入口——实时帧
+（event_sent）不再自己渲染，只催通道投影；活/历史「两处调用同一函数」收成
+「只有 _histMsgEl 一处调用」。折叠的原料也随之改读账本行（落账时随 meta_json
+存档、投影端点包在 meta.silent 下），不再依赖帧里的 silent_meta。行为护栏见
+test_shell_voice_row_single_entry.py。
+
 契约（本测试守卫）：
   1. 内联 JS 语法完好（node --check，同 test_shell_voice_event_instance_guard）；
-  2. 引擎下行键=_down["silent_meta"]，前端活路径读 m.silent_meta（键闭环）；
-  3. 活（dispatchVoiceEvent event_sent）与历史投影（_histMsgEl）都调
-     renderSilentFlush，且不再各自内联 clean 折叠实现；
+  2. 引擎落账把 silent_meta 存进 meta_json、投影端点包到 meta.silent 下、
+     页面唯一渲染入口 _histMsgEl 读 it.meta.silent（键闭环，全在账本一侧）；
+  3. renderSilentFlush 只有一个调用点（_histMsgEl），活帧不再调，且不再各自
+     内联 clean 折叠实现；
   4. 行为一致：同一 silent_meta 喂进 renderSilentFlush——气泡只含
      （近期+触发句）剥前缀/时间戳后的文本，引用块吃背景行，
      返回头句/[背景]/（←触发句）等汇总标记一律不进气泡（用 2026-11-11
@@ -86,36 +93,40 @@ def test_inline_js_syntax_intact():
     assert not bad, "内联 JS 语法检查失败：" + "; ".join(bad)
 
 
-def test_engine_downlink_key_is_snake():
-    """引擎 event_sent 下行必须带 silent_meta（snake）——前端活路径读的就是它。"""
+def test_engine_still_downlinks_silent_meta():
+    """引擎 event_sent 下行仍带 silent_meta（voice-console 等旧调试页在用）；
+    落账同一份进了 meta_json——app-shell 的原料是后者（见下一条）。"""
     src = ENGINE.read_text(encoding="utf-8")
     assert '_down["silent_meta"] = silent_meta' in src, "引擎下行缺 silent_meta 键"
     assert "meta_json=(json.dumps(silent_meta" in src, "落账 meta_json 未随 silent_meta 存档"
 
 
 def test_projection_wraps_meta_under_silent():
-    """channel_history 投影把 silent meta 挂在 meta.silent 下（历史路径读法）。"""
+    """channel_history 投影把 silent meta 挂在 meta.silent 下（页面唯一渲染入口的读法）。"""
     src = ROUTES.read_text(encoding="utf-8")
     assert '_meta_out["silent"] = _rest' in src
 
 
-def test_live_path_reads_engine_key():
-    """活路径必须读 m.silent_meta（引擎真实键）——此前读 silentMeta 恒 undefined。"""
+def test_single_renderer_reads_ledger_meta():
+    """单入口：折叠原料只读账本行的 meta.silent（_histMsgEl）；活帧不再消费
+    m.silent_meta——帧只催投影，不渲染（2026-12-11 zhp「走单入口」）。"""
     html = _html()
-    assert re.search(r'const sm=m\.silent_meta\|\|m\.silentMeta;', html), \
-        "event_sent 活路径未读 m.silent_meta（键名不匹配=整段原文分支恒命中）"
+    assert "const sm=it.meta&&it.meta.silent;" in html, "_histMsgEl 未读账本行 meta.silent"
+    assert "m.silent_meta" not in html, "活帧不应再消费 silent_meta 自己渲染"
 
 
-def test_both_paths_call_shared_flush_fn():
-    """活（dispatchVoiceEvent）与历史投影（_histMsgEl）都必须调共享 renderSilentFlush，
-    且不再各自内联 clean 折叠实现（单实现=同构有保证）。"""
+def test_shared_flush_fn_has_single_call_site():
+    """renderSilentFlush 的调用点只剩 _histMsgEl 一处（定义 + 1 处调用）；活帧
+    （dispatchVoiceEvent event_sent）不再调；不再各自内联 clean 折叠实现。"""
     html = _html()
     calls = html.count("renderSilentFlush(sm,")
-    assert calls >= 2, f"活/历史两处都须调 renderSilentFlush，现仅 {calls} 处"
-    live = html.find("case \"event_sent\"")
+    assert calls == 2, f"应为「定义 1 处 + _histMsgEl 调用 1 处」，现 {calls} 处"
     hist = html.find("function _histMsgEl(")
-    assert live > 0 and hist > 0 and html.find("renderSilentFlush(sm,", live) > 0 \
-        and html.find("renderSilentFlush(sm,", hist) > 0, "两处调用点缺失（活/历史）"
+    assert hist > 0 and html.find("renderSilentFlush(sm,", hist) > 0, "_histMsgEl 调用点缺失"
+    live = html.find('case "event_sent"')
+    live_end = html.find('case "draft_state"', live)
+    assert 0 < live < live_end and "renderSilentFlush(" not in html[live:live_end], \
+        "活帧仍在自己渲染静默注入（单入口被破坏）"
     # 单实现：内联 clean 折叠助手只剩共享函数里那一份
     inline_clean = re.findall(r"const clean=arr=>\(arr\|\|\[\]\)\.map", html)
     assert len(inline_clean) == 1, f"clean 折叠助手应只存在于 renderSilentFlush 内，现 {len(inline_clean)} 份"

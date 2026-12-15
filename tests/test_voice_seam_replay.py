@@ -47,10 +47,16 @@ def cfg(tmp_path, monkeypatch):
     )
 
 
-def _setup(cfg) -> tuple[WebVoiceSession, list, _FakeVAD]:
+def _setup(cfg, *, reopen: bool = False) -> tuple[WebVoiceSession, list, _FakeVAD]:
     pushed: list = []
     session = _make_session(cfg, pushed)
     session._doubao_ready = True
+    if not reopen:
+        # 窗口类用例（B1~B3）只喂帧测武装/扣住/补播，不测补开：把补开退避拨满，
+        # 后台补开线程根本不起。此前它每帧起一个线程去真连火山（空凭据握手
+        # 400），迟到的 asr_broken 告警还会漏进后面的用例（2026-12-12）。
+        session._reopen_fail_streak = 6
+        session._last_reopen_fail_at = time.time()
     session.start()
     fake_vad = _FakeVAD()
     session._vad = fake_vad
@@ -64,7 +70,7 @@ def test_ring_replay_from_onset_on_reopen(cfg):
     回放喂入 = 环[锚-38400B:] = 全部断流期帧（余量裁到环首）；旧 preroll
     契约（喂序=断流帧→实时帧、preroll 清空）保持不变。
     """
-    session, pushed, fake_vad = _setup(cfg)
+    session, pushed, fake_vad = _setup(cfg, reopen=True)
     log: list = []
     gate = threading.Event()
 
@@ -100,7 +106,7 @@ def test_long_silence_gap_replay_not_truncated_by_preroll(cfg):
     旧实现只有 3s preroll，句头超出即丢（11:24:08 吞句根因）。环账 120s，
     锚-1.2s 起回放——静音帧也全程在环，回放长度=锚位-余量到环尾。
     """
-    session, pushed, fake_vad = _setup(cfg)
+    session, pushed, fake_vad = _setup(cfg, reopen=True)
     log: list = []
 
     # 先走一轮人声→静默→关流（复用省计费刀的既有判定，直接摘流模拟关流后态）

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from unittest.mock import patch
@@ -1293,11 +1294,16 @@ def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
 # ── 自动静默（2026-11-10 zhp 拍板 60s；接线修复回归：周期节拍驱动）────────
 
 
-def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog):
+def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog, monkeypatch, tmp_path):
     """模型超过阈值未说话 → _flush_tick 周期检查自动进入（原实现只在用户
-    说话投递时顺带查，闲置永不触发="没生效"根因）。"""
+    说话投递时顺带查，闲置永不触发="没生效"根因）。
+    2026-12-11 zhp 四模式：对话闲置回「选定的闲置档」，没选过=缺省值守
+    （此前一律回聆听档）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
+    monkeypatch.setattr(type(session), "_rest_mode_path",
+                        lambda self: tmp_path / "voice_rest.json")
+    monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: False)
     session.note_agent_reply("最后一轮语音回复。")
     # 刚说过话 → 不进入
     session._flush_tick()
@@ -1309,10 +1315,29 @@ def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog):
     with caplog.at_level(logging.INFO):
         session._flush_tick()
     assert session._in_silent()
-    assert session._silent_persist is False        # 一次性静默（非值守模式）
+    assert session._silent_persist is True         # 回选定闲置档：缺省值守
     note = [m for m in pushed if isinstance(m, dict) and m.get("type") == "silent_enter"][-1]
     assert "自动静默" in note["note"]              # 前端提示 + 日志观测点（zhp）
     assert "自动静默" in caplog.text
+
+
+def test_auto_silent_returns_to_selected_rest_mode(cfg, marker, monkeypatch, tmp_path):
+    """人选过聆听 → 对话闲置回聆听（闲置档选一次记住，2026-12-11 zhp）；
+    自动回档不算「选」——不改动记住的那一档（值守→聆听只能人选/模型选）。"""
+    session = _make_session(cfg, [])
+    monkeypatch.setattr(type(session), "_rest_mode_path",
+                        lambda self: tmp_path / "voice_rest.json")
+    monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: False)
+    session.enter_silent_period(minutes=0, persist=False, rest=False,
+                                reason="人类手动设置")          # 人选聆听
+    session.end_silent_period(trigger="x")                        # 被唤醒词叫醒/手动 → 对话
+    session._last_agent_spoke_at -= voice_settings.SILENT_AUTO_S + 1.0
+    session._voice_epoch_at = session._last_agent_spoke_at
+    session._dialogue_entered_at = session._last_agent_spoke_at
+    session._flush_tick()
+    assert session._in_silent()
+    assert session._silent_persist is False       # 回的是人选的聆听档
+    assert json.loads((tmp_path / "voice_rest.json").read_text()) == {"persist": False}
 
 
 def test_auto_silent_needs_spoken_baseline(cfg, marker):
@@ -1963,18 +1988,45 @@ def test_asr_budget_accumulate_and_gate(cfg, _budget_dir, monkeypatch):
     assert session._asr_budget_exceeded()
 
 
-def test_asr_budget_tick_counts_only_open_cloud_stream(cfg, _budget_dir):
-    """记账拍：云端流开着记 0.5 分钟；流 None / 本地档不记（本地零计费）。"""
+class _FedStream:
+    """云端流替身：只带记账拍要读的 fed_seconds（真正发上云端的音频秒数）。"""
+
+    def __init__(self, fed_seconds: float = 0.0) -> None:
+        self.fed_seconds = fed_seconds
+
+
+def test_asr_budget_tick_counts_audio_fed_not_time_open(cfg, _budget_dir):
+    """记账拍：按真正发上云端的音频时长记（豆包时长版按送入音频计费）。
+    流 None / 本地档不记（本地零计费）；对话档不关流后流可以空挂——只有保活包
+    的时候不许按「开着 30 秒」记 0.5 分钟；换了流从新流的读数起算。"""
     session = _make_session(cfg, [])
     session._cloud_lazy = True
     session._asr_budget_tick()
     assert session._asr_budget_state()["minutes"] == 0.0
-    session._stream = object()
+
+    stream = _FedStream()
+    session._stream = stream
+    session._asr_budget_tick()                       # 流开着，这一拍没发新音频
+    assert session._asr_budget_state()["minutes"] == 0.0
+    stream.fed_seconds = 30.0 + 0.75                 # 30 秒说话 + 保活包
     session._asr_budget_tick()
-    assert session._asr_budget_state()["minutes"] == 0.5
-    session._cloud_lazy = False   # 本地 sensevoice 档
+    assert session._asr_budget_state()["minutes"] == pytest.approx(0.51, abs=0.006)
+    stream.fed_seconds += 0.75                       # 又 30 秒：只发了保活包（对话档不关流）
     session._asr_budget_tick()
-    assert session._asr_budget_state()["minutes"] == 0.5
+    assert session._asr_budget_state()["minutes"] == pytest.approx(0.52, abs=0.006)
+
+    newer = _FedStream(120.0)                        # 换流：新流已自己发了 2 分钟
+    session._stream = newer
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == pytest.approx(0.52, abs=0.006)   # 不重复记
+    newer.fed_seconds += 60.0
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == pytest.approx(1.52, abs=0.006)
+
+    session._cloud_lazy = False                      # 本地 sensevoice 档：零计费不记
+    newer.fed_seconds += 60.0
+    session._asr_budget_tick()
+    assert session._asr_budget_state()["minutes"] == pytest.approx(1.52, abs=0.006)
 
 
 def test_asr_budget_gate_blocks_reopen_once_notice(cfg, _budget_dir, monkeypatch):
@@ -2564,7 +2616,8 @@ def test_barge_voiceprint_off_returns_none(cfg, monkeypatch):
 
 
 def test_silent_period_enter_log_carries_the_standby_flavor(cfg, marker, caplog):
-    """进值守的日志带档位：一次性（唤醒词命中即回对话）/ 长期（应完继续守）。"""
+    """进闲置档的日志带档位：persist=True 值守 / False 聆听（判「当时在哪一
+    档」靠这一行，行文不动）。"""
     s = _make_session(cfg, [])
     with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
         s.enter_silent_period(minutes=0, reason="人类手动设置", persist=True)
@@ -2868,26 +2921,46 @@ def test_discard_settles_ledger(cfg):
     assert session._ledger_pending_ed == 0
 
 
-def test_silent_period_does_not_feed_cloud_even_if_stream_open(cfg, monkeypatch):
-    """值守期本地优先：云流还开着也不喂云（所有权互斥）。"""
+def test_standby_does_not_feed_cloud_even_if_stream_open(cfg, monkeypatch):
+    """值守期本地优先：云流还开着也不喂云（所有权互斥）。2026-12-11 起本地
+    闸只属值守档（hotword 回退探测器），选型入口是 _standby_detector_ready。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._stream = object()            # 云流在位
     session._stream_creating = False
     session._silent_until = float("inf")
-    monkeypatch.setattr(type(session), "_standby_local_active", lambda self: True)
+    session._silent_persist = True        # 值守档
+    monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: True)
     monkeypatch.setattr(type(session), "_standby_local_gate", lambda self, p, v: None)
     assert session._wake_gate_permits(b"\x01" * 3200, True) is False
 
 
-def test_kick_reopen_blocked_while_silent_local(cfg, monkeypatch):
-    """值守期本地可用 → 不补开云流。"""
+def test_listen_mode_feeds_cloud_not_local_detector(cfg, monkeypatch):
+    """聆听档不走本地探测器（2026-12-11 zhp 四模式）：云端全程转写、含唤醒
+    词的那句才投——云流在位就喂云，本地闸一次都不该被调。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._stream = object()
+    session._stream_creating = False
+    session._silent_until = float("inf")
+    session._silent_persist = False       # 聆听档
+    monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: True)
+
+    def _must_not(*_a):
+        raise AssertionError("聆听档不该进本地闸")
+    monkeypatch.setattr(type(session), "_standby_local_gate", _must_not)
+    assert session._wake_gate_permits(b"\x01" * 3200, True) is True
+
+
+def test_kick_reopen_blocked_while_standby_local(cfg, monkeypatch):
+    """值守期本地探测器在位 → 不补开云流。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._stream = None
     session._stream_creating = False
     session._silent_until = float("inf")
-    monkeypatch.setattr(type(session), "_standby_local_active", lambda self: True)
+    session._silent_persist = True        # 值守档
+    monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: True)
     session._reopen_calls = []
     with patch.object(WebVoiceSession, "_reopen_stream",
                       lambda self: self._reopen_calls.append(1)):

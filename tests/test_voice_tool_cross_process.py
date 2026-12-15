@@ -63,7 +63,9 @@ def _capture_http(monkeypatch, payload=None, exc: Exception | None = None):
 
 def test_set_silent_period_worker_http_loopback(monkeypatch):
     """worker 无进程内会话 → HTTP 回环 master；keywords 已废除不回传
-    （2026-11-10 zhp：唤醒词与实例「唤醒词」合体，模型不传词）。"""
+    （2026-11-10 zhp：唤醒词与实例「唤醒词」合体，模型不传词）。
+    2026-12-11 zhp 四模式：缺省进值守（persist 回环 True），listen=true
+    进聆听（persist 回环 False）——档位随载荷走，master 侧照此选闲置档。"""
     _as_worker(monkeypatch)
     calls = _capture_http(
         monkeypatch, payload={"ok": True, "keywords": ["小满", "注册"]},
@@ -71,14 +73,39 @@ def test_set_silent_period_worker_http_loopback(monkeypatch):
     out = json.loads(_handle_set_silent_period({"minutes": 30, "keywords": ["小满"]}))
     assert out["ok"] is True
     assert out["keywords"] == ["小满", "注册"]   # 唤醒词由 master 侧 config/默认决定
-    assert "静默聆听" in out["note"]   # 2026-11-11 聆听改制：模型进入的永远是聆听档
+    assert "已进入值守" in out["note"] and out["persist"] is True
+    assert "90 秒" in out["note"]                # 闲置回档时长取自引擎常量，不另写死
     assert len(calls) == 1
     assert calls[0]["url"] == _ENDPOINT
     assert calls[0]["json"] == {
         "instance": _IID,
         "action": "set_silent_period",
-        "params": {"minutes": 30.0},   # keywords/persist 均不再回环（2026-11-11 值守收归人类界面）
+        "params": {"minutes": 30.0, "persist": True},   # keywords 不回传（模型不传词）
     }
+    # listen=true → 聆听档
+    out = json.loads(_handle_set_silent_period({"minutes": 0, "listen": True}))
+    assert "已进入聆听" in out["note"] and out["persist"] is False
+    assert calls[1]["json"]["params"] == {"minutes": 0.0, "persist": False}
+
+
+def test_set_silent_period_in_process_selects_rest_mode():
+    """进程内有会话：档位与「选定的闲置档」一起交给会话（rest 与 persist 同值
+    ——人选/模型选哪一档，之后对话闲置就回哪一档，2026-12-11 zhp）。"""
+    class _S:
+        instance_id = _IID
+        _silent_keywords = ["小满"]
+        calls: list = []
+
+        def enter_silent_period(self, **kw):
+            self.calls.append(kw)
+
+    sess = _S()
+    patcher = patch("interfaces.tools.voice_tools._voice_session", lambda: sess)
+    with patcher:
+        out = json.loads(_handle_set_silent_period({}))
+        assert json.loads(_handle_set_silent_period({"listen": True}))["persist"] is False
+    assert [(c["persist"], c["rest"]) for c in sess.calls] == [(True, True), (False, False)]
+    assert out["ok"] is True
 
 
 def test_set_silent_period_worker_keywords_ignored(monkeypatch):
@@ -204,9 +231,10 @@ class _FakeSession:
         self._silent_buf: list[tuple[float, str]] = []
         self.entered: dict | None = None
 
-    def enter_silent_period(self, *, minutes, keywords=None, reason="", persist=False):
+    def enter_silent_period(self, *, minutes, keywords=None, reason="", persist=False,
+                            rest=None, downgraded=False):
         self.entered = {"minutes": minutes, "reason": reason,
-                        "persist": persist}
+                        "persist": persist, "rest": rest, "downgraded": downgraded}
         self._silent_persist = bool(persist)   # ws 路由回包读它
         self._silent_keywords = list(keywords or [])   # None 兼容（新契约不传词）
         self._silent_buf = []
@@ -245,17 +273,27 @@ def test_route_session_control_instance_mismatch(monkeypatch):
 
 def test_route_session_control_set_dispatch(monkeypatch):
     """set 动作真实调 enter_silent_period；keywords 不透传（新契约：
-    唤醒词归实例配置（perception.wake_words），master 侧不收模型传词）。"""
+    唤醒词归实例配置（perception.wake_words），master 侧不收模型传词）。
+    persist 同时作为「选定的闲置档」（rest）传下去——走这个口的都是显式
+    选择（页面菜单 / 模型工具），2026-12-11 zhp 四模式。"""
     sess = _FakeSession()
     out = _run_control(
         monkeypatch,
         {"instance": _IID, "action": "set_silent_period",
-         "params": {"minutes": 30.0, "keywords": ["小满"]}},
+         "params": {"minutes": 30.0, "keywords": ["小满"], "persist": True}},
         session=sess,
     )
-    assert out == {"ok": True, "keywords": [], "persist": False}   # 回包=会话现行词（Fake 未配=空）
+    assert out == {"ok": True, "keywords": [], "persist": True}   # 回包=会话现行词（Fake 未配=空）
     assert sess.entered == {"minutes": 30.0, "reason": "模型设置",
-                            "persist": False}   # 无 keywords 形参（模型传词被忽略）
+                            "persist": True, "rest": True,
+                            "downgraded": False}   # 无 keywords 形参（模型传词被忽略）
+    # 不带 persist = 聆听档（旧页面/旧 worker 的缺省）
+    out = _run_control(
+        monkeypatch,
+        {"instance": _IID, "action": "set_silent_period", "params": {"minutes": 0}},
+        session=sess,
+    )
+    assert out["persist"] is False and sess.entered["rest"] is False
 
 
 def test_route_session_control_unknown_action(monkeypatch):

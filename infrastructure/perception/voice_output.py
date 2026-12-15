@@ -341,6 +341,69 @@ def _speak_via_master(text: str, voice: str, rate: str, iid: str) -> bool:
         return False
 
 
+def _send_verdict_pending() -> bool:
+    """这一句出声要不要先问发送裁决：当前线程是不是实例的一次唤醒。
+
+    send_message 的参数在这里逐句流出、逐句提交合成，出声因此排在发送裁决
+    前面。不问唤醒来自哪个平台——被飞书消息叫醒、小满却用嘴回（2026-12-12
+    10:42 实有）同样是先出声后裁决。判据=唤醒上下文（调度器每次唤醒都设
+    wake reason；master 不跑唤醒，恒为空）。所以 master 侧的两类出声都不在其
+    内：提示语（声纹录制等）和跨进程提交的执行端（同一次出声在提交方已经
+    问过）。"""
+    try:
+        from domain.lifecycle.runtime_context import get_current_wake_reason
+
+        return bool((get_current_wake_reason() or "").strip())
+    except Exception:
+        return False
+
+
+def _send_verdict_mode() -> str:
+    """出声前裁决的档位：env 覆盖，非法值回落缺省档（缺省=影子，见 settings）。"""
+    from infrastructure.perception.voice import settings as _vset
+
+    v = (os.getenv("ASR_SEND_VERDICT_BEFORE_SPEECH")
+         or _vset.SEND_VERDICT_BEFORE_SPEECH).strip().lower()
+    return v if v in _vset.SEND_VERDICT_BEFORE_SPEECH_MODES else _vset.SEND_VERDICT_BEFORE_SPEECH
+
+
+def _send_verdict_withholds(clean: str) -> bool:
+    """出声前的发送裁决预判：True=这一句先不念（影子档只留痕、照念）。
+
+    只扣执行时真会拦的：预判结果里 enforced=False 的是影子档的关卡（执行时
+    只留痕），这里也只能留痕——出声口比执行时裁决先扣，会出「没念出声、却
+    照常发出去」的错位。两道档位因此可以各转各的，先后都安全。
+    裁决自己出错按放行（关卡故障不拦发送，与 check_before_send 同口径）——
+    出声出口绝不能因为裁决坏了就把小满变哑。"""
+    mode = _send_verdict_mode()
+    if mode == "off" or not _send_verdict_pending():
+        return False
+    started = time.monotonic()
+    try:
+        from domain.lifecycle.communication import send_block_reason
+
+        why = send_block_reason()
+    except Exception:
+        logger.debug("pre-speech send verdict failed (fail-open)", exc_info=True)
+        return False
+    # 耗时进留痕：每一句出声前都要问一次，这笔账要在影子期量出来
+    cost = int((time.monotonic() - started) * 1000)
+    if not why:
+        if mode == "shadow":
+            # 影子期要能分清「没问」和「问了、判放行」：放行也留一行（转正后不记）
+            logger.info("[shadow] pre-speech send verdict clear: %d chars (%dms)",
+                        len(clean), cost)
+        return False
+    withheld = mode == "on" and bool(why.get("enforced", True))
+    logger.info(
+        "%svoice %s before send verdict (%s): %d chars (%dms)",
+        "" if withheld else "[shadow] ",
+        "withheld" if withheld else "would be withheld",
+        why.get("gate"), len(clean), cost,
+    )
+    return withheld
+
+
 def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "",
           reply_ts: float = 0.0, local_master: bool = False) -> bool:
     """语音播报一段文本（排队，异步）。返回是否成功入队。
@@ -364,6 +427,14 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     """
     clean = _clean_text_for_tts(text)
     if not clean:
+        return False
+    # 发送裁决先于出声（2026-12-12 zhp：发送失败的那句话被念出来了）。语音
+    # 回复是逐句提前提交合成的——第一句出声早于 send_message 真正执行，也早于
+    # 发送关卡。这里让同一套关卡的只读预判跑在每一句出声前面：此刻会被拦的
+    # 一句都不提交，整条留给工具执行时裁决（被拦=无声，模型拿到的就是拦截
+    # 回执，页面上的草稿气泡也一并收掉——见 communication._withhold）。缺省是
+    # 影子档：只留痕、照念（档位见 voice/settings）。
+    if _send_verdict_withholds(clean):
         return False
     _record_played_text(clean)   # 回声判别数据源（master 侧播放登记）
     # 实例 ID 必须在调用线程（唤醒线程，ContextVar 有效）捕获——合成/播放
@@ -438,6 +509,7 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     _outbox_assign(list(range(base, base + len(parts))))   # 分配即登记在飞（发送端保序）
     for i, part in enumerate(parts):
         _tts_queue.put((base + i, part, voice, rate, iid, reply_ts, section))
+    _tts_dequeue_ready.set()   # 入队即唤醒合成线程（它们不持取段锁等队列，见取段权注释）
     _notify_turn_anchor(iid, "speak")  # 链路锚点④：模型首条可解析输出 → TTS 调用
     return True
 
@@ -451,6 +523,15 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
 # 观察时机漂移天然无害。
 _tts_queue: "queue.Queue[tuple[int, str, str, str, str, float]]" = queue.Queue()
 _cur_reply_ts = 0.0   # 当前回复的起点时刻（early-speak armed 时标记；抢话抑制/旧尾巴作废裁决材料）
+# 取段权（2026-12-12 在飞自检）：一个 seq「活着」= 还在排队 / 正在合成 / 有音频
+# 待发。出队与登记「正在合成」必须在同一把锁里做完（_next_segment），发送线程
+# 的在飞自检（_inflight_forgotten）才判得准。所以合成线程等活儿时**不持**这把
+# 锁——持锁等队列会让在飞自检（以及下一个取段的线程）排在它后面干等；等在
+# _tts_dequeue_ready 上（入队即置位，轮询兜底），取段那一刻才拿锁。
+# 丢弃排队段的另一方（stop_playback 清队）取段也要经这把锁。
+_tts_dequeue_lock = threading.Lock()
+_tts_dequeue_ready = threading.Event()
+_synth_active: set[int] = set()   # 已出队、还没走到终态的 seq（合成线程写，在飞自检读）
 
 _section_synth_locks: dict[str, threading.Lock] = {}
 _section_synth_mx = threading.Lock()
@@ -709,56 +790,86 @@ def cut_signal_armed(instance_id: str, *, since_ts: float = 0.0) -> bool:
 
 def _synth_worker_loop() -> None:
     """合成线程：取段→合成→投发送 outbox（保序交付，见 _send_worker_loop）。
+    取段只走 _next_segment（在飞自检依赖「出队与登记正在合成不可分割」）。
 
     合成开始时刻 t0 随段上交——master 清空水位（drop_until）的裁决材料：
     t0 早于水位的段=清空前开始合成的旧段，收货点丢弃；晚于水位的段=清空
     后的新回应（往往正是被打断唤醒后的回答），必须放行（15:10 误杀根因）。
     """
     while True:
-        seq, text, voice, rate, iid, reply_ts, section = _tts_queue.get()
-        t0 = time.time()
-        # voice/rate/section 入日志（23:09 同句内音调漂移排查）：段间声音
-        # 参数不一致=抽卡断链直接判案——section 没续上/voice 解析分叉一眼可见
-        logger.info(
-            "TTS synth begin: seq=%d %r iid=%s voice=%r rate=%r section=%s",
-            seq, text[:20], iid[:8], voice, rate, (section or "")[:8],
-        )
-        _notify_turn_anchor(iid, "synth")  # 链路锚点⑤：合成线程取到首块
+        item = _next_segment()
         try:
-            # 同 section 串行（23:09 同句内音调漂移实锤）：section 续合成是
-            # 服务端会话态，同 section 并发请求互相抢上下文=第二段独立抽卡
-            # （seq=5/6 同秒推完=并行同打）。per-section 锁：同一段声音的段
-            # 严格顺序合成，不同 section（别的回复/实例）照旧并行不误伤。
-            _sec_lock = _section_synth_lock(section)
-            streamed = {"any": False}   # 是否已有分片流出（失败时决定 END vs skip）
+            _synthesize_item(item)
+        finally:
+            with _send_outbox_lock:
+                _synth_active.discard(item[0])
 
-            def _on_chunk(pcm: bytes, _seq=seq, _text=text, _iid=iid,
-                          _t0=t0, _rt=reply_ts, _st=streamed) -> None:
-                first = not _st["any"]
-                _st["any"] = True
-                _outbox_put_chunk(_seq, pcm, first=first, text=_text,
-                                  iid=_iid, t0=_t0, reply_ts=_rt)
 
-            with _sec_lock:
-                if _tts_stream_enabled() and (voice or "").startswith("doubao:"):
-                    # B4 流式下发：云端首帧 ~0.4s 即入发送队列，攒整段的 1~3s 拆掉
-                    data, _ext = _synth_one(text, voice, rate, iid, section_id=section,
-                                            on_chunk=_on_chunk)
-                else:
-                    data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
-        except Exception as exc:
-            logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
-            _report_alert("tts_failed", f"语音合成失败：{exc}", iid or "")
-            if streamed["any"]:
-                # 已经流出分片：补失败结束片，让壳把半截段收尾（槽位不悬挂）
-                _outbox_put_end(seq, False, text, iid, t0, reply_ts)
+def _next_segment() -> tuple:
+    """合成线程唯一的取段口：出队与登记「正在合成」在同一把锁里做完（见取段权注释）。
+
+    等活儿时不持取段锁——等在事件上，入队即醒（与旧版阻塞 get 同样的即时性）。
+    """
+    while True:
+        _tts_dequeue_ready.wait(timeout=0.3)   # 轮询兜底：事件可能被先到的线程清掉
+        with _tts_dequeue_lock:
+            _tts_dequeue_ready.clear()
+            try:
+                item = _tts_queue.get_nowait()
+            except queue.Empty:
+                continue
+            with _send_outbox_lock:
+                _synth_active.add(item[0])
+        return item
+
+
+def _synthesize_item(item: tuple) -> None:
+    """合成一段并投 outbox。三种结局必有其一：分片流出（补结束片）/ 整段音频 /
+    失败经 _outbox_skip 宣告。调用方（合成线程）在 finally 里摘「正在合成」。"""
+    seq, text, voice, rate, iid, reply_ts, section = item
+    t0 = time.time()
+    # voice/rate/section 入日志（23:09 同句内音调漂移排查）：段间声音
+    # 参数不一致=抽卡断链直接判案——section 没续上/voice 解析分叉一眼可见
+    logger.info(
+        "TTS synth begin: seq=%d %r iid=%s voice=%r rate=%r section=%s",
+        seq, text[:20], iid[:8], voice, rate, (section or "")[:8],
+    )
+    _notify_turn_anchor(iid, "synth")  # 链路锚点⑤：合成线程取到首块
+    try:
+        # 同 section 串行（23:09 同句内音调漂移实锤）：section 续合成是
+        # 服务端会话态，同 section 并发请求互相抢上下文=第二段独立抽卡
+        # （seq=5/6 同秒推完=并行同打）。per-section 锁：同一段声音的段
+        # 严格顺序合成，不同 section（别的回复/实例）照旧并行不误伤。
+        _sec_lock = _section_synth_lock(section)
+        streamed = {"any": False}   # 是否已有分片流出（失败时决定 END vs skip）
+
+        def _on_chunk(pcm: bytes, _seq=seq, _text=text, _iid=iid,
+                      _t0=t0, _rt=reply_ts, _st=streamed) -> None:
+            first = not _st["any"]
+            _st["any"] = True
+            _outbox_put_chunk(_seq, pcm, first=first, text=_text,
+                              iid=_iid, t0=_t0, reply_ts=_rt)
+
+        with _sec_lock:
+            if _tts_stream_enabled() and (voice or "").startswith("doubao:"):
+                # B4 流式下发：云端首帧 ~0.4s 即入发送队列，攒整段的 1~3s 拆掉
+                data, _ext = _synth_one(text, voice, rate, iid, section_id=section,
+                                        on_chunk=_on_chunk)
             else:
-                _outbox_skip(seq)   # 该段不存在也要占位推进发送序，勿让发送线程死等
-            continue
+                data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
+    except Exception as exc:
+        logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
+        _report_alert("tts_failed", f"语音合成失败：{exc}", iid or "")
         if streamed["any"]:
-            _outbox_put_end(seq, True, text, iid, t0, reply_ts)
+            # 已经流出分片：补失败结束片，让壳把半截段收尾（槽位不悬挂）
+            _outbox_put_end(seq, False, text, iid, t0, reply_ts)
         else:
-            _outbox_put(seq, data, text, iid, t0, reply_ts)
+            _outbox_skip(seq)   # 该段不存在也要占位推进发送序，勿让发送线程死等
+        return
+    if streamed["any"]:
+        _outbox_put_end(seq, True, text, iid, t0, reply_ts)
+    else:
+        _outbox_put(seq, data, text, iid, t0, reply_ts)
 
 
 # ── 发送端串行化 outbox（2026-11-09 乱序/吞段根治）───────────────────────────
@@ -770,13 +881,24 @@ def _synth_worker_loop() -> None:
 # "取段→登记"竞态窗口）；合成完成/失败进 outbox 并摘除在飞；唯一发送线程
 # 只发"没有更小 seq 在飞"的最小段——严格保序、零固定等待（首段未完成时
 # 后续段等待=播放器本来就该空窗等首段，不是额外延迟）。
+# 铁律（2026-12-12 一次打断后永久哑的事故）：**登记过在飞的 seq 必须走到
+# 终态**——整段 / 流式结束片 / _outbox_skip 的「无音频」占位，三者必有其一。
+# 任何「这个段不出声了」的处置（合成失败、打断时把排队里没开合成的段丢掉…）
+# 都要回到 _outbox_skip 宣告；直接把段从队列里拿走而不宣告，那个 seq 就永远
+# 留在在飞里，发送线程判「有更小的段还没好」而死等，后面所有段全堵。
+# 铁律的第二道防线=发送线程的在飞自检（_inflight_forgotten）：等的那一段要是
+# 既不在排队、也不在合成、又没有音频待发，就是被忘了——越过并告警。纪律靠
+# 人记，这一层保证下次谁再漏宣告，后果是一行告警而不是又一次永久哑。
 # B4 流式下发：同一段的分片排进本 seq 的 FIFO（首片携带段元数据，过收货
 # 裁决一次裁定整段；结束片=宣告本段在飞完成）。裁决三种走向：通过=逐片
 # 直发（云端首帧 ~0.4s 即到，攒整段的 1~3s 是自己攒出来的）；扣住=攒满
 # 整段按旧扣住路走（扣住语义不变：整段进 hold 队、停嘴 2s 补播）；拒绝=
 # 剩余分片丢弃。线上同一时刻只有最小 seq 在发，分片永不跨段交错。
 _send_outbox: "dict[int, deque]" = {}          # seq → 分片 FIFO（见上方模型注释）
-_SEND_SKIP = object()                  # 合成失败占位：发送线程见之即越过（该段不存在）——整段模式专用
+_SEND_SKIP = object()                  # 无音频占位的首元素：(_SEND_SKIP, 原因)，发送线程见之即越过
+_SKIP_SYNTH_FAILED = "合成失败"
+_SKIP_REVOKED = "打断时排队即撤"
+_SKIP_FORGOTTEN = "在飞自检：不在排队/合成/待发"
 _SEND_FIRST = "first"                  # 流式首片：携带段元数据，发送线程据此过收货裁决（判定一次裁定整段）
 _SEND_CHUNK = "chunk"                  # 流式后续片
 _SEND_END = "end"                      # 流式结束片：宣告本段分片终结（在飞摘除点）
@@ -838,10 +960,15 @@ def _outbox_put(seq: int, data, text: str, iid: str, t0: float, reply_ts: float)
     _send_outbox_ready.set()
 
 
-def _outbox_skip(seq: int) -> None:
-    """合成失败段占位（整段模式）：该 seq 永不会有音频，发送线程见之即越过。"""
+def _outbox_skip(seq: int, reason: str = _SKIP_SYNTH_FAILED) -> None:
+    """宣告一个已分配的 seq 永不会有音频（合成失败 / 打断时排队即撤）。
+
+    这是「无音频」唯一的终态出口：占位推进发送序 + 摘除在飞（见 outbox 模型
+    的铁律）。2026-12-12 实证：打断时的排队即撤只把段从 _tts_queue 丢掉、
+    没宣告，那个 seq 永远留在在飞里——13:37:29 一次打断丢了 2 段，之后合成
+    的 80 多段一段都没推出去，直到重启。"""
     with _send_outbox_lock:
-        _send_outbox[seq] = deque([_SEND_SKIP])
+        _send_outbox[seq] = deque([(_SEND_SKIP, reason)])
         _send_inflight.discard(seq)
     _send_outbox_ready.set()
 
@@ -853,6 +980,9 @@ def _drain_outbox() -> None:
     等它（回 wait）；cand ≤ 在飞最小（在飞的都比它大）或在飞空 → 该段就是
     顺序上的下一段，发。同一 seq 的分片 FIFO 一次冲完才轮到下一段——线上
     分片永不跨段交错。所有跳过路径留日志（zhp：丢弃无日志=断案无门）。
+
+    在飞自检（2026-12-12）：等的那一段要是「被忘了」（见 _inflight_forgotten）
+    就越过并告警——不让一条漏宣告的丢弃路径把后面的段全堵死。
     """
     while True:
         with _send_outbox_lock:
@@ -861,19 +991,58 @@ def _drain_outbox() -> None:
             cand = min(_send_outbox)
             infl_min = min(_send_inflight) if _send_inflight else None
             if infl_min is not None and cand > infl_min:
-                return   # 有更小 seq 还在合成/收片中：等它
-            q = _send_outbox[cand]
-            item = q.popleft()
-            if not q:
-                _send_outbox.pop(cand, None)
+                waiting = infl_min
+            else:
+                waiting = None
+                q = _send_outbox[cand]
+                item = q.popleft()
+                if not q:
+                    _send_outbox.pop(cand, None)
+        if waiting is not None:
+            # 有更小 seq 还在飞：它活着（排队中/合成中/有音频待发）就等它
+            if _inflight_selfcheck_enabled() and _inflight_forgotten(waiting):
+                logger.warning(
+                    "TTS 在飞自检：seq=%d 不在排队、不在合成、也没有音频待发——"
+                    "按无音频越过（在飞铁律被破坏：有丢弃路径没宣告）", waiting)
+                _report_alert(
+                    "tts_inflight_leak",
+                    f"语音播排在飞序号 seq={waiting} 被遗忘，已自动越过"
+                    "（有丢弃路径没经 _outbox_skip 宣告）", "")
+                _outbox_skip(waiting, _SKIP_FORGOTTEN)
+                continue
+            return
         _send_one_item(cand, item)
 
 
+def _inflight_selfcheck_enabled() -> bool:
+    """在飞自检开关（env ``DL_TTS_INFLIGHT_SELFCHECK``，缺省开）。关=发送线程
+    回到「死等更小 seq」的旧行为（回退用）。"""
+    return os.getenv("DL_TTS_INFLIGHT_SELFCHECK", "1") != "0"
+
+
+def _inflight_forgotten(seq: int) -> bool:
+    """在飞自检：这个在飞 seq 是不是被忘了——不在排队、不在合成、也没有音频待发。
+
+    活着的三个位置任占其一就不动它。锁序=先取段锁、后 outbox 锁（与合成线程
+    取段、打断清队同一顺序）；两把锁的持有者都只做微秒级的事，所以这里等不到。
+    自检自己出错一律当「活着」（宁可多等一轮，不因为自检误越过一段真音频）。
+    """
+    try:
+        with _tts_dequeue_lock, _send_outbox_lock:
+            if seq not in _send_inflight or seq in _synth_active or seq in _send_outbox:
+                return False
+            with _tts_queue.mutex:
+                return all(it[0] != seq for it in _tts_queue.queue)
+    except Exception:
+        logger.debug("inflight selfcheck failed (treated as alive)", exc_info=True)
+        return False
+
+
 def _send_one_item(seq: int, item) -> None:
-    """发送一项：整段（旧元组）直发；分片按段状态机走（见 outbox 模型注释）。"""
+    """发送一项：无音频占位越过；整段（旧元组）直发；分片按段状态机走（见 outbox 模型注释）。"""
     global _push_activity
-    if item is _SEND_SKIP:
-        logger.info("TTS send skip: seq=%d（合成失败占位越过）", seq)
+    if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEND_SKIP:
+        logger.info("TTS send skip: seq=%d（%s，越过）", seq, item[1])
         return
     if not (isinstance(item, tuple) and isinstance(item[0], str)):
         # 整段模式：合成完的一次性 WAV（整段项=该 seq 的终结项，发完即摘在飞；
@@ -974,11 +1143,18 @@ def _send_one_item(seq: int, item) -> None:
 
 
 def _send_worker_loop() -> None:
-    """发送线程：事件驱动的唯一交付出口（合成完 set 唤醒，0.5s 轮询兜底）。"""
+    """发送线程：事件驱动的唯一交付出口（合成完 set 唤醒，0.5s 轮询兜底）。
+
+    循环体兜底（2026-12-12）：这是唯一的交付出口，它一死就是永久哑、连在飞自检
+    也没了——冲发送缓冲时出任何错都记日志、下一轮继续，线程不死。冲到一半丢的
+    那一项如果让某个 seq 回不到终态，在飞自检会把它越过。"""
     while True:
         _send_outbox_ready.wait(timeout=0.5)
         _send_outbox_ready.clear()
-        _drain_outbox()
+        try:
+            _drain_outbox()
+        except Exception:
+            logger.exception("TTS send loop error（发送线程不死，下一轮继续）")
 
 
 # ── Kokoro 本地引擎（离线、无抖动）────────────────────────────────────────────
@@ -1241,328 +1417,180 @@ def _trim_edge_silence(
         return pcm  # 裁剪失败宁可留静音也不能坏音频
 
 
-# ── 豆包（火山引擎）TTS 2.0（2026-11-01 zhp 提供凭据接入，doubao: 前缀路由）────
-# wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream ｜ 单向流式：
-# 一次性发全文、流式收音频。凭据：App ID + Access Token 两件套
-# （Secret Key 不参与 WS 鉴权），ASR 同源共用（见 volc_sauc.py）。解析序
-# （_doubao_creds）：系统 config/local.yaml perception.doubao（设置页写
-# 入点=唯一归属；2026-11-11 zhp 定案 ASR/TTS 凭据不按 agent 配，实例层
-# 退役）→ voice_sense.yaml web_voice.doubao（旧全局兜底）。
-# 协议要点（2026-11-01 连通性实测踩坑，整数一律大端）：
-#   1. sendText 帧无 event 号：11 10 10 00 + payload_len(4B) + JSON
-#      {user.uid, req_params{text/speaker/audio_params}}——照双向流式的带
-#      event 帧写会被报 55000000 resource mismatch。
-#   2. FinishConnection（11 14 10 00 + event=2 + len=2 + "{}"）必须在收到
-#      SessionFinished(152) 之后发——提前发=掐断合成只回 52 关闭。
-#   3. 资源↔音色必须同代：seed-tts-2.0 只配 *_uranus_bigtts（2.0 音色）；
-#      moon/mars 后缀是 1.0 音色，报 "resource ID is mismatched with
-#      speaker related resource"。uranus=TTS2.0 / jupiter=S2S-O / saturn=SC2.0。
-#   4. 错误帧 byte1=0xF0：4-7 位错误码 + JSON message；正常帧布局
-#      event(4B) + sid_len(4B) + sid + payload_len(4B) + payload，音频帧
-#      （byte1 高 4 位=0b1011）payload 为原始 PCM 字节，非 base64。
-# 实测延迟（24k pcm，12 字块）：首包 ~0.4s、全程 ~0.5-1.0s。
-_DOUBAO_TTS_URL = "wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream"
-_DOUBAO_DEFAULT_SPEAKER = "zh_female_vv_uranus_bigtts"  # Vivi 2.0，实测可用
+# ── 豆包（火山引擎）TTS 2.0 —— 已退役（2026-12-12 zhp 单钥匙收口）───────────
+# WS 单向流式通路连同 App ID/Access Token 两件套鉴权一并删除（zhp：旧字段直接
+# 删、不留兼容）；doubao:<speaker> 现统一走下方 3.0 HTTP 通路（X-Api-Key 单
+# 钥匙）。当年协议教训（大端整数/事件序/资源↔音色同代）已载史册，不再赘述。
+# ── 豆包 TTS 3.0（2026-12-12 zhp 定案切换；doubao:<speaker> 且音色名带 _v3_ 走这条）──
+# 与 2.0 是两套协议，2026-12-12 实测定清（绕了一小时的坑都在这）：
+#   1. 3.0 只有 **HTTP 单向流式**：POST .../api/v3/text-to-speech/<speaker>/streaming，
+#      header 只需 X-Api-Key（管理台热词表那串即可直接打 3.0，不必另建应用、
+#      也不是 2.0 的 X-Api-App-Key+X-Api-Access-Key 两件套），
+#      body {text, model_id:"doubao-seed-tts-3.0", speech_rate}。
+#   2. 响应是 NDJSON，每行 {"audio": "<base64 mp3 分片>"}——**只有 mp3**；
+#      audio_params / output_format 一律不生效（2.0 的裸 PCM 口径在 3.0 不存在）。
+#      mp3 本身 24k 单声道，与本模块 24k/16bit/mono 契约只差一层解码。
+#   3. 3.0 音色打 WS 单向流式端点一律 403（resource seed-tts-3.0 与
+#      volc.service_type.10029 都试过）——别再往 WS 上试。
+#   4. 解码用系统 afconvert（macOS 自带，零依赖；失败丢异常走降级链，不静默）。
+#   5. 延迟实测（整段等）：7 字 0.46s、28 字 0.65s，对比 2.0 首包 0.4s 只多
+#      0.2~0.3s——本版整段给（on_chunk 一次回调），不做 MP3 增量解码：
+#      MP3 帧间 bit reservoir 让增量解码只可能出错或复杂化，收益不值。
+_DOUBAO_TTS3_URL_TMPL = (
+    "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{speaker}/streaming"
+)
+_DOUBAO_TTS3_MODEL = "doubao-seed-tts-3.0"
+_DOUBAO_TTS3_AFCONVERT = "/usr/bin/afconvert"
 
 
-def _doubao_creds(instance_id: str | None = None) -> tuple[str, str]:
-    """(app_id, access_token)——豆包应用凭据，TTS 与 ASR 共用同一应用授权。
+def _doubao_tts3_key(instance_id: str | None = None) -> str:
+    """豆包单串 API Key（X-Api-Key）——TTS 3.0 / ASR volc_sauc / 热词上传
+    共用的唯一凭据解析口（2026-12-12 zhp 单钥匙收口，两件套退役）。
 
-    两层解析（齐套才生效，逐层回退），全部系统级——**实例层已退役**
-    （2026-11-11 zhp 定案：LLM 脑子可以按 agent 分配，ASR/TTS 配置不需
-    要按 agent 配，实例层只保音色等行为项；实例前端也没有语音凭据配置
-    面）。当日实锤：实例 app.yaml 残留欠费旧账号遮蔽系统层新凭据，
-    sauc 握手 403 循环——退役而非降优先级。
-
-    1. 系统 config/local.yaml perception.doubao（2026-11-10 独立存储定案
-       =管理台「语音对话」段写入点，唯一归属）
-    2. 全局 config/voice_sense.yaml 的 web_voice.doubao（旧全局兜底，
-       迁移兼容）
-    兼容旧段名 doubao_tts。instance_id 形参保留（调用面带 iid 传入），
-    但不再参与解析。
+    config/local.yaml perception.doubao.api_key（设置页写入点=唯一归属）
+    → 环境变量 DL_DOUBAO_API_KEY。instance_id 形参保留（调用面带 iid 传入）
+    但不参与解析——凭据系统级，不按实例配。
     """
-    # 系统级凭据（2026-11-10 zhp 独立存储定案；2026-11-11 定为唯一归属）：
-    # 管理台「语音对话」段写入 config/local.yaml 的 perception.doubao，
-    # 与 perception/config.py 机器层合并同一事实源——凭据合体后旧两处读
-    # 不到新写入口，豆包 TTS/ASR 会静默丢凭据（test_written_creds_flow 实锤）。
     try:
-        from infrastructure.config import get_system_config_path
         import yaml
 
-        sp = get_system_config_path()
-        if sp.exists():
-            sys_perc = (yaml.safe_load(sp.read_text(encoding="utf-8")) or {}).get("perception") or {}
-            db = (sys_perc or {}).get("doubao") or (sys_perc or {}).get("doubao_tts") or {}
-            pair = tuple(str(db.get(k) or "").strip() for k in ("app_id", "access_token"))
-            if all(pair):
-                return pair  # type: ignore[return-value]
+        from infrastructure.config import get_project_root, get_system_config_path
+
+        for path in dict.fromkeys(str(p) for p in (
+                get_system_config_path(),
+                get_project_root() / "config" / "local.yaml")):
+            p = Path(path)
+            if not p.exists():
+                continue
+            per = (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("perception") or {}
+            v = (per.get("doubao") or {}).get("api_key")
+            if v and str(v).strip():
+                return str(v).strip()
     except Exception:
-        logger.debug("system doubao creds read failed", exc_info=True)
-    # 旧全局兜底（voice_sense.yaml，迁移兼容；齐套才生效）
+        logger.debug("doubao key resolve failed", exc_info=True)
+    return str(os.getenv("DL_DOUBAO_API_KEY", "") or "").strip()
+
+
+def _rate_to_tts3_speech_rate(rate: str) -> float:
+    """edge 风格 rate（'+30%'）→ 3.0 speech_rate 倍率（1.0=原速）。"""
     try:
-        from infrastructure.config import get_project_root
-        import yaml
-
-        cfg = yaml.safe_load(
-            (get_project_root() / "config" / "voice_sense.yaml").read_text(encoding="utf-8")
-        ) or {}
-        wv = cfg.get("web_voice") or {}
-        db = wv.get("doubao") or wv.get("doubao_tts") or {}
-        return str(db.get("app_id") or ""), str(db.get("access_token") or "")
-    except Exception:
-        return ("", "")
+        pct = int(str(rate).replace("%", "").replace("+", ""))
+        return round(max(0.25, min(3.0, 1.0 + pct / 100.0)), 2)
+    except (ValueError, TypeError):
+        return 1.0
 
 
-def _rate_to_doubao_speech_rate(rate: str) -> int:
-    """edge 风格 rate ('+30%') → 豆包 speech_rate [-50,100]（0=默认，100=两倍速）。"""
+def _mp3_to_pcm24(mp3: bytes) -> bytes:
+    """MP3 → 24k/16bit/mono 裸 PCM（系统 afconvert）。失败抛异常走降级链。"""
+    import os as _os
+    import subprocess as _sp
+    import tempfile as _tf
+    import wave as _wv
+
+    fd_in, path_in = _tf.mkstemp(suffix=".mp3", prefix="dl_tts3_")
+    fd_out, path_out = _tf.mkstemp(suffix=".wav", prefix="dl_tts3_")
     try:
-        pct = int(rate.replace("%", "").replace("+", ""))
-        return int(min(100, max(-50, pct)))
-    except (ValueError, AttributeError):
-        return 0
-
-
-# ── 豆包连接复用（2026-11-11 zhp"跨句子音色不统一"根修）─────────────────────
-# section_id 已每回复一个，但旧实现每段各自建连+FinishConnection 即关——服务
-# 端会话连续性锚在连接生命周期上，一段一连接=N 个独立小会话，韵律/情感仍逐
-# 请求抽卡。改同一 (实例,音色,section) 复用一条连接串行请求（152 会话结束后
-# 连接不关不发 FinishConnection），段间空隙超时/失败即弃并自动回退一次性
-# 连接。3 合成线程并发：同 key 持锁串行（同回复段本就该顺序合成），跨 key
-# 不受影响。kill-switch：DL_DOUBAO_WS_REUSE=0。
-_DOUBAO_WS_IDLE_S = 10.0    # 段间空隙超过即弃（回复已结束/段太散）
-_DOUBAO_WS_CACHE_MAX = 8    # 缓存上限（key 含随机 uuid，防泄漏式积累）
-_doubao_ws_cache: "dict[str, dict]" = {}
-_doubao_ws_cache_guard = threading.Lock()
-_doubao_section_locks: "dict[str, tuple]" = {}   # key → (RLock, 创建时刻)
-_doubao_section_locks_guard = threading.Lock()
-_DOUBAO_SECTION_LOCKS_MAX = 64
-
-
-def _doubao_section_lock(key: str) -> threading.Lock:
-    """同一 section（=同一轮回复）整轮合成串行化（2026-11-12 跨句音色漂移根修）。
-
-    902 行注释的设计意图是「同 key 持锁串行」，但池锁实现是「锁忙即新建」
-    ——3 合成线程并行时同回复各段各建连接；且首段合成期间连接尚未入缓存，
-    后续段照样扑空新建。N 连接=N 个独立服务端会话=韵律逐请求抽卡（10:xx
-    zhp 复听实证）。段级 RLock 让整轮回复顺序复用同一条连接：与 seq 保序
-    播放天然匹配（后句本就排在后句播），不增首响；fresh-retry 同线程重入
-    由 RLock 吸收。"""
-    with _doubao_section_locks_guard:
-        ent = _doubao_section_locks.get(key)
-        if ent is None:
-            ent = (threading.RLock(), time.time())
-            _doubao_section_locks[key] = ent
-            while len(_doubao_section_locks) > _DOUBAO_SECTION_LOCKS_MAX:
-                k = min(_doubao_section_locks, key=lambda x: _doubao_section_locks[x][1])
-                if _doubao_section_locks[k][0] is ent:
-                    break
-                _doubao_section_locks.pop(k)
-        return ent[0]
-
-
-def _doubao_ws_take(key: str, timeout: float):
-    """取同 section 的复用连接：持锁返回 entry；无/过期/锁忙 → None（走新建）。"""
-    with _doubao_ws_cache_guard:
-        entry = _doubao_ws_cache.get(key)
-    if entry is None:
-        return None
-    if not entry["lock"].acquire(timeout=max(1.0, float(timeout))):
-        return None   # 别的线程正在同回复顺序合成中 → 新建，不阻塞
-    with _doubao_ws_cache_guard:
-        entry = _doubao_ws_cache.get(key)
-    if entry is None or entry.get("ws") is None:
-        if entry is not None:
-            entry["lock"].release()
-        return None
-    if time.time() - entry["at"] > _DOUBAO_WS_IDLE_S:
-        try:
-            entry["ws"].close()
-        except Exception:
-            pass
-        with _doubao_ws_cache_guard:
-            _doubao_ws_cache.pop(key, None)
-        entry["lock"].release()
-        return None
-    return entry   # 调用方收尾必须 _doubao_ws_put / _doubao_ws_drop（释放锁）
-
-
-def _doubao_ws_put(key: str, ws, entry: dict) -> None:
-    """成功一段：连接回缓存刷新时刻（释放锁，所有权移交缓存）。"""
-    entry["ws"] = ws
-    entry["at"] = time.time()
-    entry["lock"].release()
-
-
-def _doubao_ws_drop(entry: dict) -> None:
-    """连接坏掉/被淘汰：关闭并释放锁（缓存摘除由调用方做）。"""
-    try:
-        entry["ws"].close()
-    except Exception:
-        pass
-    try:
-        entry["lock"].release()
-    except Exception:
-        pass
-
-
-def _doubao_ws_store(key: str, ws) -> None:
-    """新连接用完一段且可复用：入缓存；超限顺手关最旧（防 uuid key 积累）。"""
-    stale = None
-    with _doubao_ws_cache_guard:
-        _doubao_ws_cache[key] = {"ws": ws, "at": time.time(),
-                                 "lock": threading.Lock()}
-        while len(_doubao_ws_cache) > _DOUBAO_WS_CACHE_MAX:
-            k = min(_doubao_ws_cache, key=lambda x: _doubao_ws_cache[x]["at"])
-            if k == key:
-                break
-            stale = _doubao_ws_cache.pop(k)
-    if stale:
-        _doubao_ws_drop(stale)
-
-
-def _doubao_synth(text: str, speaker: str, rate: str, timeout: int = 15,
-                  instance_id: str = "", section_id: str = "",
-                  on_chunk=None, _retry: bool = True) -> bytes:
-    """豆包单向流式合成 → WAV 字节（24k/16bit/mono）。凭据见 _doubao_creds。
-
-    ``section_id``（TTS2.0）：跨请求会话 ID，同一轮回复全段共用；并配合
-    连接复用（上方缓存注释）——服务端一段一连接会退化成 N 个独立小会话
-    （韵律逐请求抽卡=跨句音色漂移）。
-
-    ``on_chunk``：流式出口（B4 流式下发）。给了就**每收一帧音频原样回调**
-    （24k/16bit/mono 裸 PCM，未去首尾静音），调用方边收边往下发；返回值仍
-    是完整 WAV（段尾时长/回声基准用）。云端首帧 ~0.4s 就到，攒整段的那
-    1~3s 是我们攒出来的——回调把它拆掉。注意：已经回调过的流不再走「复用
-    连接坏了→重连重试」——重试会从头再发一遍=前段音频重复播。"""
-    import io as _io
-    import json as _json
-    import uuid as _uuid
-    import wave as _wave
-    from websocket import create_connection as _cw
-
-    emitted = False
-
-    def _emit(d: bytes) -> None:
-        nonlocal emitted
-        emitted = True
-        on_chunk(d)
-
-    app_id, access_token = _doubao_creds(instance_id)
-    if not (app_id and access_token):
-        raise RuntimeError(
-            "doubao TTS credentials missing (config/local.yaml perception.doubao "
-            "/ voice_sense.yaml web_voice.doubao)"
+        with _os.fdopen(fd_in, "wb") as f:
+            f.write(mp3)
+        _os.close(fd_out)
+        r = _sp.run(
+            [_DOUBAO_TTS3_AFCONVERT, "-f", "WAVE", "-d", "LEI16@24000", "-c", "1",
+             path_in, path_out],
+            capture_output=True, timeout=30,
         )
-
-    payload = _json.dumps({
-        "user": {"uid": "digital-life"},
-        "req_params": {
-            "text": text,
-            "speaker": speaker or _DOUBAO_DEFAULT_SPEAKER,
-            **({"section_id": section_id} if section_id else {}),
-            "audio_params": {
-                "format": "pcm", "sample_rate": 24000,
-                "speech_rate": _rate_to_doubao_speech_rate(rate),
-            },
-        },
-    }).encode("utf-8")
-    _reuse = os.getenv("DL_DOUBAO_WS_REUSE", "1") != "0" and bool(section_id)
-    key = (f"{instance_id}:{speaker or _DOUBAO_DEFAULT_SPEAKER}:{section_id}"
-           if _reuse else "")
-    _sec_lk = _doubao_section_lock(key) if key else None
-    if _sec_lk is not None:
-        _sec_lk.acquire()   # 同回复整轮串行（fresh-retry 同线程重入由 RLock 吸收）
-    entry = _doubao_ws_take(key, timeout) if key else None
-    reused = entry is not None
-    if not reused:
-        ws = _cw(_DOUBAO_TTS_URL, timeout=timeout, header=[
-            f"X-Api-App-Key: {app_id}",
-            f"X-Api-Access-Key: {access_token}",
-            "X-Api-Resource-Id: seed-tts-2.0",
-            f"X-Api-Request-Id: {_uuid.uuid4()}",
-        ])
-    else:
-        ws = entry["ws"]
-    logger.info("TTS doubao conn %s section=%s...", "reuse" if reused else "fresh",
-                (section_id or "")[:8])
-    try:
-        # sendText：无 event 号（段头注释踩坑 1）
-        ws.send_binary(b"\x11\x10\x10\x00" + len(payload).to_bytes(4, "big") + payload)
-        pcm = b""
-        frames = 0
-        while True:
-            res = ws.recv()
-            frames += 1
-            if not isinstance(res, (bytes, bytearray)) or len(res) < 4:
-                raise RuntimeError(f"doubao TTS bad frame: {str(res)[:80]}")
-            msg_type = res[1] >> 4
-            if msg_type == 0b1111:  # 错误帧
-                code = int.from_bytes(res[4:8], "big")
+        if r.returncode != 0:
+            raise RuntimeError(f"afconvert failed: {r.stderr[:160]!r}")
+        with _wv.open(path_out, "rb") as w:
+            if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (24000, 1, 2):
                 raise RuntimeError(
-                    f"doubao TTS code={code}: {bytes(res[8:])[:160].decode('utf-8', 'replace')}"
+                    f"afconvert 输出格式异常: {w.getframerate()}Hz/"
+                    f"{w.getnchannels()}ch/{w.getsampwidth()*8}bit"
                 )
-            # 正常帧：event(4B) + sid_len(4B) + sid + payload_len(4B) + payload
-            event = int.from_bytes(res[4:8], "big")
-            pos = 8
-            sid_len = int.from_bytes(res[pos:pos + 4], "big")
-            pos += 4 + sid_len
-            payload_len = int.from_bytes(res[pos:pos + 4], "big")
-            pos += 4
-            data = bytes(res[pos:pos + payload_len])
-            if msg_type == 0b1011:  # 音频帧
-                pcm += data
-                if on_chunk is not None and data:
-                    _emit(data)
-            elif event == 152:  # SessionFinished
-                break
-            elif event == 153:  # SessionFailed
-                raise RuntimeError(f"doubao TTS session failed: {data[:160].decode('utf-8', 'replace')}")
-            if frames > 2000:
-                raise RuntimeError("doubao TTS too many frames")
-        # 152 会话结束=本段完成：复用模式下连接回缓存（不发 FinishConnection
-        # 不关——踩坑 2 的 FinishConnection 只在最终弃连时发），下段续用
-        if key:
-            if reused:
-                _doubao_ws_put(key, ws, entry)
-            else:
-                _doubao_ws_store(key, ws)
-            ws = None   # 所有权移交缓存，finally 不再关
-    except Exception:
-        if entry is not None:
-            with _doubao_ws_cache_guard:
-                _doubao_ws_cache.pop(key, None)
-            _doubao_ws_drop(entry)
-        if reused and _retry and not emitted:
-            # 复用连接已坏（服务端提前关/协议失步）：回退一次性连接重试一次。
-            # 已经流出去帧的流不重试——重试=从头再发=前段重复播（B4 流式口径）
-            logger.warning("doubao TTS reused conn failed → fresh retry: %r", text[:20])
-            return _doubao_synth(text, speaker, rate, timeout=timeout,
-                                 instance_id=instance_id, section_id=section_id,
-                                 on_chunk=on_chunk, _retry=False)
-        raise
+            return w.readframes(w.getnframes())
     finally:
-        if _sec_lk is not None:
-            _sec_lk.release()
-        if ws is not None:
-            if not reused:
-                # FinishConnection 必须在 152 之后发（段头注释踩坑 2）；此后即关
-                try:
-                    ws.send_binary(b"\x11\x14\x10\x00" + (2).to_bytes(4, "big")
-                                   + (2).to_bytes(4, "big") + b"{}")
-                except Exception:
-                    pass
+        for _p in (path_in, path_out):
             try:
-                ws.close()
-            except Exception:
+                _os.unlink(_p)
+            except OSError:
                 pass
-    if not pcm:
-        raise RuntimeError("doubao TTS returned no audio")
+
+
+def _doubao_synth_v3(text: str, speaker: str, rate: str, timeout: int = 20,
+                     instance_id: str = "", on_chunk=None) -> bytes:
+    """豆包 TTS 3.0 合成 → WAV 字节（24k/16bit/mono）。协议见上方段头。
+
+    ``on_chunk``：本版整段回调一次（不做 MP3 增量解码），语义与 2.0 的
+    逐帧回调兼容——调用方拿到即播，只是晚 0.2~0.3s 起播。
+    """
+    import base64 as _b64
+    import io as _io2
+    import json as _js
+    import urllib.request as _url
+    import wave as _wv2
+
+    key = _doubao_tts3_key(instance_id)
+    if not key:
+        raise RuntimeError(
+            "doubao TTS3 api_key missing (config/local.yaml perception.doubao.api_key)"
+        )
+    req = _url.Request(
+        _DOUBAO_TTS3_URL_TMPL.format(speaker=speaker),
+        data=_js.dumps({
+            "text": text,
+            "model_id": _DOUBAO_TTS3_MODEL,
+            "speech_rate": _rate_to_tts3_speech_rate(rate),
+        }, ensure_ascii=False).encode("utf-8"),
+        headers={"X-Api-Key": key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.time()
+    first = None
+    mp3 = bytearray()
+    with _url.urlopen(req, timeout=timeout) as resp:
+        buf = b""
+        while True:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            if first is None:
+                first = time.time() - t0
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = _js.loads(line)
+                except ValueError:
+                    continue
+                a = ev.get("audio")
+                if a:
+                    mp3 += _b64.b64decode(a)
+        tail = buf.strip()   # 末行无换行
+        if tail:
+            try:
+                a = _js.loads(tail).get("audio")
+                if a:
+                    mp3 += _b64.b64decode(a)
+            except ValueError:
+                pass
+    if not mp3:
+        raise RuntimeError("doubao TTS3 returned no audio")
+    pcm = _mp3_to_pcm24(bytes(mp3))
+    logger.info(
+        "TTS doubao3 %s first=%sms total=%sms mp3=%dB pcm=%dB",
+        speaker, None if first is None else int(first * 1000),
+        int((time.time() - t0) * 1000), len(mp3), len(pcm),
+    )
     pcm = _trim_edge_silence(pcm, 24000, tail_keep_ms=_tail_pad_ms(text))
-    buf = _io.BytesIO()
-    with _wave.open(buf, "wb") as w:
+    if on_chunk is not None and pcm:
+        on_chunk(pcm)
+    buf2 = _io2.BytesIO()
+    with _wv2.open(buf2, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
         w.writeframes(pcm)
-    return buf.getvalue()
+    return buf2.getvalue()
 
 
 # ── VoxCPM2（Yoolee 内网 TTS，2026-10-29 zhp 提供接口）─────────────────────────
@@ -1692,14 +1720,16 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
     """合成一段文本为音频字节 ``(data, ext)``。引擎按 voice 名分流，失败自动降级 say。
 
     （2026-11-09 收口：gen 位退役——段合法性裁决在 master 收货点，合成层无状态。）
-    ``section_id``：豆包 TTS2.0 跨段会话 ID（同一轮回复共用，音色/韵律续合成）。
-    ``on_chunk``：流式出口（仅豆包支持，B4）——见 _doubao_synth。
+    ``section_id``：形参保留占位（2.0 WS 跨段会话随 2.0 退役；调用链未动）。
+    ``on_chunk``：流式出口（仅豆包支持，B4）——见 _doubao_synth_v3。
     """
     if (voice or "").startswith("doubao:"):
-        # 豆包（火山）2.0（2026-11-01 接入）：doubao:<speaker_id>。失败降级本地链
+        # 豆包（火山）：doubao:<speaker_id>，统一走 3.0 HTTP 通路（2026-12-12
+        # 单钥匙收口：2.0 WS 通路退役，音色名代际不再分流）。失败降级本地链。
+        _spk = voice[7:]
         try:
-            return _doubao_synth(text, voice[7:], rate, instance_id=iid,
-                                 section_id=section_id, on_chunk=on_chunk), "wav"
+            return _doubao_synth_v3(text, _spk, rate, instance_id=iid,
+                                    on_chunk=on_chunk), "wav"
         except Exception as exc:
             logger.warning("doubao synth failed: %s (%s) — fallback local", str(exc)[:120], text[:30])
             _notify_engine_fallback(iid, "doubao")
@@ -1941,20 +1971,29 @@ def stop_playback(grace_seconds: float = 2.0, instance_id: str = "") -> bool:
     #    应段排在整个 stale 链尾：679 字旧回复 7 块 ×1.2s ≈8s，下一短句
     #    文字早出声迟到 8s 的主诉。按 reply_ts<水位过滤——打断到清队之间
     #    入队的新回应段放行；在飞段（≤3，已被线程取走）不可撤，收货点兜底。
+    #    丢弃必须经 _outbox_skip 宣告（2026-12-12）：这些段分配 seq 时已登记
+    #    在飞，不宣告发送线程就永远等它们——一次打断后永久哑。
     if _wm > 0 and iid:
         _drained = 0
         _kept: list[tuple] = []
-        while True:
+        #    持取段锁清队：清队期间合成线程取不走（手上这段不会被在飞自检判成
+        #    被忘了）；留下的段放回队列尾（finally：中途出错也不丢）。
+        with _tts_dequeue_lock:
             try:
-                _item = _tts_queue.get_nowait()
-            except Exception:
-                break
-            if _item[4] == iid and _item[5] < _wm:
-                _drained += 1
-                continue
-            _kept.append(_item)
-        for _it in _kept:
-            _tts_queue.put(_it)
+                while True:
+                    try:
+                        _item = _tts_queue.get_nowait()
+                    except Exception:
+                        break
+                    if _item[4] == iid and _item[5] < _wm:
+                        _drained += 1
+                        _outbox_skip(_item[0], _SKIP_REVOKED)
+                        continue
+                    _kept.append(_item)
+            finally:
+                for _it in _kept:
+                    _tts_queue.put(_it)
+        _tts_dequeue_ready.set()
         if _drained:
             logger.info(
                 "tts queue drained on interrupt: dropped %d stale queued chunk(s) iid=%s",

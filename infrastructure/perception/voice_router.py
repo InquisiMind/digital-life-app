@@ -86,6 +86,11 @@ def _norm_syl(syl: str) -> str:
     return syl
 
 
+def _keep_syl(syl: str) -> str:
+    """严格档的音节归一：只去调（lazy_pinyin 已去），鼻音尾不动。"""
+    return syl
+
+
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
@@ -109,7 +114,7 @@ def _warn_pinyin_once(exc: Exception) -> None:
         pass
 
 
-def wake_hit_in_text(text: str, keywords) -> str | None:
+def wake_hit_in_text(text: str, keywords, *, strict: bool = False) -> str | None:
     """唤醒判定（转写后，zhp 2026-12-09 两层模型定调）：热词表管转写偏置
     （让 ASR 尽量写出「小满」），本函数管转写之后——哪怕写成同音词
     「小马/小妈」也要认出是在叫它。
@@ -117,7 +122,12 @@ def wake_hit_in_text(text: str, keywords) -> str | None:
     字面子串优先（快路径），未中再走拼音网：音节去调 + 鼻音尾容差，
     滑窗对齐。单字关键词（伪触发面太大）与非中文词不走拼音网。
     返回命中的关键词（规范形式），无则 None。误触发面（小蚂蚁这类
-    含唤醒词音的更长词）按宁误醒不漏醒原则接受（2026-12-03 定调）。"""
+    含唤醒词音的更长词）按宁误醒不漏醒原则接受（2026-12-03 定调）。
+
+    strict=True：不放宽鼻音尾——「小马」不算「小满」（2026-12-12 zhp「你最好
+    确实是能够转写出小满之后，你再进行切换」）。值守本地检测器命中后的云端
+    核对用它：检测器自己就是那个「听错」的来源（上线以来 13 次命中 5 次听错，
+    听错的正是近音），这里再放宽，核对就形同虚设。"""
     if not text or not keywords:
         return None
     lowered = text.lower()
@@ -132,13 +142,14 @@ def wake_hit_in_text(text: str, keywords) -> str | None:
         return None
     if not _has_cjk(text):
         return None
+    norm = _keep_syl if strict else _norm_syl
     text_syls = [s for s in lazy_pinyin(text) if s]
-    text_norm = [_norm_syl(s) for s in text_syls]
+    text_norm = [norm(s) for s in text_syls]
     for kw in keywords or []:
         kw = str(kw or "").strip()
         if not kw or len(kw) < 2 or not _has_cjk(kw):
             continue
-        kw_syls = [_norm_syl(s) for s in lazy_pinyin(kw) if s]
+        kw_syls = [norm(s) for s in lazy_pinyin(kw) if s]
         n = len(kw_syls)
         if n < 2:
             continue

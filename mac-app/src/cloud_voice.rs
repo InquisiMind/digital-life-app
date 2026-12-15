@@ -571,14 +571,16 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared, host: &cpal::Hos
     let rate = cfg.sample_rate.0;
     let ch = cfg.channels as usize;
     // D2（2026-12-07 zhp「都可以做」）：耳机形态不外漏 → AEC 参考喂零近端直通
-    // （免双讲期残差抑制的音质代价）；扬声器/判不出 → 照旧消回声。反向流照喂
-    // 保持 APM 时钟连续（WebRTC 惯例），只是喂的是零。
+    // （免双讲期残差抑制的音质代价）；扬声器/判不出 → 照旧消回声。参考照推
+    // （只是零），消回声器照样随这张嘴生灭。
     let aec_bypass = !leaks_to_mic(host, &name);
     log_voice(&format!(
         "播放设备 {} AEC={}（D2 形态判据）",
         name,
         if aec_bypass { "直通" } else { "消回声" }
     ));
+    // 这张嘴的编号：回调凭它入队参考（只认当前的嘴），流跑起来之后才挂牌
+    let mouth = AEC_MOUTH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let s_slot = &shared.slot;
     let stream = device
         .build_output_stream(
@@ -601,34 +603,16 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared, host: &cpal::Hos
                 }
                 // AEC3 render 参考（2026-11-10 立项）：壳自持播放流样本直喂 APM
                 // reverse——同一份数据既进扬声器又进 APM，完美对齐无需 loopback 采集
-                //（软件 AEC 通常最难啃的部分，本壳条件最好）。静音段照喂（render
-                // 线程见 AEC_RENDER_PENDING；reverse 流不可断是 WebRTC 惯例）。
+                //（软件 AEC 通常最难啃的部分，本壳条件最好）。静音段照推。
                 if AEC_ON.load(Ordering::SeqCst) {
-                    AEC_RENDER_RATE.store(rate as usize, Ordering::Relaxed);
-                    // D2 直通（耳机形态）：参考喂零——reverse 流保持活（APM 时钟
-                    // 连续），AEC3 见零远端=近端原样通过，双讲期不再被残差抑制
-                    // 拉低音质；扬声器形态走下方原路消回声
+                    // D2 直通（耳机形态）：参考喂零——AEC3 见零远端=近端原样通过，
+                    // 双讲期不再被残差抑制拉低音质；扬声器形态走下方原路消回声
                     let mono: Vec<f32> = if aec_bypass {
                         vec![0.0f32; out.len() / ch.max(1)]
                     } else {
                         downmix_interleaved(out, ch)
                     };
-                    // 实时回调铁律：try_lock 失败丢本包参考（消费侧 backlog 会补，
-                    // 参考丢 12ms 远好过阻塞实时线程，2026-12-04 泄漏定案）
-                    let Ok(mut pend) = AEC_RENDER_PENDING.try_lock() else {
-                        AEC_CB_DROP.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    pend.extend_from_slice(&mono);
-                    // 容量=1 秒的**设备率**样本（2026-11-10 研判实锤：AEC_RENDER_CAP=16000
-                    // 是按 16k 假设定的，队列存设备率样本=实际只有 333ms，启动毛刺即丢
-                    // 参考=延迟对齐断裂反复重新收敛）
-                    let cap = rate as usize;
-                    if pend.len() > cap {
-                        let drop = pend.len() - cap;
-                        pend.drain(..drop);
-                        AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
-                    }
+                    aec_ref_push(mouth, rate, &mono);
                 }
             },
             |e| eprintln!("play err: {e}"),
@@ -636,6 +620,10 @@ fn open_sink(device: cpal::Device, shared: &'static PlayShared, host: &cpal::Hos
         )
         .map_err(|e| format!("{name}: 常驻 stream 建失败 {e}"))?;
     stream.play().map_err(|e| format!("{name}: stream 启动 {e}"))?;
+    // 新嘴上人：旧嘴的消回声器退役（它学的是旧设备/旧一次开流的回声路径），
+    // 再把这一张挂牌。建不成/起不来走不到这里，旧嘴照旧
+    aec_mouth_retire();
+    aec_mouth_arrive(mouth);
     Ok(OutSink { name, rate, ch, stream })
 }
 
@@ -1006,6 +994,9 @@ fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
             if let Some(t) = idle_since {
                 if t.elapsed() >= RELEASE_AFTER {
                     let s = sink.take().unwrap();
+                    // 嘴闭了，消回声器跟着退：它学的是这张嘴的回声路径，留着只会在
+                    // 没有参考的日子里挨饿（见 aec_render_thread）
+                    aec_mouth_retire();
                     log_voice(&format!("闭嘴 sink-close：{} 闲了 {}s，设备还给系统",
                                        s.name, RELEASE_AFTER.as_secs()));
                 }
@@ -1026,20 +1017,33 @@ fn player_thread(rx: std::sync::mpsc::Receiver<Clip>, app: AppHandle) {
 //（EchoCanceller::Full { stream_delay_ms: None }）。
 //
 // 线程模型（对齐仓库 MIC_MUTED/AtomicUsize 风格）：
-//   播放回调 → downmix 16k 重采样 → AEC_RENDER_PENDING（Mutex<Vec>，有界）
-//   aec_render_thread → 每 ~10ms 取 160 样本（缺则补零）→ analyze_render_frame
+//   播放回调 → downmix 设备率单声道 → AEC_RENDER_PENDING（Mutex<Vec>，有界）
+//   aec_render_thread → 设备率→16k 分数重采样，攒够 160 喂一帧 analyze_render_frame
 //   采集回调 → 原始单声道 → AEC_CAPTURE_PENDING（Mutex<Vec>，有界）
-//   aec_capture_thread → 连续分数重采样 16k → process_capture_frame → i16 40ms → WS
-// reverse 流不可断（WebRTC 惯例）：无播放/静音段持续喂零帧，保持 APM 时钟连续。
+//   aec_capture_thread → 连续分数重采样 16k → process_capture_frame → i16 → WS
+//
+// 消回声器跟着嘴生灭（2026-12-12 回声案根因，见 aec_render_thread）：
+//   有参考才有消回声器——这张嘴的第一帧参考到了才建，嘴一闭就退；
+//   嘴闭着的期间麦克风原样上行（没有东西在响，也就没有回声可消）。
 
 use webrtc_audio_processing::{Config, Processor};
 
 /// AEC3 模式开关（AEC_PROC 的轻量位；播放回调只读此位，不在音频回调里锁 AEC_PROC）。
 /// 采集链聆听期只建一次：开聆听时挂牌，用户停时拆——引擎重启引起的重连不碰它。
 static AEC_ON: AtomicBool = AtomicBool::new(false);
-/// APM 会话句柄。Processor Send+Sync（官方文档：capture/render 两线程 Arc 共享）
+/// 当前消回声器（Processor Send+Sync：capture/render 两线程 Arc 共享）。
+/// **它跟着嘴走**：Some=有一张嘴正在交付参考；None=嘴闭着（或新嘴还没出声），
+/// 麦克风帧原样上行。只在 render 线程里出生（第一帧参考到达时）、换嘴/闭嘴时退役。
 static AEC_PROC: Mutex<Option<Arc<Processor>>> = Mutex::new(None);
-/// 播放回调塞入的 render 参考样本（16k 单声道，待 render 线程喂 APM reverse）
+/// APM 固定 16k/mono/10ms：两个线程按它切帧，不依赖此刻有没有消回声器
+const AEC_FRAME: usize = 160;
+/// 当前的嘴（一路播放流）的编号，0=没有嘴。张嘴挂牌、闭嘴/换嘴摘牌，见
+/// aec_mouth_arrive / aec_mouth_retire。播放回调拿自己建流时领的编号对号入座：
+/// 不是当前的嘴，参考一概不收。
+static AEC_MOUTH_ID: AtomicU64 = AtomicU64::new(0);
+/// 嘴编号发号器（只增，永不为 0）
+static AEC_MOUTH_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 播放回调塞入的 render 参考样本（设备率单声道，待 render 线程重采样到 16k）
 static AEC_RENDER_PENDING: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 /// 采集回调塞入的原始样本（设备采样率单声道，待 capture 线程重采样+消回声）
 static AEC_CAPTURE_PENDING: Mutex<Vec<f32>> = Mutex::new(Vec::new());
@@ -1066,19 +1070,112 @@ fn downmix_interleaved(data: &[f32], ch: usize) -> Vec<f32> {
     data.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect()
 }
 
-/// render 喂入线程：持续把 AEC_RENDER_PENDING 里的样本按 10ms 帧喂 APM reverse。
-/// reverse 流不可断：队列空（无播放）补零帧，保持 APM 时钟连续。
+/// 当前消回声器（两个线程每帧取一次：取到的是这一帧用的那一个，中途换嘴不串）
+fn aec_current() -> Option<Arc<Processor>> {
+    aec_lock(&AEC_PROC).clone()
+}
+
+/// 新建消回声器：16k 单声道，只开 echo canceller（AEC3 Full，delay estimator 内建）
+fn aec_new_processor() -> Result<Arc<Processor>, String> {
+    let proc = Processor::new(16000).map_err(|e| format!("APM 初始化: {e}"))?;
+    proc.set_config(Config {
+        echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::default()),
+        ..Default::default()
+    });
+    Ok(Arc::new(proc))
+}
+
+/// 消回声器出生时先预喂多少帧静音（0.3s）。AEC3 刚出生的头几帧是它的初始化期，
+/// 一出生就撞上说话学得慢——真实中文语音实测：头 0.8 秒只消 27~35 dB；先过
+/// 0.3 秒静音再说话，头 0.8 秒消 57~68 dB（不足 0.2 秒效果减半）。这些帧是
+/// 出生那一刻一次性瞬间喂完的：不占真实时间，不给播报加延迟。
+const AEC_WARMUP_FRAMES: usize = 30;
+
+/// 消回声器出生：新建 → 预喂静音 → 挂上岗。返回这一帧该用的那一个。
+fn aec_birth(mouth: u64) -> Result<Arc<Processor>, String> {
+    let born = aec_new_processor()?;
+    let zeros = [0.0f32; AEC_FRAME];
+    for _ in 0..AEC_WARMUP_FRAMES {
+        let mut r = zeros;
+        let mut c = zeros;
+        if born.analyze_render_frame([&mut r]).is_err()
+            || born.process_capture_frame([&mut c]).is_err()
+        {
+            return Err("预喂静音失败".into());
+        }
+    }
+    *aec_lock(&AEC_PROC) = Some(born.clone());
+    log_voice(&format!("aec 消回声器出生 mouth={mouth}：这张嘴的第一帧参考到了（已预喂 {AEC_WARMUP_FRAMES} 帧静音）"));
+    Ok(born)
+}
+
+/// 换嘴的第一步，也是闭嘴：旧消回声器退役、嘴编号收回、参考队列清空。
+/// 清队列不是讲究：上一张嘴卡在队列里的尾巴若被喂进下一张嘴的消回声器，新参考
+/// 的帧序会整体错开一帧，实测已收敛的 AEC3 遇上这种错位要塌一秒多。
+fn aec_mouth_retire() {
+    AEC_MOUTH_ID.store(0, Ordering::SeqCst);
+    *aec_lock(&AEC_PROC) = None;
+    aec_lock(&AEC_RENDER_PENDING).clear();
+}
+
+/// 一路播放流跑起来之后，挂成当前的嘴。建不成/起不来的流不挂牌（旧的照旧）
+fn aec_mouth_arrive(mouth: u64) {
+    AEC_MOUTH_ID.store(mouth, Ordering::SeqCst);
+}
+
+/// 播放回调把这一拍即将进扬声器的样本登记成参考。只认当前的嘴：旧嘴的在飞
+/// 回调、还没挂牌的新嘴，一概不收——参考队列里只会有「当前这张嘴」的东西。
+/// 实时回调铁律：只 try_lock，拿不到就丢这一拍（2026-12-04 泄漏定案）。
+fn aec_ref_push(mouth: u64, rate: u32, mono: &[f32]) {
+    if AEC_MOUTH_ID.load(Ordering::SeqCst) != mouth {
+        return;
+    }
+    AEC_RENDER_RATE.store(rate as usize, Ordering::Relaxed);
+    let Ok(mut pend) = AEC_RENDER_PENDING.try_lock() else {
+        AEC_CB_DROP.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    pend.extend_from_slice(mono);
+    // 容量=1 秒的**设备率**样本（2026-11-10 研判实锤：AEC_RENDER_CAP=16000
+    // 是按 16k 假设定的，队列存设备率样本=实际只有 333ms，启动毛刺即丢
+    // 参考=延迟对齐断裂反复重新收敛）
+    let cap = rate as usize;
+    if pend.len() > cap {
+        let drop = pend.len() - cap;
+        pend.drain(..drop);
+        AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
+    }
+}
+
+/// render 喂入线程：把 AEC_RENDER_PENDING 里的样本按 10ms 帧喂 APM reverse，
+/// 并且是消回声器的**接生员**——这张嘴的第一帧参考到了，才建消回声器
+///（嘴一闭由 aec_mouth_retire 退掉，见 open_sink / player_thread）。
+///
+/// 为什么跟着嘴生灭（2026-12-12 回声案根因）：AEC3 每处理一帧采集都要从参考
+/// 缓冲取一帧远端，取不到=欠载，库自己把延迟估计减 1 直到 0 并复位延迟控制器
+///（render_delay_buffer.cc PrepareCaptureProcessing 的 RenderUnderrun 分支）。
+/// 12-07 起播放流只在说话时存在，而消回声器是开聆听时建、整段聆听共用——嘴
+/// 闭着的整段时间它都在挨饿：线上九成时间 delay_ms=0，张嘴后从零重新对齐。
+/// 真实中文语音实测（同版 AEC3、直达+两次反射的回声路径）：挨饿后再开口，
+/// 会话首句逐 0.4 秒只消 35/28/24/18 dB，闭嘴一阵再开口头 0.4 秒只消 3 dB；
+/// 新嘴新建+预喂静音：首句 68/61 dB，重新张嘴 65/66/60/59 dB。
+///
+/// 为什么不是「闭嘴期补零保住它」：补零保得住收敛态，但每次张嘴都是重开输出
+/// 流，流相对采集的相位是随机的——回声路径在 AEC3 眼里偏 4 毫秒，保住的收敛
+/// 态头 1.6 秒只消 9~18 dB，比挨饿后再学还糟。学到的回声路径只属于当时那张嘴：
+/// 嘴一闭就退，新嘴重新学。
+///
 /// 退出条件：AEC_ON=false（用户停聆听，由 mic_thread_aec 拆牌）。
-fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
+fn aec_render_thread(out_rate: u32) {
     set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
     log_voice(&format!("aec render 线程已启动 out_rate={out_rate}"));
     // 排水式喂入（2026-11-10 回声判案修复）：消费节奏跟随**设备时钟**——
-    // 播放回调恒定入队（静音段照喂=生产永不停止），本线程 drain 全部可用
+    // 播放回调恒定入队（静音段照喂），本线程 drain 全部可用
     // 样本→设备率→16k 分数重采样（游标跨 chunk 连续，与 capture 同款）→
     // 攒够 160 才喂。绝不补零、绝不按墙钟匀速——原墙钟版两宗罪：
     // ①PENDING 是设备率样本却按 16k 直喂=3 倍速时间轴失真（主根因）；
     // ②墙钟 sleep 与设备时钟漂移=参考轴抖动，delay estimator 追不上。
-    let frame_len = proc.num_samples_per_frame(); // 160 @ 16k
+    let frame_len = AEC_FRAME; // 160 @ 16k
     let mut pos = 0.0f64; // 连续分数重采样游标
     let mut err_streak = 0usize;
     let mut fed: u64 = 0;
@@ -1092,8 +1189,9 @@ fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
-        // 观测：无条件 5s 一条速率对表（理想 fed≈500 帧/5s；失衡/长期 0=时钟错配或
-        // 参考断供，一眼可见——上一版统计只挂在队空分支=持续有数据时永不打印，判案盲区）
+        // 观测：无条件 5s 一条速率对表（嘴开着 fed≈500 帧/5s；嘴闭着 fed=0 属
+        // 正常；两个线程的 fed 长期都是 0=采集没走，一眼可见——上一版统计只挂在
+        // 队空分支=持续有数据时永不打印，判案盲区）
         if last_stat.elapsed() >= Duration::from_secs(5) {
             let cb_drop = AEC_RENDER_DROPPED.swap(0, Ordering::Relaxed);
             log_voice(&format!(
@@ -1109,6 +1207,8 @@ fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
         let out_rate_now = AEC_RENDER_RATE.load(Ordering::Relaxed) as u32;
         let out_rate_now = if out_rate_now == 0 { out_rate } else { out_rate_now };
         let step = out_rate_now as f64 / 16000.0;
+        // 现在是哪张嘴（0=没有嘴）：参考队列里的东西只属于当前这一张
+        let mouth = AEC_MOUTH_ID.load(Ordering::SeqCst);
         // 整帧库存门槛（2026-11-10 越界死根因修复）：160 个插值点各需 i0+1 相邻
         // 样本=需 pos+480 左右——原门槛只查 +3，启动瞬队列 32 样本即越界 panic
         // （len=32 index=33），render 线程出生 13ms 必死=回声根治失败的真根因。
@@ -1123,6 +1223,13 @@ fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
                 continue;
             }
         };
+        if mouth == 0 {
+            // 没有嘴还留着东西=旧嘴的尾巴、在飞的回调：丢掉，不给下一张嘴留残帧
+            pend.clear();
+            pos = 0.0;
+            drop(pend);
+            continue;
+        }
         let avail = pend.len();
         if avail > stat_backlog_peak {
             stat_backlog_peak = avail;
@@ -1146,6 +1253,26 @@ fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
         pend.drain(..consumed);
         pos -= consumed as f64;
         drop(pend);
+        if AEC_MOUTH_ID.load(Ordering::SeqCst) != mouth {
+            continue; // 取帧的工夫嘴换了：这一帧是旧嘴的，丢
+        }
+        // 消回声器：现役的直接用；没有就出生（见 aec_birth）。建不出来丢这一帧、下轮再试
+        let proc = match aec_current() {
+            Some(p) => p,
+            None => match aec_birth(mouth) {
+                Ok(p) => {
+                    err_streak = 0;
+                    p
+                }
+                Err(e) => {
+                    err_streak += 1;
+                    if err_streak == 1 || err_streak % 200 == 0 {
+                        log_voice(&format!("aec 消回声器建不出来（连续 {err_streak}）: {e}"));
+                    }
+                    continue;
+                }
+            },
+        };
         // analyze（非 process）：参考只读不改——扬声器实际播出保持原样
         match proc.analyze_render_frame([&mut frame]) {
             Ok(()) => {
@@ -1165,16 +1292,18 @@ fn aec_render_thread(proc: Arc<Processor>, out_rate: u32) {
 /// AEC3 采集线程：原始样本 → 连续分数重采样 16k → 160 样本/帧 process_capture_frame
 /// （原地消回声）→ i16 40ms 帧交给 `sink`（生产环境=当前连接，见 uplink_send）。
 /// 重采样游标跨 chunk 连续（无按 chunk 重采样的边界噪声，对 AEC 对齐友好）。
-/// 静音闸（MIC_MUTED）在发送口生效：帧照常过 APM（保持 AEC 时钟与 AEC 状态连续），
+/// 静音闸（MIC_MUTED）在发送口生效：帧照常过 APM（保持消回声器状态连续），
 /// 只是不上行——可观测行为与"源头丢帧"一致（ASR 收不到音频即不转写）。
 /// 没连接同理：帧照常过 APM，sink 返回 false 即丢，线程不退——连接回来音频无缝接上。
-fn aec_capture_thread<S>(proc: Arc<Processor>, in_rate: u32, mut sink: S)
+/// 消回声器跟着嘴走：此刻有就消，没有（嘴闭着）原样透传——没有东西在响，也就
+/// 没有回声可消（见 aec_render_thread）。
+fn aec_capture_thread<S>(in_rate: u32, mut sink: S)
 where
     S: FnMut(OutMsg) -> bool,
 {
     set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
     log_voice(&format!("aec capture 线程已启动 in_rate={in_rate}"));
-    let frame_len = proc.num_samples_per_frame(); // 160
+    let frame_len = AEC_FRAME; // 160
     let step = in_rate as f64 / 16000.0;
     let mut pos = 0.0f64; // 连续分数重采样游标
     let mut out16: Vec<i16> = Vec::new();
@@ -1222,13 +1351,16 @@ where
             frame
         };
         // process_capture 原地消回声；偶发错误=本帧原样透传（等效降级裸采音频），
-        // 连续错误限频留痕、不弃会话（APM 固定 16k/mono/160 帧，错误应趋近于零）
-        match proc.process_capture_frame([&mut frame]) {
-            Ok(()) => err_streak = 0,
-            Err(e) => {
-                err_streak += 1;
-                if err_streak == 1 || err_streak % 200 == 0 {
-                    log_voice(&format!("aec capture 处理异常（连续 {err_streak}）: {e}"));
+        // 连续错误限频留痕、不弃会话（APM 固定 16k/mono/160 帧，错误应趋近于零）。
+        // 没有消回声器（嘴闭着）=透传，这是常态不是故障。
+        if let Some(proc) = aec_current() {
+            match proc.process_capture_frame([&mut frame]) {
+                Ok(()) => err_streak = 0,
+                Err(e) => {
+                    err_streak += 1;
+                    if err_streak == 1 || err_streak % 200 == 0 {
+                        log_voice(&format!("aec capture 处理异常（连续 {err_streak}）: {e}"));
+                    }
                 }
             }
         }
@@ -1245,16 +1377,20 @@ where
         cap_fed += 1;
         if last_cap_stat.elapsed() >= Duration::from_secs(5) {
             // ERLE/ERL/延迟入表（2026-11-11 zhp「回声比刚刚还大」量化）：残留
-            // 回声终于有度量值——erle 越高消得越净（健康值十几 dB），贴近 0/负
-            // =失配在漏；perceptual 抱怨从此可对数判案
-            let stats = proc.get_stats();
+            // 回声终于有度量值——erle 越高消得越净（贴近 0/负=失配在漏）。
+            // 注意 AEC3 自报的 erle/delay 只在嘴开着时有数，而且偏保守（实测
+            // 消 60 dB 时它自报十几 dB）——判回声看留底能量，这两个数只作趋势
             let f = |v: &Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into());
             let fu = |v: &Option<u32>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+            let (erle, erl, delay, aec) = match aec_current() {
+                Some(p) => {
+                    let s = p.get_stats();
+                    (f(&s.echo_return_loss_enhancement), f(&s.echo_return_loss), fu(&s.delay_ms), "on")
+                }
+                None => ("-".to_string(), "-".to_string(), "-".to_string(), "off"),
+            };
             log_voice(&format!(
-                "aec capture 5s: fed={cap_fed} erle={} erl={} delay_ms={} uplink_lag_max_ms={}",
-                f(&stats.echo_return_loss_enhancement),
-                f(&stats.echo_return_loss),
-                fu(&stats.delay_ms),
+                "aec capture 5s: fed={cap_fed} erle={erle} erl={erl} delay_ms={delay} aec={aec} uplink_lag_max_ms={}",
                 UPLINK_LAG_MAX_MS.swap(0, Ordering::Relaxed),
             ));
             // 一路麦克风恒为 100 帧/秒（每帧 10ms 音频，与设备采样率无关）。
@@ -1331,21 +1467,17 @@ fn mic_thread_aec() -> Result<(), String> {
     let in_rate = supported.sample_rate().0;
     let mut cfg: cpal::StreamConfig = supported.config();
     cfg.channels = 1; // 与 cpal 裸采路径同口径：请求单声道输入
-    // 1) APM 会话：16k 单声道，只开 echo canceller（AEC3 Full，delay estimator 内建）
-    let proc = Processor::new(16000).map_err(|e| format!("APM 初始化: {e}"))?;
-    proc.set_config(Config {
-        echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::default()),
-        ..Default::default()
-    });
-    let proc = Arc::new(proc);
-    // 2) 挂牌
-    *aec_lock(&AEC_PROC) = Some(proc.clone());
+    // 1) 消回声器跟着嘴生灭，不在这里建（见 aec_render_thread）。这里试建一次只为
+    //    确认这台机器建得出来——建不出现在就知道，照旧回退 VPIO；建出来的随手丢，
+    //    留着它就是「没有参考也在挨饿的消回声器」，正是这次的病根
+    drop(aec_new_processor().map_err(|e| format!("APM 初始化: {e}"))?);
+    // 2) 挂牌。槽位清空起步：上一轮聆听若是在喂参考的半路被拆，可能有迟到的出生
+    *aec_lock(&AEC_PROC) = None;
     AEC_ON.store(true, Ordering::SeqCst);
     log_voice(&format!("aec3 模式启动：cpal 裸采 {in_rate}Hz → APM 16k mono（AEC3 软件消回声）"));
     eprintln!("[mic/aec3] cpal 裸采 {in_rate}Hz + WebRTC AEC3 软件消回声");
-    // 3) render 喂入线程（reverse 参考；与采集线程分离，互不阻塞）
+    // 3) render 喂入线程（reverse 参考 + 消回声器出生；与采集线程分离，互不阻塞）
     {
-        let proc2 = proc.clone();
         let out_rate = AEC_RENDER_RATE.load(Ordering::Relaxed) as u32;
         let out_rate = if out_rate == 0 {
             log_voice("aec render：播放率未知（播放流未先启动？），按 48000 兜底");
@@ -1355,13 +1487,12 @@ fn mic_thread_aec() -> Result<(), String> {
         };
         log_voice(&format!("aec render 参考源={out_rate}Hz → 16k 排水式重采样"));
         let _ = std::thread::Builder::new().name("aec-render".into())
-            .spawn(move || aec_render_thread(proc2, out_rate));
+            .spawn(move || aec_render_thread(out_rate));
     }
-    // 4) 采集线程（重采样 + process_capture_frame + 发给当前连接）
+    // 4) 采集线程（重采样 + 消回声 + 发给当前连接）
     {
-        let proc2 = proc.clone();
         let _ = std::thread::Builder::new().name("aec-capture".into())
-            .spawn(move || aec_capture_thread(proc2, in_rate, uplink_send));
+            .spawn(move || aec_capture_thread(in_rate, uplink_send));
     }
     // 5) cpal 采集流：回调只做 downmix→原始队列（有界），APM 在采集线程做——
     //    回调不碰 APM 内部锁，CoreAudio 实时线程不被反压
@@ -2357,44 +2488,36 @@ mod echo_regression_tests {
     #[test]
     fn aec3_runtime_topology_render_thread_alive() {
         let _serial = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // —— 复刻 mic_thread_aec 挂牌顺序 ——
-        let proc = Arc::new(Processor::new(16000).expect("APM 初始化"));
-        *aec_lock(&AEC_PROC) = Some(proc.clone());
+        // —— 复刻 mic_thread_aec 挂牌顺序（开聆听时没有消回声器，见 aec_render_thread）——
+        aec_mouth_retire();
         AEC_ON.store(true, Ordering::SeqCst);
         // 播放率未知兜底路径（与壳 10:09/10:24 两会话一致）
         let out_rate = {
             let r = AEC_RENDER_RATE.load(Ordering::Relaxed);
             if r == 0 { 48000 } else { r as u32 }
         };
-        let proc_r = proc.clone();
         RUNNING.store(true, Ordering::SeqCst);
-        let render = std::thread::spawn(move || aec_render_thread(proc_r, out_rate));
+        let render = std::thread::spawn(move || aec_render_thread(out_rate));
         // capture 线程：收端留在本地（不 ws）；采集生产者按 10ms 推 48k 回声
         let (tx, _rx_keepalive) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
         let capture = std::thread::spawn(move || {
-            aec_capture_thread(proc, 48000, move |item| tx.send(item).is_ok())
+            aec_capture_thread(48000, move |item| tx.send(item).is_ok())
         });
-        // 模拟播放回调：10ms 一拍、每拍 480 样本（48k 设备率），恒定入队含静音拍
+        // 模拟播放回调：10ms 一拍、每拍 480 样本（48k 设备率），恒定入队含静音拍。
+        // 凭嘴的编号入队（与 open_sink 的回调同走 aec_ref_push）
+        let mouth = AEC_MOUTH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        aec_mouth_arrive(mouth);
         let stop_prod = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop_prod.clone();
         let prod = std::thread::spawn(move || {
             let mut phase = 0.0f32;
             while !stop2.load(Ordering::SeqCst) {
-                AEC_RENDER_RATE.store(48000, Ordering::Relaxed);
                 let mut mono = Vec::with_capacity(480);
                 for _ in 0..480 {
                     phase += 2.0 * std::f32::consts::PI * 340.0 / 48000.0;
                     mono.push(0.4 * phase.sin());
                 }
-                let mut pend = aec_lock(&AEC_RENDER_PENDING);
-                pend.extend_from_slice(&mono);
-                let cap = 48000usize; // 1s 设备率（与回调同式）
-                if pend.len() > cap {
-                    let drop = pend.len() - cap;
-                    pend.drain(..drop);
-                    AEC_RENDER_DROPPED.fetch_add(drop, Ordering::Relaxed);
-                }
-                drop(pend);
+                aec_ref_push(mouth, 48000, &mono);
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
@@ -2438,6 +2561,7 @@ mod echo_regression_tests {
         let qlen = aec_lock(&AEC_RENDER_PENDING).len();
         stop_prod.store(true, Ordering::SeqCst);
         stop_cap.store(true, Ordering::SeqCst);
+        aec_mouth_retire();
         AEC_ON.store(false, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
         let _ = render.join();
@@ -2447,6 +2571,251 @@ mod echo_regression_tests {
         println!("拓扑测试：6s dropped={dropped} 队列余={qlen}（dropped≈0=render 活；>10 万=死）");
         assert!(dropped < 5000,
             "render 线程在运行时拓扑中死亡：6s 丢弃 {dropped} 样本（队列顶满后疯涨）");
+    }
+
+    /// 参考只认当前的嘴（aec_ref_push）：没有嘴、还没挂牌的新嘴、已经不是当前的那张
+    /// （换设备后在飞的旧回调），一概不收；闭嘴/换嘴时队列清空。
+    #[test]
+    fn reference_push_only_from_the_current_mouth() {
+        let _serial = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DL_SHELL_ROOT", "/tmp/dl-test-logs"); // 不污染真实日志
+        aec_mouth_retire();
+        aec_ref_push(1, 48000, &[0.5, 0.5]); // 没有嘴
+        assert!(aec_lock(&AEC_RENDER_PENDING).is_empty(), "没有嘴不该收参考");
+        let mouth = AEC_MOUTH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        aec_ref_push(mouth, 48000, &[0.1]); // 建了流、还没跑起来（还没挂牌）
+        assert!(aec_lock(&AEC_RENDER_PENDING).is_empty(), "还没挂牌的嘴不该收参考");
+        aec_mouth_arrive(mouth);
+        aec_ref_push(mouth, 48000, &[0.1, 0.2]);
+        assert_eq!(*aec_lock(&AEC_RENDER_PENDING), vec![0.1, 0.2], "当前的嘴：照收");
+        aec_ref_push(mouth + 1, 48000, &[9.0]); // 别的嘴（换设备后在飞的旧回调）
+        assert_eq!(*aec_lock(&AEC_RENDER_PENDING), vec![0.1, 0.2], "不是当前的嘴：不收");
+        aec_mouth_retire();
+        assert!(aec_lock(&AEC_RENDER_PENDING).is_empty(), "闭嘴/换嘴：参考队列清空");
+    }
+
+    /// 伪语声发生器（状态=噪声种子与低通记忆）：48k 低通噪声 × 音节包络，经线程
+    /// 3 取 1 进 16k（混叠后偏宽带的噪声语声）。选它是有意的：这种信号上「新建但
+    /// 不预喂静音」的消回声器整句卡在 17dB（实测），预喂后头 0.4s 就消 60dB——
+    /// 预喂那一刀有没有，这个测试量得出来。纯周期信号不行（延迟估计会认错延迟）。
+    struct SpeechGen {
+        state: u64,
+        lp: f32,
+    }
+
+    impl SpeechGen {
+        fn new(seed: u64) -> Self {
+            SpeechGen {
+                state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                lp: 0.0,
+            }
+        }
+
+        fn next(&mut self, t: f64) -> f32 {
+            self.state = self
+                .state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let white = ((self.state >> 33) as f32 / 2147483648.0) * 2.0 - 1.0;
+            self.lp += 0.35 * (white - self.lp); // 一阶低通：频谱像人声，偏低频
+            let syll = 0.45 + 0.55 * (std::f64::consts::TAU * 3.3 * t).sin().abs();
+            0.2 * syll as f32 * self.lp
+        }
+    }
+
+    /// 断点测试③（2026-12-12 回声案）：消回声器跟着嘴生灭——张嘴不冷启动。
+    /// 真实 render/capture 双线程 + 生产同款节拍（48k 播放率 / 48k 采集），嘴的
+    /// 开合走生产同一套函数（open_sink / player_thread 里的那几个），四幕：
+    ///   开场嘴闭 1s（刚开聆听，小满还没开口）→ 张嘴说第一句 2.5s → 闭嘴 2s
+    ///   （播放流不存在，麦克风里只有底噪）→ 再张嘴说另一句 3.5s。
+    /// 量两句回声各消掉多少 dB：头 0.12~0.48s 对本句后段。
+    /// 改前（消回声器开聆听时建、整段共用，嘴闭期没有参考）：它整段时间在挨饿，
+    /// AEC3 把延迟估计磨到 0，张嘴后头 0.4 秒自己的播报原样漏进麦克风（线上留底：
+    /// 被转写成「智能」、把自己的嘴打断）。
+    #[test]
+    fn aec3_canceller_is_born_with_the_mouth() {
+        let _serial = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DL_SHELL_ROOT", "/tmp/dl-test-logs"); // 不污染真实日志
+        // —— 与 mic_thread_aec 同序挂牌：开聆听时没有消回声器 ——
+        aec_mouth_retire();
+        aec_lock(&AEC_CAPTURE_PENDING).clear();
+        AEC_RENDER_RATE.store(48000, Ordering::Relaxed);
+        AEC_ON.store(true, Ordering::SeqCst);
+        RUNNING.store(true, Ordering::SeqCst);
+        let render = std::thread::spawn(|| aec_render_thread(48000));
+        // 收端：capture 线程交出的每个上行块记能量（i16 域）。上行块=一个 10ms
+        // 处理帧（线程里 out16 是单帧缓冲，chunks(640) 实际切出 160 样本）。
+        // 块按序到达、不丢，块 b = 第 b 拍，直接按序对回节拍号
+        let blocks: Arc<std::sync::Mutex<Vec<f64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let blocks_c = blocks.clone();
+        let capture = std::thread::spawn(move || {
+            aec_capture_thread(48000, move |item| {
+                if let OutMsg::Pcm { bytes, .. } = &item {
+                    let e: f64 = bytes
+                        .chunks_exact(2)
+                        .map(|b| {
+                            let v = i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0;
+                            v * v
+                        })
+                        .sum();
+                    blocks_c.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                }
+                true
+            })
+        });
+
+        // —— 信号与时钟：测试线程同一拍推进两条队列（互不漂移）——
+        const TICK: usize = 480;     // 48k × 10ms，与生产回调节拍同量级
+        const ECHO_DELAY: usize = 7; // 回声路径 7 拍（70ms）
+        const ECHO_GAIN: f32 = 0.32;
+        const NOISE: f32 = 4e-5;     // 麦克风底噪
+        let (n_pre, n_conv, n_idle, n_res) = (100usize, 250usize, 200usize, 350usize);
+        let s0 = n_pre;                  // 第一句开口的那一拍
+        let e0 = s0 + n_conv;            // 闭嘴的那一拍
+        let c0 = e0 + n_idle;            // 再张嘴的那一拍
+        let total = c0 + n_res;
+        // 这一拍播放流在不在（在=有回调推参考）/ 是不是在出声（第一句末尾留 0.2s
+        // 静音=一段播完、嘴还开着）
+        let mouth = |t: usize| (t >= s0 && t < e0) || t >= c0;
+        let voiced = |t: usize| (t >= s0 && t < e0 - 20) || t >= c0;
+        // 每拍的回声能量（16k 域：capture 线程每 3 个样本取 1，这里按同口径数）
+        let pre: Arc<std::sync::Mutex<Vec<f64>>> = Arc::new(std::sync::Mutex::new(vec![0.0; total]));
+        let pre_p = pre.clone();
+        let mut ring = vec![0.0f32; ECHO_DELAY * TICK];
+        let mut ri = 0usize;
+        let mut rng_state = 0x2545F4914F6CDD1Du64; // 麦克风底噪
+        let (mut gen1, mut gen3) = (SpeechGen::new(1), SpeechGen::new(77)); // 两句内容不同
+        // 消回声器的生灭留证：闭嘴期两处抓「该没有」，两句说到一半各抓「该有一个」
+        let mut closed_has_canceller = false;
+        let mut idle_queue_leftover = 0usize;
+        let mut proc1: Option<Arc<Processor>> = None;
+        let mut proc2: Option<Arc<Processor>> = None;
+        let mut cur_mouth = 0u64;
+        let mut next = std::time::Instant::now();
+        for t in 0..total {
+            // 嘴的开关，与生产同序。张嘴=open_sink：旧嘴退役再挂新牌；闭嘴=player_thread
+            if t == s0 || t == c0 {
+                cur_mouth = AEC_MOUTH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                aec_mouth_retire();
+                aec_mouth_arrive(cur_mouth);
+            }
+            if t == e0 {
+                aec_mouth_retire();
+                cur_mouth = 0;
+            }
+            if t == s0 - 1 || t == c0 - 1 {
+                closed_has_canceller |= aec_current().is_some();
+            }
+            if t == c0 - 1 {
+                idle_queue_leftover = aec_lock(&AEC_RENDER_PENDING).len();
+            }
+            if t == s0 + 40 {
+                proc1 = aec_current();
+            }
+            if t == c0 + 40 {
+                proc2 = aec_current();
+            }
+            let first = t >= s0 && t < e0;
+            let local_t = (if first { t - s0 } else { t.saturating_sub(c0) }) as f64 * 0.01;
+            let gen: &mut SpeechGen = if first { &mut gen1 } else { &mut gen3 };
+            let mut push_far = [0.0f32; TICK];
+            let mut mic = [0.0f32; TICK];
+            let mut e_pre = 0.0f64;
+            for (k, m) in mic.iter_mut().enumerate() {
+                let s = if voiced(t) { gen.next(local_t + k as f64 / 48000.0) } else { 0.0 };
+                let d = ring[ri];
+                ring[ri] = s;
+                ri = (ri + 1) % ring.len();
+                rng_state = rng_state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = d * ECHO_GAIN + NOISE * (((rng_state >> 33) as f32 / 2147483648.0) * 2.0 - 1.0);
+                *m = v;
+                if mouth(t) {
+                    push_far[k] = s;
+                }
+                if k % 3 == 0 {
+                    e_pre += (v as f64) * (v as f64);
+                }
+            }
+            pre_p.lock().unwrap_or_else(|e| e.into_inner())[t] = e_pre;
+            aec_lock(&AEC_CAPTURE_PENDING).extend_from_slice(&mic);
+            // 播放回调入队参考：嘴闭着=播放流不存在，没有回调
+            if mouth(t) {
+                aec_ref_push(cur_mouth, 48000, &push_far);
+            }
+            next += Duration::from_millis(10);
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+        std::thread::sleep(Duration::from_millis(200)); // 让尾巴处理完
+        aec_mouth_retire();
+        AEC_ON.store(false, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+        let _ = render.join();
+        let _ = capture.join();
+
+        // —— 生灭 ——
+        assert!(!closed_has_canceller,
+            "嘴闭着（刚开聆听还没开口 / 闭嘴期）却有消回声器：它正没有参考可喂");
+        assert_eq!(idle_queue_leftover, 0, "闭嘴后参考队列里还留着上一张嘴的东西");
+        let (p1, p2) = (proc1.expect("第一句说到一半，消回声器该出生了"),
+                        proc2.expect("第二句说到一半，消回声器该出生了"));
+        assert!(!Arc::ptr_eq(&p1, &p2),
+            "换了嘴却还在用上一张嘴的消回声器（它学的是旧的回声路径）");
+        assert!(aec_current().is_none() && aec_lock(&AEC_RENDER_PENDING).is_empty(),
+            "闭嘴后消回声器该退、参考队列该空");
+
+        // —— 回声消得干不干净 ——
+        let blocks = blocks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let pre = pre.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(blocks.len() + 2 >= total,
+            "收端只收到 {} 个块（应≈{}）：采集线程没跑全，测试自身没成立",
+            blocks.len(), total);
+        // 消了多少 dB：区间内 回声能量 / 处理后残余能量
+        let erle = |from: usize, to: usize| -> f64 {
+            let e_pre: f64 = pre[from..to].iter().sum();
+            let e_post: f64 = blocks[from..to].iter().sum();
+            10.0 * (e_pre / e_post.max(1e-20)).log10()
+        };
+        // 头段取 0.12~0.40s：回声从 0.07s 起到，留一点线程抖动
+        let first_head = erle(s0 + 12, s0 + 40);
+        let first_steady = erle(s0 + 150, s0 + 228); // 第一句后段（还没进结尾静音）
+        let head = erle(c0 + 12, c0 + 40);
+        let steady = erle(c0 + 150, c0 + 340);
+        println!("会话首句：头 0.12~0.40s 消 {first_head:.1} dB，后段 {first_steady:.1} dB");
+        println!("闭嘴 {n_idle} 拍后再张嘴：头 0.12~0.40s 消 {head:.1} dB，后段 {steady:.1} dB");
+        for (name, base, n) in [("第一句", s0, n_conv), ("第二句", c0, n_res)] {
+            let trace: Vec<String> = (0..n / 40)
+                .map(|w| format!("{:.1}", erle(base + w * 40, base + (w + 1) * 40)))
+                .collect();
+            println!("  {name}逐 0.4s：{}", trace.join(" "));
+        }
+        // 稳态不如预期时给出定位线索：逐 0.1s 的 回声→残余（dBFS）与消声
+        if first_steady < 50.0 || steady < 50.0 {
+            for (name, base, n) in [("第一句", s0, n_conv), ("第二句", c0, n_res)] {
+                let trace: Vec<String> = (0..n / 10)
+                    .filter(|w| base + w * 10 + 10 <= blocks.len())
+                    .map(|w| {
+                        let p: f64 = pre[base + w * 10..base + w * 10 + 10].iter().sum::<f64>() / 10.0;
+                        let q: f64 = blocks[base + w * 10..base + w * 10 + 10].iter().sum::<f64>() / 10.0;
+                        format!("{:.0}→{:.0}", 10.0 * p.max(1e-30).log10(), 10.0 * q.max(1e-30).log10())
+                    })
+                    .collect();
+                println!("  {name}逐 0.1s 回声→残余 dBFS：{}", trace.join(" "));
+            }
+        }
+        assert!(first_steady >= 30.0 && steady >= 30.0,
+            "稳态都只消了 第一句 {first_steady:.1} / 第二句 {steady:.1} dB：拓扑本身没收敛，\
+             先查喂法/线程，这个测试的结论不成立");
+        // 「没有冷启动」的判据=头一段与同一句的后段一样消得净（留 10dB 余量给线程
+        // 抖动）。改前：挨饿的消回声器张嘴后头 0.4s 只消十来 dB、后段六十多 dB；
+        // 新建但不预喂静音：这句信号上整句卡在 17dB 左右（稳态那一条就拦住）。
+        assert!(first_head >= first_steady - 10.0,
+            "会话刚启动的第一句，头 0.12~0.40s 回声只消了 {first_head:.1} dB\
+             （后段 {first_steady:.1} dB）= 冷启动：嘴闭期消回声器没有参考可喂（2026-12-12 回声案）");
+        assert!(head >= steady - 10.0,
+            "嘴闭了一会儿再张嘴，头 0.12~0.40s 回声只消了 {head:.1} dB（后段 {steady:.1} dB）\
+             = 冷启动整段漏：嘴闭期消回声器没有参考可喂（2026-12-12 回声案）");
     }
 }
 
@@ -2563,14 +2932,14 @@ mod uplink_tests {
         let _serial = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RUNNING.store(true, Ordering::SeqCst);
         AEC_ON.store(true, Ordering::SeqCst);
+        aec_mouth_retire(); // 嘴闭着起步：这一段只验帧流，不验消回声
         aec_lock(&AEC_CAPTURE_PENDING).clear();
         MIC_SENT.store(0, Ordering::SeqCst); // 全局累计值，别的测试留过底
 
         let link = Link::default(); // 一开始就没连接
-        let proc = Arc::new(Processor::new(16000).expect("APM 初始化"));
         let capture = {
             let sink = link.clone().sink();
-            std::thread::spawn(move || aec_capture_thread(proc, 48000, sink))
+            std::thread::spawn(move || aec_capture_thread(48000, sink))
         };
         // 采集生产者：48k 静音，10ms 一拍（与设备回调同节奏）
         let stop_prod = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -473,16 +473,36 @@ def test_stop_playback_drains_stale_queued_chunks(monkeypatch):
     下，7 块旧回复串行白烧 ≈8s、下一短句排链尾（「文字早出声迟到 8s」
     主诉）。水位后的新回应段与别实例段保序放行；在飞段不可撤由收货点
     兜底。"""
+    import queue
+    import threading
     from types import SimpleNamespace
 
     import infrastructure.perception.web_voice as wv
+
+    class _OwnQueue(queue.Queue):
+        """只给本测试线程取段。更早的测试留下的真合成线程（tts-synth-*）每 0.3s 来看
+        一眼模块全局队列——它们来取一律当空，否则测试自己的段被抢走去做真合成
+        （组合跑 test_tts_barge_in.py 在前时实锤：队列剩 0 段，真线程卡在回落链里
+        占着分段锁，后面用例跟着超时）。"""
+
+        def get_nowait(self):
+            if threading.current_thread().name.startswith("tts-synth"):
+                raise queue.Empty
+            return super().get_nowait()
 
     stale = (1, "旧段一", "doubao:x", "+0%", "iid-q", 100.0, "sec")
     stale2 = (2, "旧段二", "doubao:x", "+0%", "iid-q", 100.5, "sec")
     fresh = (3, "新回应段", "doubao:x", "+0%", "iid-q", 200.0, "sec")
     other = (4, "别实例段", "doubao:x", "+0%", "iid-r", 100.0, "sec")
+    own_q = _OwnQueue()
+    monkeypatch.setattr(vo, "_tts_queue", own_q)   # 私有队列：真合成线程别来消费
+    # speak 分配序号时同步登记在飞（2026-12-12：此前这条测试只往队列里塞段、
+    # 不登记，所以「丢弃不摘在飞→发送线程死等→一次打断后永久哑」在测试里看不见）
+    with vo._send_outbox_lock:   # 更早的用例桩了合成不收尾，会在飞里留下序号：先清场
+        vo._send_inflight.clear()
+    vo._outbox_assign([1, 2, 3, 4])
     for it in (stale, stale2, fresh, other):
-        vo._tts_queue.put(it)
+        own_q.put(it)
     hub = SimpleNamespace(
         drop_tts_from=lambda iid, ts: 150.0,
         stop_web_tts=lambda iid: False,
@@ -492,7 +512,11 @@ def test_stop_playback_drains_stale_queued_chunks(monkeypatch):
     kept = []
     while True:
         try:
-            kept.append(vo._tts_queue.get_nowait())
+            kept.append(own_q.get_nowait())
         except Exception:
             break
     assert kept == [fresh, other]        # stale 两块当场弃尸；新回应+别实例保序
+    assert vo._send_inflight == {3, 4}   # 丢掉的两段摘除在飞；留下的照旧在飞
+    with vo._send_outbox_lock:
+        vo._send_outbox.clear()
+        vo._send_inflight.clear()

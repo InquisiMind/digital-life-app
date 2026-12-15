@@ -133,6 +133,9 @@ class _SendWS:
     def settimeout(self, _timeout) -> None:
         pass
 
+    def ping(self) -> None:
+        pass    # 保活探测的控制帧：留底只关心音频
+
     def close(self) -> None:
         pass
 

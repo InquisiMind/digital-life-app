@@ -127,17 +127,30 @@ def _hub(s: WebVoiceSession) -> WebVoiceHub:
 # ── floor：对方的发言权与打断 ──────────────────────────────────────────────
 
 
-def test_floor_three_non_echo_chars_interrupt_playing_agent(cfg, stops):
+def test_floor_two_non_echo_chars_interrupt_playing_agent(cfg, stops):
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     assert s.gates_mode == "floor" and s.floor_active is True
     _agent_speaking(s)
-    s._on_partial("我想")                       # 2 字：还没拿到发言权
+    s._on_partial("我")                          # 1 字：还没拿到发言权
     stops.assert_not_called()
-    s._on_partial("我想问一下")                  # 满 3 字：打断
+    s._on_partial("我想")                         # 满 2 字（2026-12-12 起）：打断
     stops.assert_called_once_with(instance_id=IID)
     assert s._core.holder is Holder.OTHER
-    assert {"type": "barge_in", "partial": "我想问一下"} in pushed
+    assert {"type": "barge_in", "partial": "我想"} in pushed
+
+
+def test_floor_two_char_veto_without_any_draft_interrupts(cfg, stops, no_emit):
+    """12-12 18:13 实锤：小满在播，对方只说了两个字（「不行」），云端一条草稿
+    都没给、直接出了定稿。门槛 3 字时这两字判成正常说话——句子照常投给
+    小满，但旧播报不停（又播了 18 秒），新回复排在旧段后面才出声。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    _agent_speaking(s)
+    s._on_sentence("不行。")                      # 没有任何草稿，直接成句
+    stops.assert_called_once_with(instance_id=IID)
+    assert s._core.holder is Holder.OTHER
+    assert {"type": "barge_in", "partial": "不行。"} in pushed
 
 
 def test_floor_interrupt_once_per_turn(cfg, stops):
@@ -264,6 +277,129 @@ def test_floor_utterance_submission_releases_the_floor(cfg, no_emit):
     s._flush_pending(force=True)                # 出队提交
     assert s._core.holder is Holder.NOBODY
     assert s._core.facts.sentences[0][1] == "我想问一下。"
+
+
+# ── 队列为准：判定门只认转写队列收下的内容（2026-12-11 zhp「落到实处的
+#    队列是唯一事实源」）───────────────────────────────────────────────────
+# 云端返回的那一瞬间不算数：写回队列、队列的未投内容变了，才算对方有没投递的
+# 新话。三档：queue=新行为 / shadow=旧行为+记分歧 / raw=旧行为。
+
+
+def _resent_after_delivered(s: WebVoiceSession, text: str = "这句话已经投出去了") -> None:
+    """一句话写进队列并投出，云端又把同一区间重发了一遍（同文去标点/改几个字）。"""
+    s._stream_zero_ring_byte = 0
+    s._buf.feed_sentence(text, bg=1000 * 32, ed=5000 * 32)
+    s._buf.consume(force=True)
+    s._on_sentence(text, 1000, 5000)
+
+
+def test_queue_source_resent_definite_does_not_interrupt(cfg, stops, monkeypatch):
+    """误打断那一案：小满在播，云端重发一句已经投出去的旧话——队列不收，
+    就不是新发言，不打断。"""
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+    _agent_speaking(s)
+    _resent_after_delivered(s)
+    stops.assert_not_called()
+    assert s._core.holder is Holder.AGENT
+
+
+def test_queue_source_late_definite_does_not_take_the_floor_back(cfg, no_emit, monkeypatch):
+    """「说了没回应」那一案：草稿等不到定稿先被兜底投出，定稿迟到——旧逻辑
+    它又把发言权抢回去，人已不说了，发言权被空占，小满的回复到达被让位丢弃。
+    队列没添新内容：不抢。"""
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+    s._stream_zero_ring_byte = 0
+    s._on_partial("我想问一下今天天气", 1000)      # 草稿：拿到发言权
+    assert s._core.holder is Holder.OTHER
+    s._flush_pending(force=True)                   # 停吐兜底投出：发言权归还
+    assert s._core.holder is Holder.NOBODY
+    s._on_sentence("我想问一下今天天气", 1000, 5000)   # 迟到的定稿
+    assert s._core.holder is Holder.NOBODY
+
+
+def test_queue_source_genuine_new_sentence_still_interrupts(cfg, stops, monkeypatch):
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+    _agent_speaking(s)
+    s._stream_zero_ring_byte = 0
+    s._on_sentence("帮我查一下明天天气。", 90000, 95000)
+    stops.assert_called_once_with(instance_id=IID)
+    assert s._buf.has_unflushed()                  # 照常进对话
+
+
+def test_queue_source_partial_on_delivered_interval_is_not_judged(cfg, stops, monkeypatch):
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+    _agent_speaking(s)
+    s._stream_zero_ring_byte = 0
+    s._buf.feed_sentence("已经投出去的那句话", bg=1000 * 32, ed=5000 * 32)
+    s._buf.consume(force=True)
+    s._on_partial("已经投出去的那句话改了几个字", 1000)   # 已投区间的重识别
+    stops.assert_not_called()
+    assert s._core.holder is Holder.AGENT
+    assert s._buf.pending_preview() == ""          # 没写回队列，也没进判定
+
+
+def test_queue_source_core_error_still_falls_back_to_the_old_echo_gate(cfg, monkeypatch):
+    """队列不收 ≠ 核心出错：判定门真出错时核心标坏、发言权模型整体退场，
+    旧回声闸照旧接管——新分支不许把这道兜底一起带丢。"""
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+
+    class _Broken:
+        def transcript(self, *a, **k):
+            raise RuntimeError("core boom")
+
+    s._core = _Broken()
+    s._stream_zero_ring_byte = 0
+    with patch.object(s, "_echo_gate_blocks", return_value=False) as gate:
+        s._on_sentence("帮我查一下明天天气。", 90000, 95000)
+    gate.assert_called_once()
+    assert s._core_broken is True and s.floor_active is False
+
+
+def test_queue_is_the_default_source(cfg, stops, monkeypatch):
+    """现行档=queue（2026-12-12 影子实锤后转正）：不设 env 也是「只认队列」。"""
+    monkeypatch.delenv("ASR_FLOOR_SOURCE", raising=False)
+    assert voice_settings.FLOOR_SOURCE == "queue"
+    s = _make(cfg, [])
+    _agent_speaking(s)
+    _resent_after_delivered(s)
+    stops.assert_not_called()
+    assert s._core.holder is Holder.AGENT
+
+
+def test_queue_source_skips_leave_a_trace(cfg, monkeypatch, caplog):
+    """上线对账靠留痕：定稿被跳过每条都记；草稿同文重发很密，2 秒最多记一条。"""
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", "queue")
+    s = _make(cfg, [])
+    s._stream_zero_ring_byte = 0
+    s._buf.feed_sentence("已经投出去的那句话", bg=1000 * 32, ed=5000 * 32)
+    s._buf.consume(force=True)
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        for _ in range(5):
+            s._on_partial("已经投出去的那句话改了几个字", 1000)   # 已投区间的重识别
+        s._on_sentence("已经投出去的那句话", 1000, 5000)
+        s._on_sentence("已经投出去的那句话", 1000, 5000)
+    kinds = [r.getMessage().split(":")[1].split()[0] for r in caplog.records
+             if "floor-source queue:" in r.getMessage()]
+    assert kinds.count("partial") == 1              # 5 条同文重发只留 1 条
+    assert kinds.count("definite") == 2             # 定稿每条都留
+    assert "floor-source shadow:" not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["shadow", "raw"])
+def test_old_source_modes_keep_the_old_judgment(cfg, stops, monkeypatch, caplog, mode):
+    """回退/影子档=旧行为：重发的定稿照样打断。shadow 多一行分歧留痕，raw 不记。"""
+    monkeypatch.setenv("ASR_FLOOR_SOURCE", mode)
+    s = _make(cfg, [])
+    _agent_speaking(s)
+    with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
+        _resent_after_delivered(s)
+    stops.assert_called_once_with(instance_id=IID)
+    assert ("floor-source shadow:" in caplog.text) is (mode == "shadow")
 
 
 # ── floor：插话失败门（一段语音要起播的那一刻）────────────────────────────
@@ -399,8 +535,12 @@ def test_floor_manual_stop_releases_agent_floor(cfg, stops):
 
 
 def test_floor_stream_stays_open_while_reply_in_progress(cfg, monkeypatch):
+    """回复进行中不关流。从聆听档起：小满一开口就切回对话档（现有语义「模型
+    开口=对话」），所以播完之后也不关——对话档不因静默关流（2026-12-11）；
+    再回聆听才轮到闲置规则。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="测试：聆听档")
     kick = MagicMock()
     monkeypatch.setattr(s, "_kick_idle_close", kick)
     s._cloud_lazy = True
@@ -413,16 +553,60 @@ def test_floor_stream_stays_open_while_reply_in_progress(cfg, monkeypatch):
     s._maybe_idle_close_stream()
     kick.assert_not_called()
     s.note_browser_playback(True)
+    assert not s._in_silent()                    # 模型开口 → 对话档
     s._maybe_idle_close_stream()
     kick.assert_not_called()
-    s.note_browser_playback(False)               # 播完、无待播
+    s.note_browser_playback(False)               # 播完、无待播：对话档继续不关
+    s._maybe_idle_close_stream()
+    kick.assert_not_called()
+    s.enter_silent_period(minutes=0, reason="测试：回聆听档")
+    s._maybe_idle_close_stream()
+    kick.assert_called_once_with()
+
+
+def test_floor_dialog_stream_stays_open_across_silence(cfg, monkeypatch):
+    """对话档不因静默关流（2026-12-11 zhp 拍板）：对方安静、转写收口都远超
+    idle 也不关——关流→再开是 4 秒级的接缝，小满刚说完就接话正好撞上。
+    离开对话档（回聆听）后闲置规则接手。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    kick = MagicMock()
+    monkeypatch.setattr(s, "_kick_idle_close", kick)
+    s._cloud_lazy = True
+    s._stream = object()
+    s._core.configure(stream_idle_s=0.25)
+    s._core_event("frame", 3200, True)
+    s._core_event("frame", 3200, False)
+    time.sleep(0.35)                             # 安静远超 idle
+    s._maybe_idle_close_stream()
+    kick.assert_not_called()
+    s.enter_silent_period(minutes=0, reason="测试：回聆听档")
+    s._maybe_idle_close_stream()
+    kick.assert_called_once_with()
+
+
+def test_floor_dialog_stream_closes_again_when_switched_off(cfg, monkeypatch):
+    """回退口：ASR_STREAM_KEEP_OPEN=off → 对话档回到「安静满 idle 就关」。"""
+    monkeypatch.setenv("ASR_STREAM_KEEP_OPEN", "off")
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    kick = MagicMock()
+    monkeypatch.setattr(s, "_kick_idle_close", kick)
+    s._cloud_lazy = True
+    s._stream = object()
+    s._core.configure(stream_idle_s=0.25)
+    s._core_event("frame", 3200, True)
+    s._core_event("frame", 3200, False)
+    time.sleep(0.35)
     s._maybe_idle_close_stream()
     kick.assert_called_once_with()
 
 
 def test_floor_stream_closes_only_after_voice_and_transcript_settle(cfg, monkeypatch):
+    """聆听档：对方静默与转写收口各满 idle 才关（对话档不关，见上一条）。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="测试：聆听档")
     kick = MagicMock()
     monkeypatch.setattr(s, "_kick_idle_close", kick)
     s._cloud_lazy = True
@@ -516,8 +700,22 @@ def test_floor_blocked_start_is_not_agent_voice(cfg, stops):
     assert not [m for m in pushed if m.get("type") == "silent_exit"]
 
 
-def test_floor_persist_silence_survives_new_reply(cfg, stops):
-    """值守（persist）：小满开口也不退——应完继续值守是值守的定义。"""
+def test_floor_persist_silence_exits_on_new_reply(cfg, stops):
+    """值守（persist）：小满新回复起播也进对话（2026-12-12 zhp：「他一说话别人就可能
+    回，那不进对话模式进啥」）。此前「应完继续值守是值守的定义」的旧口径退役——
+    它让值守里小满说话的整段时间没有耳朵。闲置后由 _maybe_auto_silent 回值守。"""
+    pushed: list[dict] = []
+    s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="值守", persist=True)
+    assert s.push_tts_audio(b"w", "提醒你一下", 0) is True
+    s.note_browser_playback(True)
+    assert s._in_silent() is False
+    assert [m["trigger"] for m in pushed if m.get("type") == "silent_exit"] == ["模型开口"]
+
+
+def test_floor_persist_silence_survives_new_reply_when_switched_off(cfg, stops, monkeypatch):
+    """回退档（AGENT_VOICE_ENTERS_DIALOG=off）：值守（persist）小满开口也不退。"""
+    monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "off")
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     s.enter_silent_period(minutes=0, reason="值守", persist=True)
@@ -671,7 +869,7 @@ def test_interrupt_words_setting_becomes_a_floor_keyword(cfg, stops):
     _apply(s, {"interrupt_words": ["好"]})
     assert "好" in s._core.params.keywords
     _agent_speaking(s)
-    s._on_partial("好")                          # 不满 3 字，但是配置的叫停词
+    s._on_partial("好")                          # 不满门槛，但是配置的叫停词
     stops.assert_called_once_with(instance_id=IID)
 
 
@@ -756,7 +954,7 @@ def test_floor_handovers_are_logged_with_their_trigger(cfg, no_emit, caplog):
     pushed: list[dict] = []
     s = _make(cfg, pushed)
     with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
-        s._on_partial("嗯")                       # 不满 3 字：没人拿到发言权
+        s._on_partial("嗯")                       # 不满门槛（1 字）：没人拿到发言权
         s._on_partial("我想问一下")                # 对方拿到
         s._on_sentence("我想问一下。", 0, 900)
         s._flush_pending(force=True)              # 提交：归还
@@ -781,9 +979,10 @@ def test_floor_handovers_are_not_logged_outside_floor_mode(cfg, stops, caplog):
 
 
 def test_idle_stream_close_is_logged_with_its_rule(cfg, monkeypatch, caplog):
-    """云端流关闭留痕：关的那一刻、按哪套规则。"""
+    """云端流关闭留痕：关的那一刻、按哪套规则（聆听档；对话档不关）。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="测试：聆听档")
     monkeypatch.setattr(s, "_kick_idle_close", MagicMock())
     s._cloud_lazy = True
     s._stream = object()
@@ -907,6 +1106,7 @@ def test_vad_unavailable_feeds_the_energy_gate_to_the_core(cfg, monkeypatch):
 def test_stream_gate_core_error_does_not_break_the_pcm_loop(cfg, monkeypatch):
     pushed: list[dict] = []
     s = _make(cfg, pushed)
+    s.enter_silent_period(minutes=0, reason="测试：聆听档")   # 对话档不问这道门
     kick = MagicMock()
     monkeypatch.setattr(s, "_kick_idle_close", kick)
 

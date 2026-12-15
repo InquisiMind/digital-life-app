@@ -16,12 +16,17 @@ from typing import Any, Dict
 
 from interfaces.tools import registry
 
+# 会话快照里给发送关卡（domain.lifecycle.communication）用的字段——关卡经同一个
+# 快照跨进程取「对方这一轮说完没」。它们不随回执出：模型看到的返回字段不变。
+_SEND_GATE_FIELDS = ("other_holds_floor",)
+
 
 def _latest_input_reply(snapshot: Dict[str, Any], attending: str,
                         attention_note: str) -> str:
     """组装 get_latest_input 的成功返回（直调/跨进程两条路径共用，单一来源）。"""
+    public = {k: v for k, v in snapshot.items() if k not in _SEND_GATE_FIELDS}
     return json.dumps(
-        {"ok": True, **snapshot,
+        {"ok": True, **public,
          "attending": attending or "全部声纹人",
          **({"attention_note": attention_note} if attention_note else {})},
         ensure_ascii=False,
@@ -132,27 +137,32 @@ def _remote_session_control(action: str, params: Dict[str, Any]):
 
 
 def _handle_set_silent_period(args, **kwargs):
-    """进入静默期（2026-11-02 zhp 设计：事件层熔断+关键词哨兵）。
+    """进入闲置档（2026-11-02 zhp 设计；12-11 四模式定两档：值守/聆听）。
 
     进程内有会话直调；worker 进程内无会话 → HTTP 回环 master
     （2026-11-05 修复跨进程误报"当前没有活跃的语音会话"）。
     """
     import json as _json
+    from infrastructure.perception.voice import settings as _voice_settings
+
     try:
         minutes = float(args.get("minutes") or 0)          # 0=无限期
         # keywords 已废除（2026-11-10 zhp：静默唤醒词与实例「唤醒词」合体，
         # 同一词表 perception.wake_words，模型不得自定义）——args 一律忽略。
-        # persist 同日收掉（2026-11-11 zhp"为啥他进入的是值守模式"）：值守是
-        # 人类从界面的主动作，模型进入的永远是静默聆听档（本人开口即回对话）。
-        persist = False
+        # 档位（2026-12-11 zhp）：缺省值守（本地只听唤醒词，别的话不转写不
+        # 记录），listen=true 聆听（云端转写照常记录）。11-11 曾定「模型进
+        # 的永远是聆听」（当时值守=进去出不来的长期档）；12-11 起值守是缺省
+        # 闲置档、喊唤醒词即回对话，所以缺省跟着缺省闲置档走。
+        persist = not bool(args.get("listen"))
         session = _voice_session()
         if session is not None:
             session.enter_silent_period(minutes=minutes,
-                                        reason="模型设置", persist=persist)
+                                        reason="模型设置", persist=persist,
+                                        rest=persist)
             keywords = list(session._silent_keywords)
         else:
             resp = _remote_session_control("set_silent_period",
-                                           {"minutes": minutes})
+                                           {"minutes": minutes, "persist": persist})
             if resp is None or not resp.get("ok"):
                 if resp is None or resp.get("code") == "no_session":
                     err = "当前没有活跃的语音会话"      # 原无会话文案（agent 可读不变）
@@ -160,17 +170,29 @@ def _handle_set_silent_period(args, **kwargs):
                     err = str(resp.get("error") or "跨进程调用语音会话失败")
                 return _json.dumps({"ok": False, "error": err}, ensure_ascii=False)
             keywords = list(resp.get("keywords") or [])
+        dur = f"{minutes:g}分钟" if minutes > 0 else "无限期"
+        kw = "、".join(keywords) if keywords else "无"
+        if persist:
+            note = (
+                f"已进入值守（{dur}）：本地只听唤醒词「{kw}」，别的话不转写不记录；"
+                f"喊「{kw}」会叫醒我并回到对话。"
+            )
+        else:
+            note = (
+                f"已进入聆听（{dur}，唤醒词「{kw}」）：期间转写照常记录（每条带时间，"
+                "get_silent_log 可查）但不叫醒我；喊唤醒词会汇总叫醒我。"
+            )
         return _json.dumps({
             "ok": True,
-            "note": (
-                f"已进入静默聆听（{f'{minutes:g}分钟' if minutes > 0 else '无限期'}，"
-                f"关键词：{'、'.join(keywords) if keywords else '无'}），"
-                "期间转写照常记录不唤醒我；唤醒词命中会汇总叫醒我，对方开口"
-                "也会直接切回对话模式。"
+            "note": note + (
+                f"这一档会被记住：之后每轮对话闲置 {int(_voice_settings.SILENT_AUTO_S)} 秒"
+                "都回到这里。"
                 "接下来可能还有一两条残余的信息事件进来（置位前已入队在途），属正常现象。"
             ),
             "keywords": keywords,
-            "hint": "残余事件若唤醒我，简短交代即可，不必当作用户在叫我；期间语音照常收集不唤醒，出口=关键词命中/到期/end_silent_period。",
+            "persist": persist,
+            "hint": "残余事件若唤醒我，简短交代即可，不必当作用户在叫我；"
+                    "回对话=对方喊唤醒词，或我调 end_silent_period。",
         }, ensure_ascii=False)
     except Exception as exc:
         return _json.dumps({"ok": False, "error": str(exc)[:120]}, ensure_ascii=False)
@@ -250,16 +272,29 @@ registry.register(
     schema={
         "name": "set_silent_period",
         "description": (
-            "进入静默聆听：我不再被语音唤醒打扰，麦克风转写照常记录（每条带时间），"
-            "唤醒词命中时自动把全部记录汇总成一个事件叫醒我；对方开口说话也会"
-            "直接切回对话模式。minutes=0 表示无限期（直到唤醒词、对方开口或我"
-            "手动结束）。唤醒词由实例配置（唤醒词）统一配置，不随本调用变化——"
-            "需要调整唤醒词请告诉对方去实例配置里改。"
+            "把语音收音切到闲置档：我不被语音打扰，对方喊唤醒词才叫醒我。"
+            "两个档——缺省是值守：本地只听唤醒词，别的话不转写、不记录；"
+            "listen=true 是聆听：照常转写并记录期间的话，但不叫我。"
+            "对方明确让我先静一静/去值守/别插话时用；对方正在跟我对话、没让我"
+            "退时不要用。选定的档会被记住，之后每轮对话闲置都回到这一档；"
+            "回对话=对方喊唤醒词，或我调 end_silent_period。"
+            "唤醒词由实例配置统一配置，不随本调用变化——需要调整唤醒词请告诉对方"
+            "去实例配置里改。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "minutes": {"type": "number", "description": "静默时长（分钟），0=无限期"},
+                "minutes": {
+                    "type": "number",
+                    "description": "在这一档停留多久（分钟）；0=一直，直到被唤醒词叫醒或我调 end_silent_period",
+                },
+                "listen": {
+                    "type": "boolean",
+                    "description": (
+                        "true=聆听档：照常转写并记录期间的话，含唤醒词的那句才叫醒我；"
+                        "false 或不填=值守档：本地只听唤醒词，别的话不转写、不记录"
+                    ),
+                },
             },
         },
     },
@@ -273,7 +308,11 @@ registry.register(
     toolset="senses",
     schema={
         "name": "end_silent_period",
-        "description": "手动结束静默期/值守模式（一次性静默通常不需要——关键词命中会自动结束并汇总唤醒我；值守模式要退出则必须调这个）。",
+        "description": (
+            "手动让语音收音回到对话档（对方每句话都会叫我）。闲置档通常不需要它"
+            "——对方喊唤醒词会自动回对话；用在我人在闲置档、又想听全量语音的时候"
+            "（比如对方说了「别静默了」但没喊唤醒词）。"
+        ),
         "parameters": {"type": "object", "properties": {}},
     },
     handler=_handle_end_silent_period,
@@ -287,8 +326,8 @@ registry.register(
     schema={
         "name": "get_silent_log",
         "description": (
-            "查看静默期收集的转写记录（汇总事件里被省略的前序内容在这里）。"
-            "last_n 默认 100 条。"
+            "查看聆听档收集的转写记录（汇总事件里被省略的前序内容在这里；"
+            "值守档不转写，没有记录）。last_n 默认 100 条。"
         ),
         "parameters": {
             "type": "object",

@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-_CONS_PATH = "domain.memory.memory.summaries.consolidation_runtime.consolidate_after_session"
+_CONS_PATH = "domain.memory.memory.summaries.consolidation_runtime.record_session_digest"
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +157,11 @@ def test_consolidations_run_one_at_a_time(monkeypatch):
 
 
 def test_wake_tail_no_longer_calls_consolidation_synchronously():
-    """收尾里不得再同步调用记忆巩固：那是占着唤醒锁跑模型调用的病根。"""
+    """收尾里不得再同步调用记忆回顾/巩固：那是占着唤醒锁跑模型调用的病根。
+
+    2026-12-11 定时回顾起：收尾只派发记账（record_session_digest，无模型调用）；
+    模型回顾（认知裁判 + 段叙事/笔记）归实例进程的 review daemon。
+    """
     from domain.lifecycle import scheduler as sched
 
     tail = inspect.getsource(sched._wake_digital_life_inner_safe)
@@ -165,13 +169,20 @@ def test_wake_tail_no_longer_calls_consolidation_synchronously():
     assert "consolidate_after_session(" not in tail, \
         "收尾里不得同步调用记忆巩固（模型 rest 后锁仍被占，新输入要等它跑完）"
 
-    # scheduler 里只有后台派发这一个函数引用巩固入口
+    # scheduler 里只有后台派发这一个函数引用收尾记账入口；
+    # 它也不再引用 consolidate_after_session（那是兼容入口，产线不调）。
     callers = [
+        name for name, obj in vars(sched).items()
+        if callable(obj) and hasattr(obj, "__code__")
+        and "record_session_digest" in obj.__code__.co_names
+    ]
+    assert callers == ["_spawn_post_wake_consolidation"]
+    legacy = [
         name for name, obj in vars(sched).items()
         if callable(obj) and hasattr(obj, "__code__")
         and "consolidate_after_session" in obj.__code__.co_names
     ]
-    assert callers == ["_spawn_post_wake_consolidation"]
+    assert legacy == [], f"产线调度器不该再引用兼容入口 consolidate_after_session：{legacy}"
 
     # 调用链 wake_digital_life → _wake_digital_life_inner → _wake_digital_life_inner_safe：
     # 唤醒锁由最外层持有，收尾函数返回之后才放

@@ -1,11 +1,13 @@
-"""值守本地层（2026-12-08 立项 ASR 降级；12-09 切流落地上机）。
+"""值守本地层（2026-12-08 立项 ASR 降级；12-09 切流落地上机；12-11 改纯关键词待机）。
 
-值守期人声不上云（计费实测 96% 流式音频无产出，12-03，268 分/天）：
-StandbySegmenter 攒段（静音收口）→ 本地 ASR 转写 → 唤醒判定。本地引擎
-= 热词版 transducer（web_voice 侧懒构建，LocalHotwordASR，models/asr/）
-缺失回退 SenseVoice。本模块持有分段器与 KWS 词表工具（keywords_file_for
-供评测台用；KWS 影子观察员 2026-12-09 随切流落地退役——其历史使命=
-为拍板拿召回实数，数据已交割）。
+值守期人声不上云（计费实测 96% 流式音频无产出，12-03，268 分/天）。探测器
+两档（perception.standby.detector，缺省 kws）：
+
+- kws：纯关键词检测（sherpa-onnx KeywordSpotter，本模块 KwsDetector）——
+  不转写、不上云，命中才由会话回看补喂云端（2026-12-11 zhp 四模式：值守=
+  本地只听唤醒词）。模型缺失或构建失败时降 hotword（不聋）。
+- hotword：本地流式转写+热词偏置（12-09 切流档，web_voice 侧懒构建
+  LocalHotwordASR + StandbyStreamProbe）。
 
 唤醒词 = voice_router.instance_keywords_from_config（与 voice_lane 同源，
 三级优先级：perception.wake_words → attention_keywords → display_name）。
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -60,6 +63,105 @@ def wake_hit_in(text: str, keywords: list[str]) -> str | None:
         return wake_hit_in_text(text, keywords)
     except Exception:
         return next((k for k in keywords or [] if k and str(k) in text), None)
+
+
+# ── 值守探测器选型（2026-12-11 zhp 四模式：值守=本地只做关键词监听）──────
+DETECTOR_KWS = "kws"          # 纯关键词检测（sherpa-onnx KeywordSpotter）：不转写、不上云
+DETECTOR_HOTWORD = "hotword"  # 本地流式转写+热词（12-09 切流档）：kws 不可用时的回退
+
+
+def standby_detector(instance_id: str = "") -> str:
+    """值守探测器选型：实例配置 perception.standby.detector（kws|hotword，缺省
+    kws）；env DIGITAL_LIFE_STANDBY_DETECTOR 覆盖（测试/排障）。只读配置，不构建。"""
+    env = (os.environ.get("DIGITAL_LIFE_STANDBY_DETECTOR") or "").strip().lower()
+    if env in (DETECTOR_KWS, DETECTOR_HOTWORD):
+        return env
+    try:
+        from infrastructure.perception.voice_router import read_instance_perception_config
+
+        cfg = read_instance_perception_config(instance_id)
+        perc = cfg.get("perception") if isinstance(cfg, dict) else None
+        sub = perc.get("standby") if isinstance(perc, dict) else None
+        val = str((sub or {}).get("detector") or "").strip().lower() if isinstance(sub, dict) else ""
+        if val in (DETECTOR_KWS, DETECTOR_HOTWORD):
+            return val
+    except Exception as exc:
+        logger.debug("standby detector config read failed: %s", exc)
+    return DETECTOR_KWS
+
+
+class KwsDetector:
+    """值守关键词探测器（会话级适配）。
+
+    只回答「这段音频里有没有唤醒词」，不产出转写——唤醒句的转写归云端。
+    帧进即检；命中后检测流自行复位（sherpa-onnx 约定：reset 后才能检下一个
+    词）。一把锁串起 feed（音频帧道）与 rearm（控制/工具线程）。"""
+
+    def __init__(self, spotter, wake_words: list[str]) -> None:
+        self._spotter = spotter
+        self._lock = threading.Lock()
+        self.wake_words = tuple(str(w) for w in wake_words)
+
+    def feed(self, pcm: bytes) -> str | None:
+        """喂一帧 PCM（16k/16bit/单声道）；命中返回命中的唤醒词，否则 None。"""
+        import numpy as np
+
+        if len(pcm) < 2:
+            return None
+        samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16)
+        with self._lock:
+            hit = self._spotter.feed(samples)
+        return hit.keyword if hit else None
+
+    def rearm(self) -> None:
+        """复位检测流（进值守 / 播报暂停后恢复）：此前攒下的声学上下文作废。"""
+        with self._lock:
+            self._spotter.reset()
+
+
+def kws_keywords_path(model_dir: Path, wake_words: list[str]) -> Path:
+    """词表文件落点（模型目录+词表内容的摘要做文件名：换词或换模型不串档）。"""
+    import hashlib
+
+    tag = hashlib.sha1(
+        (str(model_dir) + "\n" + "\n".join(sorted(wake_words))).encode("utf-8")
+    ).hexdigest()[:10]
+    try:
+        from infrastructure.config import get_project_root
+
+        base = Path(get_project_root())
+    except Exception:
+        base = Path.cwd()
+    return base / "var" / "run" / "voice" / "kws" / f"keywords-{tag}.txt"
+
+
+def build_kws_detector(instance_id: str, wake_words: list[str], *,
+                       threshold: float = 0.25) -> KwsDetector | None:
+    """构建关键词探测器；模型缺失 / 词表全被剔除 / 起不来 → None（调用方降级）。
+
+    词表由 keywords_file_for 现生成（拼音 token + @原词，逐 token 对照模型
+    vocab）。模型目录见 default_model_dir。"""
+    words = [str(w).strip() for w in (wake_words or []) if str(w).strip()]
+    model_dir = default_model_dir()
+    if model_dir is None or not words:
+        logger.info("standby kws unavailable: model_dir=%s wake_words=%s",
+                    model_dir is not None, len(words))
+        return None
+    try:
+        kf = keywords_file_for(words, kws_keywords_path(model_dir, words),
+                               tokens_file=model_dir / "tokens.txt")
+        if kf is None:
+            return None
+        from infrastructure.perception.audio_sense.kws import SherpaOnnxKWS
+
+        spotter = SherpaOnnxKWS(model_dir, kf, keywords_threshold=threshold)
+        detector = KwsDetector(spotter, words)
+        logger.info("standby kws armed: model=%s keywords=%s threshold=%.2f",
+                    model_dir.name, words, threshold)
+        return detector
+    except Exception as exc:
+        logger.info("standby kws build failed: %s", exc)
+        return None
 
 
 class StandbyStreamProbe:

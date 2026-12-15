@@ -63,3 +63,46 @@ tests-ui/bootstrap.sh
 
 产物截图：`artifacts/rich-cards.png`（light）、`rich-cards-dark.png`（dark）、
 `rich-lightbox.png`、`rich-sent.png`。
+
+## 6. 执行过程门（2026-12-11 已落地：`--drawer`）
+
+zhp 两问：①展开旧步骤在看，新消息一来就被拽到底、点开的行自己合上；
+②思考过程看不到。②的根因在接口存档路径漏带 `reasoning`，由 pytest 锁；
+这里守页面侧——拿到 `reasoning` 就画且画全文、重画不清看的人的视图。
+
+隔离 root 自建一个**不占进程的实例**（`active: false`，apps-template 为空也能跑），
+经仓库 `.venv` 跑 `SessionDB` 落一段带思考的会话；页面开着时再往库里追加轮次，
+模拟「唤醒还在跑」。
+
+| 层 | 门 | 命令 |
+|---|---|---|
+| 接口存档路径 | pytest 回归 | `pytest tests/test_console_session_full_payload.py` |
+| 页面行为 | ① node --check + ⑥执行过程门 | `tests-ui/ui_e2e.py --drawer` |
+
+守的行为：思考行上窗且全文不截断（>1500 字）、分段保留；往上翻后新内容不挪
+视线、展开态不丢、抽屉头亮「↓ 新内容」；在底部时跟随最新；关了再开=定位到最新。
+产物截图：`artifacts/drawer-think.png`、`drawer-new-pill.png`。
+
+已知边界：隔离引擎下 `/full` 的存档查找按**代码根**解析（`ROOT_DIR/apps`），
+恒走 DB 回落——存档路径带不带 `reasoning` 只有上面的 pytest 守，这关守不到。
+
+## 7. 模式切换门（2026-12-12 已落地：`--mode`）
+
+zhp 两问：①收音菜单里「值守」「聆听」位置互换（值守紧挨对话）；②点麦克风按钮
+加双击——对话 ⇄ 值守互换，其余状态（聆听/静音/未开启）双击回对话。单击照旧
+不做事，点选状态走悬停菜单。
+
+| 守什么 | 怎么守 |
+|---|---|
+| 菜单顺序 | ⑦A 悬停后读菜单项：对话/值守/聆听/静音 |
+| 双击去向 | ⑦B 把 `recPopPick` 换成桩，六种起点各真双击一次，记下去向；单击必须不触发 |
+| 真实切换链 | ⑦C 还原真函数，拦 `session_state` / `session_control` 两个端点：徽标、月亮/麦克风图标、提示、记忆（`dl_voice_mode`）、发给引擎的指令 |
+
+会话状态是页面内伪造的（`running=true` + 两个端点拦在页面侧），不开真 WS、
+不碰引擎语音会话。产物截图：`artifacts/mode-menu.png`、`mode-persist.png`。
+
+对照实验做法（不碰工作树）：拿内存里拼的「撤掉改动」页面变体经 `page.route`
+顶替 `/app` 再跑这道门——两项都撤抓 15 条、只撤换位抓 1 条（⑦A）、只撤双击抓
+14 条、原样全过。踩过的坑：`page.route` 的处理函数收 **两个** 参数
+`(route, request)`，写成 `lambda r, d=doc:` 会被第二个参数顶掉默认值；变体页
+要和主流程一样先种 `dl_welcomed` 跳过首启向导，否则向导盖住按钮。

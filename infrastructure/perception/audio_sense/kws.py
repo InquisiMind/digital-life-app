@@ -115,17 +115,23 @@ class SherpaOnnxKWS:
             self._kws.decode_stream(self._stream)
 
         result = self._kws.get_result(self._stream)
-        if result and result != self._last_result:
-            self._last_result = result
-            # 命中后重置 stream（sherpa-onnx 推荐：reset 后才能检测下一个词）
-            try:
-                self._kws.reset_stream(self._stream)
-            except Exception:
-                # 某些版本没有 reset_stream，重建 stream
-                self._stream = self._kws.create_stream()
-            logger.info("KWS hit: %s", result)
-            return KeywordHit(keyword=result.strip(), raw_text=result.strip())
-        return None
+        if not result:
+            # 流已清空（命中后的 reset_stream 生效）：上次命中的词随之作废。
+            # 此前只在命中时记、从不清——同一个唤醒词第二次出现会被「与上次
+            # 结果相同」吞掉（2026-12-11 复核发现；值守一晚上只会醒一次）。
+            self._last_result = ""
+            return None
+        if result == self._last_result:
+            return None   # 同一次命中的结果在后续帧重复报出（流没复位干净）
+        self._last_result = result
+        # 命中后重置 stream（sherpa-onnx 推荐：reset 后才能检测下一个词）
+        try:
+            self._kws.reset_stream(self._stream)
+        except Exception:
+            # 某些版本没有 reset_stream，重建 stream
+            self._stream = self._kws.create_stream()
+        logger.info("KWS hit: %s", result)
+        return KeywordHit(keyword=result.strip(), raw_text=result.strip())
 
     def reset(self) -> None:
         """重置检测状态。"""

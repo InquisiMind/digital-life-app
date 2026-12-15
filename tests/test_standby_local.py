@@ -6,6 +6,11 @@
 回退档（SenseVoice 非流式）=Segmenter 攒段（静音 0.8s 收口）→ 批量
 裁判。播报期弃权（TTS 自食防线）。模型缺失/开关关自动回退现行为
 （宁可烧钱不能聋）。能力派发=streamable 声明制，无字符串判型。
+
+2026-12-11 zhp 四模式之后，本文件测的 hotword 档=值守档的回退探测器
+（缺省是 kws 纯关键词档，见 test_standby_kws.py），且只在值守档生效：
+聆听档走云端转写、不经本地闸。任意档被唤醒词叫醒都进对话。探测器选型
+由 conftest 统一钉在 hotword。
 """
 from __future__ import annotations
 
@@ -142,9 +147,17 @@ def _session(fake_asr=None, silent=True):
     s._silent_keywords = ["小满"]
     s._silent_buf = []
     # 静默期用真 _in_silent 语义（读 _silent_until）：收口线程会主动退
-    # 一次性静默（唤醒成立），stub 若写死 lambda 会吞掉这个状态转移
+    # 静默（唤醒成立），stub 若写死 lambda 会吞掉这个状态转移
     s._silent_until = float("inf") if silent else 0.0
-    s._silent_persist = False
+    # 缺省=值守档（2026-12-11：hotword 档探测器只在值守档生效）
+    s._silent_persist = True
+    s._handoff_waiting = False
+    # 唤醒分流门的字段（值守/聆听档之外的路径才会读）：已判放行，直通云路
+    s._quiet_run_n = 0
+    s._utt_rms_sum = 0.0
+    s._utt_rms_n = 0
+    s._wake_gate_blocked = False
+    s._wake_gate_decided = True
     s._push = lambda payload: None
     s._tts_echo_suspect = lambda: False   # 播报期弃权判据之一（生产读 TTS 标记态）
     s._ns_last_vad = None                 # ns 判据缺省未裁决（幽灵滤直通）
@@ -401,12 +414,13 @@ def test_close_delivers_whole_sentence_then_opens_cloud():
     assert s.kick_calls == [1]
 
 
-def test_close_persist_silent_delivers_but_stays_local():
-    """persist 值守档：收口照投（唤醒句必须送达），但不换云——本地就是
-    它的 ASR（应完继续值守）。"""
+def test_close_persist_standby_delivers_and_enters_dialog():
+    """值守档（2026-12-11 语义）：收口照投（唤醒句必须送达），随后进对话、
+    换云接后续——原「persist 应完继续守、不换云」随四模式退役（任意档被
+    唤醒词叫醒都进对话，闲置后由自动回档回值守）。"""
     import time as _t
     from infrastructure.perception.web_voice import WebVoiceSession
-    s = _session(silent=True)                       # 值守档：应完继续值守
+    s = _session(silent=True)
     s._silent_persist = True
     s._cloud_lazy = False
     s._pcm_ring = bytearray(b"\x01" * 32000)
@@ -419,7 +433,20 @@ def test_close_persist_silent_delivers_but_stays_local():
         _t.sleep(0.01)
     _t.sleep(0.15)                                  # 给 kick 决策留窗
     assert s.sentences == ["小满"]
-    assert s.kick_calls == []                       # 不换云
+    assert s._in_silent() is False                  # 唤醒即进对话
+    assert s.kick_calls == [1]                      # 换云接后续话
+
+
+def test_listen_mode_does_not_use_local_detector():
+    """聆听档（静默期 + 非 persist）不走本地探测器（2026-12-11 zhp 四模式）：
+    云端全程转写、含唤醒词的那句才投——帧放行给云路，本地段不进。"""
+    s = _session(silent=True)
+    s._silent_persist = False                       # 聆听档
+    s._standby_local_gate = lambda *a: (_ for _ in ()).throw(
+        AssertionError("聆听档不该进本地闸"))
+    assert s._in_standby() is False
+    assert s._wake_gate_permits(b"\x01" * 3200, True) is True   # 放行给云端
+    assert len(s._standby_seg.buf) == 0
 
 
 def test_judge_batch_cut_uses_segment_end_not_ring_tail():

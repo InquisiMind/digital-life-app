@@ -167,6 +167,7 @@ def test_mark_reply_start_then_speak_carries_reply_ts(monkeypatch):
     # 队列元组 7 元（aa4a132 起末位=section_id 会话 ID，reply_ts 倒数第二）
     assert captured and captured[0][-2] == first
     assert captured[-1][-2] > first   # 新 armed 起点更晚
+    assert vo._tts_dequeue_ready.is_set()   # 入队即唤醒合成线程（它们不持锁等队列）
 
 
 def test_send_outbox_preserves_order(monkeypatch):
@@ -181,24 +182,35 @@ def test_send_outbox_preserves_order(monkeypatch):
     monkeypatch.setattr(vo, "_send_web_tts",
                         lambda audio, text, iid="", seq=-1, t0=0.0, reply_ts=0.0:
                         sent.append(seq))
-    vo._send_outbox.clear()
-    vo._send_inflight.clear()
-    # 模拟 speak 分配 0,1,2（分配即登记在飞）
+    with vo._send_outbox_lock:
+        vo._send_outbox.clear()
+        vo._send_inflight.clear()
+        vo._synth_active.clear()
+    # 模拟 speak 分配 0,1,2（分配即登记在飞），三段都被合成线程取走
     vo._outbox_assign([0, 1, 2])
+    with vo._send_outbox_lock:
+        vo._synth_active.update({0, 1, 2})
     # 短句 seq=2 先合成完（seq 0/1 还在合成中=在飞）
+    with vo._send_outbox_lock:
+        vo._synth_active.discard(2)           # 投完 outbox 才摘「正在合成」
     vo._outbox_put(2, b"w", "第三句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == []            # 有更小 seq 在飞：等它（不乱序抢播）
     assert 2 in vo._send_outbox and vo._send_outbox[2]
     # seq=0 完成：此刻 0 是顺序上的下一段 → 0 先发，1 未完成仍等
+    with vo._send_outbox_lock:
+        vo._synth_active.discard(0)
     vo._outbox_put(0, b"w", "第一句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == [0]
     # seq=1 完成：1、2 依次放行——真第一句必然最先交付
+    with vo._send_outbox_lock:
+        vo._synth_active.discard(1)
     vo._outbox_put(1, b"w", "第二句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == [0, 1, 2]
     assert all(not d for d in vo._send_outbox.values()) and vo._send_inflight == set()
+    assert not vo._synth_active
 
 
 def test_send_outbox_failure_skip_and_next_round(monkeypatch):
@@ -207,13 +219,19 @@ def test_send_outbox_failure_skip_and_next_round(monkeypatch):
     monkeypatch.setattr(vo, "_send_web_tts",
                         lambda audio, text, iid="", seq=-1, t0=0.0, reply_ts=0.0:
                         sent.append(seq))
-    vo._send_outbox.clear()
-    vo._send_inflight.clear()
+    with vo._send_outbox_lock:
+        vo._send_outbox.clear()
+        vo._send_inflight.clear()
+        vo._synth_active.clear()
     vo._outbox_assign([5, 6, 7])
+    with vo._send_outbox_lock:
+        vo._synth_active.update({5, 6, 7})     # 三段都在合成线程手里
     vo._outbox_skip(5)           # seq=5 合成失败：占位
     vo._outbox_skip(6)
     vo._drain_outbox()
-    assert sent == []            # 7 还在飞：全等
+    assert sent == []            # 7 还在合成：全等
+    with vo._send_outbox_lock:
+        vo._synth_active.discard(7)
     vo._outbox_put(7, b"w", "第七句", "iid", 0.0, 0.0)
     vo._drain_outbox()
     assert sent == [7]           # 5/6 以 skip 越过，7 正常交付

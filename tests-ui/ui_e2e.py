@@ -15,12 +15,15 @@ zhp 四关标准（memory: frontend-screenshot-review）落到一条命令：
   ~/.cache/dl-ui/venv/bin/python3 tests-ui/ui_e2e.py              # 冒烟（①②③）
   ~/.cache/dl-ui/venv/bin/python3 tests-ui/ui_e2e.py --voice      # +④语音链
   ... --attach http://127.0.0.1:8765                              # 附着已有引擎
+  ... --drawer                                                    # +⑥执行过程门
+  ... --mode                                                      # +⑦模式切换门
   ... --keep                                                      # 调试：引擎不杀
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import socket
@@ -29,6 +32,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -90,7 +94,7 @@ def wait_health(port: int, timeout: float = 90.0) -> bool:
 class IsolatedEngine:
     """临时 DIGITAL_LIFE_ROOT + 随机端口起引擎 master（复用仓库 .venv）。"""
 
-    def __init__(self, with_creds: bool) -> None:
+    def __init__(self, with_creds: bool, seed: Callable[[Path], None] | None = None) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="dl-ui-e2e-"))
         (self.tmp / "apps").mkdir(parents=True, exist_ok=True)
         shutil.copytree(REPO / "mac-app/resources/apps-template", self.tmp / "apps",
@@ -102,6 +106,8 @@ class IsolatedEngine:
         self.port = free_port()
         if with_creds:
             self._inject_creds()
+        if seed:
+            seed(self.tmp)   # 引擎起前落种子（不占进程的实例须先于 supervisor 扫描）
         env = {"DIGITAL_LIFE_ROOT": str(self.tmp), "API_SERVER_PORT": str(self.port)}
         self.proc = subprocess.Popen(
             [str(REPO / ".venv/bin/python3"), str(REPO / "gateway/main.py")],
@@ -163,7 +169,7 @@ def ui_smoke(page, base: str) -> None:
     # 收音菜单开合（不选状态=不开会话）
     page.locator("#micBtn").click()
     page.wait_for_timeout(400)
-    check(page.locator("#recPop").is_visible(), "③收音菜单弹出（对话/聆听/值守/静音）")
+    check(page.locator("#recPop").is_visible(), "③收音菜单弹出（对话/值守/聆听/静音）")
     page.screenshot(path=str(ARTIFACTS / "recpop.png"))
     page.mouse.click(600, 300)   # 点空白关菜单
     page.wait_for_timeout(300)
@@ -493,11 +499,351 @@ def voice_chain(page, base: str, wav: Path, port: int) -> None:
     page.wait_for_timeout(1000)
 
 
+# ── ⑥执行过程门（2026-12-11）：思考行上窗 + 看旧内容时新消息不拽走 ──────────────
+DRAWER_IID = "11111111-1111-4111-8111-111111111e2e"
+DRAWER_SID = "tx_message_1211_1400_e2edrawer"
+DRAWER_TURNS = 14   # 折叠态每轮两行≈80px：14 轮保证时间线在 720p 视口里可滚
+
+
+def _think_text(k: int) -> str:
+    """第 3 轮一篇长思考（>1500 字，压旧截断线），其余短思考；都带空行分段。"""
+    if k == 2:
+        paras = [f"第{i}段：把刷新逻辑再推演一遍——锚行回原位、展开态不丢、"
+                 f"在底部时继续跟随最新。" for i in range(40)]
+        return "\n\n".join(paras)
+    return f"这一轮先想 {k}：\n\n- 要不要调工具\n- 调完怎么回"
+
+
+def _append_turns(db, start: int, n: int) -> None:
+    """n 轮「思考→调用→结果」——与 agent 落库同形（assistant 行自带
+    reasoning+tool_calls，tool 行回结果）。"""
+    for k in range(start, start + n):
+        cid = f"call_e2e_{k}"
+        db.append_message(DRAWER_SID, "assistant", None, tool_calls=[{
+            "id": cid, "type": "function",
+            "function": {"name": "terminal",
+                         "arguments": json.dumps({"cmd": f"echo 第{k}步"}, ensure_ascii=False)}}],
+            reasoning=_think_text(k), chat_id="")
+        db.append_message(DRAWER_SID, "tool", f"第{k}步 结果 ok",
+                          tool_name="terminal", tool_call_id=cid, chat_id="")
+
+
+def _drawer_db(root: Path):
+    """经仓库自己的 SessionDB 写隔离 root 的实例库（与线上写入同形）。
+
+    只在 --seed-drawer 子进程里调：harness 自己的 venv 只有 Playwright、没有
+    引擎依赖，SessionDB 得换仓库解释器跑（见 _run_seed）。
+    """
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    os.environ["DIGITAL_LIFE_ROOT"] = str(root)   # config 解析全落隔离 root，不读不写真实实例数据
+    from infrastructure.ai.session_db import SessionDB
+
+    return SessionDB(root / "apps" / DRAWER_IID / "data" / "state.db")
+
+
+def _seed_drawer_cli(root: Path, start: str, n: int) -> None:
+    """--seed-drawer 的执行体：start=init 建「不占进程的实例+会话」，否则从第 start 轮追加。"""
+    if start != "init":
+        db = _drawer_db(root)
+        try:
+            _append_turns(db, int(start), n)
+        finally:
+            db._conn.close()
+        return
+    app_dir = root / "apps" / DRAWER_IID
+    (app_dir / "config").mkdir(parents=True, exist_ok=True)
+    # apps-template 为空也能跑：实例发现的唯一事实源是 apps/<uuid>/config/app.yaml
+    # 含 display_name。active: false——supervisor 不拉起进程，只借它的库给页面读。
+    (app_dir / "config" / "app.yaml").write_text(
+        f"display_name: 抽屉测试\nactive: false\n", encoding="utf-8")
+    db = _drawer_db(root)
+    try:
+        db.create_session(DRAWER_SID, "e2e")
+        db.append_message(DRAWER_SID, "user", content="唤醒原因\n把执行过程抽屉修好")
+        _append_turns(db, 0, n)
+    finally:
+        db._conn.close()
+
+
+def _run_seed(root: Path, start: str, n: int) -> None:
+    """换仓库解释器跑 --seed-drawer（引擎起前建库 / 页面开着时追加都走这里）。"""
+    r = subprocess.run(
+        [str(REPO / ".venv/bin/python3"), str(Path(__file__).resolve()), "--seed-drawer",
+         str(root), start, str(n)],
+        cwd=str(REPO), env=os.environ | {"DIGITAL_LIFE_ROOT": str(root)},
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("抽屉种子写入失败：" + r.stderr[-400:])
+
+
+def _append_drawer_turns(root: Path, start: int, n: int) -> None:
+    """页面开着的时候往库里追加——模拟「唤醒还在跑、新消息不断来」。"""
+    _run_seed(root, str(start), n)
+
+
+def _seed_drawer_init(root: Path) -> None:
+    """IsolatedEngine 的 seed 钩子：引擎起前落不占进程的实例 + 一段带思考的会话。"""
+    _run_seed(root, "init", DRAWER_TURNS)
+
+
+def _turns_gap(page) -> float:
+    """时间线距底部多少像素（0=贴底）。"""
+    return float(page.evaluate(
+        "()=>{const t=document.getElementById('turns');"
+        "return t.scrollHeight-t.scrollTop-t.clientHeight;}"))
+
+
+def _wait_turns(page, n: int) -> bool:
+    try:
+        page.wait_for_function(
+            "n=>document.querySelectorAll('#turns .trn').length>=n", arg=n, timeout=12000)
+        return True
+    except Exception:
+        return False
+
+
+def drawer_gate(page, base: str, root: Path) -> None:
+    """⑥执行过程门：思考行上窗且给全文；看旧内容时新消息不拽视线、展开不丢。
+
+    2026-12-11 zhp 两问：①展开旧步骤在看，新消息一来就跳到底 ②思考过程看不到。
+    ②的根因在接口存档路径漏带 reasoning（pytest 锁：tests/test_console_session_full_payload.py）
+    ——隔离引擎的 /full 存档查找按代码根解析、恒走 DB 回落，所以这里守的是页面侧
+    「拿到 reasoning 就画、画全文」；①守页面侧视图状态。
+    """
+    page.goto(f"{base}/app?t={int(time.time())}", wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    page.locator("#btnDrawer").click()
+    try:
+        page.wait_for_selector("#turns .st-think", timeout=12000)
+        opened = True
+    except Exception:
+        opened = False
+    check(opened, "⑥A 执行过程出「思考」行")
+    if not opened:
+        return
+    n_think = page.locator("#turns .st-think").count()
+    check(n_think == DRAWER_TURNS, f"⑥A 思考行数=带思考的轮数（{DRAWER_TURNS}）", f"实际 {n_think}")
+    check(_turns_gap(page) <= 48, "⑥C 打开即定位到最新", f"距底 {_turns_gap(page):.0f}px")
+    # B：长思考点开给全文（旧上限 1500 字截断）、分段保留
+    think = page.locator("#turns .st-think").nth(2)
+    think.click()
+    full = think.locator(".full")
+    got = full.text_content() or ""
+    want = _think_text(2)
+    check(len(want) > 1500 and got == want, "⑥B 思考全文不截断", f"{len(got)}/{len(want)} 字")
+    check(full.evaluate("el=>getComputedStyle(el).whiteSpace") == "pre-wrap",
+          "⑥B 思考分段保留（换行不折成一行）")
+    page.screenshot(path=str(ARTIFACTS / "drawer-think.png"))
+    # D/E：往上翻、点开早先一步 → 执行还在跑（库追加）→ 视线不动、展开不丢、亮提示
+    first_tool = page.locator("#turns .st-tool").first
+    page.eval_on_selector("#turns", "el=>el.scrollTop=0")
+    page.wait_for_timeout(200)
+    first_tool.click()
+    first_tool.evaluate("el=>el.dataset.probe='old'")   # 重画探针：DOM 换新后它必消失
+    top0 = first_tool.evaluate("el=>el.getBoundingClientRect().top")
+    n0 = page.locator("#turns .trn").count()
+    _append_drawer_turns(root, DRAWER_TURNS, 2)
+    check(_wait_turns(page, n0 + 2), "⑥D 新内容已上时间线", f"{n0}→{page.locator('#turns .trn').count()} 轮")
+    top1 = first_tool.evaluate("el=>el.getBoundingClientRect().top")
+    check(first_tool.evaluate("el=>el.dataset.probe") is None, "⑥D 确实重画过（不是没刷新）")
+    check("exp" in (first_tool.get_attribute("class") or ""), "⑥D 重画后点开的行还开着")
+    check(abs(top1 - top0) <= 1, "⑥D 重画后视线不动（正在看的行停在原位）", f"挪了 {top1 - top0:.1f}px")
+    shown = page.locator("#turnsNew").is_visible()
+    check(shown, "⑥E 没跟随时亮「新内容」提示")
+    if shown:   # 提示没亮就别点（点了只会超时崩掉，后面的失败项就报不出来）
+        page.screenshot(path=str(ARTIFACTS / "drawer-new-pill.png"))
+        page.locator("#turnsNew").click()
+        page.wait_for_timeout(200)
+    check(_turns_gap(page) <= 48, "⑥E 点提示回到最新", f"距底 {_turns_gap(page):.0f}px")
+    check(not page.locator("#turnsNew").is_visible(), "⑥E 回到底部后提示收起")
+    # F：在底部=跟随最新，不亮提示；跟随态重画同样不清展开态
+    n1 = page.locator("#turns .trn").count()
+    _append_drawer_turns(root, DRAWER_TURNS + 2, 1)
+    check(_wait_turns(page, n1 + 1), "⑥F 新内容已上时间线（在底部时）")
+    check(_turns_gap(page) <= 48, "⑥F 在底部时跟随最新", f"距底 {_turns_gap(page):.0f}px")
+    check(not page.locator("#turnsNew").is_visible(), "⑥F 跟随态不亮提示")
+    check(page.locator("#turns .step.exp").count() == 2, "⑥F 跟随态重画不清展开态",
+          f"展开 {page.locator('#turns .step.exp').count()} 行")
+    # G：关了再开=重新定位到最新、干净视图（这次的展开/滚动位不跨开合保留）
+    page.locator("#drawerClose").click()
+    page.wait_for_timeout(300)
+    page.locator("#btnDrawer").click()
+    try:
+        page.wait_for_function("()=>document.querySelectorAll('#turns .step.exp').length===0",
+                               timeout=12000)
+        fresh = True
+    except Exception:
+        fresh = False
+    check(fresh and _turns_gap(page) <= 48, "⑥G 关了再开=定位到最新", f"距底 {_turns_gap(page):.0f}px")
+    page.locator("#drawerClose").click()
+
+
+# ── ⑦模式切换门（2026-12-12）：值守/聆听换位 + 双击对话⇄值守 ──────────────────
+MIC_ORDER = ["对话", "值守", "聆听", "静音"]
+# (running, _silentOn, _silentPersist, micMuted) → 双击去向；只有「正在对话」翻到值守
+MIC_DBL_TABLE = [
+    ("对话", (True, False, False, False), "persist"),
+    ("值守", (True, True, True, False), "listen"),
+    ("聆听", (True, True, False, False), "listen"),
+    ("静音（底下是对话）", (True, False, False, True), "listen"),
+    ("静音（底下是值守）", (True, True, True, True), "listen"),
+    ("未开启", (False, False, False, False), "listen"),
+]
+_MIC_MOON = '#micIco svg path[d^="M20.5 14.5"]'   # IC_PERSIST（值守=月亮）的首段路径
+_MIC_MIC = '#micIco svg path[d="M5 10v1a7 7 0 0 0 14 0v-1"]'   # IC_LISTEN（对话=麦克风）
+
+
+def _mic_state(page, st: tuple) -> None:
+    page.evaluate("([r,s,p,m])=>{running=r;_silentOn=s;_silentPersist=p;micMuted=m;}", list(st))
+
+
+def _mic_dbl(page) -> None:
+    """真双击。连续双击之间不用拿别的点击去隔（有对话内容的页面上乱点会点到
+    东西、盖住按钮）：⑦B 断言恰好触发一次，串出第二次会直接报失败。"""
+    page.locator("#micBtn").dblclick(force=True)   # .run 态有声浪动画，跳过稳定性检查
+    page.wait_for_timeout(300)
+
+
+def _mic_view(page) -> dict:
+    return page.evaluate(
+        "()=>({silent:_silentOn,persist:_silentOn&&_silentPersist,muted:micMuted,"
+        "cls:document.getElementById('micBtn').className,"
+        "badge:document.getElementById('recBadge').textContent,"
+        "moon:!!document.querySelector('" + _MIC_MOON + "'),"
+        "mic:!!document.querySelector('" + _MIC_MIC + "'),"
+        "mode:localStorage.getItem('dl_voice_mode')})")
+
+
+def _toast_seen(page, text: str) -> bool:
+    return page.locator("#main > div.sys", has_text=text).count() > 0
+
+
+def _is_listen(v: dict) -> bool:
+    return (not v["silent"]) and (not v["muted"]) and v["badge"] == "对话" \
+        and "sil" not in v["cls"] and v["mic"] and (not v["moon"]) and v["mode"] == "listen"
+
+
+def _last_action(ctrl: list[dict]) -> object:
+    """最近一条发给引擎的指令名；一条都没发（坏页面）返回 None——门要报失败，不能崩。"""
+    return ctrl[-1].get("action") if ctrl else None
+
+
+def mode_gate(page, base: str) -> None:
+    """⑦模式切换门：菜单顺序（值守在聆听前）+ 双击 micBtn 的去向与真实切换链。
+
+    2026-12-12 zhp 两问：①值守和聆听位置互换；②双击=对话⇄值守，其余状态回对话。
+    ⑦B 把 recPopPick 换成桩，只验「当前状态 → 去哪」的判定和双击事件真接上了
+    （不开会话）；⑦C 还原真函数、拦两个 HTTP 端点，走真实 setSilent 链验徽标/
+    图标/提示/记忆/发给引擎的指令。会话状态是页面内伪造的，不碰引擎的语音会话。
+    """
+    # ⑦A 菜单顺序（从干净页面开始：前面的门可能留着抽屉/放大层，会盖住麦克风按钮）
+    page.goto(f"{base}/app?t={int(time.time())}", wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    page.locator("#micBtn").hover()
+    page.wait_for_timeout(300)
+    labels = page.evaluate(
+        "Array.from(document.querySelectorAll('#recPop .rpop .lb'))"
+        ".map(el=>el.textContent.replace('✓ ','').trim())")
+    check(labels == MIC_ORDER, "⑦A 收音菜单顺序：对话/值守/聆听/静音", "/".join(labels))
+    page.screenshot(path=str(ARTIFACTS / "mode-menu.png"))
+    page.mouse.move(600, 300)   # 移开鼠标收起悬停菜单（不点击——点到什么因页面内容而异）
+    page.wait_for_timeout(300)
+
+    # ⑦B 去向表（桩：只记录去向，不动会话）
+    page.evaluate("""()=>{
+      window.__micPicks=[];
+      window.__realRecPopPick=recPopPick;
+      recPopPick=async act=>{window.__micPicks.push(act);};
+    }""")
+    titles_ok = True
+    for name, st, want in MIC_DBL_TABLE:
+        _mic_state(page, st)
+        titles_ok = titles_ok and ("双击" in (page.evaluate("()=>micBtnTitle()") or ""))
+        page.evaluate("()=>{window.__micPicks=[];}")
+        _mic_dbl(page)
+        picks = page.evaluate("()=>window.__micPicks")
+        check(picks == [want], f"⑦B 双击去向：{name} → {want}", str(picks))
+    check(titles_ok, "⑦B 各状态悬停提示都写明双击去向")
+    _mic_state(page, (True, False, False, False))
+    page.evaluate("()=>{window.__micPicks=[];}")
+    page.locator("#micBtn").click(force=True)   # 单击照旧不做事——选状态走悬停菜单
+    page.wait_for_timeout(300)
+    picks = page.evaluate("()=>window.__micPicks")
+    check(picks == [], "⑦B 单击不切状态", str(picks))
+
+    # ⑦C 真实切换链（还原真函数；两个 HTTP 端点拦在页面侧）
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1800)
+    ctrl: list[dict] = []
+
+    def on_ctrl(route) -> None:
+        ctrl.append(json.loads(route.request.post_data or "{}"))
+        route.fulfill(status=200, content_type="application/json", body='{"ok":true}')
+
+    page.route("**/internal/voice/session_control", on_ctrl)
+    page.route("**/internal/voice/session_state*",
+               lambda r: r.fulfill(status=200, content_type="application/json",
+                                   body='{"active":true}'))
+    page.evaluate("()=>{running=true;setMic(true);setVoiceStatePill();}")   # 对话态（会话在跑；不开真 WS）
+    page.wait_for_timeout(100)
+    v = _mic_view(page)
+    check(_is_listen(v), "⑦C 起点=对话态", json.dumps(v, ensure_ascii=False))
+
+    _mic_dbl(page)   # 对话 → 值守
+    v = _mic_view(page)
+    check(v["persist"] and v["badge"] == "值守中" and "sil" in v["cls"] and v["moon"]
+          and v["mode"] == "silent_persist",
+          "⑦C 对话 → 值守（徽标/月亮图标/记忆）", json.dumps(v, ensure_ascii=False))
+    last = ctrl[-1] if ctrl else {}
+    check(last.get("action") == "set_silent_period"
+          and (last.get("params") or {}).get("persist") is True,
+          "⑦C 发给引擎：进入值守（persist=true）", json.dumps(last, ensure_ascii=False))
+    check(_toast_seen(page, "已切到值守"), "⑦C 切换有面上提示")
+    page.screenshot(path=str(ARTIFACTS / "mode-persist.png"))
+
+    _mic_dbl(page)   # 值守 → 对话
+    v = _mic_view(page)
+    check(_is_listen(v), "⑦C 值守 → 对话", json.dumps(v, ensure_ascii=False))
+    check(_last_action(ctrl) == "end_silent_period", "⑦C 发给引擎：退出值守",
+          json.dumps(ctrl[-1], ensure_ascii=False) if ctrl else "没发请求")
+    check(_toast_seen(page, "已切回对话"), "⑦C 切回有面上提示")
+
+    page.evaluate("()=>{setSilentUI(true,[],false);}")   # 聆听态（只置界面状态，不发请求）
+    _mic_dbl(page)   # 聆听 → 对话
+    check(_is_listen(_mic_view(page)) and _last_action(ctrl) == "end_silent_period",
+          "⑦C 聆听 → 对话")
+
+    page.evaluate("()=>{setSilentUI(true,[],true);setMicMuted(true);}")   # 静音（底下是值守）
+    page.wait_for_timeout(100)
+    _mic_dbl(page)   # 静音 → 恢复收音并回对话
+    v = _mic_view(page)
+    check(_is_listen(v) and _toast_seen(page, "已恢复收音"),
+          "⑦C 静音 → 恢复收音并回对话", json.dumps(v, ensure_ascii=False))
+
+    page.evaluate("()=>{setMicMuted(true);}")   # 静音（底下是对话）：只恢复收音，不发静默指令
+    page.wait_for_timeout(100)
+    n_ctrl = len(ctrl)
+    _mic_dbl(page)
+    check(_is_listen(_mic_view(page)) and len(ctrl) == n_ctrl
+          and _toast_seen(page, "已恢复收音"),
+          "⑦C 静音（底下是对话）→ 只恢复收音")
+
+    page.unroute("**/internal/voice/session_control", on_ctrl)
+    page.unroute("**/internal/voice/session_state*")
+    page.reload(wait_until="domcontentloaded")   # 页面状态是伪造的：重载归零，不留给后面的门
+
+
 # ── 主流程 ────────────────────────────────────────────────
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--seed-drawer":   # 内部子命令，见 _run_seed
+        _seed_drawer_cli(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("--voice", action="store_true", help="追加④语音链（网络+凭据）")
     ap.add_argument("--rich", action="store_true", help="追加⑤富消息门（007 切片A；需隔离引擎）")
+    ap.add_argument("--drawer", action="store_true", help="追加⑥执行过程门（思考行+看旧内容不被拽走；需隔离引擎）")
+    ap.add_argument("--mode", action="store_true", help="追加⑦模式切换门（菜单顺序+双击对话⇄值守；需隔离引擎）")
     ap.add_argument("--with-creds", action="store_true", help="注入真实 root 豆包凭据")
     ap.add_argument("--attach", help="附着已有引擎 URL（如 http://127.0.0.1:8765），只读冒烟")
     ap.add_argument("--wav", help="④假麦克风音源（默认取真实 root 最新录音）")
@@ -512,14 +858,15 @@ def main() -> int:
     engine: IsolatedEngine | None = None
     if args.attach:
         base, port = args.attach.rstrip("/"), int(args.attach.rsplit(":", 1)[1])
-        if args.rich:
-            print("❌ --rich 需要隔离引擎（种子落临时 root），与 --attach 互斥")
+        if args.rich or args.drawer or args.mode:
+            print("❌ --rich/--drawer/--mode 需要隔离引擎（种子落临时 root），与 --attach 互斥")
             return 1
     else:
         # 引擎起后任何一步失败都必须收引擎（2026-12-05 教训：种子 SQL 挂在
         # stop 之前 → 孤儿 master 占全局单例锁，后续健康探针全超时）
         try:
-            engine = IsolatedEngine(with_creds=args.voice)   # 语音链必带凭据（否则凭据闸必失败）
+            engine = IsolatedEngine(with_creds=args.voice,   # 语音链必带凭据（否则凭据闸必失败）
+                                    seed=(_seed_drawer_init if args.drawer else None))
             base, port = f"http://127.0.0.1:{engine.port}", engine.port
             print(f"隔离引擎 → {base}（root={engine.tmp}）")
             if args.rich:
@@ -556,6 +903,10 @@ def main() -> int:
                 ui_smoke(page, base)
                 if args.rich:
                     rich_gate(page, base)
+                if args.drawer:
+                    drawer_gate(page, base, engine.tmp)
+                if args.mode:
+                    mode_gate(page, base)
                 if args.voice:
                     voice_chain(page, base, wav, port)   # type: ignore[name-defined]
             finally:

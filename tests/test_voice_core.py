@@ -36,12 +36,12 @@ def _agent_speaking(core: VoiceCore, text: str = TTS_TEXT) -> None:
 # ── 对方的发言权 ────────────────────────────────────────────────────────────
 
 
-def test_other_takes_floor_at_three_chars_and_releases_on_submission():
+def test_other_takes_floor_at_two_chars_and_releases_on_submission():
     clock = _Clock()
     core = VoiceCore(CoreParams(keywords=("小满", "停")), clock=clock)
-    v = core.transcript("我想", final=False)                 # 2 字：还没拿到
+    v = core.transcript("我", final=False)                    # 1 字：还没拿到
     assert (v.echo, v.took_floor, v.interrupt) == (False, False, False)
-    v = core.transcript("我想问你", final=False)             # 满 3 字
+    v = core.transcript("我想", final=False)                  # 满 2 字（2026-12-12 起）
     assert (v.took_floor, v.interrupt) == (True, False)     # 小满没在说：不是打断
     assert core.holder is Holder.OTHER
     assert core.speak_decision() is speak.Decision.YIELD
@@ -61,13 +61,29 @@ def test_other_interrupts_agent_by_speaking():
     assert (v.took_floor, v.interrupt) == (False, False)
 
 
-def test_backchannel_does_not_take_floor():
+def test_single_char_backchannel_does_not_take_floor():
+    """单字附和仍不打断：不满 2 字，也不在喊停词表。"""
     core = VoiceCore(clock=_Clock())
     _agent_speaking(core)
-    for text in ("嗯", "好的", "对对"):
+    for text in ("嗯", "哦", "啊"):
         v = core.transcript(text, final=True)
         assert (v.echo, v.took_floor, v.interrupt) == (False, False, False), text
     assert core.holder is Holder.AGENT
+
+
+def test_two_char_backchannel_interrupts_since_min_chars_lowered():
+    """两字附和现在也会打断（2026-12-12 zhp「降低门槛到 2 个字」）。
+
+    起因：「不行」这类两字否决不够 3 字门槛、又不在喊停词表，小满在播时
+    说了不停播（18:13 实锤）。字数分不开「否决」和「附和」——当天 6 句两字
+    短句里 1 句否决、2 句附和，zhp 选了宁多断、不少断。回退=门槛改回 3。
+    """
+    for text in ("好的", "对对"):
+        core = VoiceCore(clock=_Clock())
+        _agent_speaking(core)
+        v = core.transcript(text, final=True)
+        assert (v.echo, v.took_floor, v.interrupt) == (False, True, True), text
+        assert core.holder is Holder.OTHER
 
 
 def test_stop_command_interrupts_without_agent_speaking():
@@ -79,17 +95,17 @@ def test_stop_command_interrupts_without_agent_speaking():
     assert core.holder is Holder.OTHER
 
 
-def test_keyword_under_three_chars_interrupts():
-    core = VoiceCore(CoreParams(keywords=("小满",)), clock=_Clock())
+def test_keyword_below_min_chars_interrupts():
+    core = VoiceCore(CoreParams(keywords=("小满", "满")), clock=_Clock())
     _agent_speaking(core)
-    assert core.transcript("小满", final=False).interrupt is True
+    assert core.transcript("满", final=False).interrupt is True     # 1 字：靠关键词
 
 
 def test_interrupt_without_keywords_table_only_counts_chars():
-    core = VoiceCore(CoreParams(), clock=_Clock())
+    core = VoiceCore(CoreParams())
     _agent_speaking(core)
-    assert core.transcript("小满", final=False).interrupt is False
-    assert core.transcript("小满在吗", final=False).interrupt is True
+    assert core.transcript("小", final=False).interrupt is False    # 1 字：没到门槛
+    assert core.transcript("小满", final=False).interrupt is True   # 满 2 字：只数字数
 
 
 def test_speaker_without_eligibility_does_not_take_floor():

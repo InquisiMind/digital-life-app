@@ -47,6 +47,16 @@ RESOURCE_ID = "volc.seedasr.sauc.duration"  # Seed-ASR 2.0 时长版（实测已
 FRAME_SIZE = 3200          # 100ms @ 16k/16bit/mono
 # 空闲静音保活：服务端音频包间隔超时 ~6-15s（45000081 实测判死），4s 留足余量
 KEEPALIVE_INTERVAL = 4.0
+# 协议级保活探测（2026-12-11 对话档不关流的配套）：上面的静音保活帧只防服务端
+# 判死，防不了「连接黑洞」——路由断了连接却不报错时，音频照发、云端永远不回，
+# 流开着却转不出字。此前每轮关流重开顺手把它换掉；对话档不关流后必须自己认。
+# WebSocket 协议自带的 ping/pong 就是标准探测（实测火山回 pong 往返 ~40ms）：
+# 发送线程每 PING_INTERVAL 秒发一次 ping，接收线程记 pong；这条连接见过 pong
+# 之后，发过 ping 却 PONG_DEAD_S 内一个都没回来 = 连接已死 → 走既有「接收侧
+# 死亡→本线程重连」路，排队的音频重连后照发。没见过 pong 就不考核（服务端
+# 哪天不回 ping，宁可退回不探测，也不能每 8 秒重连一次）。
+PING_INTERVAL = 3.0
+PONG_DEAD_S = 8.0
 
 # ── 节拍闸（2026-12-04 夜间烧钱根修）────────────────────────────────────
 # 计费=火山收到的音频秒数；本发送循环原为无节拍透传。12-04 凌晨实锤：
@@ -62,6 +72,14 @@ KEEPALIVE_INTERVAL = 4.0
 # 不可能超速，真超速必是壳侧泵异常的重复/陈旧垃圾帧，丢弃无损——这是
 # 正确性闸不是实验开关（12-05 zhp 拍板转正；此前 launchctl 塞 env 的
 # shadow 属临时观测协议，重启即丢不持久）。
+#
+# 引擎自己补送的音频不过闸（2026-12-12）：开流/重开时补喂的回看、预滚、交棒是
+# 一次性突发（值守唤醒的回看=2s 回看+1.2s 余量+开流延迟=3.4~3.6s），本就不是
+# 壳侧进料。此前它和活帧走同一个 feed：闸只放 3.1s，最新的 0.3~0.5s（检测器
+# 响之前 0.1s 到响之后 0.2~0.4s）被真丢——名字后面紧跟着说的字没了
+# （「小满在么」→「小满在」），丢帧又要攒满 1000 帧才记一行日志，无人察觉。
+# 现在 feed(..., replay=True) 走补送口（_send_loop 里不过闸）。保活静音帧与
+# 尾包本就不过闸，同一个道理：这道闸要拦的只可能是壳侧进料。
 _PACE_RATE = FRAME_SIZE * 10      # 实时 = 10 帧/秒 × 3200B = 32000 B/s（1× 墙钟）
 _PACE_BURST_FRAMES = 30           # 3 秒突发额度
 _PACE_LOG_EVERY = 1000            # 超速记账每 1000 帧记一行日志
@@ -188,8 +206,22 @@ def _keepalive_step(buf: bytes) -> tuple[bytes, bytes]:
     return b"\x00" * FRAME_SIZE, b""
 
 
+class _Replay:
+    """发送队列里的一条「补送」：引擎自己补送的音频，发送环里不过节拍闸。"""
+
+    __slots__ = ("pcm",)
+
+    def __init__(self, pcm: bytes) -> None:
+        self.pcm = pcm
+
+
 class VolcSaucStream:
-    """一次网页语音会话 = 一个 SAUC 流（断线自动重连）。接口同 RtasrLlmStream。"""
+    """一次网页语音会话 = 一个 SAUC 流（断线自动重连）。接口同 RtasrLlmStream。
+"""
+
+    # 补送口声明：本实现认 feed(..., replay=True)——web_voice._feed_replay 按它
+    # 分流；没有这个属性的流（本地档/别的 provider/替身）走普通 feed
+    accepts_replay = True
 
     def __init__(
         self,
@@ -215,7 +247,7 @@ class VolcSaucStream:
         # 见 web_voice._make_correctors——协议适配器只归一协议不做内容语义）
         self._hotword_id = str(hotword_id or "").strip()
 
-        self._send_queue: "queue.Queue[bytes | None]" = queue.Queue()
+        self._send_queue: "queue.Queue[bytes | _Replay | None]" = queue.Queue()
         self._ws: websocket.WebSocket | None = None
         self._ws_lock = threading.Lock()
         self._started = threading.Event()
@@ -226,6 +258,15 @@ class VolcSaucStream:
         self._send_thread: threading.Thread | None = None
         self._recv_thread: threading.Thread | None = None
         self._last_sent_at = 0.0
+        # 真正发上网络的音频字节数（日预算阀的记数口径：豆包时长版按送入音频
+        # 计费，32 字节=1 毫秒）。_send_raw 里发成功才累加——排队没发出去的、
+        # 重连窗口丢掉的不算。
+        self._fed_bytes = 0
+        # 协议级保活探测（见模块头 PING_INTERVAL）：发送线程发 ping、接收线程
+        # 记 pong；每条连接重新起算（_open）
+        self._last_ping_at = 0.0
+        self._last_pong_at = 0.0
+        self._pong_seen = False
         # 节拍闸状态（见模块头注释）：1× 实时令牌桶 + 超速记账。档位构造时
         # 一次定死（改配置重启会话生效——流生命周期与档位同代际，中途换档
         # 反而破坏对账口径）
@@ -269,10 +310,14 @@ class VolcSaucStream:
         self._send_thread.start()
         return True
 
-    def feed(self, pcm: bytes) -> None:
+    def feed(self, pcm: bytes, *, replay: bool = False) -> None:
+        """一段上行音频入队。
+
+        replay=True：引擎自己补送的音频（开流/重开时补喂的回看、预滚、交棒）——
+        发送环里不过节拍闸（见模块头「引擎自己补送的音频不过闸」）。"""
         if self._finished or self._error or not pcm:
             return
-        self._send_queue.put(pcm)
+        self._send_queue.put(_Replay(pcm) if replay else pcm)
 
     def finish(self, timeout: float = 4.0) -> None:
         if self._finished:
@@ -281,6 +326,11 @@ class VolcSaucStream:
         self._send_queue.put(None)
         self._closed.wait(timeout=timeout)
         self._close_ws()
+
+    @property
+    def fed_seconds(self) -> float:
+        """已发上云端的音频时长（秒）。"""
+        return self._fed_bytes / 32000.0
 
     # ── 内部：连接管理 ──────────────────────────────────────────────────────
 
@@ -330,6 +380,10 @@ class VolcSaucStream:
         self._recv_thread.start()
         self._recv_dead.clear()
         self._closed.clear()  # 重连成功：finish 的等待语义重新生效
+        # 保活探测随新连接重新起算：这条连接还没见过 pong，不考核
+        self._last_ping_at = 0.0
+        self._last_pong_at = time.time()
+        self._pong_seen = False
         # 新会话时间戳从头计——旧会话的成句去重键/时间戳回退链必须清，
         # 否则新会话开头几句会被旧键误吞
         self._sent_sentences.clear()
@@ -346,7 +400,16 @@ class VolcSaucStream:
         logger.info("sauc reconnecting...")
         if not self._open():
             return False
-        return self._started.wait(timeout=10)
+        if self._started.wait(timeout=10):
+            return True
+        # 连上了但服务端没在 10s 内回首包：与 start() 同判死。必须落 _error——
+        # 发送线程到此退出，上层（web_voice）只认 _error 摘流；不落就是一条
+        # 「看着活着、没人发送」的僵尸流，音频进队列永远发不出去。以前每轮
+        # 闲置关流顺手换掉它，对话档不关流（2026-12-11）后只能在这里认。
+        self._error = "wait started timeout after reconnect"
+        self._fire_error(self._error)
+        self._close_ws()
+        return False
 
     def _close_ws(self) -> None:
         self._release_tap()
@@ -376,6 +439,14 @@ class VolcSaucStream:
             self._release_tap()
 
     def _fire_error(self, msg: str) -> None:
+        # 通知的对象是「还指望这条流转写的人」。收尾阶段（finish 已请求）起就没有
+        # 这个人了：此后无论哪条路发现这条流坏了——服务端回错误帧（_recv_loop）、
+        # 尾包发不出去（_send_raw）——都只是「这条连接到此为止」，留一行日志、不
+        # 上报。否则每条路各堵一次，漏一条就是一次「语音识别异常」误报
+        # （2026-12-12 10:32 zhp 截图的那条就是收尾握手报上来的）。
+        if self._finished:
+            logger.info("sauc error while finishing (ignored): %s", msg[:160])
+            return
         if self._on_error:
             try:
                 self._on_error(msg)
@@ -405,6 +476,12 @@ class VolcSaucStream:
         # 超速：壳侧进料超 1× 实时（AEC3 发散泵速签名）
         self._pace_dropped += 1
         self._pace_dropped_total += 1
+        if self._pace_dropped_total == 1:
+            # 本连接第一次遇到超速帧就留痕（2026-12-12：此前要攒满 1000 帧才记
+            # 一行——回看被截了一整天没人看见）。引擎补送不过闸之后，超速只可能
+            # 来自壳侧进料。enforce=这一帧已丢弃；shadow=只记账、照发。
+            logger.warning("sauc pace-guard mode=%s：本连接首次遇到超速帧",
+                           self._pace_mode)
         if self._pace_dropped >= _PACE_LOG_EVERY:
             logger.warning(
                 "sauc pace-guard mode=%s 超速记账累计=%d 帧 (+%d 本轮) — "
@@ -433,10 +510,14 @@ class VolcSaucStream:
             if item is None and self._finished:
                 self._send_audio(buf or b"", last=True)  # 尾包带 last 标志
                 return
+            replay_batch = False
             if item is not None:
-                buf += item
+                # 补送口：引擎自己补送的音频不过节拍闸。上一批不足一帧的尾巴还
+                # 在缓冲里——它随这一批一起发出，整批按这一批的口径（尾巴 <100ms）
+                replay_batch = isinstance(item, _Replay)
+                buf += item.pcm if replay_batch else item
             while len(buf) >= FRAME_SIZE:
-                if not self._pace_allow():
+                if not replay_batch and not self._pace_allow():
                     buf = buf[FRAME_SIZE:]  # 超速帧：enforce 丢弃 / shadow 已记账放行
                     continue
                 if not self._send_audio(buf[:FRAME_SIZE], last=False):
@@ -447,6 +528,35 @@ class VolcSaucStream:
                 payload, buf = _keepalive_step(buf)  # 先冲残块再静音，别让尾巴卡死保活
                 if not self._send_audio(payload, last=False):
                     return
+            # 协议级保活探测（见模块头 PING_INTERVAL）：定时 ping；这条连接见过
+            # pong 之后，最近一次 ping 距上一个 pong 超过 PONG_DEAD_S = 连接黑洞
+            # → 置接收侧死亡标志，循环顶部统一重连（排队的音频重连后照发）
+            now = time.time()
+            if now - self._last_ping_at >= PING_INTERVAL:
+                self._last_ping_at = now
+                if not self._send_ping():
+                    self._recv_dead.set()   # ping 都发不出去：连接已坏
+                    continue
+            if self._pong_seen and self._last_ping_at - self._last_pong_at > PONG_DEAD_S:
+                logger.warning(
+                    "sauc no pong for %.0fs (connection black-holed?), reconnecting",
+                    self._last_ping_at - self._last_pong_at,
+                )
+                self._recv_dead.set()
+                continue
+
+    def _send_ping(self) -> bool:
+        """发一个协议级 ping。没有可探的连接（重连窗口）= 不算失败。"""
+        with self._ws_lock:
+            ws = self._ws
+        if ws is None or not self._started.is_set():
+            return True
+        try:
+            ws.ping()
+            return True
+        except Exception as exc:
+            logger.warning("sauc ping failed: %s → reconnect", exc)
+            return False
 
     def _send_audio(self, frame: bytes, *, last: bool) -> bool:
         data = make_frame(_HDR_AUDIO_LAST if last else _HDR_AUDIO, frame)
@@ -461,6 +571,7 @@ class VolcSaucStream:
         try:
             ws.send_binary(data)
             self._last_sent_at = time.time()
+            self._fed_bytes += len(pcm)
             self._note_sent(pcm)
             return True
         except Exception as exc:
@@ -477,6 +588,7 @@ class VolcSaucStream:
                 if ws2 is not None:
                     ws2.send_binary(data)
                     self._last_sent_at = time.time()
+                    self._fed_bytes += len(pcm)
                     self._note_sent(pcm)
                 return True
             except Exception as exc2:
@@ -495,12 +607,21 @@ class VolcSaucStream:
             if current is not ws or ws is None:
                 return
             try:
-                msg = ws.recv()
+                # control_frame=True：pong 要在接收线程才看得到（库的低层 recv()
+                # 会把控制帧悄悄丢弃）——保活探测靠它，见模块头 PING_INTERVAL
+                opcode, payload = ws.recv_data_frame(control_frame=True)
             except websocket.WebSocketTimeoutException:
                 continue
             except Exception:
                 self._recv_dead.set()  # 断连 → 发送线程统一重连
                 return
+            if opcode == websocket.ABNF.OPCODE_PONG:
+                self._last_pong_at = time.time()
+                self._pong_seen = True
+                continue
+            if opcode not in (websocket.ABNF.OPCODE_TEXT, websocket.ABNF.OPCODE_BINARY):
+                continue   # 服务端的 ping（库已自动回 pong）/ close 等：与旧 recv() 的空消息同义
+            msg = payload.data
             if not msg:
                 continue
             try:
@@ -508,6 +629,19 @@ class VolcSaucStream:
             except Exception:
                 logger.debug("sauc parse failed: %r", msg[:64])
                 continue
+
+            # 收尾阶段（finish 已请求）服务端回的终止帧——错误帧也好、超时判死也好
+            # ——只说明「这条连接到此为止」，不是流故障（为什么不算故障见
+            # _fire_error；那里是上报的唯一出口，这里只管连接怎么收）。实测火山
+            # 在我们发完尾包后回的就是 55000000（12-07、12-12 两次，都落在关流
+            # 同一秒）。当成「该重连」没人重连——发送线程发完尾包就退了，finish
+            # 只能干等满超时；所以这里直接叫醒 finish。正常的结束标记仍走下面
+            # 原路（末个定稿先分发）。
+            if "_error" in data and self._finished:
+                logger.info("sauc close handshake: server replied code=%s (stream already finishing)",
+                            data["_error"])
+                self._closed.set()
+                return
 
             if not self._started.is_set():
                 if "_error" in data:
@@ -539,6 +673,11 @@ class VolcSaucStream:
             self._dispatch_result(data.get("result") or {})
             if isinstance(seq, int) and seq < 0 or flags & 0b0010:
                 logger.info("sauc stream end marker (seq=%s flags=%s)", seq, flags)
+                # 结束标记是服务端的最后一帧（末个定稿已随上面那次分发交出去）→
+                # 叫醒 finish() 的等待。此前这里只打日志，finish 每次干等满 4 秒；
+                # 而关流期间不许开新流，这几秒就是「开口了没字」。2026-12-12 对真
+                # 服务端量 6 轮：标记在尾包后 0.43~0.59s 到，之后 0 个结果帧。
+                self._closed.set()
 
     def _dispatch_result(self, result: dict[str, Any]) -> None:
         """下行分发（2026-11-01 协议实测重写）：
@@ -591,6 +730,13 @@ class VolcSaucStream:
                 self._last_partial = text
                 if self._on_partial:
                     key = _ms(utts[-1].get("start_time"))
+                    if key is None:
+                        # 与 definite 同一兜底（2026-12-11 15:53 双投案）：个别
+                        # 连接服务端不给 utterance 时间戳。definite 侧一直回退
+                        # 到上一句句尾，partial 侧却是 None——同一句的草稿和定稿
+                        # 拿到两个不同的身份；草稿先被字停兜底投出后，迟到的
+                        # 定稿（服务端改了首字）被队列当成新句再投一遍。
+                        key = self._last_end_ms
                     try:
                         self._on_partial(text, key)
                     except TypeError:

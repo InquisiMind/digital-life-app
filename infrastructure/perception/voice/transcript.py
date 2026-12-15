@@ -15,6 +15,12 @@
        - 区间重叠的其他情况（服务端改写/重发/重放）→ 整段丢弃；
        - 区间不重叠 → 新句，照常入队（哪怕文本和旧句高度相似）。
      跨区间永不比较文本：difflib 模糊对齐已整体退役。
+  4. 草稿让位（2026-12-12）：草稿是同一段话的假设，定稿是权威——起点落在
+     定稿区间内的未确认草稿都归这份定稿：一个字没投过的让位（丢弃），
+     投过前缀的按已投前缀对账。句子在途时云端会微调起点，旧草稿被「起点
+     变了」当成另一句留队、新草稿占着活动位，定稿一到谁也对不上 → 一句投
+     三份（12-12 17:43 实锤）。上一句的章迟到时排在下一句草稿前面，不把
+     下一句的草稿压进队列（否则草稿和它的章各投一份）。
 
 条目模型：definite（句级定稿全量）关闭条目（confirmed=True）；partial
 （流级全量、句头起算）为活动条目（confirmed=False），未投视图 = text −
@@ -28,9 +34,11 @@ delivered；fragment 兜底投出后条目**保留为活动**（delivered 记账
 """
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +70,8 @@ class UtteranceBuffer:
     _DELIVERED_BOOK_MAX = 16     # 已投条目滚动账上限（区间重叠对账窗口）
 
     __slots__ = ("_done", "_live", "_delivered_book",
-                 "_live_view", "_live_bg", "first_pending_at")
+                 "_live_view", "_live_bg", "first_pending_at", "_muted",
+                 "_mute_drop_ed", "_mute_drop_until")
 
     def __init__(self) -> None:
         self._done: deque = deque()            # 待投条目（FIFO，consume 只从这弹）
@@ -71,8 +80,15 @@ class UtteranceBuffer:
         self._live_view: str = ""              # 活动句未投增量（视图缓存，见 live_delta）
         self._live_bg: int | None = None       # 活动句区间起点（无区间路径=None）
         self.first_pending_at: float = 0.0
+        self._muted = False                    # 只读预演的副本：不留 [buf-trace] 痕
+        self._mute_drop_ed: int | None = None  # 静音丢弃水位（arm_mute_discard）
+        self._mute_drop_until = 0.0            # 水位窗口截止时刻
 
     # ── 基础 ────────────────────────────────────────────────────────────
+    def _trace(self, msg: str, *args: object) -> None:
+        """[buf-trace] 留痕。预演副本静音——预演不是真写入，不许留双份痕。"""
+        if not self._muted:
+            logger.info(msg, *args)
 
     @classmethod
     def _strip(cls, s: str) -> str:
@@ -176,6 +192,12 @@ class UtteranceBuffer:
         t = (text or "").strip()
         if not t:
             return
+        if self._mute_drop_check(bg):
+            self._trace(
+                "[buf-trace] partial in=%r bg=%s -> mute-drop（静音前区间）",
+                t[:24], bg,
+            )
+            return
         cur = self._live
         if bg is not None and self._live_bg is not None and bg != self._live_bg:
             # 新句开始：旧条目归位（投讫→滚动账；有剩→队尾 FIFO）
@@ -191,7 +213,7 @@ class UtteranceBuffer:
         if cur is None and bg is not None and self._is_delivered_interval(bg):
             # 已投区间的新识别（服务端修订 partial）：投出即终局 → 丢弃，
             # 不建活动句（否则后续同区间定稿会把改写内容当"新尾巴"投出去）
-            logger.info(
+            self._trace(
                 "[buf-trace] partial in=%r bg=%s -> interval-drop（已投区间重识别）",
                 t[:24], bg,
             )
@@ -217,7 +239,7 @@ class UtteranceBuffer:
             cur.text = t
             br = "reset"
         self._sync_live_view()
-        logger.info(
+        self._trace(
             "[buf-trace] partial in=%r bg=%s -> %s live=%r done=%d",
             t[:24], bg, br, self._live_view[:24], len(self._done),
         )
@@ -229,19 +251,40 @@ class UtteranceBuffer:
 
         对账顺序（2026-12-11 区间身份；投出即终局）：
           ① 区间重叠（已投滚动账）→ 整段丢弃（改写重发/跨连接重放）
-          ② 活动条目：同起点（或本条无区间）→ 精确前缀对账
+          ② 定稿认领区间内起步的草稿（2026-12-12）：起点落在 [bg, ed) 的
+             未确认草稿都是这段话的假设——一个字没投过的让位（丢弃），
+             投过前缀的队内草稿留给 _reconcile 按已投前缀对账
+          ③ 活动句起步在本条终点之后（上一句的章迟到、下一句已开口）→
+             本条对账后排在活动句前面，活动句不动
+          ④ 活动条目：同起点（或本条无区间）→ 精确前缀对账
                - 未投过 → 整条确认入队
                - 已投完整 → 零重投关闭
                - 已投前缀 → 尾差留条目（FIFO 顺位不破）
                - 已投前缀被改写 → 已投区间不改写：按未投增量归位
-          ③ 活动条目区间重叠但起点不同 → 丢弃
-          ④ 本条无区间（本地/交棒路径）→ 活动句改写收编或新句入队
-          ⑤ 都不匹配 → 新句入队
+          ⑤ 活动句起步在本条之前（更早的话、没等到自己的章）→ 归位入队，
+             本条排它后面
+          ⑥ 本条无区间（本地/交棒路径）→ 活动句改写收编或新句入队
+          ⑦ 都不匹配 → 新句入队
         """
         s = (text or "").strip()
         if not s:
             return
+        if self._mute_drop_check(bg):
+            self._trace(
+                "[buf-trace] definite in=%r bg=%s ed=%s -> mute-drop（静音前区间）",
+                s[:24], bg, ed,
+            )
+            return
         ss = self._strip(s)
+        # ② 定稿认领区间内起步的草稿（2026-12-12 17:43 一句投三份案）。
+        #    草稿是同一段话的假设，定稿是这段话的权威。句子在途时云端会微调
+        #    起点（实测挪 0.04~0.68 秒）：旧草稿被「起点变了」当成另一句留队，
+        #    新草稿占着活动位；定稿按原起点一到，谁也对不上 → 草稿两份+定稿
+        #    一起投。起点落在定稿区间 [bg, ed) 内的未确认草稿都归这份定稿：
+        #    一个字没投过 → 让位（丢弃：不投、不入账，定稿就是它的成品）；
+        #    投过前缀的留给下面的已投前缀对账（投出即终局）。
+        if bg is not None and ed is not None:
+            self._yield_covered_drafts(bg, ed)
         cur = self._live
         br = ""
         # ① 已投区间重叠（2026-12-11 区间身份）：
@@ -263,29 +306,35 @@ class UtteranceBuffer:
                     if ed is not None and hit.ed is not None:
                         hit.ed = ed
                     self._touch()
-                    logger.info(
+                    self._trace(
                         "[buf-trace] definite in=%r -> book-tail-extra（同起点变长）",
                         s[:24],
                     )
                     return "book-tail-extra"
                 self._touch()
                 return "book-drop"
-            logger.info(
+            self._trace(
                 "[buf-trace] definite in=%r -> interval-drop（与已投区间重叠 "
                 "bg=%s ed=%s book_bg=%s book_ed=%s）", s[:24], bg, ed, hit.bg, hit.ed,
             )
             self._close_live_if_covered(bg, ed)
             self._touch()
             return
-        if cur is not None and cur.overlaps(bg, ed) and cur.bg != bg:
-            # ③ 与活动句区间重叠但起点不同（ASR 重切/重发）：丢弃
-            logger.info(
+        if (cur is not None and bg is not None and ed is not None
+                and cur.bg is not None and cur.bg >= ed):
+            # ③ 活动句起步在本条终点之后：本条是更早的话（上一句的章迟到，
+            #    下一句的草稿已经开口）。本条对账后排在活动句前面，活动句原样
+            #    留着继续长——把它压进队列，下一句的草稿和它的章会各投一份。
+            br = self._reconcile(s, ss, bg, ed) + "（章迟到，活动句不动）"
+        elif cur is not None and cur.overlaps(bg, ed) and cur.bg != bg:
+            # 与活动句区间重叠但起点不同（ASR 重切/重发）：丢弃
+            self._trace(
                 "[buf-trace] definite in=%r -> interval-drop-active（bg=%s ed=%s "
                 "live_bg=%s live_ed=%s）", s[:24], bg, ed, cur.bg, cur.ed,
             )
             self._touch()
             return
-        if cur is not None:
+        elif cur is not None:
             if bg is not None and cur.ed is not None and ed is not None \
                     and ed < cur.ed:
                 # 区间回退（同起点但更短）：不覆盖已见内容
@@ -303,6 +352,8 @@ class UtteranceBuffer:
                 else:
                     # 与活动条目对不上：ASR 把活动句改写了（同区间）或新句。
                     # 同区间 → 改写收编；区间不同/无区间 → 新句入队。
+                    # （区间不同=活动句起步更早、没等到自己的章：走到这里的
+                    #   只剩这一种——区间内起步的已在上面让位，起步更晚的走③）
                     if bg is not None and cur.bg is not None and bg != cur.bg:
                         self._done.append(cur) if self._strip(
                             self._entry_pending(cur)) else self._book_append(cur)
@@ -354,11 +405,75 @@ class UtteranceBuffer:
                 br = self._reconcile(s, ss, bg, ed)
         else:
             br = self._reconcile(s, ss, bg, ed)
-        logger.info(
+        self._trace(
             "[buf-trace] definite in=%r bg=%s ed=%s -> %s queue=%r done=%d",
             s[:24], bg, ed, br, self.pending_preview()[-40:], len(self._done),
         )
         self._touch()
+
+    def _yield_covered_drafts(self, bg: int, ed: int) -> None:
+        """定稿区间 [bg, ed) 内起步、一个字没投过的未确认草稿 → 让位（丢弃）。
+
+        队内条目与活动句都算（活动句与定稿同起点的除外——那是同一条目的
+        确认，走同起点对账，留痕不变）。投过前缀的不动：投出即终局，交给
+        已投前缀对账。只留一行痕，带条数。
+        """
+        drop = [
+            e for e in self._done
+            if not e.confirmed and not self._strip(e.delivered)
+            and e.bg is not None and bg <= e.bg < ed
+        ]
+        cur = self._live
+        live_drop = (
+            cur is not None and cur.bg is not None and cur.bg != bg
+            and bg <= cur.bg < ed and not self._strip(cur.delivered)
+        )
+        if not drop and not live_drop:
+            return
+        if drop:
+            self._done = deque(e for e in self._done if all(e is not d for d in drop))
+        if live_drop:
+            self._close_live()
+        self._trace("[buf-trace] definite 草稿让位 dropped=%d live=%s",
+                    len(drop), bool(live_drop))
+
+    # ── 只读预演（判定门的「这句你收不收」，2026-12-11）──────────────────
+    # 发言权/打断/插话只认落到实处的队列：云端返回的那一条先在这里问一句
+    # 「写进来队列的未投内容变不变」，变了才算对方有没投递的新话。判定在
+    # 入口、入队在门链之后（被声纹/注意力门丢弃的不占队列），所以是预演：
+    # 在副本上用同一个写入函数真写一遍——判定口径与入队口径是同一份代码，
+    # 不另抄一套对账规则。预演与稍后的真写入之间队列可能被投递线程改动，
+    # 但只会朝「更多内容已投出」变：预演说不收的，真写入添不出新内容。
+
+    def _accepts(self, write: Callable[[UtteranceBuffer], object]) -> bool:
+        try:
+            probe = copy.deepcopy(self)
+        except Exception:
+            # 预演是旁观者，绝不许它炸成句链路：复制时队列正被投递线程改动
+            # （容器迭代中变异）或队列日后添了复制不了的东西——这一条都按
+            # 「收下」处理，判定门退回不预演的旧行为，宁可多判一条不漏判真话。
+            logger.debug("buf probe copy failed → judged as accepted", exc_info=True)
+            return True
+        probe._muted = True
+        before = probe.pending_preview()
+        write(probe)
+        return probe.pending_preview() != before
+
+    def accepts_partial(self, text: str, bg: int | None = None) -> bool:
+        """这条草稿写进来，队列的未投内容会不会变。
+
+        不变=没给队列添任何没投递的字：已投区间的重识别、与已投内容全等、
+        已投前缀对不上的服务端改写（text 钉在已投文本上）。"""
+        return self._accepts(lambda probe: probe.feed_partial(text, bg=bg))
+
+    def accepts_sentence(self, text: str, bg: int | None = None,
+                         ed: int | None = None) -> bool:
+        """这条定稿写进来，队列的未投内容会不会变。
+
+        不变=重发/迟到/已投区间的重叠、活动句已完整投过、已投前缀被改写
+        ——投出即终局，它们进不了队列，也就不该再算一次新发言。同起点变长
+        的尾差、真新句照常算「收下」。"""
+        return self._accepts(lambda probe: probe.feed_sentence(text, bg=bg, ed=ed))
 
     def _close_live_if_covered(self, bg: int | None, ed: int | None) -> None:
         """被丢的定稿覆盖了活动句区间且活动句无未投内容 → 关闭（已投记账）。"""
@@ -452,7 +567,7 @@ class UtteranceBuffer:
         out = "".join(parts)
         if not out:
             return ""
-        logger.info(
+        self._trace(
             "[buf-trace] consume force=%s unc=%s REMOVED=%r -> left done=%d live=%r",
             force, with_unconfirmed, out[:24], len(self._done),
             (self._entry_pending(self._live) if self._live else "")[:16],
@@ -478,6 +593,55 @@ class UtteranceBuffer:
             self._live.delivered = self._live.text
             self._book_append(self._live)
         if n:
-            logger.info("[buf-trace] discard cleared=%d done=0", n)
+            self._trace("[buf-trace] discard cleared=%d done=0", n)
         self._close_live()
         self.first_pending_at = 0.0
+
+    # ── 静音丢弃水位（2026-12-14 zhp 拍板：静音时在途半句直接丢弃）────────
+
+    def arm_mute_discard(self, window_s: float = 20.0) -> int:
+        """静音瞬间收口：记丢弃水位 + 清在途（不投递），返回清掉的条数。
+
+        为什么是水位而不是会话标志：静音后仍投出的尾巴全是静音前已上行的
+        音频（12-14 字节账实证），云端按自己的断句节奏把残段晚到 1~18s
+        滴漏。账本本来就用环绝对字节记身份——静音时刻的流末端字节是一条
+        天然分界线：窗口内 bg ≤ 水位=静音前区间，丢；bg > 水位=静音后新话
+        （上行字节只增不回退），照常走且顺手摘除水位。先走 discard() 清
+        在途（清而不投+滚动账记账=已投区间重识别/重叠对账天然弃掉），再由
+        _mute_drop_check 接住对账盖不住的「全新区间」残片。窗口封两个尾险：
+        静音中流 churn 重开导致字节零点漂移（新话 bg 变小被误判）、残留
+        语义过期。无区间路径（bg=None）水位管不着——本地/交棒路径没有
+        云端滴漏问题。
+        """
+        bounds = [b for e in (list(self._done) + list(self._delivered_book))
+                  for b in (e.bg, e.ed) if b is not None]
+        if self._live_bg is not None:
+            bounds.append(self._live_bg)
+        self._mute_drop_ed = max(bounds) if bounds else None
+        self._mute_drop_until = time.time() + max(0.0, window_s)
+        dropped = sum(1 for e in self._done
+                      if self._strip(self._entry_pending(e)))
+        if self._live is not None \
+                and self._strip(self._entry_pending(self._live)):
+            dropped += 1
+        self.discard()
+        self._trace("[buf-trace] mute-discard ARM ed=%s window=%.0fs cleared=%d",
+                    self._mute_drop_ed, window_s, dropped)
+        return dropped
+
+    def _mute_drop_check(self, bg: int | None) -> bool:
+        """喂入路径第一道闸：True=静音前区间，调用方丢弃。
+
+        bg=None 不判（无区间路径）；窗口过了、或见到静音后新话（bg > 水位）
+        都摘除水位——之后一切退化回现状，宁可漏丢不可错丢新话。
+        """
+        ed = self._mute_drop_ed
+        if ed is None or bg is None:
+            return False
+        if time.time() > self._mute_drop_until:
+            self._mute_drop_ed = None
+            return False
+        if bg > ed:
+            self._mute_drop_ed = None
+            return False
+        return True

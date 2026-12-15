@@ -1,7 +1,8 @@
 """发言权与三道门的纯函数（2026-12-06 语音栈重构 B3）——行为定义逐条钉住。
 
 对应 zhp 拍板的行为定义：
-  发言权     对方拿到 = 转写得出字（满 3 字，或不满字数但含关键词）；VAD 不算。
+  发言权     对方拿到 = 转写得出字（满 2 字，或不满字数但含关键词；VAD 不算。
+             2026-12-12 zhp「降低门槛到 2 个字」，原 3 字）。
              对方放开 = 这句话提交之后。小满拿到 = 壳上报起播；放开 = 最后一段播完。
   插话失败门 小满要开口时发言权在对方 → 不播；只听到声音没出字 → 最多等一会再判。
   打断门     小满拿着发言权时对方拿到 → 停。喊停零门槛。一个话轮只停一次。
@@ -28,13 +29,13 @@ PARAMS = FloorParams(keywords=("小满",))
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("我想问你", True),          # 满 3 字
-        ("我想", False),             # 2 字：还在开口
-        ("嗯", False),               # 附和不是拿发言权
-        ("停", True),                # 不满字数但是喊停指令（内建，不靠配置）
+        ("我想", True),             # 满 2 字（2026-12-12 起）
+        ("我", False),              # 1 字：还在开口
+        ("嗯", False),              # 单字附和不是拿发言权
+        ("停", True),               # 不满字数但是喊停指令（内建，不靠配置）
         ("闭嘴", True),
-        ("小满", True),              # 不满字数但点名（额外关键词）
-        ("停。", True),              # 标点不算字
+        ("小满", True),             # 点名（额外关键词）
+        ("停。", True),             # 标点不算字
         ("", False),
         ("。。", False),
     ],
@@ -49,10 +50,12 @@ def test_stop_command_counts_without_any_configured_keywords():
     assert qualifies("先停一下", FloorParams()) is True
 
 
-def test_keyword_list_is_the_only_way_short_speech_counts():
-    """关键词表之外，短词一律不算——「好」没放进去（附和不是抢话）。"""
+def test_single_char_needs_a_keyword():
+    """单字只有进了关键词表才算——「好」没放进去（单字附和不是抢话）；
+    两字（「好的」）自 2026-12-12 起满字数即算，不看词表。"""
     assert qualifies("好", PARAMS) is False
-    assert qualifies("好的", FloorParams()) is False        # 没有关键词表：只看字数
+    assert qualifies("好", FloorParams(keywords=("好",))) is True
+    assert qualifies("好的", FloorParams()) is True         # 没有关键词表：只看字数
 
 
 # ── 发言权状态机 ────────────────────────────────────────────────────────────

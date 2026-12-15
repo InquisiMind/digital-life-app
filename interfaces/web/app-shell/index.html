@@ -906,8 +906,9 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 @keyframes actspin{to{transform:rotate(360deg)}}
 /* muteBtn 已删（2026-11-05 zhp：输入输出解耦后"关麦留会话"语义死亡——不收音走 micBtn 三态；
    "不让 TA 说话"是输出侧的事，走顶部喇叭开关）。
-   2026-12-11 zhp 修订：收音菜单里的「静音」改为只关麦（会话留着、TA 照常出声），
-   完全关掉语音走新增的「结束」——静音不再兼任会话出口，输入输出两侧真正解耦 */
+   2026-12-11 zhp 修订：收音菜单里的「静音」改为只关麦（会话留着、TA 照常出声）。
+   收音只有四态（对话/聆听/值守/静音），没有「结束」这一态——会话出口不单设
+   （同日 zhp：此态不存在，撤掉我为保留关会话而加的「结束」项） */
 /* ZCode 范式（zhp 2026-11-06）：输入框=大圆角容器，辅助图标收进容器内底部一行，
    发送钮是唯一强调元素 */
 .cbox{
@@ -1020,6 +1021,11 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 .jt-spacer{display:inline-block;width:12px}
 .dheadbtn{font-size:10.5px;color:var(--muted);cursor:pointer;border:1px solid var(--hairline);border-radius:7px;padding:3px 8px;background:transparent;font-family:inherit}
 .dheadbtn:hover{color:var(--text);border-color:color-mix(in srgb,var(--muted) 40%,var(--bg))}
+/* 「↓ 新内容」（2026-12-11）：看的人往上翻时不再拽到底（见 turnsSnap），改在抽屉头亮
+   这一枚；点它或自己滚到底=收起并恢复跟随。放抽屉头而不浮在时间线底部：右下角
+   系统告警条（#alertBar，层级 950）会盖住底部浮层 */
+.dheadbtn.dnew{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 40%,var(--surface))}
+.dheadbtn.dnew:hover{color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,var(--surface));border-color:var(--acc)}
 .step{display:flex;gap:8px;border-bottom:1px dashed color-mix(in srgb,var(--muted) 18%,var(--bg))}
 .step:last-child{border-bottom:none}
 .step .k{flex:none;width:40px;font-size:9.5px;font-weight:650;padding:2px 0;border-radius:5px;text-align:center;height:fit-content;margin-top:2px}
@@ -1036,6 +1042,8 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 .step.fold.exp .x .prev{display:none}
 .step.fold.exp .x .full{display:block}
 .step .x .prev{color:var(--muted)}
+/* 思考全文保留分段/换行（2026-12-11）：推理文本靠空行分段、列表成行，折成一行没法读 */
+.st-think .x .full{white-space:pre-wrap}
 .step .x .full pre{font-family:ui-monospace,Menlo,monospace;font-size:10px;color:var(--muted);white-space:pre-wrap;word-break:break-word;margin:2px 0}
 .step .x .full i{font-style:normal;font-size:9.5px;color:var(--muted);display:block;margin-top:4px}
 .hl .tn{color:var(--acc)}
@@ -1098,6 +1106,16 @@ svg.ic{width:14px;height:14px}
 #alertBar .abKind{font-size:11px;font-weight:600;color:var(--warn)}
 #alertBar .abMsg{font-size:11.5px;color:var(--text);margin-top:2px;word-break:break-all}
 #alertBar .abTime{font-size:10px;color:var(--muted);margin-top:2px}
+/* 页面有更新提示（2026-12-12 页面版本自检）：线上换了新页面、本窗口还开着旧页面时出现在右下角；
+   告警条在场时让到它上面（告警条收起态约 54px 高） */
+#pageUpdBar{position:fixed;right:18px;bottom:18px;z-index:949;display:none;align-items:center;gap:9px;
+  padding:9px 8px 9px 13px;max-width:430px;background:var(--surface);border:1px solid var(--hairline);
+  border-radius:12px;box-shadow:var(--shadow);font-size:12.5px;color:var(--text);cursor:pointer;user-select:none}
+#pageUpdBar.show{display:flex}
+#alertBar.show~#pageUpdBar{bottom:72px}
+#pageUpdBar .puDot{width:8px;height:8px;border-radius:50%;background:var(--acc);flex:none}
+#pageUpdBar .puTxt{white-space:nowrap}
+#pageUpdBar .puClose{font-size:14px;color:var(--muted);flex:none;padding:0 4px;line-height:1}
 </style>
 </head>
 <body>
@@ -1109,6 +1127,11 @@ svg.ic{width:14px;height:14px}
     <span class="abClose" id="abClose" title="收起（有新告警会再弹）">✕</span>
   </div>
   <div class="abList" id="abList"></div>
+</div>
+<div id="pageUpdBar" title="线上已是新页面，本窗口还开着旧页面。点这里换新（语音会话会重连，约 3 秒收不到话）">
+  <span class="puDot"></span>
+  <span class="puTxt" id="puTxt">界面有更新 · 点此刷新</span>
+  <span class="puClose" id="puClose" title="这次更新不提醒">✕</span>
 </div>
 <div id="app">
   <div id="bodyRow">
@@ -1153,7 +1176,7 @@ svg.ic{width:14px;height:14px}
         <button class="tab" data-tab="cognition">认知</button>
       </div>
 
-      <div id="msgs"><div id="empty"><div class="orb"></div><div class="h1">随时开口，像和真人说话一样</div><p>点左下麦克风开始 · 断句自动发给 TA · 打断随时说</p></div></div>
+      <div id="msgs"><div id="empty"><div class="orb"></div><div class="h1">随时开口，像和真人说话一样</div><p>双击左下麦克风开始 · 断句自动发给 TA · 打断随时说</p></div></div>
       <div class="pane" data-pane="todo"><div class="mutedNote">加载中…</div></div>
       <div class="pane" data-pane="sched"><div class="mutedNote">加载中…</div></div>
       <div class="pane" data-pane="docs"><div class="mutedNote">加载中…</div></div>
@@ -1426,6 +1449,7 @@ svg.ic{width:14px;height:14px}
       <!-- 执行过程抽屉 v2：左会话清单 + 右时间线 -->
       <aside id="drawer" aria-label="执行过程">
         <div class="dhead"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5a2.5 2.5 0 0 0-4.96-.46 2.5 2.5 0 0 0-1.98 3 2.5 2.5 0 0 0 1.32 4.24 3 3 0 0 0 .34 5.58 2.5 2.5 0 0 0 2.96 3.08A2.5 2.5 0 0 0 12 19.5Z"/><path d="M12 4.5V19.5"/></svg>执行过程
+          <button class="dheadbtn dnew" id="turnsNew" hidden title="执行还在继续，有新内容；点这里回到最新">↓ 新内容</button>
           <button class="dheadbtn" id="dumpBtn" title="本会话模型输入（排查用）">模型输入</button>
           <button class="dclose" id="drawerClose" title="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
@@ -2323,17 +2347,17 @@ async function switchInstance(it){
     renderInstances();loadConversations();
     if(wasGroup){   // 群房→点回当前实例：必须恢复单聊视图（此前早退=群房内容留在屏幕上，头部却已显示该实例）
       setVoiceStatePill();   // setSelGroup(null) 已清，重投影 pill（否则语音运行中收音 pill 停在群房的隐藏态）
-      msgsEl.innerHTML='<div id="empty"><div class="orb"></div><p>点左下麦克风，随时开口</p></div>';
+      msgsEl.innerHTML='<div id="empty"><div class="orb"></div><p>双击左下麦克风，随时开口</p></div>';
       loadHistory();
     }
     return;
   }
   setSelInstance(it.id);selName=it.display_name||selId;
   renderInstances();loadTtsSw();loadVisionSw();loadSecPolicy();setVoiceStatePill();
-  msgsEl.innerHTML='<div id="empty"><div class="orb"></div><p>点左下麦克风，随时开口</p></div>';
+  msgsEl.innerHTML='<div id="empty"><div class="orb"></div><p>双击左下麦克风，随时开口</p></div>';
   loadHistory();
   // Z 拍板：切换会话只切视图，不动语音；点麦克风时才绑定到当前会话
-  if(running)setStatus("语音绑定中："+(instances.find(i=>i.id===(ws&&ws._inst||selId))||{}).display_name+"，点麦克风切换到「"+(it.display_name||"")+"」",false);
+  if(running)setStatus("语音绑定中："+(instances.find(i=>i.id===(ws&&ws._inst||selId))||{}).display_name+"，双击麦克风切换到「"+(it.display_name||"")+"」",false);
 }
 /* 新增实例（POST /console/instances · 引擎已有） */
 /* ═══ 新建实例向导 ═══ */
@@ -2505,7 +2529,7 @@ async function refreshSysPanel(){   // 侧栏状态卡（面板内统计已移�
    弹出规则：有「未看过」的告警才弹（已读水位 localStorage.dlAlertSeen）；
    点头部展开明细，✕ 收起并记已读——同类持续发生时条不再反复打扰，
    新 kind 或新窗口出现会再弹。 */
-const AB_KINDS={budget_exhausted:"预算",llm_call_failed:"大模型",tts_failed:"语音合成",asr_broken:"语音识别"};
+const AB_KINDS={budget_exhausted:"预算",llm_call_failed:"大模型",llm_rate_limited:"模型限流",tts_failed:"语音合成",asr_broken:"语音识别",wake_homophone_off:"唤醒同音网",standby_wake_words_empty:"唤醒词表",standby_kws_off:"值守唤醒词",standby_kws_error:"值守唤醒词",standby_hotword_off:"值守热词",standby_local_asr_off:"值守转写"};
 let _abOpen=false;
 function _abFmt(ts){const d=new Date(ts*1000);
   return `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;}
@@ -2541,6 +2565,53 @@ $("abClose").addEventListener("click",(ev)=>{
   }).catch(()=>{});
 });
 setInterval(refreshAlerts,15000);refreshAlerts();
+/* 页面版本自检（2026-12-12）：线上页面换了新版本，开着的窗口自己发现。
+   实锤：双画修复 12-11 17:30 落到线上，zhp 的窗口 17:27 之后一直没重载——跑的
+   还是旧页面，第二天测了一晚上以为「修复没生效」。页面是 no-store，但没有谁会替
+   开着的窗口重载：引擎重启只让 ws 重连，不重载页面。
+   做法：每 60 秒 HEAD /app 取 Last-Modified，和本窗口加载时的那份
+   （document.lastModified）比。不一样=线上换了新页面（含回滚）——
+     · 不在语音会话里、手上也没东西（没在输入/没开设置页或配置面板/没挂附件/
+       1 分钟没操作）→ 自己重载，不打扰；
+     · 其余一律只提示（右下角一条，点了才重载）：会话中重载=ws 重连那几秒收不到
+       话；设置页/配置面板里重载=没保存的输入没了。
+   防重载环：自重载前在 sessionStorage 记一笔，2 分钟内不再为同一件事自重载（只提示）。 */
+let _pgStale=false,_pgDismissed=false,_pgLastAct=Date.now();
+["pointerdown","keydown","wheel"].forEach(ev=>document.addEventListener(ev,()=>{_pgLastAct=Date.now();},true));
+function _pgHandsFree(){   // 「手上没东西」才允许自己重载；拿不准一律算有
+  const ae=document.activeElement;
+  if(wantSession||running)return false;                                            // 语音会话（含重连中）
+  if(document.querySelector(".dlcMask,#sysOverlay:not([hidden]),#cfgDrawer.open,#wizard.on,#groupWiz.on,#drawer.open,#welcome:not([hidden])"))return false;   // 弹窗/设置页/实例配置/引导与建群向导/执行抽屉/欢迎页
+  if(ae&&/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))return false;               // 正停在输入框里
+  const ti=$("textIn");if(ti&&(ti.value||"").trim())return false;                 // 打了一半的话
+  if(_attFiles.length)return false;                                                // 挂了没发出去的附件
+  return Date.now()-_pgLastAct>=60000;                                             // 1 分钟没碰
+}
+function _pgReloadLoop(){   // 2 分钟内刚为「线上有新版本」自重载过：这次只提示
+  try{const r=JSON.parse(sessionStorage.getItem("dlPgReload")||"null");return !!r&&Date.now()-r.at<120000;}
+  catch(_){return false;}
+}
+async function pgVerCheck(){
+  let lm=null;
+  try{const r=await fetch("/app",{method:"HEAD",cache:"no-store"});if(r.ok)lm=r.headers.get("last-modified");}catch(_){}
+  const mine=Date.parse(document.lastModified||"");
+  if(!lm||!isFinite(mine))return;                 // 没问到（引擎重启窗口）= 下次再看
+  if(Date.parse(lm)===mine)return;                // 线上还是本窗口加载的那一版
+  _pgStale=true;
+  if(_pgDismissed)return;                         // 这次更新用户收起过提示：不自动重载
+  if(_pgHandsFree()&&!_pgReloadLoop()){
+    try{sessionStorage.setItem("dlPgReload",JSON.stringify({at:Date.now()}));}catch(_){}
+    location.reload();return;
+  }
+  const bar=$("pageUpdBar");if(!bar)return;
+  $("puTxt").textContent=(wantSession||running)?"界面有更新 · 空闲时点此刷新":"界面有更新 · 点此刷新";
+  bar.classList.add("show");
+}
+$("pageUpdBar").addEventListener("click",()=>location.reload());
+$("puClose").addEventListener("click",ev=>{
+  ev.stopPropagation();_pgDismissed=true;$("pageUpdBar").classList.remove("show");
+});
+setInterval(pgVerCheck,60000);setTimeout(pgVerCheck,4000);
 $("btnSys").addEventListener("click",()=>{
   const ov=$("sysOverlay");ov.hidden=!ov.hidden;
   if(ov.hidden)return;
@@ -3642,12 +3713,12 @@ async function loadSessDetail(sid){
       const pv=(hint+(sp?" · "+sp:"")).replace(/\s+/g," ").trim();
       // 空行折叠：注入文本里成段空白在窄栏里就是"一大块空白"（zhp 2026-11-06）
       const txt=raw.replace(/\n\s*\n+/g,"\n").trim();
-      h2+=`<div class="trc evc"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span>${chipHtml(b.ts,true)}</div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
+      h2+=`<div class="trc evc" data-ts="${b.ts||""}"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span>${chipHtml(b.ts,true)}</div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
       return;
     }
     if(b.k==="orphan"){h2+=`<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmssms(b.ts):""}</div></div>`;return;}
     let inner="";
-    if(b.think)inner+=foldStep("st-think","思考",b.think,1500);
+    if(b.think)inner+=foldStep("st-think","思考",b.think,20000);   // 思考给全文（原 1500 截断：一次推理常三五千字，zhp 2026-12-11「思考过程要能看」）；上限只防病态
     if(b.content)inner+=foldStep("st-input","独白",b.content,1200);
     b.calls.forEach(c=>{
       if(c.name==="rest"){
@@ -3687,12 +3758,57 @@ async function loadSessDetail(sid){
     if(inner){
       const chip=chipHtml(b.ts,false);
       const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}${chip}</div>`:(chip?`<div class="trn-ts">${chip}</div>`:"");
-      h2+=`<div class="trn">${inner}${ttx}</div>`;
+      h2+=`<div class="trn" data-ts="${b.ts||""}">${inner}${ttx}</div>`;
     }
   });
+  const view=turnsSnap(t,sid);   // 重画前记下看的人的视图（展开态/滚动位/是否在底部，见下方 helper）
   t.innerHTML=h2||'<div class="mutedNote">本会话暂无明细</div>';
-  t.scrollTop=t.scrollHeight;   // 打开/更新即定位到最新活动
+  turnsRestore(t,view);
 }
+/* ── 时间线视图状态：重画不拽走正在看的内容（2026-12-11 zhp「展开旧步骤在看，
+   新消息一来就跳到底」）──
+   根因不在「有新内容就全量重画」（时间线没有 keyed diff，整段重画便宜且正确），
+   而在重画前后把看的人的视图一起清了：①无条件 scrollTop=scrollHeight
+   ②展开态/滚动位随旧 DOM 被丢弃——点开的行自己合上、视线被拽到底。
+   规则同主流聊天窗：看的人在底部=跟随最新；往上翻了=原地不动，新内容只追加在
+   下方并亮「新内容」；换会话/首次打开=定位到最新。
+   行的稳定键=所属轮时间戳+轮内步序（早先行可能被库侧删除改写，不用全表序号）。 */
+const TURNS_STICK_PX=48;   // 距底部不足此值算「在底部」（约一行，容忍亚像素）
+function turnsAtBottom(t){return t.scrollHeight-t.scrollTop-t.clientHeight<=TURNS_STICK_PX;}
+function turnsSnap(t,sid){
+  const first=t.dataset.viewSid!==sid;   // 换会话/首次渲染：没有可保留的视图
+  const s={first,sid,stick:!first&&turnsAtBottom(t),exp:new Set(),open:new Set(),anchor:null,top:t.scrollTop};
+  if(first)return s;
+  t.querySelectorAll(".step.exp[data-rk]").forEach(el=>s.exp.add(el.dataset.rk));
+  t.querySelectorAll(".trc.open[data-ts]").forEach(el=>s.open.add(el.dataset.ts));
+  const top=t.getBoundingClientRect().top;   // 锚=顶部第一个露出的行，重画后让它停在原位
+  for(const el of t.children){
+    const off=el.getBoundingClientRect().top-top;
+    if(off+el.offsetHeight>0){s.anchor={ts:el.dataset.ts||"",off};break;}
+  }
+  return s;
+}
+function turnsRestore(t,s){
+  /* 步键落 data-rk、轮/章键补落 data-ts（各步是拼串模板，不在每处模板里传键） */
+  t.querySelectorAll(".trn").forEach((trn,k)=>{
+    if(!trn.dataset.ts)trn.dataset.ts="i"+k;
+    trn.querySelectorAll(":scope > .step").forEach((st,i)=>{st.dataset.rk=trn.dataset.ts+"|"+i;});
+  });
+  t.querySelectorAll(".trc").forEach((ch,k)=>{if(!ch.dataset.ts)ch.dataset.ts="e"+k;});
+  t.querySelectorAll(".step[data-rk]").forEach(el=>{if(s.exp.has(el.dataset.rk))el.classList.add("exp");});
+  t.querySelectorAll(".trc[data-ts]").forEach(el=>{if(s.open.has(el.dataset.ts))el.classList.add("open");});
+  t.dataset.viewSid=s.sid;
+  if(s.first||s.stick){t.scrollTop=t.scrollHeight;turnsNewHide();return;}
+  const a=s.anchor;   // 没在跟随：锚行回到原位（上方有行长高也不挪视线）
+  const el=a&&t.querySelector('.trn[data-ts="'+a.ts+'"],.trc[data-ts="'+a.ts+'"]');
+  if(el)t.scrollTop+=el.getBoundingClientRect().top-t.getBoundingClientRect().top-a.off;
+  else t.scrollTop=s.top;
+  turnsNewShow();   // 新内容已在下方追加，何时下去由看的人决定
+}
+function turnsNewShow(){const b=$("turnsNew");if(b)b.hidden=false;}
+function turnsNewHide(){const b=$("turnsNew");if(b)b.hidden=true;}
+$("turnsNew").addEventListener("click",()=>{const t=$("turns");t.scrollTop=t.scrollHeight;turnsNewHide();});
+$("turns").addEventListener("scroll",()=>{if(turnsAtBottom($("turns")))turnsNewHide();},{passive:true});   // 自己滚到底=恢复跟随
 async function pollDetail(){
   if(!$("drawer").classList.contains("open"))return;
   try{
@@ -3737,11 +3853,13 @@ function hideDrawer(){
   $("drawer").classList.remove("open");
   if(detailTimer){clearInterval(detailTimer);detailTimer=null;}
   sessPinned=false;sessSelId="";sessStick="";calBlockById={};   // 关抽屉复位：下次打开重新默认选最近会话（日程跳转钉住一并清）
+  const tv=$("turns");delete tv.dataset.viewSid;delete tv.dataset.sig;turnsNewHide();   // 视图同理：下次打开重新定位到最新（这次的展开/滚动位不跨开合保留）
 }
 function drawerAdd(html){
   const t=$("turns");const n=t.querySelector(".mutedNote");if(n)n.remove();
+  const stick=turnsAtBottom(t);   // 活动块追加同一条规则：看的人往上翻了就不拽（见 turnsSnap）
   const el=document.createElement("div");el.className="turn";el.innerHTML=html;
-  t.appendChild(el);t.scrollTop=t.scrollHeight;return el;
+  t.appendChild(el);if(stick)t.scrollTop=t.scrollHeight;else turnsNewShow();return el;
 }
 let curTurn=null;
 function turnInput(text,src){
@@ -3945,16 +4063,6 @@ function toggleRecDetail(){
   const el=$("recDetail");if(!el)return;
   el.hidden=!el.hidden;
   if(!el.hidden){renderRecDetail();}
-}
-function settleDraft(body,speaker,isUser){
-  if(!body)return;
-  const el=addUserMsg("",null);
-  // who=实际说话人（zhp 2026-11-05：主人/张三/未知说话人显示在名字行，不拼进消息文本）。
-  // 投递成功=已成事件，正常用户气泡样式；不再加"旁人"角标（who 行已有说话人，
-  // zhp：对话框里别增加不干净的东西）、不再降透明度（blk 半透明仅用于待淡出的临态）。
-  el.querySelector(".who").innerHTML=esc(speaker||"我")+" · "+when(null);
-  const bub=el.querySelector(".bub");bub.textContent=body;
-  msgsEl.scrollTop=msgsEl.scrollHeight;return el;
 }
 /* ── 声纹日常标注（2026-11-09 zhp 闭环；11-09 二轮反馈重排）：微信式紧凑
    横条贴气泡侧面垂直居中（用户行=气泡左侧，agent 行=右侧仅复制），带
@@ -4276,19 +4384,21 @@ function setVoiceStatePill(){
        聆听/值守态原样保留，恢复收音即回原态 */
     bd.classList.add("mute");
     bd.textContent="静音";
-    bd.dataset.tip="麦克风已关 · TA 听不到你，但照常说话。点麦克风按钮里的「静音」恢复收音，「结束」关掉语音";
+    bd.dataset.tip="麦克风已关 · TA 听不到你，但照常说话。双击麦克风按钮恢复收音并回对话（悬停可选「静音」恢复）";
   }else if(running&&_silentOn&&_silentPersist){
+    /* 值守（2026-12-11 zhp 四模式）：本地只听唤醒词，别的话不转写不记录；喊唤醒词进对话 */
     bd.classList.add("sil");
     bd.textContent="值守中";
-    bd.dataset.tip="长期聆听 · 你说的话只记录不叫醒 TA；叫「"+silentKwText()+"」TA 会应一声，应完继续守。点麦克风按钮可切对话或静音";
+    bd.dataset.tip="值守中 · 本地只听唤醒词，别的话不转写不记录。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或聆听）";
   }else if(running&&_silentOn){
+    /* 聆听：云端转写照常记录（不接话），喊唤醒词进对话；一阵子话很少会自动降为值守（引擎侧，toast 提示） */
     bd.classList.add("sil");
     bd.textContent="聆听";
-    bd.dataset.tip="聆听中（只听不答）· 你说的话只在本地记录，不会叫醒 TA。喊「"+silentKwText()+"」才唤醒，或点麦克风按钮解除";
+    bd.dataset.tip="聆听中 · 照常转写并记录你说的话，但不叫醒 TA。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或值守）";
   }else if(running){
     bd.classList.add("listen");
     bd.textContent="对话";
-    bd.dataset.tip="对话中 · 你说的话 TA 都会听到并回应。点麦克风按钮可切聆听或静音";
+    bd.dataset.tip="对话中 · 你说的话 TA 都会听到并回应。一阵子没对话会自动回到值守（或你选的聆听）。双击麦克风按钮切到值守";
   }else if(inst.active===false){
     bd.classList.add("off");
     bd.textContent="离线";
@@ -4296,14 +4406,17 @@ function setVoiceStatePill(){
   }else{
     bd.classList.add("on");
     bd.textContent="在线";
-    bd.dataset.tip="在线待命 · 点麦克风开始收音（可选对话或聆听）";
+    bd.dataset.tip="在线待命 · 双击麦克风按钮直接开对话（悬停可选对话/值守/聆听）";
   }
   document.body.classList.toggle("rec-amb",!!running&&!micMuted);   // 录音氛围层：收音中才浮现（2026-11-07 zhp）；静音=没在收，收起
 }
 function micBtnTitle(){
-  if(!running)return "开始对话（悬停按钮选择：对话/聆听/值守）";
-  if(micMuted)return "麦克风已关 · TA 照常说话（悬停按钮恢复收音或结束语音）";
-  return _silentOn?"聆听中 · 只听不答（悬停按钮可切换收音状态）":"收音状态（悬停按钮选择：对话/聆听/值守/静音）";
+  if(!running)return "开始对话（双击直接开；悬停可选：对话/值守/聆听）";
+  if(micMuted)return "麦克风已关 · TA 照常说话（双击恢复收音并回对话；悬停按钮也可恢复）";
+  return _silentOn
+    ?(_silentPersist?"值守中 · 本地只听唤醒词（双击切回对话；悬停按钮可切换收音状态）"
+                     :"聆听中 · 照常转写记录、不接话（双击切回对话；悬停按钮可切换收音状态）")
+    :"对话中（双击切到值守；悬停按钮选择：对话/值守/聆听/静音）";
 }
 function setSilentUI(on,kws,persist){
   _silentOn=!!on;if(kws&&kws.length)_silentKw=kws;
@@ -4366,7 +4479,7 @@ let _restSeen=false;   // 轮尾 rest 后置位：头部行常驻"休息了"，�
 function setAgentSt(t){if(running)setActLine(t,false);}
 function scheduleReconn(){
   if(!wantSession)return;reconnN++;
-  if(reconnN>15){addSysLine("重连失败，点麦克风重试");endSession(false);return;}
+  if(reconnN>15){addSysLine("重连失败，双击麦克风重试");endSession(false);return;}
   setStatus("连接断开，重试中…",false);
   reconnT=setTimeout(()=>{if(wantSession)connectWS();},Math.min(1000*Math.pow(2,reconnN-1),10000));
 }
@@ -4397,24 +4510,31 @@ switch(m.type){
   case "event_sent":{
     /* 占位名两代措辞都算「未识别」（新「说话人」/存量「未知说话人」）——占位不是身份 */
     const speaker=m.speaker||"";
-    const isUser=m.is_user!==false&&speaker!=="未知说话人"&&speaker!=="说话人";
     const raw=m.text||"";const body=speaker&&raw.startsWith(speaker+"：")?raw.slice(speaker.length+1):raw;
     closeReply();
-    if(m.row_id)_wsSeenIn=Math.max(_wsSeenIn,int0(m.row_id));   // id 贯穿（12-08 丢行根修）：本行已由 ws 实时上屏，投影不再重画
-    const sm=m.silent_meta||m.silentMeta;   // 引擎下行键=silent_meta（snake，web_voice._emit_to_instance）；silentMeta=旧拼写兜底（2026-11-11 同构根修：此前键名不匹配→活帧恒走整段原文分支）
-    let _vpLine=null;
-    if(sm){   // 静默唤醒：与历史投影共用折叠函数（renderSilentFlush）——活渲染=重开投影同构
-      _vpLine=renderSilentFlush(sm,speaker,null);
-    } else if(body)_vpLine=settleDraft(body,speaker,isUser);   // 投递成功才进对话流（通道投影）
-    if(_vpLine&&m.aid)attachVpAnnotate(_vpLine,m.aid,m.quality);   // 声纹日常标注（hover 才显示）
+    /* 单入口（2026-12-11 zhp「走单入口」）：这一帧不画气泡，只催通道投影立刻跑一轮（histKick）——
+       气泡只由投影的 _histMsgEl 画（与打字行、与重开页面回放同一个函数）。此前实时帧自己画
+       一遍、3 秒轮询又按「已见行号」补画漏发的行，两条路没有先后保证：账本行先落库
+       （16:58:24.821）、帧 21ms 后才到，中间轮询恰好拉到这一行就先画了，帧到了再画一遍
+       =同一句两个气泡。现在游标只在投影手里，谁先到都只画一次；3 秒轮询仍是断线漏帧的
+       兜底（同一个入口）。时效：帧一到就催，只多一次本机请求（≈3ms，实测中位 14→17ms）。 */
+    const _rid=m.row_id?int0(m.row_id):0;
+    if(m.aid){   // 声纹日常标注（hover 才显示）：账本行不带 aid，随帧登记、投影画到这一行时挂上；轮询已先画过就直接挂
+      const _done=_rid?_voiceRowEl.get(_rid):null;
+      if(_done)attachVpAnnotate(_done,m.aid,m.quality);
+      else if(_rid)_vpAnnot.set(_rid,{aid:m.aid,quality:m.quality});
+    }
+    histKick();
     pillSay();
     if(curTurn){const _tq=curTurn.querySelector(".tq");if(_tq)_tq.textContent=body;}   // curTurn 可能是回复合/执行过程泡（无 .tq）——空指针会炸断本帧后续处理（18:43 实锤 19 连炸）
     _restSeen=false;break;}
   case "draft_state":{   // 收音明细数据（已录未上屏：待注入+静默累计统一时间线）
     recState={pending:m.pending||"",silent:!!m.silent,silent_n:m.silent_n||0,silent_texts:m.silent_texts||[]};
     renderRecDetail();setSilentUI(!!m.silent,m.silent_keywords,m.persist);break;}
-  case "silent_enter":   // 静默开始（agent 设置或人类切换）：只更新状态，不进对话流（zhp：小字多余）
-    setSilentUI(true,m.keywords,!!m.persist);break;
+  case "silent_enter":{   // 进入闲置档（人选/模型选/对话闲置自动回档/聆听自动降档）：只更新状态，不进对话流（zhp：小字多余）
+    setSilentUI(true,m.keywords,!!m.persist);
+    if(m.downgraded)toast("聆听已自动切回值守：近一小时话很少");   // 模式切换必须面上可见（2026-12-08「已经聋了不知道」教训）
+    break;}
   case "silent_exit":{   // 命中关键词/到期/手动解除 → 自动回正常收音
     setSilentUI(false);
     recState={pending:"",silent:false,silent_n:0,silent_texts:[]};renderRecDetail();break;}
@@ -4649,9 +4769,10 @@ function endSession(sendStop,keepSilent){
   setActLine(null,false);setVoiceStatePill();
 }
 /* 收音状态入口（zhp 2026-11-05 定稿）：micBtn=状态选择器，悬停弹上拉菜单——
-   对话 / 聆听 / 值守 / 静音 / 结束。静默不是独立按钮，是收音的一种状态。
-   静音与结束是两件事（2026-12-11 zhp：点静音不该阻塞播报）：静音=只关麦，
-   会话留着、TA 照常出声；结束=关掉语音会话，不收音也不出声。 */
+   对话 / 聆听 / 值守 / 静音。静默不是独立按钮，是收音的一种状态。
+   静音=只关麦（2026-12-11 zhp：点静音不该阻塞播报）：会话留着、TA 照常出声。
+   没有「结束」这一态（同日 zhp：此态不存在——endSession 只留给引擎侧停/换实例等
+   非用户路径，用户手里不设关会话出口）。 */
 let _pendingSilent=false,_pendingPersist=false;
 /* ── 收音状态图标族 v2（2026-11-07 zhp："四个都是麦克风没区分度"——
    改为每态一个主符号：对话=麦+双侧声波（双向说听）、聆听=耳朵（只听不答）、
@@ -4661,7 +4782,6 @@ const IC_LISTEN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stro
 const IC_SILENT='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a4 4 0 0 1-8 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></svg>';   /* 聆听：耳朵（只听不答的字面符号） */
 const IC_PERSIST='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/><path d="M17 3v4M15 5h4"/></svg>';   /* 值守：月亮+加号（长期守着） */
 const IC_STOP='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><path d="M12 18v4"/><path d="M4.5 4.5l15 15"/></svg>';   /* 静音：麦+斜杠 */
-const IC_END='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/></svg>';   /* 结束：圈+方块（停止） */
 function renderMicIcon(){
   const st=!running?"off":(micMuted?"muted":(_silentOn?(_silentPersist?"persist":"silent"):"listen"));
   const el=$("micIco");if(!el)return;
@@ -4671,12 +4791,13 @@ renderMicIcon();   // 初始渲染（此前只在切状态时调——加载后 
 function renderRecPop(){
   const pop=$("recPop");
   /* 静音中：只有「静音」打勾（收音态在底下留着，选任一收音态=恢复收音并切过去） */
+  /* 排序（2026-12-12 zhp）：值守与聆听互换——值守紧挨对话，和「双击=对话⇄值守」
+     的两个主角在菜单里也挨着；聆听（会转写记录的档）排其后 */
   const items=[
     {id:"listen",ic:IC_LISTEN,label:"对话",tip:"你说一句 TA 答一句，随时打断（全双工）",cur:running&&!_silentOn&&!micMuted},
-    {id:"silent",ic:IC_SILENT,label:"聆听",tip:"只听不答：照常记录但不接话，喊唤醒词才唤醒 TA",cur:running&&_silentOn&&!_silentPersist&&!micMuted},
-    {id:"persist",ic:IC_PERSIST,label:"值守",tip:"长期聆听：只记录不插话，叫名字应一声，应完继续守",cur:running&&_silentOn&&_silentPersist&&!micMuted},
+    {id:"persist",ic:IC_PERSIST,label:"值守",tip:"省电待机：本地只听唤醒词，别的话不转写不记录；喊唤醒词才进对话",cur:running&&_silentOn&&_silentPersist&&!micMuted},
+    {id:"silent",ic:IC_SILENT,label:"聆听",tip:"只听不答：照常转写记录，但不接话；喊唤醒词才进对话",cur:running&&_silentOn&&!_silentPersist&&!micMuted},
     {id:"stop",ic:IC_STOP,label:"静音",tip:micMuted?"麦克风已关：TA 听不到你，但照常说话。点一下恢复收音":(running?"只关麦克风：TA 听不到你，但照常说话（会话不结束）":"当前没有开启收音"),cur:running&&micMuted,dis:!running},
-    {id:"end",ic:IC_END,label:"结束",tip:running?"结束语音会话：不收音，TA 也不出声":"当前没有开启收音",cur:false,dis:!running},
   ];
   pop.innerHTML=items.map(it=>`<button class="rpop${it.cur?" cur":""}${it.dis?" dis":""}" data-act="${it.id}" data-lb="${it.label}" title="${it.tip}"><span class="ic">${it.ic}</span><span class="lb">${it.cur?"✓ ":''}${it.label}</span></button>`).join("");
   pop.querySelectorAll(".rpop").forEach(b=>b.addEventListener("click",e=>{e.stopPropagation();recPopPick(b.dataset.act);}));
@@ -4713,20 +4834,12 @@ async function recPopPick(act){
     else toast("当前没有开启收音");
     return;
   }
-  if(act==="end"){
-    if(running){
-      if(!(await voiceSessionAlive())){endSession(false);return;}
-      endSession(true);
-    }
-    else toast("当前没有开启收音");
-    return;
-  }
   // 静音中选任一收音态=先恢复收音（会话没断，不必重开）
   if(running&&micMuted){if(!(await voiceSessionAlive())){endSession(false);toast("收音状态已重置，正在重新开始…");}else setMicMuted(false);}
   if(act==="listen"){
     if(running){
       if(!(await voiceSessionAlive())){endSession(false);toast("收音状态已重置，正在重新开始…");}
-      else{if(_silentOn)setSilent(false);return;}   // 静默中选聆听=解除静默
+      else{if(_silentOn)return setSilent(false);return;}   // 静默中选聆听=解除静默（返回承诺：双击路径要等切换落定再提示）
     }
     if(!(await switchVoiceTo()))return;
     startSession();return;
@@ -4734,7 +4847,7 @@ async function recPopPick(act){
   if(act==="persist"){
     if(running){
       if(!(await voiceSessionAlive())){endSession(false);toast("收音状态已重置，正在重新开始…");}
-      else{setSilent(true,{persist:true});return;}   // 聆听/静默 → 值守
+      else{return setSilent(true,{persist:true});}   // 聆听/静默 → 值守
     }
     if(!(await switchVoiceTo()))return;
     _pendingSilent=true;_pendingPersist=true;startSession();return;
@@ -4893,8 +5006,30 @@ $("visionBtn").addEventListener("click",toggleVision);
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
 $("micWrap").addEventListener("mouseenter",renderRecPop);
-function setMicMuted(on){micMuted=on;
+/* 双击 micBtn（2026-12-12 zhp）：对话 ⇄ 值守一键互换；其余状态（聆听/静音/未开启）
+   双击一律回对话。单击照旧不做事——点选状态走悬停菜单。
+   双击没有菜单项那种字面确认，切完 toast 一下（2026-12-08「已经聋了不知道」
+   教训：模式切换必须面上可见）。 */
+function micBtnDblTarget(){
+  return (running&&!_silentOn&&!micMuted)?"persist":"listen";   // 只有「正在对话」翻到值守，其余都回对话
+}
+async function micBtnDoubleClick(){
+  const act=micBtnDblTarget(),was=running,wasMuted=micMuted;
+  await recPopPick(act);   // 未开启时这里只是发起开会话（不提示——同菜单选「对话」的既有表现）
+  if(!was)return;
+  if(act==="persist"){
+    if(_silentOn&&_silentPersist)toast("已切到值守 · 本地只听唤醒词，双击切回对话");
+  }else if(running&&!_silentOn&&!micMuted){
+    toast(wasMuted?"已恢复收音 · 对话中（双击切到值守）":"已切回对话 · 双击切到值守");
+  }
+}
+$("micBtn").addEventListener("dblclick",e=>{e.preventDefault();micBtnDoubleClick();});
+function setMicMuted(on){const was=micMuted;micMuted=on;
   if(NATIVE_VOICE&&running)shellCall({cmd:"voice_mute",enable:on});   // 静音源头闸在壳 cpal 采集（Web 路径的 worklet 闸仅浏览器模式生效）
+  if(on&&!was&&running){   // 静音同拍收口（2026-12-14 zhp 拍板：在途半句+晚到滴漏直接丢弃）；切换沿才发——hello 重施加/解除路不发
+    fetch("/internal/voice/session_control",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({instance:selId,action:"discard_inflight",params:{}})}).then(r=>r.json())
+      .then(d=>{if(!d.ok)vlog("mute-discard fail "+(d.code||"")+" "+(d.error||""))}).catch(()=>{});}
   try{if(mediaStream)mediaStream.getAudioTracks().forEach(t=>{t.enabled=!on;});}catch(_){}
   /* 按钮本体/状态 pill/菜单勾选/记忆一起跟手（2026-12-11：静音成为收音菜单
      的一态，此前这几个视图都不知道 micMuted） */
@@ -4910,7 +5045,9 @@ function setMicMuted(on){micMuted=on;
 /* 通道库投影（2026-11-05 zhp 通道抽象）：对话窗口=本通道 IM，渲染=按通道读库。
    任何输入（本页文字/本页麦克风/壳麦克风）与任何输出（音频+文字）落库即上屏，
    不再依赖页面 ws 会话持有者——音频走谁、文字都从库投影出来。 */
-let histChAfter=0,histChTimer=null,_wsLiveAt=0,_wsSeenIn=0;   // _wsSeenIn=ws 帧已实时上屏的最大账本行 id（12-08 id 贯穿根修：投影据此只补漏发行）
+let histChAfter=0,histChTimer=null,_wsLiveAt=0;
+let _histBusy=false,_histAgain=false;   // 投影单飞：同一时刻只跑一轮（两轮拿同一个游标会把同一行画两遍）；跑的路上被催=记一笔，跑完立刻再来
+const _voiceRowEl=new Map(),_vpAnnot=new Map();   // 账本行 id→气泡（实时帧后到时找回这一行）；行 id→实时帧先一步登记的声纹标注（投影画到这一行时挂上）
 function stripWhoPrefix(text,sp){   // 读侧剥离：who 行已显示说话人，正文里历史落库拼的"{sp}："前缀冗余
   let t=text||"";
   if(sp&&t.startsWith(sp+"："))t=t.slice(sp.length+1);
@@ -4920,29 +5057,18 @@ function stripWhoPrefix(text,sp){   // 读侧剥离：who 行已显示说话人�
   return t;
 }
 async function tickHist(){
-  histChTimer=null;
+  if(_histBusy){_histAgain=true;return;}
+  _histBusy=true;
+  if(histChTimer){clearTimeout(histChTimer);histChTimer=null;}
   try{
     if(selGroup){await tickGrp();}   // 群房间打开时投影群通道账本（单聊游标不动）
-    else if(running&&selId&&Date.now()-_wsLiveAt<90000&&(NATIVE_VOICE||(ws&&ws.readyState===WebSocket.OPEN))){   // ws 会话中：语音行只推进游标不渲染（已由 ws 流实时上屏），防边界重复；文字行（打字）必须渲染——引擎对打字无 ws 下行，渲染只能靠投影，此前整分支跳过=会话中打字永不上屏（2026-11-09 17:12 zhp"打字没渲染"实锤）。判活不看 readyState——半开僵尸 ws（合盖一夜/休眠断连无 FIN）readyState 恒 OPEN、running 残留，投影分支被永久劫持=消息渲染丢失（2026-11-08 早 9:30 叫醒消息不上屏根因；11-07 互踢修复只挡了显式 close）。判据=活水位：90s 无入站事件即回落库投影自愈
+    else if(running&&selId&&Date.now()-_wsLiveAt<90000&&(NATIVE_VOICE||(ws&&ws.readyState===WebSocket.OPEN))){   // ws 会话中：in 行（语音/打字）一律由投影上屏——语音行的实时帧只催不画（单入口，见 event_sent）；文字行（打字）必须渲染——引擎对打字无 ws 下行，渲染只能靠投影，此前整分支跳过=会话中打字永不上屏（2026-11-09 17:12 zhp"打字没渲染"实锤）。判活不看 readyState——半开僵尸 ws（合盖一夜/休眠断连无 FIN）readyState 恒 OPEN、running 残留，投影分支被永久劫持=消息渲染丢失（2026-11-08 早 9:30 叫醒消息不上屏根因；11-07 互踢修复只挡了显式 close）。判据=活水位：90s 无入站事件即回落库投影自愈
       const r=await fetch("/internal/voice/channel_history?instance="+encodeURIComponent(selId)+"&after="+histChAfter);
       const d=await r.json();
       if(d&&d.ok&&d.items&&d.items.length){
         for(const it of d.items||[]){
-          const iid=int0(it.id);
-          if(it.direction==="in"&&it.meta&&it.meta.media==="text"){
-            const el=addUserMsg(stripWhoPrefix(it.text,(it.sender_name||"").trim()),Date.parse(it.created_at),null,"tx");
-            el.querySelector(".who").innerHTML=esc("我")+" · "+when(Date.parse(it.created_at));
-            renderMessageBody(el,it,selId);   // 007 切片A：统一入口（打字行也可能带结构化附件）
-          } else if(it.direction==="in"&&iid>_wsSeenIn){
-            // 语音行 ws 漏发补渲染（12-08 id 贯穿根修）：event_sent 帧带 row_id，
-            // 上屏过的行 _wsSeenIn 已推进；id 更大的语音行=断连/半开 ws 期漏发，
-            // 由投影补上。此前盲跳整个语音行段=丢行挂账（id 贯穿 ws 帧根修）
-            const sp=(it.sender_name||"").trim();
-            const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,"");
-            el.querySelector(".who").innerHTML=esc(sp||"我")+" · "+when(Date.parse(it.created_at));
-            renderMessageBody(el,it,selId);
-          }
-          // 出生引导表单卡分支已随对话式引导退役（2026-11-11）：out 行由 ws 流照常渲染
+          if(it.direction!=="in")continue;   // out 行由 ws 流照常渲染（reply_delta/agent_reply）；游标照常推进
+          _histMsgEl(it);   // in 行（语音/打字）唯一上屏入口：与重开页面回放同一个函数
         }
         const last=d.items[d.items.length-1];histChAfter=Math.max(histChAfter,int0(last.id));
       }
@@ -4950,24 +5076,19 @@ async function tickHist(){
       const r=await fetch("/internal/voice/channel_history?instance="+encodeURIComponent(selId)+"&after="+histChAfter);
       const d=await r.json();
       if(d&&d.ok){
-        for(const it of d.items||[]){
-          if(it.direction==="in"){
-            const sp=(it.sender_name||"").trim();
-            const isTx=(it.meta&&it.meta.media==="text")||sp==="用户"||!sp;   // 文字入口（meta.media=text 或 sender_name=用户/空）→ 青绿；语音=说话人名 → 蓝紫
-            const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,isTx?"tx":"");
-            el.querySelector(".who").innerHTML=esc(isTx?"我":sp)+" · "+when(Date.parse(it.created_at));   // 库里真实时间，不是渲染时刻
-            renderMessageBody(el,it,selId);   // 007 切片A：统一渲染入口
-          }
-          else if(it.direction==="out"){
-            const el=addAgentMsg(Date.parse(it.created_at));
-            renderMessageBody(el,it,selId);   // 007 切片A：统一入口（表单卡已退役；结构化附件=小满附件上窗的修复面）
-          }
-        }
+        // 未连会话：in/out 都由投影上屏，与重开页面回放同一个函数
+        for(const it of d.items||[])_histMsgEl(it);
         if(d.items&&d.items.length){const last=d.items[d.items.length-1];histChAfter=Math.max(histChAfter,int0(last.id));}
       }
     }
   }catch(_){}
+  _histBusy=false;
+  if(_histAgain){_histAgain=false;tickHist();return;}   // 跑的路上被催过：立刻再来一轮，不等 3 秒
   histChTimer=setTimeout(tickHist,3000);
+}
+function histKick(){   // 催投影立刻跑一轮（账本行已落：实时帧/发送完成只负责催，不自己画）
+  if(histChTimer){clearTimeout(histChTimer);histChTimer=null;}
+  tickHist();
 }
 function int0(v){const n=parseInt(v,10);return isNaN(n)?0:n;}
 // 页面 ws 会话活跃水位：会话期间项已由 ws 流实时渲染，轮询跳过防重复（重启会话后投影接管）
@@ -5110,13 +5231,25 @@ function _execCopy(t){
   ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);
   ta.select();try{document.execCommand("copy");}catch(_){  }ta.remove();
 }
+/* 壳内开外链：交给系统浏览器，并盯住回执——此前不看成败一律 return，壳打不开
+   （回 ok:false / 事件桥超时）= 点了没反应。现在失败给提示并落引擎日志（2026-12-12）。
+   非 http(s) 的 href（页内锚点/mailto）壳本就不接，不算失败、不打扰。 */
+function _openViaShell(url){
+  if(!/^https?:\/\//i.test(url))return;
+  shellCall({cmd:"open_url",url}).then(a=>{
+    if(a&&a.ok!==false)return;
+    const why=(a&&a.err)||"壳未响应";
+    vlog("open_url fail",why);
+    toast("链接打不开（"+why+"），可复制后到浏览器打开");
+  });
+}
 function _mdEnhance(scope){
   // 链接点击拦截（FR-007）：壳内绝不开内嵌导航——TAURI 走系统浏览器，浏览器另开标签
   scope.querySelectorAll("a[href]").forEach(a=>{
     a.addEventListener("click",ev=>{
       ev.preventDefault();
       const url=a.getAttribute("href")||"";
-      if(TAURI_MODE){try{shellCall({cmd:"open_url",url});return;}catch(_){  }}
+      if(TAURI_MODE){try{_openViaShell(url);return;}catch(_){  }}
       try{window.open(url,"_blank","noopener");}catch(_){  }
     });
   });
@@ -5169,7 +5302,7 @@ function _mdImages(bub,atts){
           const a=document.createElement("a");
           a.href=src;a.textContent="图片加载失败 · 打开来源链接";
           a.addEventListener("click",ev=>{ev.preventDefault();
-            if(TAURI_MODE){try{shellCall({cmd:"open_url",url:src});return;}catch(_){  }}
+            if(TAURI_MODE){try{_openViaShell(src);return;}catch(_){  }}
             try{window.open(src,"_blank","noopener");}catch(_){  }});
           fold.replaceWith(a);
         });
@@ -5334,7 +5467,6 @@ async function sendText(){
   const body={text};if(atts.length)body.attachments=atts;if(selId)body.instance=selId;
   // 两个分支的发送回显都交给通道投影（tickHist）——本地不先插气泡，
   // 库落账是唯一事实，渲染=投影（zhp 通道抽象；避免双渲染）
-  const kickProjection=()=>{if(histChTimer){clearTimeout(histChTimer);histChTimer=null;}tickHist();};
   if(running){   // 语音会话中：mid-session 注入，ws 事件流也会带；投影轮询推游标防重
     turnInput(text,"文字");
     try{
@@ -5342,7 +5474,7 @@ async function sendText(){
       const d=await r.json();
       if(!d.ok&&d.error==="duplicate")addSysLine("内容与上一条重复");
       else if(!d.ok&&d.error)addSysLine("发送失败："+d.error);
-      kickProjection();   // 立即投影（ws 流为主、投影兜底：死 ws 时消息不至于不见）
+      histKick();   // 立即投影（ws 流为主、投影兜底：死 ws 时消息不至于不见）
     }catch(_){addSysLine("发送失败：网络错误");}
     return;
   }
@@ -5351,7 +5483,7 @@ async function sendText(){
   try{
     const r=await fetch("/internal/voice/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const d=await r.json();
-    if(d&&d.ok)kickProjection();
+    if(d&&d.ok)histKick();
     else if(d&&d.error==="duplicate")addSysLine("内容与上一条重复");
     else addSysLine("发送失败："+((d&&(d.error||d.reason))||"引擎未启动"));
   }catch(_){addSysLine("发送失败：网络/引擎未启动");}
@@ -5453,23 +5585,32 @@ function _mdHtml(t){
 })();
 
 /* ═══ 历史 ═══ */
+/* 账本 in 行上屏后的挂靠（单入口后只能走这里）：① 记「行 id→气泡」，实时帧后到时
+   能找回这一行；② 实时帧先到（登记在 _vpAnnot）就在这里挂上声纹标注。 */
+function _vpRowNote(it,el){
+  if(!el)return el;
+  const rid=int0(it.id);_voiceRowEl.set(rid,el);
+  const an=_vpAnnot.get(rid);
+  if(an){attachVpAnnotate(el,an.aid,an.quality);_vpAnnot.delete(rid);}
+  return el;
+}
 function _histMsgEl(it){   // 单条历史→DOM（add*Msg 内部 append 到 msgsEl，分页批次由调用方挪位）
   if(it.direction==="in"){
     const sm=it.meta&&it.meta.silent;
     if(sm){   // 静默注入回放（2026-11-07）：meta 随落账存档后回放可折叠；2026-11-11
       // 同构根修——与活 event_sent 共用 renderSilentFlush（此前两处重复实现
       // 且活帧键名不匹配，活会话整段原文、重开才折叠）
-      return renderSilentFlush(sm,(it.sender_name||"").trim(),Date.parse(it.created_at));
+      return _vpRowNote(it,renderSilentFlush(sm,(it.sender_name||"").trim(),Date.parse(it.created_at)));
     }
     // meta-text 守卫在静默分支之后：静默注入全文以"（你刚从静默期返回"开头，
     // 有 meta 走上面结构化渲染，无 meta（存量行）才跳过
     if(_isMetaText(it.text||it.content||""))return;
     const sp=(it.sender_name||"").trim();
-    const isTx=sp==="用户"||!sp;
+    const isTx=!!(it.meta&&it.meta.media==="text")||sp==="用户"||!sp;   // 打字行（库里说话人记「对方」）=「我」+文字样式，与增量投影同一判定（单入口前回放按说话人判，重开后打字行显示成「对方」+语音样式）
     const el=addUserMsg(stripWhoPrefix(it.text,sp),Date.parse(it.created_at),null,isTx?"tx":"");
     el.querySelector(".who").innerHTML=esc(isTx?"我":sp)+" · "+when(Date.parse(it.created_at));   // 库里真实时间
     renderMessageBody(el,it,selId);   // 007 切片A：统一渲染入口（存量行走原 attachCards 路径）
-    return el;
+    return _vpRowNote(it,el);
   }
   if(it.direction==="out"){
     const el=addAgentMsg(Date.parse(it.created_at));
@@ -5498,6 +5639,7 @@ function renderOlderHist(){   // 更早一批 prepend 到按钮上方（渲染�
 async function loadHistory(){   // 全量渲染（启动/切实例）：投影源=通道库（zhp 通道抽象终态：对话框渲染=当前通道历史投影）
   if(!selId)return;
   histChAfter=0;   // 切实例游标归零（2026-11-11 实锤：id=各实例库自增序列，跨实例沿用旧游标（15:10:11 切小力仍 after=1453）会永久过滤新落账=消息不上屏）
+  _voiceRowEl.clear();_vpAnnot.clear();   // 行 id 是各实例库自己的序列：切实例后旧登记作废
   msgsEl.classList.remove("replay");void msgsEl.offsetWidth;msgsEl.classList.add("replay");   // 切会话淡入（2026-11-07 动效体系）
   const oldBtn=$("histMore");if(oldBtn)oldBtn.remove();
   try{

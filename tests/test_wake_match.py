@@ -54,3 +54,33 @@ def test_empty_inputs():
     assert wake_hit_in_text("", ["小满"]) is None
     assert wake_hit_in_text("小满", []) is None
     assert wake_hit_in_text("小满", [None, ""]) is None
+
+
+# ── 严格档（2026-12-12 zhp「你最好确实是能够转写出小满之后，你再进行切换」）：
+# 值守本地检测器命中后的云端核对用它。检测器自己就是「听错」的来源（13 次
+# 命中 5 次听错，听错的正是近音），核对再放宽鼻音尾就形同虚设。
+
+
+def test_strict_keeps_literal_and_exact_homophone():
+    """严格档：原字、声调不同的完全同音（小慢）照认。"""
+    assert wake_hit_in_text("小满，在吗", ["小满"], strict=True) == "小满"
+    assert wake_hit_in_text("小慢一点，别急", ["小满"], strict=True) == "小满"
+
+
+def test_strict_rejects_coda_loss():
+    """严格档：鼻音尾被吃掉的近音（小马/小妈/小码）不算——12-12 02:21 实锤，
+    检测器把「小马」听成了「小满」。"""
+    assert wake_hit_in_text("小马帮我看看日程", ["小满"], strict=True) is None
+    assert wake_hit_in_text("喂，小妈，你在吗", ["小满"], strict=True) is None
+    assert wake_hit_in_text("那个方案挺好的，小码你觉得呢", ["小满"], strict=True) is None
+
+
+def test_strict_rejects_longer_word_trap():
+    """严格档：含唤醒词音的更长词（小蚂蚁）也不算。"""
+    assert wake_hit_in_text("小蚂蚁搬家了，好可爱", ["小满"], strict=True) is None
+
+
+def test_strict_does_not_change_the_default():
+    """缺省档原样：上面放宽的几条在非严格档照旧命中（聆听/回退路径的规矩没动）。"""
+    assert wake_hit_in_text("小马帮我看看日程", ["小满"]) == "小满"
+    assert wake_hit_in_text("小蚂蚁搬家了，好可爱", ["小满"]) == "小满"

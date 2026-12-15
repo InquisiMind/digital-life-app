@@ -23,6 +23,8 @@ from domain.messages import (
     channel_platform,
     group_id_from_channel,
     is_app_group_channel,
+    is_local_window_channel,
+    is_voice_window_channel,
     read_conversation,
     voice_channel_chat_id,
 )
@@ -32,6 +34,24 @@ if TYPE_CHECKING:
     from infrastructure.perception.voice_lane import Lane
 
 logger = logging.getLogger(__name__)
+
+
+def _inbound_chat(channel_id: str, sender_id: str) -> str:
+    """本入口的通道（落账与事件 payload 共用这一个算法）：会话建立即绑定的
+    通道 ID 优先（VAD/ASR 整条感知链路带着它），否则按约定生成（未连会话的
+    文字入口）。带通道 ID 时只认本机窗口通道——语音窗或内部群（群里打字也从
+    这里落账）；外部 IM 的会话 ID 不收，回落约定语音窗并告警（2026-12-12：
+    一条被记到飞书私聊名下的语音行，会让会话重启后跟着它挂到飞书上，且每次
+    重启自我维持）。"""
+    chat = (channel_id or "").strip()
+    if chat and not is_local_window_channel(chat):
+        logger.warning(
+            "voice inbound channel is not a local window channel "
+            "(prefix=%s…); filed to the default voice window instead",
+            chat[:3],
+        )
+        chat = ""
+    return chat or voice_channel_chat_id(sender_id)
 
 
 def record_voice_inbound(
@@ -62,9 +82,7 @@ def record_voice_inbound(
     """
     if not instance_id or not (text or "").strip():
         return None, False
-    # 通道 ID：会话建立即绑定的优先（VAD/ASR 整条感知链路带着它），
-    # 否则按约定生成（未连会话的文字入口）
-    chat = (channel_id or "").strip() or voice_channel_chat_id(sender_id)
+    chat = _inbound_chat(channel_id, sender_id)
     # 说话人（zhp 2026-11-05：未知/主人/张三显示在 who 行，不拼进消息文本）——
     # 语音输入的 sender_name=实际说话人；落库文本剥掉"说话人："前缀（纯文本域）。
     who = (speaker_label or "").strip()
@@ -247,8 +265,10 @@ def submit_voice_channel_message(
 
     _hint = compose_attachment_hint(atts)
     text_out = ((text + "\n") if (text and _hint) else text) + _hint
+    # 落账与事件 payload 用同一个通道（算法在 _inbound_chat，只算一次）
+    chat = _inbound_chat(channel_id, sender_id)
     row_id, inserted = record_voice_inbound(
-        instance_id=instance_id, text=text_out, channel_id=channel_id,
+        instance_id=instance_id, text=text_out, channel_id=chat,
         speaker_label=speaker_label,
         sender_id=sender_id, sender_name=sender_name,
         attachments=atts,
@@ -257,7 +277,6 @@ def submit_voice_channel_message(
     )
     if not inserted:
         return {"inserted": False, "event_id": 0}
-    chat = (channel_id or "").strip() or voice_channel_chat_id(sender_id)
     if not emit:
         # 只落账不投递（群响应策略：不查看/未被艾特——房间可见、不唤醒）
         return {"inserted": True, "event_id": 0, "no_event": True,
@@ -356,30 +375,47 @@ def submit_voice_channel_message(
 
 
 def resolve_voice_channel() -> str:
-    """解析当前语音通道：事件上下文 chat_id 优先，其次库内最近的真通道。
+    """解析当前语音通道：只在语音窗家族（customer:*）里选，别的通道进不来。
 
-    worker 侧执行输出工具时上下文可能为空，此时查库跟随输入侧已定义的
-    通道（in/out 同库同实例，天然一致）；库内也只有 legacy 假通道时才回落。
-    群通道（app:group:*）不是语音通道——上下文带群 chat_id 或库内最近落过
-    群账时都不能被这里捞走（否则语音回复会错记进群流并出声，2026-11-06
-    zero「到」实测踩中：语音通道回复落群账+TTS 出声）。
+    事件上下文的 chat_id 在家族内就用它（语音唤醒、客户来电会话）；不在
+    家族内（飞书私聊、内部群…）或为空时，查库跟随输入侧最近的语音窗
+    （worker 侧执行输出工具时上下文可能为空；in/out 同库同实例）。库内只有
+    legacy 假通道时才回落。
+
+    用嘴说出去的话只属于语音窗，叫醒它的是哪个通道不算数（2026-12-12
+    zhp：语音通道只和语音通道有关，会话不可能切到飞书去）。此前这里只排除
+    内部群（2026-11-06 zero「到」踩中后补的），飞书私聊 ID 畅通无阻：飞书
+    消息叫醒的一次回复用嘴说了，就记到飞书私聊名下；会话重启按「库内最近
+    一条语音行」重挂，跟着挂到飞书上，之后每句话都记过去、每次重启重来。
     """
     try:
         from domain.lifecycle.runtime_context import get_current_event_chat_id
 
         cid = (get_current_event_chat_id() or "").strip()
-        if cid and not is_app_group_channel(cid):
+        if is_voice_window_channel(cid):
             return cid
     except Exception:
         pass
     try:
         for row in read_conversation(platform="voice", limit=50, offset=0):
             cid = str(row.get("conversation_id") or "").strip()
-            if cid and cid != VOICE_LEGACY_CHANNEL and not is_app_group_channel(cid):
+            if is_voice_window_channel(cid):
                 return cid
     except Exception:
         pass
     return VOICE_LEGACY_CHANNEL
+
+
+def _bound_family(channel: str) -> str:
+    """会话挂载目标的家族名——只用于留痕（挂在哪一类通道上，不带具体 ID）。"""
+    c = (channel or "").strip()
+    if is_voice_window_channel(c):
+        return "voice-window"
+    if c == VOICE_LEGACY_CHANNEL:
+        return "legacy"
+    if is_app_group_channel(c):
+        return "app-group"
+    return "outside"
 
 
 def resolve_bound_voice_channel(instance_id: str) -> str:
@@ -387,7 +423,9 @@ def resolve_bound_voice_channel(instance_id: str) -> str:
     到哪个通道"——通道是联系人/通道库里的先在实体，会话建立时解析挂载，
     不是语音生成通道）。库内无语音通道记录才按约定初始化（首次对话）。
 
-    自带实例上下文，master/worker 两侧均可调。
+    自带实例上下文，master/worker 两侧均可调。挂载结果留一行痕（只出家族
+    名）：语音会话只可能挂在语音窗家族，挂到别的家族=解析还在漏（2026-12-12
+    会话挂到飞书私聊的事故里，日志上找不到「会话挂在哪」这一行）。
     """
     try:
         from infrastructure.config import (
@@ -397,11 +435,16 @@ def resolve_bound_voice_channel(instance_id: str) -> str:
 
         token = set_current_instance_id(instance_id)
         try:
-            return resolve_voice_channel()
+            channel = resolve_voice_channel()
         finally:
             reset_current_instance_id(token)
     except Exception:
-        return voice_channel_chat_id()
+        channel = voice_channel_chat_id()
+    family = _bound_family(channel)
+    log = logger.info if family in ("voice-window", "legacy") else logger.warning
+    log("voice channel bound: instance=%s family=%s",
+        (instance_id or "")[:8], family)
+    return channel
 
 
 # ── 语音事件投递水位（2026-12-03 zhp：流水不含当前）──────────────────

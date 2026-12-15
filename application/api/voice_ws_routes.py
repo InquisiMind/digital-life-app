@@ -969,7 +969,8 @@ async def _handle_voice_session_control(request: web.Request) -> web.Response:
 
     body = {"instance": <iid>,
             "action": "set_silent_period" | "end_silent_period"
-                      | "get_silent_log" | "get_latest_input",
+                      | "get_silent_log" | "get_latest_input"
+                      | "resume_tts" | "discard_inflight",
             "params": {...}}
     返回该动作的原始事实（keywords/collected/in_silent/entries/snapshot），
     文案组装留在 worker 侧工具（单一来源）；无活跃会话 →
@@ -1019,6 +1020,9 @@ async def _handle_voice_session_control(request: web.Request) -> web.Response:
                 # =perception.wake_words），params 里的 keywords 一律忽略
                 reason=str(params.get("reason") or "模型设置"),
                 persist=bool(params.get("persist")),                # 值守模式（2026-11-05 zhp）
+                # 走这个口的都是显式选择（页面菜单 / 模型工具）：记住为选定
+                # 闲置档，之后对话闲置回这一档（2026-12-11 zhp 四模式）
+                rest=bool(params.get("persist")),
             )
             return web.json_response({"ok": True, "keywords": list(session._silent_keywords),
                                       "persist": session._silent_persist})
@@ -1063,6 +1067,11 @@ async def _handle_voice_session_control(request: web.Request) -> web.Response:
             res = session.resume_tts_playback(
                 include_interrupted=bool(params.get("include_interrupted")))
             return web.json_response(res)
+        if action == "discard_inflight":
+            # 静音收口（2026-12-14 zhp 拍板）：页面点静音同拍调——壳停上行
+            # 是源头闸，已上行音频的云端滴漏尾巴在这里丢（清在途+丢弃水位）。
+            # 实例门与上面各动作同口径：只对绑定会话动手。
+            return web.json_response(session.discard_inflight_for_mute())
         return web.json_response({"ok": False, "error": f"unknown action: {action}"}, status=400)
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)[:120]})

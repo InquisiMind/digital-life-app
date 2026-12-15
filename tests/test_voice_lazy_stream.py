@@ -3,7 +3,8 @@
 不变量：
   1. 会话打开≠流打开——云端流首个人声命中才 start（静音零连接零计费）
   2. VAD 命中 → 重开流 + preroll 先补喂（句头不丢），且喂序=preroll→实时帧
-  3. 静默超 settings.STREAM_IDLE_CLOSE_S → 主动 finish（不是饿死等 45000081）
+  3. 静默超 settings.STREAM_IDLE_CLOSE_S → 主动 finish（不是饿死等 45000081）；
+     2026-12-11 起只管聆听档——对话档不因静默关流（zhp 拍板），坏流当场摘掉重开
   4. stop() 与在飞重开竞态安全：流不泄漏、无 None 崩溃
 本地 ASR 档（sensevoice）不参与此生命周期（零计费，保持常开旧语义）。
 """
@@ -142,10 +143,13 @@ def test_voice_hit_reopens_and_prefeeds_preroll_in_order(cfg):
 
 
 def test_silence_closes_stream_after_threshold(cfg):
-    """不变量③：静默超阈值 → 主动 finish，流摘除回 None（计费归零）。"""
+    """不变量③（聆听档）：静默超阈值 → 主动 finish，流摘除回 None（计费归零）。
+
+    对话档 2026-12-11 起不因静默关流（见下一条）；这条闲置规则只剩聆听档在用。"""
     session = _make_session(cfg, [])
     session._doubao_ready = True
     session.start()
+    session.enter_silent_period(minutes=0, reason="测试：聆听档")
     fake_vad = _FakeVAD()
     session._vad = fake_vad
     log: list = []
@@ -162,6 +166,115 @@ def test_silence_closes_stream_after_threshold(cfg):
         assert _wait_idle(session)
     assert ("finish",) in log
     assert session._stream is None
+
+
+def _stream_in_dialog(cfg, pushed=None) -> tuple[WebVoiceSession, list]:
+    """对话档会话 + 一条已开的假云流。返回 (会话, 假流的调用记录)。"""
+    session = _make_session(cfg, pushed or [])
+    session._doubao_ready = True
+    session.start()
+    session._vad = _FakeVAD()
+    log: list = []
+    with patch.object(session, "_new_cloud_stream", return_value=_FakeCloud(log)):
+        session._vad.speech = True
+        session.feed_pcm(b"\x01" * 1280)   # 人声门开 → 按需开流
+        assert _wait_idle(session)
+    assert session._stream is not None
+    assert not session._in_silent()        # 引擎三态：对话档
+    return session, log
+
+
+def test_dialog_keeps_stream_open_across_silence(cfg):
+    """对话档不因静默关流（2026-12-11 zhp 拍板）：关流→再开是 4 秒级的接缝，
+    小满刚说完就接话正好撞上。安静远超旧阈值也不关，下一句开口流本来就在。"""
+    session, log = _stream_in_dialog(cfg)
+    session._vad.speech = False
+    session._last_gate_open_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 30)
+    session._last_asr_activity_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 30)
+    for _ in range(3):
+        session.feed_pcm(b"\x00" * 1280)
+        assert _wait_idle(session)
+    assert session._stream is not None
+    assert ("finish",) not in log
+
+
+def test_dialog_keep_open_has_a_switch_to_roll_back(cfg, monkeypatch):
+    """回退口：env ASR_STREAM_KEEP_OPEN=0 → 对话档回到「安静满 idle 就关」。"""
+    monkeypatch.setenv("ASR_STREAM_KEEP_OPEN", "0")
+    session, log = _stream_in_dialog(cfg)
+    session._vad.speech = False
+    session._last_gate_open_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 1)
+    session._last_asr_activity_at = time.time() - (voice_settings.STREAM_IDLE_CLOSE_S + 1)
+    session.feed_pcm(b"\x00" * 1280)
+    assert _wait_idle(session)
+    assert ("finish",) in log
+    assert session._stream is None
+
+
+def test_standby_entry_still_closes_the_stream(cfg):
+    """四档逐档：值守=进档即关（本地只听唤醒词，不上云）——对话档不关流不动这条。"""
+    session, log = _stream_in_dialog(cfg)
+    with patch.object(session, "_standby_detector_ready", return_value=True):
+        session.enter_silent_period(minutes=0, reason="测试：进值守", persist=True)
+        assert _wait_idle(session)
+    assert ("finish",) in log
+    assert session._stream is None
+
+
+class _DeadCloud(_FakeCloud):
+    """已报错的流：重连失败 / 服务端拒绝后 volc_sauc 的状态。"""
+
+    def __init__(self, log: list) -> None:
+        super().__init__(log)
+        self.error = "sauc code=45000000: internal error"
+
+
+def test_dead_stream_is_retired_and_reopened_in_dialog(cfg):
+    """流坏了就换（对话档不关流的配套）：此前坏流靠「每轮关流重开」顺手换掉；
+    对话档不关流后必须当场认——摘流、活帧转预滚、门开着下一帧按需重开，
+    并按人声起点补断流锚，说进坏流的那句话由重开回放补转写。"""
+    session = _make_session(cfg, [])
+    session._doubao_ready = True
+    session.start()
+    session._vad = _FakeVAD()
+    dead_log: list = []
+    session._stream = _DeadCloud(dead_log)
+    session._vad_speech_started_at = time.time() - 2.0     # 这句话说到了一半
+    session._pcm_ring.extend(b"\x05" * (32000 * 30))       # 环里 30s 音频
+    tail_abs = session._pcm_dropped + len(session._pcm_ring)
+    new_log: list = []
+    with patch.object(session, "_new_cloud_stream", return_value=_FakeCloud(new_log)):
+        session._vad.speech = True
+        session.feed_pcm(b"\x01" * 1280)   # 这一帧认出坏流 → 摘掉
+        assert session._stream is None
+        # 断流锚≈2 秒前的人声起点（环绝对字节）
+        anchor = session._closed_onset_ring_pos
+        assert anchor is not None
+        assert abs(anchor - (tail_abs - 2 * 32000)) < 32000
+        session.feed_pcm(b"\x02" * 1280)   # 下一帧：门开着、流缺位 → 补开
+        assert _wait_idle(session)
+        assert session._stream is not None
+    deadline = time.time() + 3.0          # 坏流收尾在后台线程
+    while time.time() < deadline and ("finish",) not in dead_log:
+        time.sleep(0.01)
+    assert ("finish",) in dead_log
+    assert new_log[0] == ("start",)
+    assert ("feed",) == new_log[1][:1]             # 回放在前：环账补喂
+    assert any(entry[:1] == ("feed",) and b"\x05" in entry[1] for entry in new_log)
+
+
+def test_reopen_never_handshakes_without_credentials(cfg):
+    """没凭据=没有可开的流（同会话首开那道存在性检查）：不拿空凭据去真握手。
+    此前喂帧用例的后台补开线程会用空凭据连云端，失败的告警还会漏进后面的用例。"""
+    session = _make_session(cfg, [])
+    session._doubao_ready = False
+    session._vad = _FakeVAD()
+    with patch.object(session, "_new_cloud_stream") as build:
+        session._vad.speech = True
+        session.feed_pcm(b"\x01" * 1280)   # 门开、流缺位：持续状态，每帧都会来补开
+        assert _wait_idle(session)
+    build.assert_not_called()
+    assert session._stream_creating is False
 
 
 def test_asr_activity_blocks_idle_close(cfg):
