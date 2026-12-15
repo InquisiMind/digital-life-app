@@ -1,20 +1,19 @@
-# windows-shell-tests @ da13a05 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49451340756
+# windows-shell-tests @ a9e2b43 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49531624386
 
 ## job/step 结论
 ```
-job: engine-windows-test -> success
+job: engine-windows-test -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> success
-  step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> success
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
+  step: Run engine test suite -> in_progress
+  step: Engine smoke (/health) -> pending
+  step: Upload test log -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -65,7 +64,7 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.98s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.03s
 [1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/d230a5e6a2d8415d\out\digital_life-d230a5e6a2d8415d.exe)
 
 running 7 tests
