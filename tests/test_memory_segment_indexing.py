@@ -112,10 +112,18 @@ def test_segment_narrative_is_indexed_after_consolidate(
     # Patch:让 _generate_all_segment_narratives 直接报告"已生成"并跳过 LLM;
     # 同时 mock _embed_single 让 _index_digest_to_vectors 在无 real API key 下也能写入;
     # slot/day 层断粮（llm_call=None）——本测试只验证 segment 索引这一跳。
+    # 2026-12-11 定时回顾起：worker 通过 stats 字典拿段统计（成功/失败），
+    # 桩函数必须按新签名回填，否则 generated=0 → 索引跳不执行。
+    def _fake_segments(session_db, session_id_, db_, *, stats=None):
+        if stats is not None:
+            stats["generated"] = 1
+            stats["failed"] = 0
+        return 1
+
     fake_embedding = [0.1] * 2048
     with patch(
         "domain.memory.memory.summaries.consolidation_runtime._generate_all_segment_narratives",
-        return_value=1,
+        side_effect=_fake_segments,
     ), patch(
         "domain.memory.memory.summaries.consolidation_runtime._resolve_llm_call",
         return_value=None,

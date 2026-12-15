@@ -3,7 +3,12 @@
 2026-12-08 zhp 批4：价值密度收口——不一刀切，按距现在轮数分三档：
   近端 ≤10 轮   全量（args 全文 + 结果真身）
   中段 11~20 轮  结果指针 + args 摘要（Layer 1/2 现状）
-  远端 >20 轮   指针海卷行（Layer 4 伪对）+ 历史 sys 注入过期标记（Layer 3）
+  远端 >20 轮   指针海卷行（Layer 4 伪对）
+2026-12-11 zhp：远端「sys 注入过期标记」（旧 Layer 3）整体退役——slow_ctx
+自 R1 起不落库，那批"旧注入"实际是本轮唯一一份工作面板，按轮数标记过期
+等于打掉待办面板/近期经历/社交关系（wake 3307 实测：第 21 轮起 4 块全变
+墓碑，DB 无原文、recall_tool_result 也取不回）。sys 注入永不压缩/省略；
+它们按 wake 重新注入更新，而不是就地改写。
 est 口径补 args（tool_calls 线格式真实进 payload，旧口径漏计）。
 """
 
@@ -109,33 +114,37 @@ def test_small_run_not_consolidated():
     assert sum(1 for m in out if str(m.get("content") or "").startswith("{CMP}")) >= 2
 
 
-# ── Layer 3：历史 sys 注入过期标记 ────────────────────────────────────
+# ── sys 环境注入：永不压缩/省略（旧 Layer 3 已退役）────────────────────
 
-def test_old_sys_injection_marked_recent_kept():
-    """远端超长 sys 注入 → 过期标记；近端 sys 注入原样。"""
+def test_sys_injection_survives_far_zone():
+    """远端深处（100 轮）的 sys 注入也必须原样保留。
+
+    旧行为是"远端超 600 字标过期"——实测 wake 3307 第 21 轮就把本轮
+    my_context/experience_stream/social_context/skill_index 全变成墓碑，
+    且这几块不落库、recall_tool_result 取不回（真丢失）。
+    """
     agent = _agent(full=2, mid=4)
     msgs = []
-    msgs.extend(_sys_pair(0, content_len=900))   # 远端大注入
-    for i in range(6):
+    msgs.extend(_sys_pair(0, content_len=5000))  # 巨石面板，放在最远端
+    for i in range(100):
         msgs.extend(_round(i))
-    msgs.extend(_sys_pair(9, content_len=900))   # 近端注入（recency 1）
     out = agent._compact_old_tool_messages(msgs)
     by_id = {m.get("tool_call_id"): m for m in out if m.get("role") == "tool"}
-    old = str(by_id["sys_0"]["content"])
-    new = str(by_id["sys_9"]["content"])
-    assert old.startswith("[历史唤醒环境注入已过期省略"), "远端标过期（含原文字数）"
-    assert new.startswith("日程块 "), "近端注入原样"
+    assert str(by_id["sys_0"]["content"]).startswith("日程块 "), "sys 注入不得被省略"
+    assert len(str(by_id["sys_0"]["content"])) > 5000, "原文一字不少"
 
 
-def test_small_sys_injection_not_marked():
-    """远端 sys 注入不超 _SYS_INJECT_KEEP_CHARS → 不动。"""
+def test_sys_injection_not_tombstoned_short_or_long():
+    """长短 sys 注入一视同仁：都不进压缩管道。"""
     agent = _agent(full=2, mid=4)
-    msgs = _sys_pair(0, content_len=50)          # 短注入
-    for i in range(8):
+    msgs = _sys_pair(0, content_len=50) + _sys_pair(1, content_len=3000)
+    for i in range(10):
         msgs.extend(_round(i))
     out = agent._compact_old_tool_messages(msgs)
     by_id = {m.get("tool_call_id"): m for m in out if m.get("role") == "tool"}
-    assert str(by_id["sys_0"]["content"]).startswith("日程块 "), "短注入保留"
+    assert str(by_id["sys_0"]["content"]).startswith("日程块 ")
+    assert str(by_id["sys_1"]["content"]).startswith("日程块 ")
+    assert not any("已过期省略" in str(m.get("content") or "") for m in out)
 
 
 # ── est 口径 ─────────────────────────────────────────────────────────

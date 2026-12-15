@@ -2,7 +2,7 @@
 
 层次（2026-11-30 v6，zhp 拍板）：
   L0  段原文        → messages 表（不归本模块管）
-  L1  段折叠        → layer='segment'，每次收权生成（LLM 叙事+骨架兜底）
+  L1  段折叠        → layer='segment'，每次收权生成（LLM 叙事；模型没写出就不落这一段）
   L2  时段摘要      → layer='slot'，period=f"{date}#{时段桶}"，滚动吸收→终版原地覆盖
   L3  日摘要        → layer='day'，当天 slot 行合并
   L4  周/认知       → layer='week' + chunks cognition（不变）
@@ -108,9 +108,48 @@ _now_dt_hook: Callable[[], datetime] = _default_now_dt
 _on_session_end_hook: Callable[[str, str], Any] = lambda session_id, digest: None
 _session_db_factory_hook: Callable[[], Any] | None = None
 _llm_call_hook: Callable[..., Any] | None = None
+# 巩固内部串行闸（2026-12-11 zhp：记忆巩固内部串行，但不与对话串行）。编码套餐
+# 的 429/1302 限的是「同一时刻在处理的请求数」（账号+模型维度）；巩固的分块小结
+# 曾 3 路并行，叠加对话主调用后一个实例峰值 4~5 路——当天下午 19 次被拒里 15 次
+# 出自巩固。闸只属于巩固：对话（agent._chat）不经它，所以峰值 = 对话 1 路 + 巩固 1 路。
+_LLM_CALL_GATE = threading.Lock()
+
+# ── 定时回顾（2026-12-11 zhp：回顾可以滞后，不必每醒一次重跑）──
+# 实锤：一轮 9 次唤醒 = 9 个巩固 worker 同时跑同一个 session（唤醒尾每醒一次
+# 都派发一个，彼此不知道对方在跑）；每段被 4~7 个 worker 重复生成，写库
+# INSERT OR REPLACE 只留一份 → 白跑约 31 次生成，尾巴 46 分钟、17.5 万 token、
+# 末尾 11 次 429。定调：session 结束且安静下来之后，由定时扫描做一次回顾
+# （段叙事 + 复述笔记合并成一次调用），同一 session 只回顾一次。
+# 节拍（2026-12-11 晚 zhp）：安静 5 分钟、每 5 分钟扫一次。每轮扫描只是一次查询，
+# 空转零 token；回顾本身仍是每个 session 一次。
+MEMORY_REVIEW_INTERVAL_S = 300.0   # 扫描间隔（默认 5 分钟）
+MEMORY_REVIEW_QUIET_S = 300.0       # 安静窗口：session 结束后至少 5 分钟没再醒才算「确定下来」
+MEMORY_REVIEW_LOOKBACK_H = 48.0     # 只回顾最近 48h 的 session（更老的走历史管线）
+MEMORY_REVIEW_MAX_PER_SWEEP = 6     # 每轮扫描最多回顾几个 session（防一次扫爆）
+MEMORY_REVIEW_FIRST_DELAY_S = 300.0  # 首扫延迟（=安静窗口，避开进程启动高峰）
+_REVIEW_RUNNING = threading.Lock()   # 单飞：同一时刻只允许一轮扫描在跑
 
 
-def _resolve_llm_call():
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_llm_call() -> Callable[..., Any] | None:
+    """巩固专用的模型调用入口：拿到底层调用后包一层串行闸再交出去。
+
+    巩固里的每一次模型调用（认知裁判、分段纪要、全文压缩、经历巩固）都从这里
+    拿调用，所以不论上层怎么并行，出口同一时刻只放一个请求。底层调用抛异常
+    时闸照常释放（with）。底层调用拿不到时返回 None，由调用方各自走兜底。"""
     global _llm_call_hook
     if _llm_call_hook is None:
         try:
@@ -118,7 +157,15 @@ def _resolve_llm_call():
             _llm_call_hook = call_llm
         except Exception:
             pass
-    return _llm_call_hook
+    hook = _llm_call_hook
+    if hook is None:
+        return None
+
+    def _serial_llm_call(prompt: str, **kwargs: Any) -> Any:
+        with _LLM_CALL_GATE:
+            return hook(prompt, **kwargs)
+
+    return _serial_llm_call
 
 
 def _resolve_session_db_factory():
@@ -200,6 +247,19 @@ def _get_db() -> sqlite.Connection:
         CREATE INDEX IF NOT EXISTS idx_ml_layer ON memory_layers(layer);
         CREATE INDEX IF NOT EXISTS idx_ml_period ON memory_layers(period);
         CREATE INDEX IF NOT EXISTS idx_ml_start ON memory_layers(start_time);
+        -- 定时回顾水位（2026-12-11）：一个 session 回顾结束后记下当时它已
+        -- 结束到的时点；session 续接再收尾（ended_at 前进）会重新进入候选。
+        CREATE TABLE IF NOT EXISTS consolidation_review (
+            session_id TEXT PRIMARY KEY,
+            ended_at REAL NOT NULL,
+            reviewed_at REAL NOT NULL
+        );
+        -- 回顾起始线（2026-12-11）：本机制第一次启动的时刻，重启不重置。冷启动
+        -- 不回补历史——旧管线已经管过的 session 不再花模型调用重做一遍。
+        CREATE TABLE IF NOT EXISTS consolidation_review_meta (
+            key TEXT PRIMARY KEY,
+            value REAL NOT NULL
+        );
     """)
     # 兼容旧库：llm_summary 列可能不存在
     try:
@@ -219,8 +279,15 @@ def _get_db() -> sqlite.Connection:
 def _generate_session_digest(
     session_db: Any,
     session_id: str,
+    *,
+    assess_cognition: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """从 messages 表提取 session digest。纯文本分析，不调 LLM。"""
+    """从 messages 表提取 session digest。纯文本分析，不调 LLM——
+    唯一例外是末尾的认知评估裁判（assess_cognition=False 时跳过）。
+
+    2026-12-11 定时回顾起：收尾记账（record_session_digest）传 False，
+    裁判归回顾阶段（review_session）——唤醒尾不再有模型调用。
+    """
     try:
         rows = session_db._conn.execute(
             "SELECT role, content, tool_calls, timestamp "
@@ -329,10 +396,11 @@ def _generate_session_digest(
     # 检查 supersede_memory → 认知被覆盖 计入"更新"
     # 检查 end_reason 含 error → 可能认知有问题 计入"质疑"
     cognition_assessment = None
-    try:
-        cognition_assessment = _assess_session_cognition(rows, session_id)
-    except Exception:
-        pass
+    if assess_cognition:
+        try:
+            cognition_assessment = _assess_session_cognition(rows, session_id)
+        except Exception:
+            pass
     if cognition_assessment:
         digest["cognition_assessment"] = cognition_assessment
 
@@ -583,11 +651,11 @@ def _should_generate_segment(session_db: Any, session_id: str) -> bool:
     return True
 
 
-_SEGMENT_NARRATIVE_PROMPT = """回顾你这一段经历，写给下一段的自己（"我"恒指我自己）。读者只要行动素材——每写一句自问："下一段的我会因为这句话而做得更好吗？"不会就不写。
+_SEGMENT_REVIEW_TASK = """回顾你这一段经历，写给下一段的自己（"我"恒指我自己）。读者只要行动素材——每写一句自问："下一段的我会因为这句话而做得更好吗？"不会就不写。
 
 人称纪律：写他人必须用具体称呼（名字/备注，如"小明""林语"；声纹未识别写"说话人"并带时间），不写裸"他/她"——下一段的我认不出裸指代。
 
-五个小节（markdown 标题+条目，第一人称）：
+**先写五节叙事**（markdown 标题+条目，第一人称）：
 
 ## 别人说了什么
 对话里值得记的原话要点，逐条——他人的请求/承诺/点名/有信息量的观点（每条带具体称呼）。这是最高保真层，宁多勿漏。
@@ -607,9 +675,44 @@ _SEGMENT_NARRATIVE_PROMPT = """回顾你这一段经历，写给下一段的自�
 静默醒（没做任何动作）允许极短：其他节写"无"，但「别人说了什么」照记。
 例行动作（查状态、看时间）与思维过程（怎么权衡、放弃了什么、怎么应对意外）不写。
 
-对话记录：
-{conversation}
-""".strip()
+**再写笔记**：叙事之后，单独一行 `===笔记===`，下面按下面的分类与输出协议，把这一段里值得留下的东西用你自己的话写成笔记（没有就写"不需要记"）。{note_instructions}
+"""
+
+
+def _segment_review_prompt() -> str:
+    """段回顾合并 prompt（叙事 + 笔记一次产出）。
+
+    笔记规范引用 restater.NOTE_INSTRUCTIONS（单一份口径，2026-12-11 合并起）：
+    以前复述小进程每轮单独调一次模型写笔记，现在并进段回顾——一次调用同时
+    产出段叙事与笔记（zhp：跑的时候那几个 prompt 可以合并，包括抽象、整理）。
+    """
+    from domain.memory.memory.recall.unified.restater import NOTE_INSTRUCTIONS
+
+    return _SEGMENT_REVIEW_TASK.format(note_instructions=NOTE_INSTRUCTIONS.strip())
+
+
+# 兼容名（旧测试/实验脚本引用过 _SEGMENT_NARRATIVE_PROMPT）：内容已是合并版。
+_SEGMENT_NARRATIVE_PROMPT = _SEGMENT_REVIEW_TASK
+
+_NOTE_SEPARATOR_RE = re.compile(r"^\s*===\s*笔记\s*===\s*$", re.M)
+
+
+def _split_review_output(raw: str) -> Optional[Tuple[str, str]]:
+    """合并输出 → (叙事, 笔记段原文)。缺分隔行 → None（整段判失败）。
+
+    解析纪律（zhp 2026-12-11「不要写垃圾进去」）：分隔行是协议的一部分，
+    缺失说明模型没按格式产出——此时不能把笔记说明/特征 JSON 当叙事落库，
+    整段判失败、下轮重试，宁可晚一段。
+    """
+    text = _strip_code_fence((raw or "").strip())
+    m = _NOTE_SEPARATOR_RE.search(text)
+    if not m:
+        return None
+    narrative = text[: m.start()].strip()
+    note_part = text[m.end():].strip()
+    if not narrative:
+        return None
+    return narrative, note_part
 
 
 def _build_segment_conversation_text(messages: list) -> str:
@@ -659,7 +762,11 @@ def _build_segment_conversation_text(messages: list) -> str:
                 net, _etype = strip_envelope(content)
                 if not net:
                     continue
-                content = net[:120]
+                # 2026-12-11 zhp：「它的上下文是 400 字吗？倒不必吧……全量的也无所谓，
+                # session 太大的话分成几段去做也行」——不再按 120 字截用户原话
+                # （「别人说了什么」是最高保真层，截断=丢原话）；体积由下面
+                # _summarize_full_conversation 的分块压缩兜住，不截断。
+                content = net
             parts.append(f"[{ts}] {role}: {content}")
     return "\n".join(parts)
 
@@ -778,13 +885,21 @@ def _strip_code_fence(text: str) -> str:
     return m.group(1).strip() if m else t
 
 
-def _generate_segment_narrative_llm(
+def _review_segment_llm(
     session_db: Any,
     session_id: str,
     segment_index: int,
-    db_path: str,
-) -> Optional[str]:
-    """调 LLM 生成段叙事（第一人称结构化叙事）。"""
+) -> Optional[Dict[str, Any]]:
+    """段回顾：一次模型调用同时产出「五节叙事」+「复述笔记」。
+
+    合并口径（zhp 2026-12-11：跑的时候那几个 prompt 可以合并，包括抽象、
+    整理）：输入是该段**全量**对话（超 8000 字走 map-reduce，分段天然成立），
+    输出按 `===笔记===` 分隔——叙事落段折叠，笔记按 restater 同一口径分道
+    入库（认知→长期层 / 经历→短期层，六维特征随笔记落 payload）。
+
+    返回 {"narrative": str, "note": {kind,note,features}|None}；
+    模型失败/没按格式产出 → None（调用方整段判失败，下轮重试）。
+    """
     try:
         llm_call = _resolve_llm_call()
         if llm_call is None:
@@ -808,42 +923,44 @@ def _generate_segment_narrative_llm(
         if not conversation:
             return None
 
-        # 全文压缩：长段也分块 map-reduce，不再截断。
-        # 后台守护线程里跑，不挡任何路径：段叙事要写上千字，30s 对长段必超时
-        # （2026-11-26 实测：一段 151 条消息的叙事要 77s 才回），超时就只能落模板兜底。
-        narrative = _summarize_full_conversation(
+        # 全文压缩：长段分块 map-reduce（每块小结经串行闸），不截断。
+        # 后台回顾线程里跑，不挡任何路径：段叙事要写上千字，30s 对长段必超时
+        # （2026-11-26 实测：一段 151 条消息的叙事要 77s 才回）。
+        single_prompt = _segment_review_prompt()
+        reduce_prompt = _segment_review_reduce_prompt()
+        raw = _summarize_full_conversation(
             conversation,
             llm_call,
-            single_prompt_builder=lambda m: _SEGMENT_NARRATIVE_PROMPT.format(
-                session_id=session_id, segment_index=segment_index, conversation=m
-            ),
-            reduce_prompt_builder=lambda m: _SEGMENT_REDUCE_PROMPT.format(
-                session_id=session_id, segment_index=segment_index, chunks=m
-            ),
+            single_prompt_builder=lambda m: single_prompt + "\n\n对话记录：\n" + m,
+            reduce_prompt_builder=lambda m: reduce_prompt + "\n\n各块小结：\n" + m,
             timeout=_SEGMENT_NARRATIVE_LLM_TIMEOUT_S,
         )
-        return _strip_code_fence(narrative) if narrative else None
+        if not raw:
+            return None
+
+        split = _split_review_output(raw)
+        if split is None:
+            # 缺 ===笔记=== 分隔行：模型没按协议产出。不猜、不把笔记说明当叙事
+            # 落库（"不要写垃圾进去"）——整段判失败，下一轮重试。
+            logger.warning(
+                "Segment review rejected (missing ===笔记=== separator): %s[%d]",
+                session_id[:20], segment_index,
+            )
+            return None
+        narrative, note_part = split
+
+        note: Optional[Dict[str, Any]] = None
+        if note_part:
+            from domain.memory.memory.recall.unified.restater import _parse_reply
+
+            kind, note_text, feats = _parse_reply(note_part)
+            if note_text:
+                note = {"kind": kind, "note": note_text, "features": feats}
+        return {"narrative": narrative, "note": note}
 
     except Exception as e:
-        logger.warning("LLM segment narrative failed for %s[%d]: %s", session_id[:20], segment_index, e)
+        logger.warning("LLM segment review failed for %s[%d]: %s", session_id[:20], segment_index, e)
         return None
-
-
-def _generate_segment_narrative_fallback(digest_data: Dict[str, Any]) -> str:
-    """生成规则兜底的段叙事（LLM 失败时使用）。"""
-    tool_counts_str = ", ".join(
-        f"{k}×{v}" for k, v in sorted(digest_data.get("tool_counts", {}).items(), key=lambda x: -x[1])
-        if k not in _IGNORE_TOOLS
-    )
-    parts = [
-        "## 干了什么",
-        f"持续{digest_data.get('duration_sec', 0)}秒，结束原因：{digest_data.get('end_reason', '')}。",
-        f"工具使用：{tool_counts_str}。" if tool_counts_str else "",
-        "（叙事生成失败，此为规则兜底——详情回查原始消息。）",
-        "## 没做完",
-        "无",
-    ]
-    return "\n".join(p for p in parts if p)
 
 
 def _save_segment_narrative(
@@ -880,8 +997,20 @@ def _save_segment_narrative(
     db.commit()
 
 
-def _generate_all_segment_narratives(session_db: Any, session_id: str, db: sqlite.Connection) -> int:
-    """为 session 的所有段生成叙事。返回生成数量。"""
+def _generate_all_segment_narratives(
+    session_db: Any,
+    session_id: str,
+    db: sqlite.Connection,
+    *,
+    stats: Optional[Dict[str, Any]] = None,
+) -> int:
+    """为 session 的所有未写段做回顾（叙事 + 笔记一次产出）。返回生成数。
+
+    失败口径（2026-12-11）：模型没写出叙事 / 没按 ===笔记=== 协议产出 → 这一段
+    不落任何东西（zhp：失败可以不写入，不要写垃圾进去），计入失败数（写进
+    调用方给的 stats["failed"]）——上层 review_session 据此不记水位、下轮重试；
+    已成功的段下轮自动跳过。返回值保持「生成数」，旧调用方无需改。
+    """
     if not _should_generate_segment(session_db, session_id):
         return 0
 
@@ -891,6 +1020,7 @@ def _generate_all_segment_narratives(session_db: Any, session_id: str, db: sqlit
         return 0
 
     generated = 0
+    failed = 0
     for seg_idx in range(segment_count):
         period = f"{session_id}#{seg_idx}"
         existing = db.execute(
@@ -909,17 +1039,37 @@ def _generate_all_segment_narratives(session_db: Any, session_id: str, db: sqlit
         if not digest_data.get("tool_counts") and not digest_data.get("assistant_speech"):
             continue
 
-        narrative = _generate_segment_narrative_llm(session_db, session_id, seg_idx, str(_get_db_path()))
-        fallback = False
+        review = _review_segment_llm(session_db, session_id, seg_idx)
+        narrative = (review or {}).get("narrative") or ""
         if not narrative:
-            narrative = _generate_segment_narrative_fallback(digest_data)
-            fallback = True
+            logger.warning("Segment narrative skipped (LLM failed): %s[%d]",
+                           session_id[:20], seg_idx)
+            failed += 1
+            continue
 
-        _save_segment_narrative(db, session_id, seg_idx, narrative, digest_data, fallback)
+        _save_segment_narrative(db, session_id, seg_idx, narrative, digest_data)
         generated += 1
+        logger.info("Segment narrative generated: %s[%d]", session_id[:20], seg_idx)
 
-        logger.info("Segment narrative generated: %s[%d] fallback=%s", session_id[:20], seg_idx, fallback)
+        note = review.get("note")
+        if note:
+            try:
+                from domain.memory.memory.recall.unified.restater import save_restatement
 
+                saved = save_restatement(note.get("kind") or "experience",
+                                         note.get("note") or "",
+                                         note.get("features"))
+                if saved:
+                    logger.info("Segment note saved: %s[%d] kind=%s chunk=%s",
+                                session_id[:20], seg_idx, saved.get("kind"), saved.get("chunk_id"))
+            except Exception as e:
+                # 笔记只是加料：写不进去不挡叙事（段叙事已落），但要说出来。
+                logger.warning("Segment note save failed: %s[%d]: %s",
+                               session_id[:20], seg_idx, e)
+
+    if stats is not None:
+        stats["generated"] = int(stats.get("generated") or 0) + generated
+        stats["failed"] = int(stats.get("failed") or 0) + failed
     return generated
 
 
@@ -988,11 +1138,13 @@ def update_entity_index_from_narrative(narrative: str) -> None:
 # ---- 全文压缩基建（2026-11-30 zhp 拍板「理论上应该整个 session 全文压缩」）----
 # 旧 [:4000] 截头、后改 9000 保尾，都仍是截断：12:01 会话 21 处「发文件」在中段，
 # 保尾版照样看不见 → 下一场不知道发过就重发。正解是分块全文压缩（map-reduce）：
-# 素材按行切块、并行各写小结、最后合并成最终摘要——任何位置的动作都会被某块看到。
+# 素材按行切块、各写小结、最后合并成最终摘要——任何位置的动作都会被某块看到。
+# 小结的出口是串行的（_resolve_llm_call 的闸，2026-12-11 zhp：巩固内部串行，
+# 不与对话串行）：这里只留 1 个投递线程，省得其余线程空等在闸上。
 
 _SUMMARY_CHUNK_CHARS = 8000
 _SUMMARY_CHUNK_TIMEOUT_S = 60.0
-_SUMMARY_MAP_WORKERS = 3
+_SUMMARY_MAP_WORKERS = 1
 _SUMMARY_MAX_CHUNKS = 24  # 熔断上限 ≈19 万字素材，正常会话远达不到；防失控会话烧穿端点
 
 _SUMMARY_MAP_PROMPT = """以下是同一场对话按时间顺序的一个切片。用 2-4 句中文概括这一段发生了什么。
@@ -1022,11 +1174,11 @@ _FOLD_REDUCE_PROMPT = """你是数字生命的记忆总结助手。下面是同�
 {chunks}
 """.strip()
 
-_SEGMENT_REDUCE_PROMPT = """你在为一段经历写总结，写给下一段的自己（"我"恒指我自己）。下面是这段经历切成若干块后，每块的小结（按时间顺序），请合并成最终版。
+_SEGMENT_REVIEW_REDUCE_TASK = """你在为一段经历写总结，写给下一段的自己（"我"恒指我自己）。下面是这段经历切成若干块后，每块的小结（按时间顺序），请合并成最终版。
 
 人称纪律：写他人必须用具体称呼（名字/备注；声纹未识别写"说话人"并带时间），不写裸"他/她"。
 
-五个小节（markdown 标题+条目，第一人称）：
+**先写五节叙事**（markdown 标题+条目，第一人称）：
 
 ## 别人说了什么
 各块里他人请求/承诺/点名/有信息量观点的原话要点，逐条（每条带具体称呼）。
@@ -1045,9 +1197,18 @@ _SEGMENT_REDUCE_PROMPT = """你在为一段经历写总结，写给下一段的�
 
 写每一句前自问："下一段的我会因为这句话而做得更好吗？"会就写，不会就不写。
 
-各块小结：
-{chunks}
-""".strip()
+**再写笔记**：叙事之后，单独一行 `===笔记===`，下面按下面的分类与输出协议，从各块小结里提炼值得留下的笔记（没有就写"不需要记"）。{note_instructions}
+"""
+
+
+def _segment_review_reduce_prompt() -> str:
+    from domain.memory.memory.recall.unified.restater import NOTE_INSTRUCTIONS
+
+    return _SEGMENT_REVIEW_REDUCE_TASK.format(note_instructions=NOTE_INSTRUCTIONS.strip())
+
+
+# 兼容名（旧实验脚本引用过 _SEGMENT_REDUCE_PROMPT）：内容已是合并版。
+_SEGMENT_REDUCE_PROMPT = _SEGMENT_REVIEW_REDUCE_TASK
 
 
 def _split_conversation_chunks(text: str, size: int = _SUMMARY_CHUNK_CHARS) -> List[str]:
@@ -1076,11 +1237,13 @@ def _summarize_full_conversation(
     reduce_prompt_builder: Callable[[str], str],
     timeout: float = _SUMMARY_CHUNK_TIMEOUT_S,
 ) -> Optional[str]:
-    """全文压缩：素材不超一块 → 单趟直出（与旧行为等价）；超了 → 按块并行小结、
+    """全文压缩：素材不超一块 → 单趟直出（与旧行为等价）；超了 → 按块小结、
     再合并成最终摘要。截断不再发生。
 
-    单块小结失败降级为该块首尾行原文进合并（宁糙勿丢）；合并也失败时返回
-    各段小结拼接。彻底无货才返回 None（调用方走底稿兜底）。
+    模型没写出来就是没有（zhp 2026-12-11：失败可以不写入，不要拿别的东西顶上）：
+    单趟失败、或任一块小结失败 → 返回 None，由调用方决定不落库（此前会拿该块
+    首尾原文顶上，摘要里混进「（小结失败，原文首尾：…）」）。只有合并那一步
+    失败时返回各块小结按序拼接——那全是模型写的内容，只是没再压一遍。
     """
     chunks = _split_conversation_chunks(conversation)
 
@@ -1116,15 +1279,11 @@ def _summarize_full_conversation(
     with ThreadPoolExecutor(max_workers=_SUMMARY_MAP_WORKERS) as pool:
         briefs = list(pool.map(_map_one, map_chunks))
 
-    entries: List[str] = []
-    for idx, (chunk, brief) in enumerate(zip(map_chunks, briefs), 1):
-        if brief:
-            entries.append(f"[段{idx}] {brief}")
-        else:
-            lines = [ln for ln in chunk.split("\n") if ln.strip()]
-            head = lines[0][:80] if lines else ""
-            tail = lines[-1][:80] if len(lines) > 1 else ""
-            entries.append(f"[段{idx}]（小结失败，原文首尾：{head} … {tail}）")
+    if any(not brief for brief in briefs):
+        # 有一块没写出小结，这份摘要就不成立：拿原文首尾顶上会混进半截原话，
+        # 只丢那一块又会让摘要悄悄少一段。返回 None，调用方不落库。
+        return None
+    entries = [f"[段{idx}] {brief}" for idx, brief in enumerate(briefs, 1)]
     if fuse_note:
         entries.insert(head_n, fuse_note)
     merged = "\n".join(entries)
@@ -1367,6 +1526,13 @@ def _merge_slot(
         reduce_prompt_builder=lambda m: _FOLD_REDUCE_PROMPT.format(chunks=m),
         timeout=60.0,
     )
+    if not summary:
+        # 模型没写出时段摘要 → 不产行（zhp 2026-12-11：失败可以不写入）。此前会写
+        # 一行没有摘要的空壳，并把这些折叠标成「已吸收」——它们的细节从此不再进
+        # 任何一层。现在折叠保持未吸收，下次收权自然重试。
+        logger.warning("Slot digest %s skipped (LLM failed): %d folds stay unabsorbed",
+                       period, len(folds))
+        return False
     topics = _extract_topics(material)
     digest_text = f"{date_str} {slot_label}: " + (", ".join(topics[:3]) or f"{len(folds)}段活动")
 
@@ -1386,10 +1552,7 @@ def _merge_slot(
     # 先索引后链接，顺序不能反（旧 day 摘要就是先链接后索引，从未建成过一条）。
     _index_digest_to_vectors(summary or digest_text, "slot", period)
     _build_cross_layer_links("slot", period, "segment", fold_keys)
-    logger.info(
-        "Slot digest %s: %d folds absorbed%s",
-        period, len(folds), "" if summary else "（LLM 失败，骨架兜底）",
-    )
+    logger.info("Slot digest %s: %d folds absorbed", period, len(folds))
     return True
 
 
@@ -1441,12 +1604,15 @@ def _consolidate_experience_worker(
     session_db: Any,
     session_id: str,
     db_path: str,
-) -> None:
-    """后台线程：经历金字塔巩固。顺序固定 L1→L2→L3/L4→索引→链接。
+) -> Dict[str, Any]:
+    """经历金字塔巩固。顺序固定 L1→L2→L3/L4→索引→链接。
 
     每层只吃下一层的产物（折叠不是原文）；任何一层失败只影响该层，
-    不向上传染；全程静默，绝不阻塞唤醒路径。
+    不向上传染。2026-12-11 起由定时回顾（review_session）在回顾线程里
+    就地调用（不再每醒一次另起线程）；返回值给上层判「这一段是否都写成了」：
+      {"segments": 生成数, "failed": 失败段数}
     """
+    stats: Dict[str, Any] = {"segments": 0, "failed": 0}
     try:
         llm_call = _resolve_llm_call()
 
@@ -1454,7 +1620,12 @@ def _consolidate_experience_worker(
         db.row_factory = sqlite.Row
 
         # L1：段折叠叙事（生成+向量索引+实体抽取，沿用既有管线）
-        generated = _generate_all_segment_narratives(session_db, session_id, db)
+        seg_stats: Dict[str, Any] = {"generated": 0, "failed": 0}
+        _generate_all_segment_narratives(session_db, session_id, db, stats=seg_stats)
+        generated = int(seg_stats.get("generated") or 0)
+        failed = int(seg_stats.get("failed") or 0)
+        stats["segments"] = generated
+        stats["failed"] = failed
         if generated > 0:
             rows = db.execute(
                 "SELECT llm_summary, period FROM memory_layers WHERE layer='segment' AND period LIKE ?",
@@ -1523,9 +1694,13 @@ def _consolidate_experience_worker(
             pass
 
         db.close()
-        logger.info("Experience consolidation done for %s (%d segments)", session_id[:20], generated)
+        logger.info("Experience consolidation done for %s (%d segments, %d failed)",
+                    session_id[:20], generated, failed)
     except Exception as e:
+        # 顶层失败：这一轮没跑成（不等于段都失败），统计标失败交上层重试。
+        stats["failed"] = max(1, int(stats.get("failed") or 0))
         logger.warning("Experience consolidation failed for %s: %s", session_id[:20], e)
+    return stats
 
 
 # session 级 LLM 摘要线已删（2026-11-30 v6）：session 是调度容器不是信息边界，
@@ -1578,6 +1753,11 @@ def _generate_day_digest(
                     reduce_prompt_builder=lambda m: _FOLD_REDUCE_PROMPT.format(chunks=m),
                     timeout=60.0,
                 )
+                if not llm_summary:
+                    # 模型没写出日摘要 → 不写也不覆盖（zhp 2026-12-11：失败可以不写入）：
+                    # 此前会用一行只有关键词的空壳顶掉已有的摘要。下次收权重试。
+                    logger.warning("Day digest skipped (LLM failed): %s", date_str)
+                    return None
         start_ts = rows[0]["start_time"] or 0
         end_ts = rows[-1]["end_time"] or 0
     else:
@@ -1848,17 +2028,26 @@ def _drain_pending_embeddings() -> int:
     return total
 
 
-def consolidate_after_session(session_db: Any, session_id: str) -> None:
-    """Session 结束后调用：同步写 session 骨架行，异步跑经历金字塔巩固。"""
+def record_session_digest(session_db: Any, session_id: str) -> Optional[Dict[str, Any]]:
+    """收尾记账（无模型调用，毫秒级）：唤醒尾只调它。
+
+    做四件事：session 骨架行 + 骨架向量索引 + 补欠账向量 + 旧摘要清理 +
+    待办关联。认知裁判与经历金字塔（要调模型）不在这里——归定时回顾
+    `review_session`（2026-12-11 zhp：回顾可以滞后，不必每醒一次重跑）。
+
+    返回 digest_data（供调用方判断是否写成功；None=该 session 无可记内容）。
+    """
     if not session_db:
-        return
+        return None
 
     db = _get_db()
+    digest_data = None
+    digest_text = ""
     try:
-        # 1. 生成 session digest
-        digest_data = _generate_session_digest(session_db, session_id)
+        # 1. 生成 session digest（纯规则分析；认知裁判显式关掉）
+        digest_data = _generate_session_digest(session_db, session_id, assess_cognition=False)
         if not digest_data:
-            return
+            return None
 
         digest_text = _format_session_digest(digest_data)
         tool_summary_json = json.dumps(digest_data.get("tool_counts", {}))
@@ -1885,30 +2074,39 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
         )
         db.commit()
 
-        logger.info("Session digest generated: %s → %s", session_id[:40], digest_data["narrative"][:60])
-
-        # 1.5 经历金字塔巩固（异步，不阻塞主流程）：
-        # L1 段折叠 → L2 时段吸收 → L3/L4 日/周摘要 → 索引+跨层链接，全在后台线程
-        _spawn_instance_thread(
-            _consolidate_experience_worker,
-            (session_db, session_id, str(_get_db_path())),
-        )
+        logger.info("Session digest recorded: %s → %s", session_id[:40], digest_data["narrative"][:60])
 
         # 2. 向量索引 session 骨架（skeleton 闸自会拦截纯统计行）
         _index_digest_to_vectors(digest_text, "session", session_id)
 
     except Exception as e:
-        logger.error("Consolidation failed for %s: %s", session_id, e)
+        logger.error("Session digest record failed for %s: %s", session_id, e)
+        return None
     finally:
         db.close()
 
-    # 5.5 索引当前session的对话消息（动态源）
-    try:
-        index_conversations(session_db, max_age_hours=24.0)
-    except Exception as e:
-        logger.debug("Conversation indexing skipped: %s", e)
+    # （不调）索引当前 session 的对话消息（动态源）——产线调用点已关闭：
+    #
+    # 原话臂退役（zhp 2026-12-11「开始」，与 12-10 定下的时序一致）：
+    # 产线调用点在此关闭。证据链：
+    #   · L2 双臂 24h：复述臂 67.3% vs 原话臂 15.5%，逐题 13:0（复述碾压）
+    #   · 老路 24h 实收 55 条，user 行 55 / assistant 行 0——它只搬浩普原话，
+    #     小满自己的输出一条没进（assistant 中位 0 字：它靠 send_message 说话，
+    #     不产生长 assistant 正文，<80 闸永远等不到它）
+    #   · 停 user 行后（00:45 部署）漏斗账 written=4 但实插 0——四条候选全是
+    #     12-10 15:40 前的老 assistant 行，hash 已存在；这条管道已零产出
+    # 经历面由三路接管，不缺：digest_segment（段叙事）、
+    # restate（小满自己的复述；12-11 晚起改由段回顾合并调用产出，见 _review_segment_llm）、
+    # digest_slot/day/week（金字塔摘要）。
+    # 函数本体保留：experiments/memory-lab/eval_l2_retention.py 的"现状臂"
+    # 复现要用它（对照实验的可追溯性），但产线不再调用。
+    # 若要恢复：把下面这行取消注释即可（漏斗账 drop_user_signal 会立刻可见）。
+    # try:
+    #     index_conversations(session_db, max_age_hours=24.0)
+    # except Exception as e:
+    #     logger.debug("Conversation indexing skipped: %s", e)
 
-    # 5.6 补齐欠账向量：嵌入接口此前不可用时落库的切片（写入耐久），接口恢复了就补上
+    # 3. 补欠账向量：嵌入接口此前不可用时落库的切片（写入耐久），接口恢复了就补上
     try:
         backfilled = _drain_pending_embeddings()
         if backfilled:
@@ -1916,9 +2114,7 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
     except Exception as e:
         logger.debug("pending embedding backfill skipped: %s", e)
 
-    # 6. 定期清理旧数据（每10次session清理一次）。
-    # 必须用**打开的**连接：2026-11-26 修复——此前把上方 finally 里已 close 的 db 传进来，
-    # 必抛 ProgrammingError 被吞，30/90/180 天留存期与 7 天对话切片清理从未执行。
+    # 4. 定期清理旧数据（每10次session清理一次）。
     try:
         if hash(session_id) % 10 == 0:
             cleanup_db = _get_db()
@@ -1931,11 +2127,308 @@ def consolidate_after_session(session_db: Any, session_id: str) -> None:
     except Exception as e:
         logger.warning("Digest cleanup failed: %s", e)
 
-    # 7. 关联到活跃任务
+    # 5. 关联到活跃任务
     try:
-        _resolve_on_session_end()(session_id, digest_text if digest_data else "")
+        _resolve_on_session_end()(session_id, digest_text)
     except Exception:
         pass
+
+    return digest_data
+
+
+def _load_review_watermark(db: sqlite.Connection, session_id: str) -> Optional[float]:
+    row = db.execute(
+        "SELECT ended_at FROM consolidation_review WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    return float(row["ended_at"]) if row else None
+
+
+def _save_review_watermark(db: sqlite.Connection, session_id: str, ended_at: float) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO consolidation_review (session_id, ended_at, reviewed_at) "
+        "VALUES (?, ?, ?)",
+        (session_id, float(ended_at), time.time()),
+    )
+    db.commit()
+
+
+def _ensure_review_floor() -> float:
+    """回顾起始线：只回顾「起始线之后结束」的 session。单位=epoch 秒。
+
+    取值顺序：环境变量 MEMORY_REVIEW_FLOOR_TS（显式指定，用来按需回补历史）
+    → 库里记下的第一次启动时刻 → 没有 就记下现在。
+
+    为什么要有这条线（2026-12-11 上线前算的账）：老管线每醒一次跑一遍，升级到
+    这版的机器上两天里积着 76 个没写成叙事的旧段、合计 67 万字——没有这条线，
+    第一次启动就会把它们全部当「待回顾」回放一遍（每轮 6 个 session、连跑 4
+    小时、几十万 token），而这些都是旧管线管过的。旧账不默认补；要补，把
+    MEMORY_REVIEW_FLOOR_TS 设成更早的时刻重启即可。
+    """
+    env_floor = os.getenv("MEMORY_REVIEW_FLOOR_TS")
+    if env_floor:
+        try:
+            return float(env_floor)
+        except (TypeError, ValueError):
+            logger.warning("MEMORY_REVIEW_FLOOR_TS 不是数字，忽略：%r", env_floor)
+    db = _get_db()
+    try:
+        row = db.execute(
+            "SELECT value FROM consolidation_review_meta WHERE key='floor'"
+        ).fetchone()
+        if row:
+            return float(row["value"])
+        floor = time.time()
+        db.execute(
+            "INSERT OR REPLACE INTO consolidation_review_meta (key, value) VALUES ('floor', ?)",
+            (floor,),
+        )
+        db.commit()
+        logger.info("Review floor set at %.0f (sessions ended before it are not replayed)", floor)
+        return floor
+    finally:
+        db.close()
+
+
+def review_session(session_db: Any, session_id: str, *, ended_at: float) -> bool:
+    """回顾一个已安静的 session：认知裁判 + 经历金字塔（段回顾含复述笔记）。
+
+    返回 True=这一段全部写成并记下水位（后续扫描不再碰它）；
+    False=有段失败/整轮失败 → 不记水位，下一轮扫描重试（已写成的段会跳过）。
+    """
+    if not session_db:
+        return False
+
+    # 先经 _get_db() 建表（memory_layers / consolidation_review）——worker 直接
+    # sqlite.connect(db_path)，新实例首次回顾时表可能还不存在。
+    try:
+        _get_db().close()
+    except Exception as e:
+        logger.warning("Review schema probe failed: %s", e)
+
+    # 认知裁判（模型调用，30s 封顶；失败不挡金字塔）
+    try:
+        rows = session_db._conn.execute(
+            "SELECT role, content, tool_calls, timestamp "
+            "FROM messages WHERE session_id=? ORDER BY timestamp",
+            (session_id,),
+        ).fetchall()
+        if rows:
+            _assess_session_cognition(rows, session_id)
+    except Exception as e:
+        logger.warning("Review cognition assess failed for %s: %s", session_id[:20], e)
+
+    stats = _consolidate_experience_worker(session_db, session_id, str(_get_db_path()))
+    failed = int(stats.get("failed") or 0)
+    segments = int(stats.get("segments") or 0)
+
+    if failed:
+        logger.warning("Review incomplete for %s: %d segments failed — will retry next sweep",
+                       session_id[:20], failed)
+        return False
+
+    db = _get_db()
+    try:
+        _save_review_watermark(db, session_id, ended_at)
+    except Exception as e:
+        logger.warning("Review watermark save failed for %s: %s", session_id[:20], e)
+        return False
+    finally:
+        db.close()
+
+    logger.info("Review done for %s (%d new segments, watermark ended_at=%.0f)",
+                session_id[:20], segments, ended_at)
+    return True
+
+
+def _settled_sessions(now_ts: float) -> List[Dict[str, Any]]:
+    """候选 session：已结束、安静超过 QUIET、在 LOOKBACK 内、水位未覆盖。
+
+    只读 sessions 表（每实例自己的 state.db）。ended_at 前进 = 会话续接后
+    又收尾 → 自动重新进入候选（过去写成的段由 L1 的 existing 检查跳过）。
+    窗口下界取「LOOKBACK」与「回顾起始线」里更晚的那个：冷启动不回补历史。
+    """
+    from infrastructure.ai.session_db import SessionDB
+
+    quiet_before = now_ts - _env_float("MEMORY_REVIEW_QUIET_S", MEMORY_REVIEW_QUIET_S)
+    lookback_after = now_ts - _env_float("MEMORY_REVIEW_LOOKBACK_H", MEMORY_REVIEW_LOOKBACK_H) * 3600
+    floor = _ensure_review_floor()
+    window_start = max(lookback_after, floor)
+    limit = _env_int("MEMORY_REVIEW_MAX_PER_SWEEP", MEMORY_REVIEW_MAX_PER_SWEEP)
+
+    db = _get_db()
+    try:
+        watermarks = {
+            r["session_id"]: float(r["ended_at"] or 0)
+            for r in db.execute("SELECT session_id, ended_at FROM consolidation_review")
+        }
+    finally:
+        db.close()
+
+    sdb = SessionDB()
+    try:
+        rows = sdb._conn.execute(
+            "SELECT id, ended_at FROM sessions "
+            "WHERE ended_at IS NOT NULL AND ended_at <= ? AND ended_at >= ? "
+            "ORDER BY ended_at",
+            (quiet_before, window_start),
+        ).fetchall()
+    finally:
+        try:
+            sdb._conn.close()
+        except Exception:
+            pass
+
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        sid = str(r["id"])
+        ended = float(r["ended_at"] or 0)
+        if watermarks.get(sid, 0.0) >= ended:
+            continue
+        out.append({"session_id": sid, "ended_at": ended})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def review_settled_sessions(*, now_ts: Optional[float] = None) -> int:
+    """定时回顾一轮：扫「已安静」的 session，逐個 review（串行、单飞）。
+
+    单飞（_REVIEW_RUNNING）：上一轮没跑完，这一拍直接返回 0。
+    对话不经这里，模型出口仍走 _LLM_CALL_GATE（巩固内部串行、不与对话串行）。
+    返回本轮处理（尝试回顾）的 session 数。
+    """
+    if not _REVIEW_RUNNING.acquire(blocking=False):
+        logger.info("Review sweep skipped: previous sweep still running")
+        return 0
+    try:
+        now = float(now_ts if now_ts is not None else time.time())
+        candidates = _settled_sessions(now)
+        # 每轮都留一行：0 候选也要看得出 daemon 活着、扫描在跑
+        logger.info("Review sweep: %d settled session(s) to review", len(candidates))
+        if not candidates:
+            return 0
+
+        from infrastructure.ai.session_db import SessionDB
+
+        reviewed = 0
+        for cand in candidates:
+            sid = cand["session_id"]
+            sdb = None
+            try:
+                sdb = SessionDB()
+                _mark_review_in_progress(sid)
+                review_session(sdb, sid, ended_at=cand["ended_at"])
+                reviewed += 1
+            except Exception as e:
+                logger.warning("Review failed for %s: %s", sid[:20], e)
+            finally:
+                if sdb is not None:
+                    try:
+                        sdb._conn.close()
+                    except Exception:
+                        pass
+        return reviewed
+    finally:
+        _REVIEW_RUNNING.release()
+
+
+def _mark_review_in_progress(session_id: str) -> None:
+    """日志标记（可观测）：让「正在回顾哪个 session」在日志里可见。"""
+    logger.info("Review start: %s", session_id[:40])
+
+
+def start_review_daemon(
+    stop_event: threading.Event | None = None,
+    *,
+    interval_s: Optional[float] = None,
+    first_delay_s: Optional[float] = None,
+) -> threading.Thread:
+    """定时回顾 daemon（照 event_gc 的写法）：首扫延迟 5 分钟，之后每 5 分钟一轮。
+
+    线程自己带实例上下文（caller 在实例进程里起它；threading.Thread 不继承
+    ContextVar，线程里路径解析靠这里显式设的两套上下文）。逐 session 串行，
+    模型调用经 _LLM_CALL_GATE（巩固内部串行、不与对话串行）。
+    """
+
+    interval = float(interval_s if interval_s is not None
+                     else _env_float("MEMORY_REVIEW_INTERVAL_S", MEMORY_REVIEW_INTERVAL_S))
+    first_delay = float(first_delay_s if first_delay_s is not None
+                        else _env_float("MEMORY_REVIEW_FIRST_DELAY_S", MEMORY_REVIEW_FIRST_DELAY_S))
+
+    # 把派发时刻的实例身份带进线程（与 _spawn_instance_thread 同一教训——
+    # 线程内路径解析否则回落进程级 env）。
+    from infrastructure.config import get_app_instance_id
+
+    instance_id = get_app_instance_id()
+
+    def _loop() -> None:
+        from infrastructure.config import (
+            reset_current_instance_id,
+            set_current_instance_id,
+        )
+        from domain.lifecycle.events import (
+            reset_instance_context,
+            set_instance_context,
+        )
+
+        cfg_token = set_current_instance_id(instance_id)
+        evt_token = None
+        try:
+            try:
+                evt_token = set_instance_context(instance_id)
+            except Exception:
+                logger.debug("review daemon: instance context unavailable", exc_info=True)
+
+            # 起始线在「启动时」就记下，不能等首扫：否则启动到首扫之间
+            # 结束的 session 会落在起始线之前，永远不进候选。
+            try:
+                _ensure_review_floor()
+            except Exception:
+                logger.warning("review daemon: floor init failed", exc_info=True)
+
+            ev = stop_event or threading.Event()
+            if ev.wait(timeout=first_delay):
+                return
+            while True:
+                try:
+                    review_settled_sessions()
+                except Exception:
+                    logger.warning("review sweep failed", exc_info=True)
+                if ev.wait(timeout=interval):
+                    return
+        finally:
+            if evt_token is not None:
+                try:
+                    reset_instance_context(evt_token)
+                except Exception:
+                    pass
+            reset_current_instance_id(cfg_token)
+
+    t = threading.Thread(target=_loop, name="memory-review", daemon=True)
+    t.start()
+    return t
+
+
+def consolidate_after_session(session_db: Any, session_id: str) -> None:
+    """兼容入口（旧调用方/实验脚本）：收尾记账 + 起经历金字塔后台线程。
+
+    2026-12-11 起产线改走 record_session_digest（收尾）+ 定时回顾
+    （review_settled_sessions）；本函数保留给测试与 memory-lab 复现，
+    语义与旧版一致（立即尝一次金字塔，不做去重——产线不再调用它）。
+    """
+    if not session_db:
+        return
+
+    digest_data = record_session_digest(session_db, session_id)
+    if not digest_data:
+        return
+
+    # 经历金字塔巩固（异步，不阻塞主流程）：旧语义，供兼容/实验。
+    _spawn_instance_thread(
+        _consolidate_experience_worker,
+        (session_db, session_id, str(_get_db_path())),
+    )
 
 
 # backfill_existing_sessions 已退役（2026-11-30 v6）：回填对象是 session 级摘要，
@@ -2090,7 +2583,7 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
             # 写入侧漏斗账（2026-12-10 评审定案：丢话必须可见——此前写入侧
             # 无声过滤无计数，<80 闸烂了一周没人察觉。每轮索引一条 INFO 可查）
             funnel = {"read": 0, "strip": 0, "drop_lt5": 0, "drop_env80": 0,
-                      "drop_noise": 0, "drop_proc": 0}
+                      "drop_noise": 0, "drop_proc": 0, "drop_user_signal": 0}
             # 批量 embedding（减少 API 调用）
             texts_to_index = []
             for row in rows:
@@ -2098,6 +2591,16 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                 content = row["content"]
                 if not content or len(content.strip()) < 5:
                     funnel["drop_lt5"] += 1
+                    continue
+                # 写入分离（zhp 2026-12-11 拍板「开始」退役原话臂，第一步）：
+                # 「写出这件事只跟它自己的输出有关，跟用户输入有什么关系？」
+                # user 行=外部信号，不再入库——它的记忆价值已由复述小进程
+                # （restater.py，DL_RESTATE=1）以 Agent 自己的话重写后落在
+                # source='restate' 经历层。continue 前的各闸计数保留，唯独
+                # 这一条是**主动不入库**，不是被质量闸拦掉——单列 drop_user_signal
+                # 让漏斗账能直接读出分离是否生效（该数≈每小时 user 行数）。
+                if row["role"] == "user":
+                    funnel["drop_user_signal"] += 1
                     continue
                 # P1 信封剥离（2026-12-09）：净文本进库，先剥再截 [:300]；
                 # _is_noise_content 保留作双保险（未匹配模板的历史信封仍拦）
@@ -2114,8 +2617,8 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
                     funnel["drop_noise"] += 1
                     continue
                 # 准入门槛: assistant 自言自语(状态汇报/中间思维)不索引
-                # 有价值的 conversation 是: user 的提问/指令 + assistant 的实质结论
-                # 特征: role=assistant 且 text 像"思路过程"不是"结论" → 跳过
+                # （user 行已在循环头按写入分离退役，这里只剩 assistant 行的过程话闸）
+                # 特征: 像"思路过程"不是"结论" → 跳过
                 role = row["role"]
                 if role == "assistant":
                     stripped = text.strip()
@@ -2140,7 +2643,8 @@ def index_conversations(session_db: Any = None, max_age_hours: float = 1.0) -> i
             logger.info(
                 "conversation index funnel: read=%(read)d stripped=%(strip)d "
                 "drop_lt5=%(drop_lt5)d drop_env80=%(drop_env80)d drop_noise=%(drop_noise)d "
-                "drop_assist_process=%(drop_proc)d written=%(written)d",
+                "drop_assist_process=%(drop_proc)d drop_user_signal=%(drop_user_signal)d "
+                "written=%(written)d",
                 {**funnel, "written": len(texts_to_index)})
 
             if not texts_to_index:
@@ -2492,6 +2996,10 @@ def cleanup_all() -> dict:
 __all__ = [
     "cleanup_all",
     "consolidate_after_session",
+    "record_session_digest",
+    "review_session",
+    "review_settled_sessions",
+    "start_review_daemon",
     "recall_memories",
     "_get_db",
     "index_conversations",

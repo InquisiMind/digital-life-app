@@ -603,3 +603,43 @@ def test_pointer_preserves_semantic_preview():
     assert "模拟经营" in ptr or "entity" in ptr, (
         f"preview 应让模型读到语义（entity 名/类型）；实际指针: {ptr!r}"
     )
+
+
+# ── G. has_live_tool_result：某条工具结果还在不在模型的可见上下文里 ──────────
+# rest 睡前提示卡闸的判据材料（2026-12-12）：结果被压成 {CMP} 指针 = 模型已看不到。
+
+
+def test_live_tool_result_matches_uncompacted_rows():
+    from infrastructure.ai.tool_compaction import has_live_tool_result
+
+    msgs = [
+        {"role": "user", "content": "hi"},
+        _tool_msg("call_1", '{"preview": true, "card": "正文"}', name="rest"),
+    ]
+    assert has_live_tool_result(msgs, needle="正文") is True
+    assert has_live_tool_result(msgs, needle="正文", name="rest") is True
+
+
+def test_live_tool_result_ignores_compacted_pointer():
+    """{CMP} 指针只留前 40 字——指针里碰巧含 needle 也不算看得到。"""
+    from infrastructure.ai.tool_compaction import has_live_tool_result, render_tool_pointer
+
+    content = '{"preview": true, "note": "' + "x" * 80 + '", "card": "正文"}'
+    ptr = render_tool_pointer("rest", content, "call_1")
+    assert '"preview": true' in ptr and "正文" not in ptr   # 前提：指针只剩头部预览
+    msgs = [_tool_msg("call_1", ptr, name="rest")]
+    assert has_live_tool_result(msgs, needle='"preview": true', name="rest") is False
+    assert has_live_tool_result(msgs, needle="正文") is False
+
+
+def test_live_tool_result_filters_by_name_and_role():
+    from infrastructure.ai.tool_compaction import has_live_tool_result
+
+    msgs = [
+        _tool_msg("call_1", "结果里有正文", name="recall_tool_result"),
+        {"role": "assistant", "content": "assistant 的正文不算工具结果"},
+    ]
+    assert has_live_tool_result(msgs, needle="正文") is True
+    assert has_live_tool_result(msgs, needle="正文", name="rest") is False
+    assert has_live_tool_result(msgs, needle="正文", name="recall_tool_result") is True
+    assert has_live_tool_result(msgs, needle="不存在") is False

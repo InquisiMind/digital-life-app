@@ -122,6 +122,10 @@ _DYNAMIC_SOURCES = {
     # weight 1.6→0.5, threshold 0.12→0.28 (只召回高度相似的对话)。
     # decay 72h→48h (老对话更快衰减出候选池)
     "conversation": {"threshold": 0.55, "decay_hours": 48},
+    # 复述经历（2026-12-10）：小满自己复述的现场事走经历层。认知白名单之外
+    # （cognition_only 不召回它），显式检索/深挖可查；比原话 conversation 衰减
+    # 稍慢（复述本身是清洗过的信号，比原始对话更值得留几天）
+    "restate": {"threshold": 0.55, "decay_hours": 96},
     # digest 类: 早期 weight=2.0 让所有 digest 都排前面
     # 但 587/1159 条 digest 是 <150 字的骨架摘要(无 LLM 总结干货),
     # 高 weight + 低阈值 = 大量低质 digest 占据召回 top → 召回"有结果但没价值"

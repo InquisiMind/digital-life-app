@@ -293,13 +293,18 @@ def test_passive_gate_allows_entity_or_lexical_evidence(store: dict[str, Any]) -
 
 
 def test_passive_gate_is_wired_into_injection() -> None:
-    """_inject_entity_recall 必须走 _passive_recall_allowed，不许退回「无实体一刀切」。"""
+    """_inject_entity_recall 必须走 _passive_recall_allowed，不许退回「无实体一刀切」。
+
+    2026-12-11 起闸的输入是 _gate_text（=combined_all + 查询特征词）——
+    特征车道要在闸前消费，否则口语短句（无实体无词面交集）永远进不来。
+    """
     import inspect
 
     from infrastructure.ai.agent import AIAgent
 
     src = inspect.getsource(AIAgent._inject_entity_recall)
-    assert "_passive_recall_allowed(combined_all, entities)" in src
+    assert "_passive_recall_allowed(_gate_text, entities)" in src
+    assert "_gate_text = combined_all" in src, "闸文本必须以 combined_all 为底"
     assert "if not entities:" not in src, "实体闸退回了一刀切"
     assert "if not memories:" not in src, "「实体索引无记忆→放弃」的第二道硬门又回来了"
 

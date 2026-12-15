@@ -408,14 +408,17 @@ def _seed_state_db(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> li
     base = time.time() - 300
     stamps = [base + 1, base + 2, base + 3]
     for idx, ts in enumerate(stamps, start=1):
+        # 2026-12-11 写入分离：user 行不再入库 → 种子用 assistant 结论行
+        # （"结论"开头过过程话闸）。本文件锁的是索引机制（时间戳/无向量落库），
+        # 不是角色准入。
         content = (
-            f"主人交代第{idx}件事：把本周的数据拉取进展整理成文档，包含每天拉取的条数和份数，"
+            f"结论第{idx}件事：本周的数据拉取进展已整理成文档，包含每天拉取的条数和份数，"
             "并在文档末尾附上每一天的明细表格和异常说明，方便会上直接过一遍，明天上午开会前发到项目群。"
         )
         assert len(content) >= 80, "对话切片的入库门槛是 80 字，测试语料不能低于它"
         db.execute(
             "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
-            ("sess-conv", "user", content, ts),
+            ("sess-conv", "assistant", content, ts),
         )
     db.commit()
     db.close()

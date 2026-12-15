@@ -370,6 +370,14 @@ def _day_test_llm(prompt: str, *, timeout: float = 60, **_) -> str:
     return "当日合并稿"
 
 
+_NARRATIVE_ONLY = "## 别人说了什么\n- 周报整理\n\n## 干了什么\n发了周报\n\n## 踩坑与修复\n无\n\n## 重要新事实\n无\n\n## 没做完\n无"
+
+
+def _segment_review_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+    """段回顾（合并协议）：五节叙事 + ===笔记=== + 笔记段。"""
+    return _NARRATIVE_ONLY + "\n===笔记===\n不需要记"
+
+
 def test_slot_no_merge_below_absorb_threshold(
     store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -724,3 +732,155 @@ def test_fts_drift_self_heals_on_cleanup(
         "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?",
         (fts_mod.tokenize_for_fts("别的切片"),),
     ).fetchall() == []
+
+
+# ── 模型失败不写降级内容（2026-12-11 zhp：失败可以不写入，不要写垃圾进去）────
+# 此前三处拿非模型内容顶上：段叙事失败→规则骨架（还进向量/实体索引）；时段摘要
+# 失败→空壳行并把折叠标成「已吸收」（细节从此不再进任何一层）；全文压缩某块
+# 失败→拿那一块的原文首尾顶上。现在：模型没写出来就是没有，等下次再写。
+
+
+def _boom_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+    raise RuntimeError("429 Too Many Requests")
+
+
+def _segment_session(store: dict[str, Any], session_id: str) -> Any:
+    """有信息量的会话（≥30s、≥3 次工具调用、助手说过话），过得了段叙事的两道闸。"""
+    sdb = _make_session(store, session_id)
+    first = sdb.append_message(session_id, "user", content="帮我把周报整理一下")
+    sdb.append_message(
+        session_id, "assistant", content="我先把周报发给你",
+        tool_calls=[{"function": {"name": "send_message",
+                                  "arguments": json.dumps({"text": "周报已发"})}}],
+    )
+    sdb.append_message(session_id, "tool", content="ok", tool_name="send_message")
+    sdb._conn.execute("UPDATE messages SET timestamp = timestamp - 60 WHERE id = ?", (first,))
+    sdb._conn.execute("UPDATE sessions SET tool_call_count = 3 WHERE id = ?", (session_id,))
+    sdb._conn.commit()
+    return sdb
+
+
+def test_segment_narrative_not_written_when_llm_fails(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """段叙事：模型失败 → 这一段不落叙事、不进索引；模型恢复后下一次照常生成。"""
+    cons = store["cons"]
+    sid = "tx_message_0101_0900_nofb01"
+    sdb = _segment_session(store, sid)
+    assert cons._should_generate_segment(sdb, sid), "夹具要先过得了极短会话闸，否则下面是空断言"
+    indexed: list = []
+    monkeypatch.setattr(cons, "_index_digest_to_vectors", lambda *a, **k: indexed.append(a))
+
+    db = cons._get_db()
+    try:
+        monkeypatch.setattr(cons, "_llm_call_hook", _boom_llm)
+        assert cons._generate_all_segment_narratives(sdb, sid, db) == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM memory_layers WHERE layer='segment'"
+        ).fetchone()[0] == 0, "模型失败不该落一份「叙事生成失败」的骨架"
+
+        monkeypatch.setattr(cons, "_llm_call_hook", _segment_review_llm)
+        assert cons._generate_all_segment_narratives(sdb, sid, db) == 1
+        row = db.execute(
+            "SELECT llm_summary, fallback FROM memory_layers WHERE layer='segment'"
+        ).fetchone()
+    finally:
+        db.close()
+    assert row["llm_summary"] == _NARRATIVE_ONLY and row["fallback"] == 0
+    assert indexed == [], "这个函数只写叙事，索引在调用方——失败时更不该有东西可索引"
+
+
+def test_slot_not_written_when_llm_fails_then_merged_after_recovery(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """时段摘要：模型失败 → 不产行、折叠保持未吸收；模型恢复后当场合并，一段不少。"""
+    cons = store["cons"]
+    monkeypatch.setattr(cons, "_now_dt_hook", _slot_now)
+    db = cons._get_db()
+    try:
+        for i in range(7):
+            _insert_fold(db, f"s#{i}", _slot_now(14))
+        db.commit()
+
+        assert cons._update_slot_summaries(db, _slot_now(), _boom_llm) == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM memory_layers WHERE layer='slot'"
+        ).fetchone()[0] == 0, "模型失败不该写一行没有摘要的空壳"
+
+        assert cons._update_slot_summaries(db, _slot_now(), _slot_test_llm) == 1
+        row = db.execute(
+            "SELECT llm_summary, parent_ids FROM memory_layers WHERE layer='slot'"
+        ).fetchone()
+    finally:
+        db.close()
+    assert row["llm_summary"] == "时段合并稿"
+    assert len(json.loads(row["parent_ids"])) == 7
+
+
+def _three_block_material() -> str:
+    return "\n".join(f"块{i}号" + "甲" * 9000 for i in range(3))   # 每行自成一块
+
+
+def test_full_summary_is_nothing_when_any_chunk_fails() -> None:
+    """全文压缩：任一块小结失败 → 整份不成立（None），不拿那一块的原文首尾顶上。"""
+    from domain.memory.memory.summaries import consolidation_runtime as cons
+
+    def flaky_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+        if "块1号" in prompt:
+            raise RuntimeError("429 Too Many Requests")
+        return f"小结:{prompt[:6]}"
+
+    out = cons._summarize_full_conversation(
+        _three_block_material(), flaky_llm,
+        single_prompt_builder=lambda m: f"单趟:{m[:6]}",
+        reduce_prompt_builder=lambda m: f"归并:{m[:30]}",
+    )
+    assert out is None
+
+
+def test_full_summary_keeps_chunk_briefs_when_only_reduce_fails() -> None:
+    """只有合并那一步失败：各块小结按序拼接——全是模型写的，照常返回。"""
+    from domain.memory.memory.summaries import consolidation_runtime as cons
+
+    def flaky_llm(prompt: str, *, timeout: float = 60, **_) -> str:
+        if prompt.startswith("归并:"):
+            raise RuntimeError("429 Too Many Requests")
+        return "这一块的小结"
+
+    out = cons._summarize_full_conversation(
+        _three_block_material(), flaky_llm,
+        single_prompt_builder=lambda m: f"单趟:{m[:6]}",
+        reduce_prompt_builder=lambda m: f"归并:{m[:30]}",
+    )
+    assert out == "[段1] 这一块的小结\n[段2] 这一块的小结\n[段3] 这一块的小结"
+
+
+def test_day_digest_not_overwritten_when_llm_fails(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """日摘要：模型失败 → 不写也不覆盖已有摘要（此前用只有关键词的空壳顶掉上一版）。"""
+    cons = store["cons"]
+    db = cons._get_db()
+    try:
+        db.execute(
+            "INSERT OR REPLACE INTO memory_layers "
+            "(layer, period, digest, llm_summary, start_time, end_time, parent_ids, created_at) "
+            "VALUES ('slot', ?, ?, ?, ?, ?, '[]', ?)",
+            (f"{_SLOT_DATE}#下午", f"{_SLOT_DATE} 下午: 骨架", "下午发了文件给张",
+             _slot_now(14).timestamp(), _slot_now(16).timestamp(), time.time()),
+        )
+        db.commit()
+        assert cons._generate_day_digest(db, _SLOT_DATE, _day_test_llm) is not None
+        before = db.execute(
+            "SELECT llm_summary, created_at FROM memory_layers WHERE layer='day'"
+        ).fetchone()
+
+        assert cons._generate_day_digest(db, _SLOT_DATE, _boom_llm) is None
+        after = db.execute(
+            "SELECT llm_summary, created_at FROM memory_layers WHERE layer='day'"
+        ).fetchone()
+    finally:
+        db.close()
+    assert before["llm_summary"] == "当日合并稿"
+    assert after["llm_summary"] == before["llm_summary"], "模型失败不该顶掉已有的日摘要"
+    assert after["created_at"] == before["created_at"]

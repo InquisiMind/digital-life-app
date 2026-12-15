@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any, Literal
@@ -34,6 +35,15 @@ from domain.memory.memory.recall.unified import fts
 from domain.memory.memory.recall.unified.slice import horizon_for_source
 
 logger = logging.getLogger("domain.memory.recall.unified")
+
+
+def _cosine_primary_enabled() -> bool:
+    """显式检索道余弦主序灰度（DL_RECALL_COSINE_PRIMARY=1；默认关=全链零行为）。
+
+    只在 cognition_only=False（recall_memory 显式检索/深挖）生效——撤回证据
+    （signal_path_run4）测的是被动注入道，LME 18.2→79.5 测的是显式检索形态，
+    两道分开灰度。开关由 zhp 亲自拨（2026-12-10 口径）。"""
+    return os.environ.get("DL_RECALL_COSINE_PRIMARY") == "1"
 
 # RRF 常数 + 预算
 # k=5 让分数阶梯化更强: rank=0 → 0.17, rank=1 → 0.14, rank=2 → 0.11
@@ -205,8 +215,11 @@ def _route_lexical(query: str, *, limit: int, passive: bool = False) -> list[dic
             rows = db.execute(
                 # 这里读的是排序要用的静态字段；激活度（运行时热信号）不参与排序。
                 # V6 #7: 加 created_at 透传给 render_breadcrumbs
+                # 2026-12-11: 加 payload —— 特征车道（features_lane.feature_rerank）
+                # 要在同步词法道就地拿到记忆特征做结构对撞。
                 f"""SELECT id, source, text, phase, freshness, horizon,
-                          cognition_state, derived_from, entity_links, created_at
+                          cognition_state, derived_from, entity_links, created_at,
+                          payload
                    FROM chunks WHERE id IN ({placeholders})""",
                 ids,
             ).fetchall()
@@ -221,6 +234,7 @@ def _route_lexical(query: str, *, limit: int, passive: bool = False) -> list[dic
                     "derived_from": r["derived_from"] or "[]",
                     "entity_links": r["entity_links"] or "[]",
                     "created_at": float(r["created_at"] or 0),  # V6 #7
+                    "payload": r["payload"],
                 }
                 for r in rows
             }
@@ -250,6 +264,8 @@ def _route_lexical(query: str, *, limit: int, passive: bool = False) -> list[dic
                         if meta.get("horizon") in ("short", "long")
                         else horizon_for_source(meta.get("source", ""))),
             "meta_created_at": meta.get("created_at", 0),  # V6 #7
+            # 特征车道对撞用（同步词法道就地可算，零网络）
+            "meta_payload": meta.get("payload"),
             "_route": "lexical",
         })
     return out
@@ -370,7 +386,12 @@ def _rrf_fuse(
                     "payload": c.get("payload") or c.get("meta_payload"),
                     # V6 #6: 透传 created_at 给 render_breadcrumbs 显示认知年龄
                     "created_at": c.get("created_at") or c.get("meta_created_at", 0),
+                    # 余弦主序灰度用：向量路名次（1/(k+rank+1)，名次越前越大；
+                    # 未进向量路=0 排在所有向量命中之后）。lab ml_recall v2.1 同款。
+                    "_vec_rank": 0.0,
                 }
+            if route_name == "vector" and fused[key]["_vec_rank"] == 0.0:
+                fused[key]["_vec_rank"] = contribution
             fused[key]["rrf_score"] += contribution
             fused[key]["routes"].append(route_name)
             fused[key]["max_route_score"] = max(
@@ -415,6 +436,7 @@ _SOURCE_LABELS = {
     "work": "工作",
     "goals": "目标",
     "plans": "计划",
+    "restate": "复述经历",
 }
 
 
@@ -544,6 +566,7 @@ def unified_recall(
     center_time: float | None = None,
     horizon: str | None = None,
     routes: set[str] | None = None,
+    query_features: dict | None = None,
 ) -> list[dict]:
     """统一记忆检索入口。详见模块 docstring。
 
@@ -563,6 +586,11 @@ def unified_recall(
 
     horizon 存续层 (2026-11-15 zhp 统一规划): 'short'=只召回短期记忆(现场事实/
       临时状态/经历), 'long'=只召回长期记忆(知识/规则/教训), None=两层都召回。
+
+    query_features (2026-12-11 zhp 特征回忆): 查询侧特征 dict（六维+结构+上位，
+      由 features_lane 上一轮异步抽好）。给了就在终排前与候选的 payload["features"]
+      对撞加成（feature_overlap；结构相似四档），None=零行为。不进同步道热路径
+      ——抽特征本身是异步的，这里只做本地匹配。
 
     返回 list[dict]（按相关度排好序，至多 _MAX_RESULTS 条；文本预算由 render_breadcrumbs 管）:
       chunk_id, text, source, source_kind, rrf_score, routes[],
@@ -608,13 +636,25 @@ def unified_recall(
     routes_raw: dict[str, list[dict]] = {}
 
     _is_passive = budget_kind == "passive"
+    _qf_terms = ""
+    if query_features:
+        try:
+            from domain.memory.memory.recall.unified.features import render_feature_terms
+
+            _qf_terms = render_feature_terms(query_features, cap=8)
+        except Exception:
+            _qf_terms = ""
 
     def _run_vector():
         _incl_obs = center_time is not None  # P4: center_time 需要召回已被 supersede 的旧认知
         # recall_structured 按 200 字切片计预算：_ROUTE_DEPTH 条 = _ROUTE_DEPTH × 200
         return _filter_cognition(_route_vector(query, extra_context=extra_context, max_chars=_ROUTE_DEPTH * 200, include_obsolete=_incl_obs))
     def _run_lexical():
-        return _filter_cognition(_route_lexical(query, limit=_ROUTE_DEPTH, passive=_is_passive))
+        # 特征词混进词法查询（zhp 12-11「对问题抽象成特征再匹配」；实验室实测
+        # 有效形态见 results/signature_axis_eval.json：换实体同操作 10 题，纯字面
+        # 0/10，特征词混入 6/10）。只在调用方给了 query_features 时生效。
+        _q = f"{query} {_qf_terms}".strip() if _qf_terms else query
+        return _filter_cognition(_route_lexical(_q, limit=_ROUTE_DEPTH, passive=_is_passive))
 
     route_defs: dict[str, Any] = {}
     _selected = routes or {"vector", "lexical"}
@@ -812,6 +852,18 @@ def unified_recall(
                 "scene_mult": weight_multiplier(cand_source, scene),
             }
 
+    # 特征车道（zhp 2026-12-11「对问题抽象成特征再匹配」）：查询特征（上一轮
+    # 异步抽好的，features_lane）与候选自带的记忆特征对撞——结构相似四档见
+    # features.feature_overlap。纯本地零网络；默认关（开关在 agent 侧消费，
+    # 这里只在传入 query_features 时生效=零行为）。
+    if query_features:
+        try:
+            from domain.memory.memory.recall.unified.features_lane import feature_rerank
+
+            feature_rerank(list(final_pool.values()), query_features)
+        except Exception as _fe:
+            logger.debug("feature rerank failed (skipped): %s", _fe)
+
     # 排序:final_score 为主。
     # ⚠ 2026-12-10 曾试「余弦主序」（v2.1，LME 实验室 18.2→79.5 同款）并在
     # 认知轴基准（eval_signal_path 37 题）复测：hit@6 24.3→21.6、金标"语音链路
@@ -819,11 +871,23 @@ def unified_recall(
     # 不同的总账）回退，两轴打架；产线被动注入 90% 流量走认知池，故撤回。
     # 证据留档 results/signal_path_run4_post_facade_fix.log；按问题类型选主序
     # （行为问题余弦先/字面证据先）为后续机制议题，勿再无对照上线。
-    sorted_pool = sorted(
-        final_pool.values(),
-        key=lambda x: x.get("final_score", 0.0),
-        reverse=True,
-    )
+    #
+    # 2026-12-10 晚按道分流灰度（DL_RECALL_COSINE_PRIMARY=1，默认关）：撤回证据
+    # 测的是被动注入道（cognition_only=True，90% 流量走认知池）；LME 18.2→79.5
+    # 测的是显式检索形态（lab recall()）。两道分开：灰度只在 cognition_only=False
+    # （recall_memory 显式检索/深挖）生效——向量路名次做主序键（lab v2.1 同款
+    # 1/(k+rank+1)），final_score 降为同层次序修正；被动注入道排序一字不动。
+    if _cosine_primary_enabled() and not cognition_only:
+        sorted_pool = sorted(
+            final_pool.values(),
+            key=lambda x: (-x.get("_vec_rank", 0.0), -x.get("final_score", 0.0)),
+        )
+    else:
+        sorted_pool = sorted(
+            final_pool.values(),
+            key=lambda x: x.get("final_score", 0.0),
+            reverse=True,
+        )
 
     # P4 时序感知: center_time 过滤 — 只保留该时刻有效的认知
     if center_time is not None:

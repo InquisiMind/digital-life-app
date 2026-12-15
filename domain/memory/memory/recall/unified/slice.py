@@ -198,6 +198,9 @@ _BASELINES: dict[str, dict[str, Any]] = {
     "journal":           {"phase": "experience", "source_kind": "narrative",      "authority": 0.5, "permanence": 0.3},
     "notes":             {"phase": "experience", "source_kind": "scratchpad",     "authority": 0.3, "permanence": 0.2},
     "conversation":      {"phase": "experience", "source_kind": "conversation",   "authority": 0.5, "permanence": 0.3},
+    # 复述经历（2026-12-10 zhp「这个是经历类的东西」）：小满自己复述的现场事，
+    # 短期层、靠新鲜度淡出；长期结论才走 knowledge 认知。（restater.py）
+    "restate":           {"phase": "experience", "source_kind": "restate",        "authority": 0.5, "permanence": 0.3},
     "digest_session":    {"phase": "experience", "source_kind": "digest",         "authority": 0.6, "permanence": 0.3},
     "digest_segment":    {"phase": "experience", "source_kind": "digest",         "authority": 0.6, "permanence": 0.3},
     "digest_day":        {"phase": "experience", "source_kind": "digest",         "authority": 0.7, "permanence": 0.5},

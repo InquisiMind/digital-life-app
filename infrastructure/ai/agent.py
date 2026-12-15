@@ -95,25 +95,21 @@ def _passive_recall_allowed(text: str, entities: list[str]) -> bool:
     return bool(fts_search(text, limit=5))
 
 from infrastructure.ai.toolcall_adapters import normalize_inbound_tool_calls
+from infrastructure.ai.tool_compaction import (
+    TOOL_CALLS_COMPACT_WHITELIST,
+    is_real_tool_call,
+    render_tool_call_args_pointer,
+    render_tool_pointer,
+    resolve_depths,
+)
 from infrastructure.config import get_runtime_home
 from interfaces.tools.registry import registry
 
 logger = logging.getLogger(__name__)
 
-# ── tool_calls 压缩白名单 (旧轮的这些工具参数不压缩, 保留完整) ──
-# 理由: 这些工具的入参内容对 agent 回看有持续价值——发了什么消息、写了什么认知、
-# 留了什么 mental_context。压了会导致 agent 丢失"我之前做过什么"的记忆。
-# 不在白名单的工具 (execute_code/terminal/feishu_call/sense_* 等) 入参执行完即过期,
-# 压成指针即可, 需要原文时调 recall_tool_result。
-TOOL_CALLS_COMPACT_WHITELIST: frozenset[str] = frozenset({
-    # ── sys 环境注入 (每轮重新注入, 旧值有参考价值) ──
-    "my_context", "social_context", "experience_stream", "entity_recall",
-    "wake_signal", "schedule", "workspace", "social_feed",
-    "system_context", "sense_status", "sense_schedule",
-    # ── 写操作 (agent 要回看"我做了什么") ──
-    "send_message", "rest", "add_cognition", "record_thought",
-    "update_cognition", "register_tool", "register_skill",
-})
+# 工具上下文压缩的三层常量/指针渲染已迁到 infrastructure.ai.tool_compaction
+# （2026-12-10：经历流 T0 预算要和执行侧用同一把尺子量压缩后形态）。
+# 本文件只保留实例方法薄壳，避免行为分叉。
 
 
 class ChatCancelled(Exception):
@@ -373,6 +369,10 @@ class AIAgent:
 
         _t_entry = _t.monotonic()   # 唤醒前置段计时起点（段号推进/消息装配/落库）
         session_id = self.session_id or task_id or "adhoc"
+        # 模型可见上下文的发布口令（2026-12-12）：_chat 每次把压缩、清洗后真正
+        # 发给模型的 messages 按这个 id 发布（runtime_context.set_model_context），
+        # 工具分派用的也是它——rest 据此判断睡前提示卡是否还在模型的上下文里。
+        self._model_ctx_session_id = session_id
         # T-w 阶段纪要（批2）：wake 域状态随 wake 清零。生成线程若跨 wake
         # 才落账会在这里被丢弃——纪要只服务本 wake 的组装，原文永在 DB，
         # 段叙事照常接管（一个 fold 一生，不重复留形态）。
@@ -510,8 +510,39 @@ class AIAgent:
         _event_budget = max_iters
         _soft_warned = False
         _hard_budget = 0
+        # 轮次天花板提醒锚（2026-12-14 zhp「提醒出来也行」）：事件预算会随消费
+        # 重置，真正砍死循环的是绝对轮次 range()——提醒锚在它身上，双段
+        # （剩 20 轮/剩 5 轮）各提醒一次，模型自己收尾（rest 带进度），硬截断
+        # 只兜底。AGENT_LOOP_REMINDER=off 可整体关掉（回退=现状）。
+        _loop_reminder_stage = 0
 
         for iteration_idx in range(max_iters + HARD_LIMIT_AFTER_SOFT + 10):
+            # ── 轮次天花板提醒（12-14 晚 18:52 实案：230 轮触顶裸退出，模型
+            #    干到一半被砍毫不知情）────────────────────────────────────
+            _loop_left = (max_iters + HARD_LIMIT_AFTER_SOFT + 10) - iteration_idx
+            _stage = 2 if _loop_left <= 5 else (1 if _loop_left <= 20 else 0)
+            if _stage > _loop_reminder_stage and os.environ.get(
+                    "AGENT_LOOP_REMINDER", "on").strip().lower() not in ("off", "0", "false"):
+                _loop_reminder_stage = _stage
+                if _stage == 1:
+                    _rem = (f"⏳ 系统提醒：本轮唤醒已执行 {iteration_idx} 轮，约 20 轮后"
+                            "到硬上限。请在接下来几轮内收尾——调 rest 休息并在 "
+                            "mental_context 留下进度（未完成的部分醒来会自动续跑），"
+                            "不要再开新的工作面。")
+                else:
+                    _rem = ("⏳ 系统提醒：本轮唤醒只剩最后几轮就到硬上限，现在必须"
+                            "收尾——立即调 rest 休息并在 mental_context 留下进度，"
+                            "不要再开任何新工作。")
+                assistant_msg, tool_msg = self._sys_tool_call("sys_loop_ceiling", _rem)
+                messages.append(assistant_msg)
+                messages.append(tool_msg)
+                if self.audit_ctx is not None:
+                    try:
+                        self.audit_ctx.recall("sys_loop_ceiling", _rem)
+                    except Exception:
+                        pass
+                logger.info("LOOP_CEILING_REMINDER stage=%d iter=%d left=%d",
+                            _stage, iteration_idx, _loop_left)
             # Layer 2（拼）：进新一轮 _chat 前，控制历史 assistant 消息的
             # reasoning_content 可见范围——只保留最近 N 轮的推理，更早的摘掉。
             # 这取代了旧的 _reasoning_history 平面 list + inject 拼接方案——
@@ -625,43 +656,13 @@ class AIAgent:
             if _soft_warned:
                 _hard_budget -= 1
                 if _hard_budget <= 0:
-                    final = "本轮因达到最大执行轮次被系统自动截断。未完成的工作会在下次醒来时继续。"
-                    self._append_message(session_id, "assistant", final)
-                    messages.append({"role": "assistant", "content": final})
-                    self._write_log(messages)
-                    logger.info("Hard cutoff: budget exhausted after soft warning (max_iters=%d, hard=%d)", max_iters, HARD_LIMIT_AFTER_SOFT)
-                    # 截断即休息（无条件）：状态推导认"未到期 timer → resting"，
-                    # PM 侧立刻看到"他没在干活"；到点闹钟自动续跑，看门狗与群
-                    # 消息是两条既有的恢复路径（2026-10-19 车车事故复盘）。
-                    try:
-                        from datetime import timedelta
-                        from domain.lifecycle.alarms import set_alarm
-                        from domain.lifecycle import clock as _clock
-
-                        wake_dt = _clock.beijing_now_dt() + timedelta(minutes=30)
-                        # 进度快照（2026-11-06 042 复盘）：截断续跑最大的浪费是
-                        # 重新确认进度、重新登记截图——把本会话已登记附件直接
-                        # 带进续跑备注，醒来免重建（附件不会过期，直接可看图）
-                        snapshot = self._progress_snapshot(session_id)
-                        set_alarm("timer", _clock.to_storage_iso(wake_dt), payload={
-                            "reason": "轮数上限自动休息",
-                            "mental_context": "达到最大执行轮次自动休息；任务未完成，醒来先读已保存进度续跑"
-                                              + (f"。{snapshot}" if snapshot else ""),
-                        })
-                    except Exception:
-                        logger.debug("hard cutoff rest setup failed", exc_info=True)
-                    try:
-                        from domain.lifecycle.runtime_context import get_current_affair
-                        from domain.lifecycle.affairs.runtime import update_affair, clear_wait_intent
-                        from domain.lifecycle.state_machine import AffairStatus
-
-                        aid = get_current_affair()
-                        if aid:
-                            update_affair(aid, status=AffairStatus.BLOCKED)
-                            clear_wait_intent(aid)
-                    except Exception:
-                        logger.debug("hard cutoff affair update failed", exc_info=True)
-                    return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
+                    # 截断即休息（无条件）——出口统一在 _force_wrap_up（2026-12-14
+                    # 收口：硬截断与 range() 天花板 fallthrough 一本出口）。
+                    return self._force_wrap_up(
+                        session_id, messages, tool_calls_seen,
+                        final="本轮因达到最大执行轮次被系统自动截断。未完成的工作会在下次醒来时继续。",
+                        log_line=(f"Hard cutoff: budget exhausted after soft warning "
+                                  f"(max_iters={max_iters}, hard={HARD_LIMIT_AFTER_SOFT})"))
 
             if not tool_calls:
                 # 中途信号触发"延续 turn"——模型自然结束本轮但事件队列里有新到的
@@ -763,9 +764,17 @@ class AIAgent:
                 # 本轮应答完成后异步跑，不阻塞当前轮；产出供下一轮消费。失败=基线。
                 self._spawn_refiner_if_needed(messages, content)
                 # ── 复述写入小进程（2026-12-10 zhp 原则「记忆=Agent 自己的思绪」）：
-                # 同一时序位的写路慢半边；DL_RESTATE=1 才启用，默认关。
-                from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
-                spawn_restater_if_enabled(self, messages, content)
+                # 2026-12-11 起产线不再 per-turn 触发——复述笔记并入记忆巩固的
+                # 「段回顾」合并调用（consolidation_runtime.review_session：一次
+                # 调用同时写段叙事+笔记，随定时回顾跑）。实验/回滚可把下面两行加回。
+                # from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
+                # spawn_restater_if_enabled(self, messages, content)
+                # ── 查询特征抽取（2026-12-11 zhp「把问题抽象成特征再匹配」的
+                # 查询半边）：异步抽完落盘，下一轮召回对撞用；DL_RECALL_FEATURES=1。
+                from domain.memory.memory.recall.unified.features_lane import (
+                    spawn_query_features_if_enabled,
+                )
+                spawn_query_features_if_enabled(self, messages)
                 return {"final_response": content, "tool_calls": tool_calls_seen, "status": "completed"}
 
             # 防瞎忙：检查本轮所有 tool_call 是否都是 sense-only 类
@@ -991,13 +1000,68 @@ class AIAgent:
                 # 都走 rest 工具，此出口原先绕过钩子 → 线上零触发。语义与 completed
                 # 出口一致：应答完成后异步跑，不阻塞本轮。
                 self._spawn_refiner_if_needed(messages, content)
-                # ── 复述写入小进程（同款时序位；DL_RESTATE=1 才启用，默认关）。
-                from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
-                spawn_restater_if_enabled(self, messages, content)
+                # ── 复述写入小进程（2026-12-11 起并入段回顾，产线不再 per-turn 触发；
+                # 回滚时把下面两行注释去掉即可）。
+                # from domain.memory.memory.recall.unified.restater import spawn_restater_if_enabled
+                # spawn_restater_if_enabled(self, messages, content)
+                # ── 查询特征抽取（同款时序位；DL_RECALL_FEATURES=1 才启用）。
+                from domain.memory.memory.recall.unified.features_lane import (
+                    spawn_query_features_if_enabled,
+                )
+                spawn_query_features_if_enabled(self, messages)
                 return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
-        # for 循环结束（理论上走不到这里——硬截断已经 return）
-        logger.warning("run_conversation: loop exhausted unexpectedly (max_iters=%d)", max_iters)
-        return {"final_response": "执行结束。", "tool_calls": tool_calls_seen, "status": "blocked"}
+        # for 循环结束——2026-12-14 前这里裸退出（无结语、无续跑闹钟，日志还
+        # 假装「执行结束」）：12-14 晚 18:52 实案 write_file 干到一半被砍、任务
+        # 停在半截直到人戳一下。天花板也必须有优雅出口，与硬截断同款收口。
+        return self._force_wrap_up(
+            session_id, messages, tool_calls_seen,
+            final="本轮执行轮次达到上限，我先休息，稍后自动醒来接着干。",
+            log_line=f"Loop ceiling reached: forced wrap-up with auto-resume (max_iters={max_iters})")
+
+    def _force_wrap_up(self, session_id: str, messages: list, tool_calls_seen: list,
+                       *, final: str, log_line: str) -> dict:
+        """轮数到顶的统一出口（2026-12-14 收口：天花板裸退出退役）。
+
+        截断即休息（无条件）：强制结语落库 + 30 分钟自动续跑闹钟（带进度
+        快照——附件/截图已登记的直接带进备注，醒来免重建）+ 事务推回
+        BLOCKED（PM 侧立刻看到「他没在干活」）。硬截断（软提示后硬预算
+        耗尽）与 range() 天花板 fallthrough 都走这里——两套记账一本出口，
+        杜绝「loop exhausted unexpectedly」式的无收尾裸退出（12-14 晚
+        18:52 实案：模型 write_file 干到一半被砍、无结语无闹钟、任务停在
+        半截直到人戳一下）。状态推导认「未到期 timer → resting」；到点
+        闹钟自动续跑，看门狗与群消息是两条既有的恢复路径（2026-10-19
+        车车事故复盘）。
+        """
+        self._append_message(session_id, "assistant", final)
+        messages.append({"role": "assistant", "content": final})
+        self._write_log(messages)
+        logger.info("%s", log_line)
+        try:
+            from datetime import timedelta
+            from domain.lifecycle.alarms import set_alarm
+            from domain.lifecycle import clock as _clock
+
+            wake_dt = _clock.beijing_now_dt() + timedelta(minutes=30)
+            snapshot = self._progress_snapshot(session_id)
+            set_alarm("timer", _clock.to_storage_iso(wake_dt), payload={
+                "reason": "轮数上限自动休息",
+                "mental_context": "达到最大执行轮次自动休息；任务未完成，醒来先读已保存进度续跑"
+                                  + (f"。{snapshot}" if snapshot else ""),
+            })
+        except Exception:
+            logger.debug("force wrap-up rest setup failed", exc_info=True)
+        try:
+            from domain.lifecycle.runtime_context import get_current_affair
+            from domain.lifecycle.affairs.runtime import update_affair, clear_wait_intent
+            from domain.lifecycle.state_machine import AffairStatus
+
+            aid = get_current_affair()
+            if aid:
+                update_affair(aid, status=AffairStatus.BLOCKED)
+                clear_wait_intent(aid)
+        except Exception:
+            logger.debug("force wrap-up affair update failed", exc_info=True)
+        return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
 
     def _strip_old_reasoning(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """摘掉超出 max_rounds 的旧 assistant 消息的 reasoning_content。
@@ -1535,6 +1599,16 @@ class AIAgent:
         # 产出干净头才自愈。因此清洗必须作为最后一道工序，作用于最终 payload。
         with self._stage("sanitize"):
             _sanitize_payload_messages(payload["messages"])
+        # ── 发布模型可见上下文（2026-12-12 zhp）────────────────────────────
+        # 压缩+清洗之后的 payload 就是模型这次真正看到的。工具分派时读它来判断
+        # "某条工具结果还在不在模型的可见上下文里"（rest 睡前提示卡：被压成 {CMP}
+        # 指针 = 模型已看不到卡 → 重新弹卡）。只存行引用，不改 payload。
+        with self._stage("publish_ctx"):
+            _pub_sid = getattr(self, "_model_ctx_session_id", "")
+            if _pub_sid:
+                from domain.lifecycle.runtime_context import set_model_context
+
+                set_model_context(_pub_sid, payload["messages"])
         # ── 图片直传（2026-11-06 ⑤，zhp"直传得看模型类型"）────────────────
         # 本 wake 事件带图片附件 + 型号支持识图（model.vision_inline=auto 按
         # 名单/on 强制/off 关闭）→ 把 wake prompt 那条 user 消息从纯文本
@@ -2748,16 +2822,8 @@ class AIAgent:
     # 压缩：把 >depth 轮以前、且 >min_chars 的 tool 行 content 替换为指针，DB
     # 不动（recall_tool_result 工具查 DB 拿回原文）。
 
-    # 真实 LLM tool_call_id 白名单（厂商格式正则）——与 _is_fake 标记双门校验。
-    # 当前覆盖（DB 实测）：
-    #   - call_-xxx       GLM / StepFun（OpenAI 兼容格式）
-    #   - chatcmpl-xxx    OpenAI 原生 response format
-    # 接入新厂商时若其 tool_call_id 不匹配任一正则，真实调用会被误判为 fake 而
-    # 免疫压缩——加新正则到此即可。
-    _REAL_TOOL_ID_PATTERNS = (
-        re.compile(r"^call_"),
-        re.compile(r"^chatcmpl-"),
-    )
+    # 真实 LLM tool_call_id 白名单/判定已迁 infrastructure.ai.tool_compaction
+    # （本文件保留薄壳给既有调用点/测试）。
 
     def _is_sys_tool_msg(self, m: dict[str, Any]) -> bool:
         """判断是否为 sys_tool 注入（assistant 占位 或 tool result）。
@@ -2773,7 +2839,7 @@ class AIAgent:
         return False
 
     def _is_real_tool_call(self, m: dict[str, Any]) -> bool:
-        """判定一行 tool message 是否为真实 LLM 工具调用。
+        """判定一行 tool message 是否为真实 LLM 工具调用（薄壳，见 tool_compaction）。
 
         双门与逻辑（两者都满足才为真实，任一不满足即视为 fake 免疫）：
           1. tool_call_id 命中白名单正则（已知 LLM 厂商格式）
@@ -2785,41 +2851,23 @@ class AIAgent:
           - 仅用 _is_fake：DB 读回的 messages（_load_prior_messages）不一定
             带这个 marker（schema 没存），白名单兜底识别为真实。
         """
-        if m.get("_is_fake") is True:
-            return False
-        tid = str(m.get("tool_call_id") or "")
-        if not tid:
-            return False
-        return any(p.match(tid) for p in self._REAL_TOOL_ID_PATTERNS)
+        return is_real_tool_call(m)
 
     def _get_tool_history_depth(self) -> int:
         """近端全量窗：最近 N 轮真实 tool 消息一字不动。默认 10（2026-12-08 zhp
         梯度分层：10 轮左右保留全量，保证近期任务无损）。"""
-        try:
-            import os
-            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_HISTORY_DEPTH", "10")))
-        except Exception:
-            return 10
+        return resolve_depths()[0]
 
     def _get_tool_mid_depth(self) -> int:
         """中段边界：full<轮≤mid 走指针+摘要（现状）；轮>mid 远端激省
         （指针海卷行 + 历史 sys 注入过期标记）。默认 20。"""
-        try:
-            import os
-            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_MID_DEPTH", "20")))
-        except Exception:
-            return 20
+        return resolve_depths()[1]
 
     def _get_tool_compact_min_chars(self) -> int:
         """content 字符数低于此值的 tool 行不压（短结果压成指针反而变大）。默认 100。"""
-        try:
-            import os
-            return max(0, int(os.environ.get("DIGITAL_LIFE_TOOL_COMPACT_MIN_CHARS", "100")))
-        except Exception:
-            return 100
+        return resolve_depths()[2]
 
     # 远端激省常量（梯度第三档）
-    _SYS_INJECT_KEEP_CHARS = 600   # 历史 sys 环境注入超此长度才标过期
     _ROLLUP_MIN_RUN = 4            # 连片不足此数不卷（避免微卷行）
 
     def _compact_old_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2828,12 +2876,11 @@ class AIAgent:
         三层压缩（2026-12-08 zhp 梯度分层，不一刀切）：
         1. tool response content → CMP 指针（>full 轮；原有）
         2. assistant tool_calls 参数 → 摘要指针（>full 轮，白名单豁免；原有）
-        3. 远端激省（>mid 轮）：指针海按连片卷成一个伪工具对 +
-           历史 sys 环境注入过期标记
+        3. 远端激省（>mid 轮）：指针海按连片卷成一个伪工具对
 
         条件（AND）：真实 tool 行 且 > full 轮之前。
-        fake（sys_/narrative_/fake_ 前缀）一律跳过（Layer 3 例外：sys 注入
-        按「远端 + 超长」标记，不算入 depth 计数）。
+        fake（sys_/narrative_/fake_ 前缀）一律跳过，永不压缩：sys 是本轮
+        工作面板（slow_ctx，不落库、无原文可召回），narrative 是段叙事。
         """
         depth = self._get_tool_history_depth()
         mid_depth = max(depth, self._get_tool_mid_depth())
@@ -2857,15 +2904,18 @@ class AIAgent:
         if not candidates_to_compress:
             return list(messages)
 
-        # 梯度第三档边界：远端 = mid 轮以前的所有行（含 sys 注入）。
+        # 梯度第三档边界：远端 = mid 轮以前的所有行。
         # 锚 = 第 mid_depth 新的真实行在输入里的下标。
+        # 注意 sys 环境注入不参与远端判定（2026-12-11 zhp）：slow_ctx 自 R1
+        # 起常驻内存不落库，每 wake 的注入块就是**本轮正在用的唯一一份**——
+        # 按轮数把它们当"旧的"标过期，等于打掉自己的待办面板/近期经历/社交
+        # 关系（实测 wake 3307：第 21 轮起 4 块全变墓碑，且 DB 里没有原文、
+        # recall_tool_result 也取不回）。sys 注入永不压缩、永不省略；
+        # 它们的"更新"是每 wake 重新注入一次，不是就地改写。
         far_call_ids: set[str] = set()
         if len(real_tool_indices) > mid_depth:
-            boundary_input_idx = real_tool_indices[-mid_depth]
             for idx in real_tool_indices[:-mid_depth]:
                 far_call_ids.add(str(messages[idx].get("tool_call_id") or ""))
-        else:
-            boundary_input_idx = -1
 
         # ── 收集旧轮 tool_call_id → 工具名映射 (用于关联 assistant 的 tool_calls) ──
         # 一个 assistant 消息的 tool_calls 里有多个调用, 每个有 id;
@@ -2882,19 +2932,6 @@ class AIAgent:
         result: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             role = m.get("role")
-            # ── Layer 3: 远端 sys 环境注入过期标记（价值密度，2026-12-08）──
-            # 旧 wake 的 schedule/workspace/T0 注入对模型只剩噪音（新 wake
-            # 已有新份、经历流已吸收语义），原文永在 DB。
-            if (role == "tool"
-                    and str(m.get("tool_call_id") or "").startswith("sys_")
-                    and boundary_input_idx >= 0 and idx < boundary_input_idx):
-                c = str(m.get("content") or "")
-                if len(c) > self._SYS_INJECT_KEEP_CHARS:
-                    result.append({
-                        **m,
-                        "content": f"[历史唤醒环境注入已过期省略，原文{len(c)}字在库]",
-                    })
-                    continue
             # ── Layer 1: 压缩 tool response content (原有) ──
             if idx in candidates_to_compress and role == "tool":
                 content = str(m.get("content") or "")
@@ -2962,10 +2999,19 @@ class AIAgent:
         混有非远端调用的 assistant 行、带正文的 assistant 行。
         卷行只动 payload，DB 不动；伪对与 segment_narrative 同形（sanitize
         已验证兼容）；id 不入 real 白名单 → 天然免疫后续压缩。
+
+        ⚠ 配对完整性（2026-12-10 晚线上 400 实案）：指针行只有在"它的调用者
+        也在这个连片里"时才允许被卷——否则会出现「调用者留下（带正文不卷）
+        而结果被卷走」→ 悬空 tool_calls → DS 400 "An assistant message with
+        'tool_calls' must be followed by tool messages"（14:41 wake 3216
+        call_24 实证：todo 调用者带正文留在 [21]，其指针结果被并进
+        terminal×3、todo×1 的卷行）。故用 pending 集跟踪：连片内声明过的
+        call id 必须也在连片内收到结果，收不齐就整片原样保留。
         """
         out: list[dict[str, Any]] = []
         run: list[dict[str, Any]] = []
         run_tools: list[tuple[str, str]] = []  # (工具名, tid)
+        run_pending: set[str] = set()  # 连片内已声明未收结果的 tool_call_id
 
         def _is_far_pointer(m: dict[str, Any]) -> bool:
             return (m.get("role") == "tool"
@@ -2982,10 +3028,12 @@ class AIAgent:
                        if isinstance(tc, dict))
 
         def _flush() -> None:
-            nonlocal run, run_tools
+            nonlocal run, run_tools, run_pending
             if not run:
                 return
-            if len(run_tools) < self._ROLLUP_MIN_RUN:
+            # 配对不完整（有调用者没等到结果，或反之）→ 整片原样保留，
+            # 宁可不省这些字符也不能发出非法 payload
+            if len(run_tools) < self._ROLLUP_MIN_RUN or run_pending:
                 out.extend(run)
             else:
                 counts: dict[str, int] = {}
@@ -3012,16 +3060,23 @@ class AIAgent:
                 })
             run = []
             run_tools = []
+            run_pending = set()
 
         for m in rows:
-            if _is_far_caller(m) or _is_far_pointer(m):
+            if _is_far_caller(m):
                 run.append(m)
-                if m.get("role") == "tool":
-                    fn_name = ""
-                    tid = str(m.get("tool_call_id") or "")
-                    # 名字从 result 行 name 字段拿（指针行自带）
-                    fn_name = str(m.get("name") or "?")
-                    run_tools.append((fn_name, tid))
+                for tc in (m.get("tool_calls") or []):
+                    tid = str(tc.get("id") or "") if isinstance(tc, dict) else ""
+                    if tid:
+                        run_pending.add(tid)
+            elif (_is_far_pointer(m)
+                    and str(m.get("tool_call_id") or "") in run_pending):
+                # 只有本连片里声明过的调用，其结果才可并入——孤儿指针 / 调用者
+                # 未被卷的指针都会打断连片（见上方 400 实案）
+                run.append(m)
+                tid = str(m.get("tool_call_id") or "")
+                run_pending.discard(tid)
+                run_tools.append((str(m.get("name") or "?"), tid))
             else:
                 _flush()
                 out.append(m)
@@ -3030,91 +3085,17 @@ class AIAgent:
 
     @staticmethod
     def _render_tool_pointer(m: dict[str, Any], tid: str, name: str) -> str:
-        """生成"已压缩"指针文本——LLM 可直读，并指引它调 recall_tool_result。
+        """生成"已压缩"指针文本——薄壳，实现见 infrastructure.ai.tool_compaction。
 
-        精简设计（每条 ~70-110 chars，含 preview；旧版 182-196 chars）：
-        - 单行紧凑格式 ``{CMP} name=X id=Y pv="…" → recall_tool_result(ID)``
-        - preview 固定保留 ``content[:40]``：实战发现不同 tool 的头部都有用 ——
-          ``terminal`` 是 zsh 错误或命令输出，``sense_file`` 是文件名+正文头，
-          ``send_message`` 是 sent 状态。短到 40 chars 不显著拖 token，但让模型
-          能不调 recall 就粗判"这条工具结果的语义"，避免老去拉原文。
-        - tid 仅出现一次（旧版末尾 recall 重复了一次 tool_call_id）。
-        - 全 ASCII + 单行、无中文前缀。
-
-        历史：旧版 ``[旧工具结果已压缩] name=X id=Y preview="…" (60c)\n→ recall_tool_result(tool_call_id="Y")`` 约 190 chars。
-        精简后 ~70-110 chars，省 ~45%。
-        实测 wake 1752 跨段 85 条指针省 ~9K chars ≈ 4-5K token。
+        估计与执行同源：经历流 T0 预算直接调模块级 render_tool_pointer，
+        两边字符数必须逐字一致，薄壳只做参数适配（测试也按旧签名调）。
         """
-        # preview: 取 content 头 40 chars, 去 newline 收紧
-        raw = str(m.get("content") or "")
-        preview = raw[:40].replace("\n", " ").strip()
-
-        return f"{{CMP}} name={name} id={tid} pv={preview!r} → recall_tool_result({tid})"
+        return render_tool_pointer(name, str(m.get("content") or ""), tid)
 
     @staticmethod
     def _render_tool_call_args_pointer(name: str, args_str: str) -> str:
-        """把旧轮 assistant tool_calls 的入参压成摘要指针。
-
-        和 _render_tool_pointer (压 tool response) 配对:
-        - _render_tool_pointer 压的是 tool 返回结果 (role=tool 的 content)
-        - 本方法压的是 tool 调用入参 (assistant 的 tool_calls.function.arguments)
-
-        格式: {"_cmp": "name key1=val1 key2=val2"} — 短 JSON, 模型能看出做了什么。
-        hint 按工具类型提取关键字段, 不是无脑取第一个:
-          - execute_code: 提取代码里的 import/def/关键函数名 (而非只记长度)
-          - terminal: 提取命令前缀 (curl/git/python/ls 等)
-          - feishu_call: method + path 后缀
-          - sense_*/其他: 第一个有值字段前 30 字
-        """
-        import json as _j
-        import re as _re
-        try:
-            args = _j.loads(args_str) if args_str else {}
-        except Exception:
-            args = {}
-        if not isinstance(args, dict):
-            args = {}
-
-        def _short(s: str, n: int = 30) -> str:
-            return str(s)[:n].replace("\n", " ").strip()
-
-        hint = ""
-        if name == "execute_code":
-            code = str(args.get("code") or "")
-            # 提取 import 行 + def/class 名 + 关键 URL/API 调用
-            imports = _re.findall(r'(?:import|from)\s+(\S+)', code)[:3]
-            defs = _re.findall(r'def\s+(\w+)|class\s+(\w+)', code)[:2]
-            urls = _re.findall(r'https?://\S+', code)[:1]
-            parts = []
-            if urls: parts.append(_short(urls[0], 40))
-            if imports: parts.append(",".join(imports))
-            if defs: parts.append("/".join(d[0] or d[1] for d in defs))
-            hint = " ".join(parts) if parts else f"~{len(code)}c"
-        elif name == "terminal":
-            cmd = str(args.get("command") or "")
-            # 取命令前缀 (第一个词) + 关键参数
-            first_word = cmd.split()[0] if cmd.split() else ""
-            hint = _short(first_word + " " + " ".join(cmd.split()[1:3]), 40)
-        elif name == "feishu_call":
-            method = args.get("method", "")
-            path = str(args.get("path") or "")
-            # path 取最后有意义的一段 (如 values_append)
-            path_tail = path.rstrip("/").split("/")[-1] if path else ""
-            hint = f"{method} {path_tail}".strip()
-        elif name in ("recall_memory", "search_history"):
-            query_fields = []
-            for k in ("query", "subject", "predicate", "keyword"):
-                if args.get(k): query_fields.append(f"{k}={_short(args[k], 25)}")
-            hint = " ".join(query_fields)
-        else:
-            # 通用: 取前 2 个有值字段
-            parts = []
-            for k, v in args.items():
-                if v: parts.append(f"{k}={_short(v, 25)}")
-                if len(parts) >= 2: break
-            hint = " ".join(parts)
-
-        return _j.dumps({"_cmp": f"{name} {hint}".strip()}, ensure_ascii=False)
+        """旧轮 assistant tool_calls 入参摘要指针——薄壳，实现见 tool_compaction。"""
+        return render_tool_call_args_pointer(name, args_str)
 
     def _split_by_wake_boundary(
         self, messages: list[dict[str, Any]]
@@ -4122,6 +4103,35 @@ class AIAgent:
         if len(combined_all.strip()) < 8:
             return  # 纯噪音兜底；真正的"值不值得查"由下面的词法预检判定
 
+        # ── 特征车道（zhp 12-11「把问题抽象成特征再匹配」）：上一轮应答后
+        # 异步抽好的查询特征在此消费。**必须在预检闸之前**——口语短句常常
+        # 既无实体也无词面交集（"帮我把 QQ 音乐暂停一下"：原句 FTS=0），
+        # 特征词（qq音乐/暂停播放）混进去才有词面证据放行；放到闸后消费就
+        # 等于永远是"上一轮的闸"在拦人。DL_RECALL_FEATURES=1 才有货。
+        _query_feats = None
+        try:
+            from domain.memory.memory.recall.unified.features_lane import (
+                consume_pending as _consume_query_feats,
+                features_enabled as _features_enabled,
+            )
+            if _features_enabled():
+                _pf = _consume_query_feats()
+                if _pf:
+                    _query_feats = _pf.get("features")
+        except Exception:
+            logger.debug("query features consume failed", exc_info=True)
+        _gate_text = combined_all
+        if _query_feats:
+            try:
+                from domain.memory.memory.recall.unified.features import (
+                    render_feature_terms as _render_feature_terms,
+                )
+                _gt = _render_feature_terms(_query_feats, cap=8)
+                if _gt:
+                    _gate_text = f"{combined_all} {_gt}"
+            except Exception:
+                pass
+
         try:
             from domain.memory.memory.consciousness.entity_index import (
                 extract_entities_from_context,
@@ -4141,7 +4151,8 @@ class AIAgent:
             self._prefetched_entities = None  # 消费后清空
 
         # 闸：实体命中，或词法预检有证据（_passive_recall_allowed docstring 有改制依据）
-        if not _passive_recall_allowed(combined_all, entities):
+        # 特征词在预检里算证据（_gate_text 与召回查询同口径扩过词）。
+        if not _passive_recall_allowed(_gate_text, entities):
             return
 
         # 不做 entity 级去重——每轮都基于当前上下文重新召回。
@@ -4216,6 +4227,7 @@ class AIAgent:
             # · 向量语义道=后台线程跑（_kick_semantic_recall），结果挂
             #   _pending_semantic_recall，下一轮此处并入。联想注入本来就是背景
             #   浮现，一轮陈旧无伤。
+            # 特征车道：查询特征已在预检闸之前消费（_query_feats），此处直接透传。
             per_turn_hits = unified_recall_many(
                 [turn_text for turn_text, _ in turn_queries],
                 routes={"lexical"},
@@ -4224,6 +4236,7 @@ class AIAgent:
                 budget_kind="passive",
                 cognition_only=True,
                 center_time=_now,
+                query_features=_query_feats,
             )
             # 近期 turn 权重更高, 让真正相关的认知优先浮出
             all_results_map = _merge_turn_hits(turn_queries, per_turn_hits)
@@ -4419,15 +4432,13 @@ class AIAgent:
                 logger.debug("refiner hook: enabled=%s already_spawned=%s (skip)",
                              _enabled, _already)
                 return
-            user_lines: list[str] = []
-            for m in reversed(messages):
-                if m.get("role") != "user":
-                    continue
-                text = (m.get("content") or "").strip()
-                if text and not text.startswith(("⚠️", "[自动联想", "## ──", "🧠")):
-                    user_lines.append(text[:400])
-                if len(user_lines) >= 2:
-                    break
+            # 用户净发言提取（2026-12-10 晚修）：原前缀黑名单抓到的是会话开场
+            # 样板行（今日 69 次 spawned 里 30 次 context=62=样板行长度），语音
+            # 唤醒行又被整条跳过——refiner/restater 拿到的从来不是用户原话。
+            # 统一走 signal.extract_user_net_lines（剥壳+双层+锚点净化）。
+            from domain.memory.memory.recall.unified.signal import extract_user_net_lines
+
+            user_lines = extract_user_net_lines(messages, limit=2)
             if not user_lines:
                 logger.debug("refiner hook: enabled=%s but 0 user lines after filter (skip)",
                              _enabled)
@@ -4672,6 +4683,40 @@ def _sanitize_payload_messages(messages: list[dict[str, Any]]) -> None:
         messages[:] = [m for i, m in enumerate(messages) if i not in orphan_idx]
         logger.warning(
             "payload pairing: pruned %d orphan tool message(s)", len(orphan_idx)
+        )
+
+    # 3. 反向孤儿：assistant.tool_calls 声明了 id 但结果行不在
+    # （2026-12-10 晚线上 400 实案：DS 严格校验 "An assistant message with
+    # 'tool_calls' must be followed by tool messages"——GLM 从不查，DS 一查
+    # 就整 wake 失败）。上面的孤儿剔除只清"无父的结果"，这里清"无结果的调用"：
+    # 逐个 assistant 只看紧邻的 tool 连片（协议要求连续），缺结果的调用从
+    # tool_calls 里摘掉；全缺则连 tool_calls 键一起删，正文原样保留
+    # （content 为 null 时已在上方归一为 ""）。DB 不动，只改这一份 payload。
+    dropped_calls = 0
+    for i, m in enumerate(messages):
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        tcs = [tc for tc in m["tool_calls"] if isinstance(tc, dict)]
+        j = i + 1
+        paired: set[str] = set()
+        while j < len(messages) and messages[j].get("role") == "tool":
+            tid = messages[j].get("tool_call_id")
+            if tid:
+                paired.add(tid)
+            j += 1
+        keep = [tc for tc in tcs if str(tc.get("id") or "") in paired]
+        if len(keep) == len(tcs):
+            continue
+        dropped_calls += len(tcs) - len(keep)
+        if keep:
+            m["tool_calls"] = keep
+        else:
+            m.pop("tool_calls", None)
+    if dropped_calls:
+        logger.warning(
+            "payload pairing: dropped %d unanswered tool_call(s) "
+            "(assistant without tool result — DS would 400)",
+            dropped_calls,
         )
 
 

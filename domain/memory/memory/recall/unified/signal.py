@@ -4,8 +4,18 @@
 - 检索/入库只收净信号：净事实 1.0 / 模型思考 0.8 / 工具净意图 0.7 / 工具净返回 0.5
 - 事件模板信封（"💬 新消息/窗口：/发言："）与工具 schema 骨架用"注册制模板
   反向剥离"通用地剥——模板在 event_registry 一处登记，这里反向解析成前缀
-  正则把净文本切出来；实例级覆写模板由 heartbeat 渲染时经 register_template 注册
+  正则把净文本切出来；实例级覆写模板由 heartbeat 渲染时经 register_template 注册；
+  退役的上一代出厂模板登记在 _RETIRED_TEMPLATES（存量历史不跟着改措辞）
 - 哪些信号值得召回由召回引擎判（权重是先验，不是硬闸）
+
+**改模板措辞会不会剥不掉（zhp 2026-12-11 问）**——三层兜底，不靠人肉记旧文：
+  1. 现行措辞：每次启动从 event_registry 现读（+ 实例覆写运行时注册），改 yaml
+     即自适应；
+  2. 历史措辞：每个见过的模板自动追加进实例盘 append-only 历史
+     （recall_template_history.json），重启后照样认得上一代、上上代；
+  3. 未来措辞：注册表与历史都没命中时，按通用锚点认信封（"💬/窗口："标志 +
+     "发言：…："分行）——改措辞当天就生效，不必等把旧文补进代码。
+  _RETIRED_TEMPLATES 只是历史文件丢了/换实例时的种子，不是唯一来源。
 
 对照实验 results/tool_signal_test.json（experiments/memory-lab）：语音汇报
 场景加一行工具净意图即把通道纪律顶到 rank=1；唤醒信封垫字数开闸实锤
@@ -19,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import string
 import threading
@@ -32,6 +43,7 @@ __all__ = [
     "render_tool_intent",
     "sanitize_tool_result",
     "build_recall_signals",
+    "extract_user_net_lines",
 ]
 
 
@@ -52,12 +64,138 @@ _WRAPPER_MARKERS = (
 )
 
 # 模板 → type_id 注册表（插入序 = 匹配序）；registry 出厂模板启动时灌入，
-# heartbeat 实例覆写经 register_template 运行时追加
+# 退役模板排在其后，heartbeat 实例覆写经 register_template 运行时追加
 _TEMPLATE_TYPE: dict[str, str | None] = {}
 _TEMPLATE_LOCK = threading.Lock()
 _TEMPLATES_LOADED = False
 # 模板 → (前缀正则[含 net 捕获组], 尾部短字面量表)；解析失败缓存 False
 _REGEX_CACHE: dict[str, tuple[re.Pattern[str], tuple[str, ...]] | False] = {}
+
+# ── 退役模板（2026-12-11 补）──
+# 唤醒 user 行按当时的模板逐字落库，存量历史不跟着模板改措辞：出厂模板一改字，
+# 注册表里就只剩新一代，旧记录的壳从此剥不掉——信封字样被当成原话垫进检索
+# query（12-08 点名的病原样复发；改措辞当天的对照实验实测）。
+# 下面只是**种子**：每启动一次，注册表里见到的模板 + 实例覆写都会自动追加进
+# 实例盘的 recall_template_history.json（append-only），换措辞后重启照样认得
+# 上一代；再往外还有 _strip_message_anchor 的通用锚点兜底（从没见过的措辞）。
+_RETIRED_TEMPLATES: tuple[tuple[str, str], ...] = (
+    # message 上一代（~2026-12-11，「私聊」标注版）
+    (
+        "💬 新消息（私聊）。\n窗口：{chat_id}（私聊）\n"
+        "发言：{sender_name}（{sender_id}）：{text}\n{spoken_delay_block}\n{attachments_block}",
+        "message",
+    ),
+    # group_message 上一代（同期，「群聊」「群」标注版）
+    (
+        "💬 群聊有新消息。\n窗口：{chat_name}（{chat_id}，群）\n"
+        "发言：{sender_name}{sender_position}（{sender_id}）：{text}\n"
+        "{spoken_delay_block}\n{_merged_texts_block}\n{attachments_block}",
+        "group_message",
+    ),
+)
+
+# ── 模板历史落盘（2026-12-11 zhp 问"改措辞会不会剥不掉"的第二层）──
+# 见过就记住，append-only：今天改 yaml、明天重启，旧措辞仍在表里。
+_TEMPLATE_HISTORY_NAME = "recall_template_history.json"
+
+
+def _history_path() -> Any:
+    from pathlib import Path
+
+    from infrastructure.config import get_instance_dir
+
+    return Path(get_instance_dir()) / "data" / _TEMPLATE_HISTORY_NAME
+
+
+def _load_template_history() -> dict[str, str | None]:
+    """读实例盘的模板历史；无/坏 → 空表（永不抛）。"""
+    try:
+        p = _history_path()
+        if not p.exists():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): (str(v) if v else None) for k, v in data.items()}
+    except Exception:
+        logger.debug("signal: template history read failed (skip)", exc_info=True)
+    return {}
+
+
+def _remember_template(template: str, type_id: str | None) -> None:
+    """模板追加进历史文件（幂等；原子替换）。失败只记 debug——历史丢了还有锚点层。"""
+    _remember_templates({template: type_id})
+
+
+def _remember_templates(entries: dict[str, str | None]) -> None:
+    """批量追加进历史文件（一次读改写；调用方已持有一致快照）。
+
+    只在实例目录已存在时落盘：测试/脚本环境没有真实实例目录（get_instance_dir
+    回退到某个默认实例），此时静默跳过，不往别人的 data 目录里写文件。
+    """
+    try:
+        p = _history_path()
+        if not p.parent.parent.exists():
+            return  # 实例目录不存在 = 非真实运行环境，不落盘
+        data = _load_template_history()
+        added = {t: tid for t, tid in entries.items()
+                 if isinstance(t, str) and t.strip() and t not in data}
+        if not added:
+            return
+        data.update(added)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+        logger.info("signal: 模板措辞记入历史 %d 条（现共 %d 条）", len(added), len(data))
+    except Exception:
+        logger.debug("signal: template history persist failed", exc_info=True)
+
+# ── 通用消息锚点（2026-12-11 zhp 问"改措辞会不会自适应"的第三层）──
+# 模板/历史都没命中时（措辞刚改、还没重启、换了个从没见过的措辞）：
+# 消息类信封的骨架稳定——"来消息了"的图标行 + 窗口行 + 发言行，发言正文在
+# 最后一个"发送人（id）："之后。按骨架认，不比字面。误伤控制：必须同时见到
+# 图标行的头和 发言 行，才认定为消息信封。
+_MSG_HEADS = ("💬", "📩", "📨", "✉️", "🗨️")
+_SPEECH_LINE = re.compile(r"^发言[：:]\s*(?P<who>.+?)[：:]\s*(?P<net>.*)$")
+
+
+def _strip_message_anchor(text: str) -> str | None:
+    """按消息信封骨架剥净文本；骨架不完整返回 None。永不抛。
+
+    识别的形态（措辞不限，只认骨架）：
+        <任意图标行：💬 / 📩 / …>
+        <任意窗口行：窗口：…>
+        <发言行：发言：发送人（id）：正文>
+        [可空 block 行 / wrapper 尾]
+    正文之后的其余行原样保留（多条消息合并送达时发言行后面可能还有内容）。
+    """
+    try:
+        lines = text.split("\n")
+        head_i = next((i for i, ln in enumerate(lines)
+                       if ln.strip().startswith(_MSG_HEADS)), -1)
+        if head_i < 0:
+            return None
+        speech_i = -1
+        quoted: list[str] = []
+        for i in range(head_i + 1, len(lines)):
+            m = _SPEECH_LINE.match(lines[i].strip())
+            if m:
+                speech_i = i
+                quoted.append((m.group("net") or "").strip())
+                break
+        if speech_i < 0:
+            return None
+        for ln in lines[speech_i + 1:]:
+            if any(mk in ln for mk in _WRAPPER_MARKERS):
+                continue
+            if ln.strip():
+                quoted.append(ln.strip())
+        net = "\n".join(q for q in quoted if q).strip()
+        return net or None
+    except Exception:
+        logger.debug("signal: message anchor strip failed (fallback)", exc_info=True)
+        return None
+
 
 # ── 结构化锚点信封（2026-12-10 傍晚补，评审建议"模板追不上就按锚点识别"）──
 # 线上两类高频壳不来自事件注册表（模板循环 0/1534 全失配，见
@@ -114,15 +252,23 @@ def _strip_anchored(text: str) -> str | None:
 
 def register_template(template: str, type_id: str | None = None) -> None:
     """注册运行时才出现的模板（heartbeat 实例级 prompts_override 不在出厂
-    注册表里——见 heartbeat._resolve_event_template）。幂等。"""
+    注册表里——见 heartbeat._resolve_event_template）。幂等。
+
+    除了进内存表，还追加进实例盘历史：实例覆写一改，上一代措辞仍能从历史里
+    兜住存量记录（2026-12-11）。
+    """
     if not isinstance(template, str) or not template.strip():
         return
+    new = False
     with _TEMPLATE_LOCK:
         if template not in _TEMPLATE_TYPE:
             _TEMPLATE_TYPE[template] = type_id
+            new = True
             logger.info(
                 "signal: runtime template registered%s", f" ({type_id})" if type_id else ""
             )
+    if new:
+        _remember_template(template, type_id)
 
 
 def _load_registry_templates() -> None:
@@ -130,6 +276,10 @@ def _load_registry_templates() -> None:
 
     懒 import 对齐 agent.py 的方法内 import 惯例，避免 domain.lifecycle ↔
     domain.memory 模块级 import 环。
+
+    三层来源（2026-12-11 zhp 问"改措辞会不会剥不掉"）：
+      出厂注册表现读 → 退役种子 _RETIRED_TEMPLATES → 实例盘历史文件。
+    现读打头保证"现行措辞优先命中"；历史里还留着上一代/上上代，重启不会丢。
     """
     global _TEMPLATES_LOADED
     if _TEMPLATES_LOADED:
@@ -143,7 +293,20 @@ def _load_registry_templates() -> None:
             if template:
                 with _TEMPLATE_LOCK:
                     _TEMPLATE_TYPE.setdefault(template, definition.type_id)
-        logger.info("signal: %d event templates loaded from registry", len(_TEMPLATE_TYPE))
+            # 退役模板排在出厂模板之后：现行措辞优先命中，旧记录兜底仍剥得掉
+            with _TEMPLATE_LOCK:
+                for retired, type_id in _RETIRED_TEMPLATES:
+                    _TEMPLATE_TYPE.setdefault(retired, type_id)
+        # 历史文件（appended by _remember_template）——再往后排
+        for template, type_id in _load_template_history().items():
+            with _TEMPLATE_LOCK:
+                _TEMPLATE_TYPE.setdefault(template, type_id)
+        logger.info("signal: %d event templates loaded from registry",
+                    len(_TEMPLATE_TYPE))
+        # 把本次见到的全部措辞一次性写进历史（现读的、退役的、历史的都在里面）
+        with _TEMPLATE_LOCK:
+            known = dict(_TEMPLATE_TYPE)
+        _remember_templates(known)
     except Exception as exc:
         logger.debug("signal: event_registry unavailable, envelope strip degraded: %s", exc)
 
@@ -216,9 +379,11 @@ def _build_regex(template: str) -> tuple[re.Pattern[str], tuple[str, ...]] | Fal
 def strip_envelope(text: str) -> tuple[str, str | None]:
     """事件模板信封反向剥离：剥掉唤醒样板，返回 (净文本, 事件类型|None)。
 
-    - 匹配任一已知模板（出厂注册表 + heartbeat 注册的实例覆写）
-    - 未匹配 / 解析失败 / 空文本 → (原文, None)，永不抛
-    - 纯元数据信封（无内容字段）净文本≈空，由调用方长度闸滤掉
+    三层（zhp 2026-12-11："模板变更之后不会自适应么？"）：
+      1. 模板循环——现行注册表措辞 + 实例覆写 + 实例盘历史措辞；
+      2. 消息骨架锚点——措辞从没见过的消息信封，按"图标行 + 发言："认；
+      3. 结构化锚点——静默块 / 会话中途注入块。
+    全都没命中 → (原文, None) 原样返回，永不抛。
     """
     if not isinstance(text, str) or not text.strip():
         return (text or "", None)
@@ -260,7 +425,100 @@ def strip_envelope(text: str) -> tuple[str, str | None]:
             logger.debug("signal: envelope stripped (type=%s, %d→%d chars)",
                          tid, len(text), len(net))
         return (net, tid)
+    # 第三层：措辞没见过（刚改 yaml 还没重启 / 历史文件缺条目）→ 按骨架认
+    net = _strip_message_anchor(text)
+    if net is not None:
+        logger.info("signal: 未登记措辞按消息骨架剥出净文本（建议检查模板历史）")
+        return (net, None)
     return (text, None)
+
+
+# ───────────────── 用户净发言提取（订阅钩子共用，2026-12-10 晚）─────────────────
+
+# 线上实测（refiner 今日 69 次 spawned 里 30 次 context=62 字符）：钩子原来只按
+# 前缀过滤样板行，抓到的是 scheduler 的会话开场导读
+# "（会话开场：以下先是我的稳定背景快照——…）"——两次都命中，去重后只剩它，
+# 真实用户发言被挤掉。语音唤醒行（"## ── ↓ 当下事件 ↓ ──"）同样被前缀过滤
+# 整条跳过，而它剥壳后才是用户原话。修法：所有 user 行统一过 strip_envelope，
+# 双层壳多剥一轮，再按锚点行判净文本是否真有内容；样板/元数据行剥完即空，
+# 自然淘汰，不再靠前缀黑名单。
+_BOILERPLATE_HINTS = (
+    "会话开场",
+    "稳定背景快照",
+    "调 get_silent_log",
+    "▲阴",
+)
+# 剥壳后仍残留的系统脚手架（routine/timer 事件块没有模板可剥，原样返回）：
+# 这些行是系统事件描述（"到了晚间例行时间"），不是用户发言，必须整行淘汰。
+_SCAFFOLD_TOKENS = (
+    "## ──", "### 唤醒原因", "当前时间：", "发言时间：", "新消息到达",
+    "←触发句",
+)
+_SCAFFOLD_PREFIXES = ("⏰", "🕐", "✅ 事件", "> 注：", "⚠️", "🧠", "[自动联想",
+                      "###", "──")
+_NET_LINE_MIN = 4  # "说话人：哼" 剥到只剩 3 字噪声不值得进记忆上下文
+# 说话人包装："说话人：小满" / "对方（zhp）：你先休息" / "窗口：浩普"——
+# 只剥"xxx："前缀拿发言正文；正文为空（纯说话人标记）即丢。
+_SPEAKER_PREFIX = re.compile(r"^[^\s：:]{1,12}(（[^）]{1,16}）)?[：:]\s*")
+# 静默块的静音标记（哼/嗯/啊/…）没有记忆价值，剥完说话人只剩这些即丢
+_NOISE_UTTERANCE = re.compile(r"^[哼嗯啊哦呃额唉哎哈呵嘿哟诶欸噢喔嘞啦嘛吧。，…、！？?!.\s]{0,8}$")
+
+
+def extract_user_net_lines(
+    messages: list[dict[str, Any]], *, limit: int = 2, cap: int = 400,
+) -> list[str]:
+    """从会话历史倒序提取真实用户净发言（剥壳后的原话）。
+
+    与 build_recall_signals 的 user 路同源同过滤器（strip_envelope），
+    但不过 8 字长度闸——钩子拿它是为了让下游模型判断"要不要记/要不要联想"，
+    短句（"把这句删掉"）也有判断价值。返回按时间正序（最早在前）。
+    永不抛：任何异常回退为空列表（调用方退基线）。
+    """
+    try:
+        out: list[str] = []
+        for m in reversed(messages):
+            if m.get("role") != "user":
+                continue
+            raw = str(m.get("content") or "").strip()
+            if not raw:
+                continue
+            net, _etype = strip_envelope(raw)
+            if net and _strip_anchored(net) is not None:
+                # 双层壳（注入提示套事件模板）：再剥一轮拿净内容
+                net = _strip_anchored(net) or net
+            lines: list[str] = []
+            for ln in (net or "").split("\n"):
+                s = ln.strip()
+                if not s or any(h in s for h in _BOILERPLATE_HINTS):
+                    continue
+                if any(tok in s for tok in _SCAFFOLD_TOKENS):
+                    continue
+                if s.startswith(_SCAFFOLD_PREFIXES):
+                    continue
+                # 说话人包装 → 只留发言正文（" erklärt：xxx" / "对方（zhp）：xxx"）
+                bare = _SPEAKER_PREFIX.sub("", s, count=1) if s.count("：") + s.count(":") else s
+                if bare != s:
+                    s = bare.strip()
+                    if _NOISE_UTTERANCE.match(s):
+                        continue  # 纯静音标记（哼/嗯）没有记忆价值
+                elif _NOISE_UTTERANCE.match(s):
+                    continue
+                if len(s) < _NET_LINE_MIN:
+                    continue
+                lines.append(s)
+            txt = "\n".join(lines).strip()
+            if len(txt) < _NET_LINE_MIN:
+                continue
+            # 多轮里重复的同一句（回灌/重放）只留一次
+            if any(txt == prev for prev in out):
+                continue
+            out.append(txt[:cap])
+            if len(out) >= limit:
+                break
+        return list(reversed(out))
+    except Exception:
+        logger.debug("extract_user_net_lines failed (fallback empty)", exc_info=True)
+        return []
 
 
 # ───────────────────── 工具信号（P1.5）─────────────────────
