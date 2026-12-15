@@ -1,20 +1,27 @@
-"""豆包（火山）TTS 2.0 引擎（doubao: 前缀路由，2026-11-01 接入）。
+"""豆包（火山）TTS 3.0 HTTP 通路（doubao: 前缀路由；2026-12-12 单钥匙收口）。
 
 覆盖四件事：
-1. voice_output._doubao_creds 实例级优先、残缺回退全局 voice_sense.yaml；
-2. _doubao_synth 二进制帧协议（sendText 无 event 号 / FinishConnection
-   在 152 之后 / 错误帧与 SessionFailed 解析 / WAV 输出）；
+1. voice_output._doubao_tts3_key 单钥匙解析链（系统 local.yaml → 工程
+   config/local.yaml → env DL_DOUBAO_API_KEY；实例层退役不参与——两件套
+   app_id/access_token 与 voice_sense 兜底随 2.0 WS 通路一起下线）；
+2. _doubao_synth_v3 请求形状与 SSE 解析（X-Api-Key 头 / {text, model_id,
+   speech_rate} 载荷 / {"audio": b64mp3} 逐行累积 → MP3→PCM → WAV 输出；
+   空音频/缺钥匙/HTTP 错误三条失败路径）；
 3. _synth_one 的 doubao: 路由与本地降级；
 4. speak() 对 doubao 音色按句级切块。
 
-协议细节的为什么见 voice_output.py 豆包段头注释（连通性实测踩坑记录）。
-全部 mock/tmp_path，绝不触碰真实 apps/ 与网络。
+2.0 WS 帧协议（二进制帧/错误码/section_id 载荷）与跨段连接复用随 2.0
+退役（协议见 voice_output.py 3.0 段头注释；section 账本自身由文末两条
+测试看管）。全部 mock/tmp_path，绝不触碰真实 apps/ 与网络。
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
+import urllib.error
+import urllib.request
 import wave
 
 import pytest
@@ -24,171 +31,129 @@ import application.console.config_center as cc
 import infrastructure.config as ic
 import infrastructure.perception.voice_output as vo
 
-# 终点兜底配音（/usr/bin/say）只有 macOS 有：Windows/Linux 上 kokoro 未起时
-# _terminal_fallback 直接抛错（设计如此——宁可该段可观测失败，不静默无声）。
-say_fallback_only = pytest.mark.skipif(
-    sys.platform != "darwin", reason="本机兜底配音=say 仅 macOS（Windows 无等价物，见 docs/porting）")
-
 
 def _write_yaml(path, cfg: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
 
 
-# ────────────────────────── 帧构造工具（镜像服务端协议） ──────────────────────────
+# ────────────────────────── _doubao_tts3_key 解析链 ──────────────────────────
+# 2026-12-12 zhp 单钥匙收口：两件套（app_id/access_token）退役，X-Api-Key 一把
+# 钥匙 TTS3/ASR/热词同源（voice_output.py:1446 docstring）。解析链只剩
+# 系统 local.yaml → 工程 local.yaml → env；instance_id 形参保留但不参与。
 
-_SID = b"dlsess123456"
+def test_doubao_key_instance_layer_retired(tmp_path, monkeypatch):
+    """实例层退役锁：实例 app.yaml 带豆包段也不再被读取。
 
-
-def _audio_frame(pcm: bytes) -> bytes:
-    """音频帧：byte1=0xB4（AudioOnly+flags0100），event=352。"""
-    return (
-        bytes([0x11, 0xB4, 0x00, 0x00])
-        + (352).to_bytes(4, "big")
-        + len(_SID).to_bytes(4, "big") + _SID
-        + len(pcm).to_bytes(4, "big") + pcm
-    )
-
-
-def _json_frame(event: int, text: str = "{}") -> bytes:
-    """FullServerResponse 帧：byte1=0x94，JSON 无压缩。"""
-    payload = text.encode("utf-8")
-    return (
-        bytes([0x11, 0x94, 0x10, 0x00])
-        + event.to_bytes(4, "big")
-        + len(_SID).to_bytes(4, "big") + _SID
-        + len(payload).to_bytes(4, "big") + payload
-    )
-
-
-def _error_frame(code: int, message: str) -> bytes:
-    """错误帧：byte1=0xF0，4-7 位错误码 + payload。"""
-    return bytes([0x11, 0xF0, 0x10, 0x00]) + code.to_bytes(4, "big") + message.encode("utf-8")
-
-
-class _FakeWS:
-    def __init__(self, responses: list[bytes]):
-        self._responses = list(responses)
-        self.sent: list[bytes] = []
-
-    def send_binary(self, data) -> None:
-        self.sent.append(bytes(data))
-
-    def recv(self) -> bytes:
-        if not self._responses:
-            raise RuntimeError("no more scripted responses")
-        return self._responses.pop(0)
-
-    def close(self) -> None:
-        pass
-
-
-def _fake_pcm(samples: int = 2400, amp: int = 3000) -> bytes:
-    return (amp.to_bytes(2, "little", signed=True)
-            + (-amp).to_bytes(2, "little", signed=True)) * (samples // 2)
-
-
-# ────────────────────────── _doubao_creds 解析链 ──────────────────────────
-# 2026-11-11 zhp 定案：ASR/TTS 凭据=系统级唯一归属，实例层退役（LLM 脑子
-# 可以按 agent 分配，语音凭据不需要；实例只保音色等行为项）。解析链只剩
-# 系统 local.yaml → voice_sense.yaml，实例 app.yaml 不再被读取。
-
-def test_doubao_creds_instance_layer_retired(tmp_path, monkeypatch):
-    """实例层退役锁：实例 app.yaml 凭据齐套也不再被读取。
-
-    2026-11-11 实锤：实例残留欠费旧账号遮蔽系统层新凭据，sauc 403 循环
-    ——先例证明这条路径只会藏旧账，根修=整层退役而非降优先级。"""
+    前科（2026-11-11 实锤）：实例残留欠费旧账号遮蔽系统层新凭据，sauc 403
+    循环——根修=整层退役。单钥匙时代沿用同一条规矩。"""
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "absent" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
         tmp_path / "apps" / "iid" / "config" / "app.yaml",
-        {"perception": {"doubao": {"app_id": "a1", "access_token": "t1"}}},
+        {"perception": {"doubao": {"api_key": "stale-key"}}},
     )
-    assert vo._doubao_creds("iid") == ("", "")
+    assert vo._doubao_tts3_key("iid") == ""
 
 
-def test_doubao_creds_legacy_section_name_still_works(tmp_path, monkeypatch):
-    """旧段名 doubao_tts（2026-11-01 上午的短暂历史）在系统层兼容读取。"""
+def test_doubao_key_legacy_section_name_retired(tmp_path, monkeypatch):
+    """旧段名 doubao_tts 退役：解析只认 perception.doubao.api_key 一处。"""
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "absent" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
         tmp_path / "config" / "local.yaml",
-        {"perception": {"doubao_tts": {"app_id": "a1", "access_token": "t1"}}},
+        {"perception": {"doubao_tts": {"api_key": "old-place"}}},
     )
-    assert vo._doubao_creds("iid") == ("a1", "t1")
+    assert vo._doubao_tts3_key("iid") == ""
 
 
-def test_doubao_creds_instance_ignored_falls_to_global(tmp_path, monkeypatch):
-    """实例段（哪怕齐套）不挡路：解析直接落 voice_sense 全局兜底。"""
+def test_doubao_key_system_layer_used(tmp_path, monkeypatch):
+    """系统层（config/local.yaml perception.doubao.api_key）是第一读取源；
+    instance_id 形参保留但不参与解析（凭据系统级，不按实例配）。"""
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "sys" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
-        tmp_path / "apps" / "iid" / "config" / "app.yaml",
-        {"perception": {"doubao": {"app_id": "a1", "access_token": "t1"}}},
+        tmp_path / "sys" / "local.yaml",
+        {"perception": {"doubao": {"api_key": "sys-key"}}},
     )
-    _write_yaml(
-        tmp_path / "config" / "voice_sense.yaml",
-        {"web_voice": {"doubao": {"app_id": "g1", "access_token": "gt"}}},
-    )
-    assert vo._doubao_creds("iid") == ("g1", "gt")
+    assert vo._doubao_tts3_key("iid") == "sys-key"
+    assert vo._doubao_tts3_key(None) == "sys-key"
 
 
-def test_doubao_creds_nothing_configured(tmp_path, monkeypatch):
+def test_doubao_key_falls_to_project_root_local(tmp_path, monkeypatch):
+    """系统设置文件缺席 → 工程 config/local.yaml 兜底（同一把钥匙的另一处）。"""
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
-    assert vo._doubao_creds("ghost") == ("", "")
-
-
-def test_doubao_creds_none_resolves_global(tmp_path, monkeypatch):
-    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
-    _write_yaml(
-        tmp_path / "config" / "voice_sense.yaml",
-        {"web_voice": {"doubao": {"app_id": "g1", "access_token": "gt"}}},
-    )
-    assert vo._doubao_creds(None) == ("g1", "gt")
-
-
-def test_written_creds_beat_stale_instance_section(tmp_path, monkeypatch):
-    """契约：设置页写入的系统凭据生效，实例残留旧账号零效果。
-
-    2026-11-11 实锤：zhp 在系统设置换豆包 key/appid（写入 config/local.yaml
-    perception.doubao），实例 app.yaml 残留欠费旧账号——曾因旧读取序（实例
-    优先）遮蔽新凭据，ASR sauc 握手 403 循环。根修=实例层退役（zhp：ASR/
-    TTS 凭据不按 agent 配），系统层唯一归属，写入入口=读取源。"""
-    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
-    _write_yaml(
-        tmp_path / "apps" / "iid" / "config" / "app.yaml",
-        {"perception": {"doubao": {"app_id": "old", "access_token": "old-tok"}}},
-    )
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "absent" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
         tmp_path / "config" / "local.yaml",
-        {"perception": {"doubao": {"app_id": "new", "access_token": "new-tok"}}},
+        {"perception": {"doubao": {"api_key": "root-key"}}},
     )
-    assert vo._doubao_creds("iid") == ("new", "new-tok")
+    assert vo._doubao_tts3_key("iid") == "root-key"
 
 
-def test_system_layer_absent_no_instance_fallback(tmp_path, monkeypatch):
-    """系统层未配置 → 空（实例层不再是回退路径，迁移兼容只有 voice_sense）。"""
+def test_doubao_key_nothing_configured(tmp_path, monkeypatch):
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "absent" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
+    assert vo._doubao_tts3_key("ghost") == ""
+
+
+def test_doubao_key_env_fallback(tmp_path, monkeypatch):
+    """两处 yaml 都没有 → 环境变量 DL_DOUBAO_API_KEY 兜底。"""
+    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "absent" / "local.yaml")
+    monkeypatch.setenv("DL_DOUBAO_API_KEY", "env-key")
+    assert vo._doubao_tts3_key(None) == "env-key"
+
+
+def test_doubao_key_instance_zero_shadowing(tmp_path, monkeypatch):
+    """实例残留哪怕带 api_key 也不遮蔽系统层（11-11 欠费遮蔽事故的锁）。"""
+    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "sys" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
         tmp_path / "apps" / "iid" / "config" / "app.yaml",
-        {"perception": {"doubao": {"app_id": "a1", "access_token": "t1"}}},
+        {"perception": {"doubao": {"api_key": "old-debt"}}},
     )
-    assert vo._doubao_creds("iid") == ("", "")
+    _write_yaml(
+        tmp_path / "sys" / "local.yaml",
+        {"perception": {"doubao": {"api_key": "new-key"}}},
+    )
+    assert vo._doubao_tts3_key("iid") == "new-key"
 
 
-def test_system_layer_partial_falls_to_voice_sense(tmp_path, monkeypatch):
-    """系统层残缺（缺 token）不生效——实例层不接盘，落 voice_sense 全局。"""
+def test_written_key_roundtrip_via_yaml(tmp_path, monkeypatch):
+    """写→读 roundtrip：local.yaml 落盘的 perception.doubao.api_key 解析口
+    原样读回（写入入口=读取源，11-11「供应商装脑两连败」同族回归）。
+    设置页 voice.doubao_api_key 字段落位后，本测试平移到 update_config 面。"""
     monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ic, "get_system_config_path",
+                        lambda: tmp_path / "sys" / "local.yaml")
+    monkeypatch.delenv("DL_DOUBAO_API_KEY", raising=False)
     _write_yaml(
-        tmp_path / "config" / "local.yaml",
-        {"perception": {"doubao": {"app_id": "sys-only"}}},
+        tmp_path / "sys" / "local.yaml",
+        {"perception": {"doubao": {"api_key": "rt-key"}}},
     )
-    _write_yaml(
-        tmp_path / "apps" / "iid" / "config" / "app.yaml",
-        {"perception": {"doubao": {"app_id": "a1", "access_token": "t1"}}},
-    )
-    _write_yaml(
-        tmp_path / "config" / "voice_sense.yaml",
-        {"web_voice": {"doubao": {"app_id": "g1", "access_token": "gt"}}},
-    )
-    assert vo._doubao_creds("iid") == ("g1", "gt")
+    assert vo._doubao_tts3_key("iid") == "rt-key"
+    assert vo._doubao_tts3_key(None) == "rt-key"
+
+
+@pytest.mark.skip(reason="两件套实例写入面随实例层退役删除；等设置页补 "
+                         "voice.doubao_api_key（sysyaml）字段后按单钥匙重写 roundtrip")
+def test_written_creds_flow_into_doubao_key(tmp_path, monkeypatch):
+    """占位：管理台写入 → _doubao_tts3_key 读到的端到端（等 config_center
+    补 api_key 字段；config_center 两件套字段退役是同一场收口的另一半）。"""
 
 
 def test_voice_system_field_registered():
@@ -233,98 +198,136 @@ def test_tts_voice_roundtrip_via_settings(tmp_path, monkeypatch):
     assert vo.get_tts_voice("iid") == "doubao:zh_female_rt"
 
 
-def test_written_creds_flow_roundtrip(tmp_path, monkeypatch):
-    """写→读 roundtrip：update_config 落盘的凭据 _doubao_creds 必须原样读回。
-
-    同族回归（11-11 上午「供应商装脑两连败」）：写入入口≠读取源。"""
-    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
-    wf = cc.ConfigCenterWorkflow()
-    result = wf.update_config(
-        {"voice.doubao_app_id": "rt-app", "voice.doubao_access_token": "rt-tok"},
-        employee_id=None,
-    )
-    assert result.status_code == 200, result.payload
-    assert not result.payload.get("error"), result.payload
-    assert vo._doubao_creds("iid") == ("rt-app", "rt-tok")
-    assert vo._doubao_creds(None) == ("rt-app", "rt-tok")
+def test_voice_section_has_doubao_fields():
+    fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
+    assert "voice.doubao_app_id" in fields
+    assert fields["voice.doubao_access_token"].secret is True
+    assert fields["voice.doubao_app_id"].path == "perception.doubao.app_id"
+    assert fields["voice.doubao_access_token"].path == "perception.doubao.access_token"
 
 
-# ────────────────────────── _doubao_synth 帧协议 ──────────────────────────
+# ────────────────────────── _doubao_synth_v3 请求与 SSE ──────────────────────────
 
-def _run_synth(monkeypatch, responses: list[bytes]) -> tuple[_FakeWS, bytes]:
-    monkeypatch.setattr(vo, "_doubao_creds", lambda iid=None: ("a1", "t1"))
-    fake = _FakeWS(responses)
-    monkeypatch.setattr("websocket.create_connection", lambda *a, **k: fake)
-    wav_bytes = vo._doubao_synth("你好豆包", "zh_female_vv_uranus_bigtts", "+0%", instance_id="iid")
-    return fake, wav_bytes
+def _fake_pcm24(samples: int = 4800, amp: int = 3000) -> bytes:
+    """24k/16bit/mono 非静音 PCM（交替正负，剪边不会剪没）。"""
+    one = (amp.to_bytes(2, "little", signed=True)
+           + (-amp).to_bytes(2, "little", signed=True))
+    return one * (samples // 2)
 
 
-def test_doubao_synth_frame_layout_and_wav(monkeypatch):
-    fake, wav_bytes = _run_synth(monkeypatch, [
-        _json_frame(350),
-        _audio_frame(_fake_pcm()),
-        _json_frame(351),
-        _json_frame(152),
-    ])
-    # 第一帧：sendText（无 event 号——段头注释踩坑 1）
-    first = fake.sent[0]
-    assert first[:4] == b"\x11\x10\x10\x00"
-    payload_len = int.from_bytes(first[4:8], "big")
-    body = json.loads(first[8:8 + payload_len])
-    assert first[8 + payload_len:] == b""
-    req = body["req_params"]
-    assert req["text"] == "你好豆包"
-    assert req["speaker"] == "zh_female_vv_uranus_bigtts"
-    assert req["audio_params"]["format"] == "pcm"
-    assert req["audio_params"]["sample_rate"] == 24000
-    # 第二帧：FinishConnection 在 152 之后才发（踩坑 2），event=2 + "{}"
-    assert fake.sent[1] == (b"\x11\x14\x10\x00" + (2).to_bytes(4, "big")
-                            + (2).to_bytes(4, "big") + b"{}")
-    # 输出：可解析 WAV，24k/16bit/mono，含 PCM 帧
+class _Resp:
+    """urlopen 替身：按 4096 块回放字节流（SSE 分行解析吃的是流不是整包）。"""
+
+    def __init__(self, data: bytes):
+        self._buf = data
+
+    def read(self, n: int = -1):
+        if not self._buf:
+            return b""
+        chunk, self._buf = self._buf[:4096], self._buf[4096:]
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _install_v3(monkeypatch, body: bytes, key: str = "k3y"):
+    """桩掉钥匙解析/MP3 转码/网络；返回 (captured, mp3_seen)。"""
+    captured: dict = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _Resp(body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(vo, "_doubao_tts3_key", lambda iid=None: key)
+    mp3_seen: list = []
+
+    def fake_mp3_to_pcm24(data: bytes) -> bytes:
+        mp3_seen.append(bytes(data))
+        return _fake_pcm24()
+
+    monkeypatch.setattr(vo, "_mp3_to_pcm24", fake_mp3_to_pcm24)
+    return captured, mp3_seen
+
+
+def _sse(audio_chunks: list[bytes], extra_lines: list[str] | None = None) -> bytes:
+    """SSE 响应体：杂音行 + {"audio": b64} 行混排（解析只认 audio 字段）。"""
+    lines = list(extra_lines or [])
+    for chunk in audio_chunks:
+        lines.append(json.dumps({"audio": base64.b64encode(chunk).decode("ascii")}))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def test_doubao_synth_v3_request_shape_and_wav(monkeypatch):
+    """单钥匙 + v3 载荷：X-Api-Key 头、URL 带 speaker、{text, model_id,
+    speech_rate}；输出可解析 WAV（24k/16bit/mono）。"""
+    captured, mp3_seen = _install_v3(
+        monkeypatch, _sse([b"mp3-part"], ["", "not-json", '{"event":"tts_finish"}']))
+    wav_bytes = vo._doubao_synth_v3("你好豆包", "zh_female_vv_uranus_bigtts", "+0%",
+                                    instance_id="iid")
+    assert captured["url"].endswith(
+        "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/zh_female_vv_uranus_bigtts/streaming")
+    assert captured["headers"].get("x-api-key") == "k3y"
+    assert captured["payload"]["text"] == "你好豆包"
+    assert captured["payload"]["model_id"] == vo._DOUBAO_TTS3_MODEL
+    assert captured["payload"]["speech_rate"] == 1.0
+    assert mp3_seen == [b"mp3-part"]
     assert wav_bytes[:4] == b"RIFF"
-    with wave.open(__import__("io").BytesIO(wav_bytes)) as w:
+
+    import io
+
+    with wave.open(io.BytesIO(wav_bytes)) as w:
         assert w.getframerate() == 24000
         assert w.getsampwidth() == 2
         assert w.getnchannels() == 1
         assert w.getnframes() > 0
 
 
-def test_doubao_synth_error_frame_raises(monkeypatch):
-    import pytest
-
-    with pytest.raises(RuntimeError, match="45000000"):
-        _run_synth(monkeypatch, [_error_frame(45000000, '{"error":"decode failed"}')])
-
-
-def test_doubao_synth_session_failed_raises(monkeypatch):
-    import pytest
-
-    with pytest.raises(RuntimeError, match="session failed"):
-        _run_synth(monkeypatch, [_json_frame(153, '{"status_code":45000001}')])
+def test_doubao_synth_v3_accumulates_audio_lines(monkeypatch):
+    """多段 audio 行累积成完整 MP3 才交转码（流式回包天然分片）。"""
+    captured, mp3_seen = _install_v3(monkeypatch, _sse([b"part-1-", b"part-2-"]))
+    vo._doubao_synth_v3("你好", "zh_female_vv_uranus_bigtts", "+0%")
+    assert mp3_seen == [b"part-1-part-2-"]
 
 
-def test_doubao_synth_no_audio_raises(monkeypatch):
-    import pytest
-
+def test_doubao_synth_v3_no_audio_raises(monkeypatch):
+    _install_v3(monkeypatch, _sse([], ['{"event":"tts_finish"}']))
     with pytest.raises(RuntimeError, match="no audio"):
-        _run_synth(monkeypatch, [_json_frame(350), _json_frame(152)])
+        vo._doubao_synth_v3("你好", "zh_female_vv_uranus_bigtts", "+0%")
 
 
-def test_doubao_synth_missing_creds_raises(monkeypatch):
-    import pytest
-
-    monkeypatch.setattr(vo, "_doubao_creds", lambda iid=None: ("", ""))
-    with pytest.raises(RuntimeError, match="credentials missing"):
-        vo._doubao_synth("hi", "sp", "+0%", instance_id="iid")
+def test_doubao_synth_v3_missing_key_raises(monkeypatch):
+    monkeypatch.setattr(vo, "_doubao_tts3_key", lambda iid=None: "")
+    with pytest.raises(RuntimeError, match="api_key missing"):
+        vo._doubao_synth_v3("hi", "sp", "+0%", instance_id="iid")
 
 
-def test_rate_to_doubao_speech_rate():
-    assert vo._rate_to_doubao_speech_rate("+30%") == 30
-    assert vo._rate_to_doubao_speech_rate("-15%") == -15
-    assert vo._rate_to_doubao_speech_rate("+0%") == 0
-    assert vo._rate_to_doubao_speech_rate("+500%") == 100   # 钳到上限
-    assert vo._rate_to_doubao_speech_rate("-99%") == -50    # 钳到下限
-    assert vo._rate_to_doubao_speech_rate("junk") == 0
+def test_doubao_synth_v3_http_error_propagates(monkeypatch):
+    """HTTP 非 2xx 原样上抛——_synth_one 的降级链（kokoro→say）在上一层接。"""
+
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 500, "boom", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    monkeypatch.setattr(vo, "_doubao_tts3_key", lambda iid=None: "k3y")
+    with pytest.raises(urllib.error.HTTPError):
+        vo._doubao_synth_v3("hi", "sp", "+0%")
+
+
+def test_rate_to_tts3_speech_rate():
+    """edge 风格 rate → 3.0 倍率（1.0=原速；钳 [0.25, 3.0]；垃圾回原速）。"""
+    assert vo._rate_to_tts3_speech_rate("+30%") == 1.3
+    assert vo._rate_to_tts3_speech_rate("-15%") == 0.85
+    assert vo._rate_to_tts3_speech_rate("+0%") == 1.0
+    assert vo._rate_to_tts3_speech_rate("+500%") == 3.0    # 钳到上限
+    assert vo._rate_to_tts3_speech_rate("-99%") == 0.25    # 钳到下限
+    assert vo._rate_to_tts3_speech_rate("junk") == 1.0
 
 
 # ────────────────────────── _synth_one 路由与降级 ──────────────────────────
@@ -332,30 +335,30 @@ def test_rate_to_doubao_speech_rate():
 def test_synth_one_doubao_routes(monkeypatch):
     captured: dict = {}
 
-    def fake_synth(text, speaker, rate, instance_id="", section_id="", on_chunk=None):
-        captured.update(text=text, speaker=speaker, instance_id=instance_id,
-                        section_id=section_id)
+    def fake_synth(text, speaker, rate, instance_id="", on_chunk=None):
+        captured.update(text=text, speaker=speaker, instance_id=instance_id)
         return b"DOUBAOWAV"
 
-    monkeypatch.setattr(vo, "_doubao_synth", fake_synth)
+    monkeypatch.setattr(vo, "_doubao_synth_v3", fake_synth)
     data, ext = vo._synth_one("你好", "doubao:zh_female_vv_uranus_bigtts", "+0%", "iid")
     assert (data, ext) == (b"DOUBAOWAV", "wav")
     assert captured == {"text": "你好", "speaker": "zh_female_vv_uranus_bigtts",
-                        "instance_id": "iid", "section_id": ""}   # 无段会话=缺省空
+                        "instance_id": "iid"}
 
-    captured.clear()
+    # section_id 形参保留占位（2.0 WS 跨段会话随 2.0 退役；调用链未动）——
+    # 传了不炸、不下发（v3 载荷无 section 概念）
     vo._synth_one("你好", "doubao:x", "+0%", "iid", section_id="sec-9")
-    assert captured["section_id"] == "sec-9"   # 同轮全段共用的会话 ID 透传（2026-11-11 音色一致性）
+    assert captured["instance_id"] == "iid"
 
 
-@say_fallback_only
 def test_synth_one_doubao_falls_back_local(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("doubao down")
 
-    monkeypatch.setattr(vo, "_doubao_synth", boom)
+    monkeypatch.setattr(vo, "_doubao_synth_v3", boom)
     monkeypatch.setattr(vo, "_ensure_kokoro_server", lambda: False)
-    monkeypatch.setattr(vo, "_say_synth", lambda text, v: b"SAYWAV")
+    monkeypatch.setattr(vo, "_terminal_fallback",
+                        lambda text, say_voice=None: (b"SAYWAV", "wav"))
     data, ext = vo._synth_one("你好", "doubao:x", "+0%", "iid")
     assert (data, ext) == (b"SAYWAV", "wav")
 
@@ -391,7 +394,7 @@ def test_doubao_voice_speak_chunks_long_sentence(tmp_path, monkeypatch):
     assert all(it[4] == "iid" for it in items)
 
 
-# ────────────────────────── 管理台字段与端到端 ──────────────────────────
+# ────────────────────────── section 账本 ──────────────────────────
 
 def test_doubao_section_session_scoped():
     """section 会话级（2026-11-14 声音一致性改制）：同一实例+音色反复取同
@@ -423,49 +426,7 @@ def test_doubao_section_reset_scoped_to_instance():
     assert vo._doubao_sections.get("iid-b:doubao:v") == y
 
 
-def test_voice_section_has_doubao_fields():
-    fields = {f.key: f for f in cc.FIELDS if f.section == "voice"}
-    assert "voice.doubao_app_id" in fields
-    assert fields["voice.doubao_access_token"].secret is True
-    assert fields["voice.doubao_app_id"].path == "perception.doubao.app_id"
-    assert fields["voice.doubao_access_token"].path == "perception.doubao.access_token"
-
-
-def test_written_creds_flow_into_doubao_creds(tmp_path, monkeypatch):
-    """端到端：管理台写入 → _doubao_creds 同一实例读到（TTS 专用凭据链）。"""
-    monkeypatch.setattr(ic, "get_project_root", lambda: tmp_path)
-    app_yaml = tmp_path / "apps" / "iid" / "config" / "app.yaml"
-    monkeypatch.setattr(cc, "get_instance_config_path", lambda eid=None: app_yaml)
-    monkeypatch.setattr(cc, "get_instance_env_path", lambda eid=None: tmp_path / "secrets.env")
-
-    cc.ConfigCenterWorkflow().update_config({"values": {
-        "voice.doubao_app_id": "a9",
-        "voice.doubao_access_token": "t9",
-    }}, "iid")
-    assert vo._doubao_creds("iid") == ("a9", "t9")
-
-
-def test_doubao_synth_section_id_in_payload(monkeypatch):
-    """TTS2.0 section_id（2026-11-11 音色一致性）：req_params 携带会话 ID，
-    服务端跨请求带对话历史续合成。"""
-    monkeypatch.setattr(vo, "_doubao_creds", lambda instance_id="": ("a1", "t1"))
-    fake = _FakeWS([_json_frame(350), _audio_frame(_fake_pcm()), _json_frame(152)])
-    monkeypatch.setattr("websocket.create_connection", lambda *a, **k: fake)
-    vo._doubao_synth("你好", "zh_female_vv_uranus_bigtts", "+0%", section_id="sec-abc")
-    first = fake.sent[0]
-    body = json.loads(first[8:8 + int.from_bytes(first[4:8], "big")])
-    assert body["req_params"]["section_id"] == "sec-abc"
-
-
-def test_doubao_synth_no_section_id_omits_field(monkeypatch):
-    monkeypatch.setattr(vo, "_doubao_creds", lambda instance_id="": ("a1", "t1"))
-    fake = _FakeWS([_json_frame(350), _audio_frame(_fake_pcm()), _json_frame(152)])
-    monkeypatch.setattr("websocket.create_connection", lambda *a, **k: fake)
-    vo._doubao_synth("你好", "zh_female_vv_uranus_bigtts", "+0%")
-    first = fake.sent[0]
-    body = json.loads(first[8:8 + int.from_bytes(first[4:8], "big")])
-    assert "section_id" not in body["req_params"]
-
+# ────────────────────────── 打断撤队 ──────────────────────────
 
 def test_stop_playback_drains_stale_queued_chunks(monkeypatch):
     """打断即撤队（2026-12-05 zhp 模型实锤）：stop_playback 当下清空

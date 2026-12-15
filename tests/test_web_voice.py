@@ -247,8 +247,8 @@ def test_hub_new_connection_evicts_old(cfg):
     with patch.object(wv_mod, "WebVoiceSession", FakeSession), patch(
         "infrastructure.perception.config.load_config", return_value=cfg
     ), patch(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid=None: ("dapp", "dtok"),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "dkey",
     ):
         ok1, msg1, tok1 = hub.start_session("iid-x", lambda m: None)
         first = hub._session
@@ -1790,8 +1790,8 @@ def test_start_session_eviction_flush_records_history_without_deadlock(local_cfg
         lambda **k: {"inserted": True, "event_id": 7},
     )
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid: ("app", "tok"),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "dkey",
     )
     monkeypatch.setattr(web_voice.WebVoiceSession, "start", lambda self, silent_intent=None: True)
     with patch.object(web_voice, "is_tts_active", return_value=False):
@@ -1869,8 +1869,8 @@ def test_start_session_credential_gate_follows_provider(local_cfg, monkeypatch):
     hub = WebVoiceHub()
     monkeypatch.setattr(web_voice.WebVoiceSession, "start", lambda self, silent_intent=None: True)
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid: ("", ""),   # 豆包两件套全空（纯 BYOK 用户没配）
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "",   # 豆包两件套全空（纯 BYOK 用户没配）
     )
     # 本地档：无凭据照常开会话
     monkeypatch.setattr(hub, "_resolve_asr_config", lambda iid: local_cfg)

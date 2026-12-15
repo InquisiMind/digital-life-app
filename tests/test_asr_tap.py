@@ -145,7 +145,7 @@ class _SendWS:
 
 def _live_stream(tap=None):
     """一条「已建连」的流：发送侧只认 _ws 与 _started。"""
-    s = vs.VolcSaucStream(app_id="a", access_key="k", pace_mode="off")
+    s = vs.VolcSaucStream(api_key="k", pace_mode="off")
     s._ws = _SendWS()
     s._started.set()
     s._tap = tap
@@ -164,7 +164,7 @@ def test_stream_tapes_exactly_the_audio_that_reached_the_socket(switch_on):
 
 
 def test_stream_tape_skips_frames_dropped_in_a_reconnect_window(switch_on):
-    s = vs.VolcSaucStream(app_id="a", access_key="k", pace_mode="off")
+    s = vs.VolcSaucStream(api_key="k", pace_mode="off")
     s._tap = asr_tap.start()
     s._ws = None                                   # 重连窗口：帧被丢，不该入带
     s._started.set()
@@ -226,7 +226,7 @@ def test_open_starts_a_tape_only_when_the_switch_is_on(root):
             asr_tap.switch_path().touch()
         else:
             asr_tap.switch_path().unlink(missing_ok=True)
-        s = vs.VolcSaucStream(app_id="a", access_key="k")
+        s = vs.VolcSaucStream(api_key="k")
         with patch.object(vs.websocket, "create_connection", return_value=_SendWS()):
             assert s._open() is True
         if s._recv_thread is not None:

@@ -889,8 +889,8 @@ def test_instance_name_is_a_floor_keyword(cfg, stops, monkeypatch):
 def test_hub_setting_reaches_new_sessions(cfg, monkeypatch):
     """开关住 voice_sense.yaml 的 web_voice.gates，hub 建会话时下发给核心。"""
     monkeypatch.setattr(web_voice.WebVoiceSession, "start", lambda self, silent_intent=None: True)
-    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_creds",
-                        lambda iid: ("app", "tok"))
+    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_tts3_key",
+                        lambda iid=None: "dkey")
     hub = WebVoiceHub()
     hub.apply_settings({"gates": "floor"})
     ok, _, token = hub.start_session(IID, lambda m: None)
@@ -903,8 +903,8 @@ def test_hub_setting_reaches_new_sessions(cfg, monkeypatch):
 
 def test_hub_setting_change_switches_mode_on_the_live_session(cfg, monkeypatch):
     monkeypatch.setattr(web_voice.WebVoiceSession, "start", lambda self, silent_intent=None: True)
-    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_creds",
-                        lambda iid: ("app", "tok"))
+    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_tts3_key",
+                        lambda iid=None: "dkey")
     hub = WebVoiceHub()
     ok, _, token = hub.start_session(IID, lambda m: None)
     try:

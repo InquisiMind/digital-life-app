@@ -118,7 +118,7 @@ def test_ms_helper():
 def _stream_with_hooks() -> tuple[VolcSaucStream, dict]:
     got: dict = {"sentences": [], "partials": [], "errors": []}
     s = VolcSaucStream(
-        app_id="a", access_key="t",
+        api_key="t",
         on_partial=got["partials"].append,
         on_sentence=lambda *a: got["sentences"].append(a),
         on_error=got["errors"].append,
@@ -181,7 +181,7 @@ def test_dispatch_partial_only_on_change():
 
 def _key_stream(on_partial, on_sentence=None) -> VolcSaucStream:
     return VolcSaucStream(
-        app_id="a", access_key="t",
+        api_key="t",
         on_partial=on_partial,
         on_sentence=on_sentence or (lambda *a: None),
         on_error=lambda *a: None,
@@ -622,8 +622,8 @@ def test_session_alerts_for_live_stream_error_but_not_for_close_handshake(tmp_pa
         "infrastructure.config.get_project_root", lambda: tmp_path, raising=False
     )
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid=None: ("dapp", "dtok"),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "dkey",
     )
     alerts: list = []
     monkeypatch.setattr(
@@ -708,18 +708,19 @@ def _volc_cfg() -> PerceptionConfig:
     )
 
 
-def test_session_builds_volc_stream_from_doubao_creds(tmp_path, monkeypatch):
-    """provider=volc_sauc → 凭据=TTS 同源豆包两件套；流按需建（懒开流）。
+def test_session_builds_volc_stream_from_doubao_key(tmp_path, monkeypatch):
+    """provider=volc_sauc → 凭据=TTS 同源豆包单钥匙；流按需建（懒开流）。
 
     2026-11-08 契约变更：构造期不再建流（静音零连接零计费，zhp 拍板），
     首个人声命中才经 _new_cloud_stream 建流——凭证接线断言挪到该构造点。
+    2026-12-12 单钥匙收口：web_voice 用 _doubao_tts3_key 直通 VolcSaucStream(api_key=)。
     """
     monkeypatch.setattr(
         "infrastructure.config.get_project_root", lambda: tmp_path, raising=False
     )
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid=None: ("dapp", "dtok"),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "dkey",
     )
     with patch.object(web_voice.WebVoiceSession, "start", return_value=True):
         session = web_voice.WebVoiceSession("iid-x", config=_volc_cfg(), push_client=lambda d: None)
@@ -727,17 +728,17 @@ def test_session_builds_volc_stream_from_doubao_creds(tmp_path, monkeypatch):
     assert session._stream is None            # 懒开流：构造期零连接
     stream = session._new_cloud_stream()      # 首个人声命中时的建流路径
     assert isinstance(stream, VolcSaucStream)
-    assert stream._creds == ("dapp", "dtok")
+    assert stream._api_key == "dkey"          # 单钥匙直通流（两件套已退役）
 
 
-def test_hub_volc_validation_passes_with_doubao_creds(tmp_path, monkeypatch):
+def test_hub_volc_validation_passes_with_doubao_key(tmp_path, monkeypatch):
     """volc provider：豆包两件套齐即可建会话（讯飞已下线）。"""
     monkeypatch.setattr(
         "infrastructure.config.get_project_root", lambda: tmp_path, raising=False
     )
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid=None: ("dapp", "dtok"),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "dkey",
     )
     hub = web_voice.WebVoiceHub()
     monkeypatch.setattr(hub, "_resolve_asr_config", lambda iid: _volc_cfg())
@@ -759,13 +760,13 @@ def test_hub_volc_validation_passes_with_doubao_creds(tmp_path, monkeypatch):
     assert ok and token == 777, msg
 
 
-def test_hub_volc_validation_fails_without_doubao_creds(tmp_path, monkeypatch):
+def test_hub_volc_validation_fails_without_doubao_key(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "infrastructure.config.get_project_root", lambda: tmp_path, raising=False
     )
     monkeypatch.setattr(
-        "infrastructure.perception.voice_output._doubao_creds",
-        lambda iid=None: ("", ""),
+        "infrastructure.perception.voice_output._doubao_tts3_key",
+        lambda iid=None: "",
     )
     hub = web_voice.WebVoiceHub()
     monkeypatch.setattr(hub, "_resolve_asr_config", lambda iid: _volc_cfg())
@@ -884,10 +885,10 @@ def test_pace_mode_plumbed_from_yaml(monkeypatch, tmp_path):
     cfg = pc.load_config()   # 空 root：yaml 缺键 → 空串（落缺省 enforce）
     assert cfg.stream_asr_pace_mode == ""
     stream = VolcSaucStream(
-        app_id="a", access_key="k", pace_mode=cfg.stream_asr_pace_mode
+        api_key="k", pace_mode=cfg.stream_asr_pace_mode
     )
     assert stream._pace_mode == "enforce"
-    stream2 = VolcSaucStream(app_id="a", access_key="k", pace_mode="off")
+    stream2 = VolcSaucStream(api_key="k", pace_mode="off")
     assert stream2._pace_mode == "off"
 
 
