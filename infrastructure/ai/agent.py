@@ -94,6 +94,7 @@ def _passive_recall_allowed(text: str, entities: list[str]) -> bool:
     from domain.memory.memory.recall.unified.fts import fts_search
     return bool(fts_search(text, limit=5))
 
+from infrastructure.ai import tool_jobs as _tool_jobs
 from infrastructure.ai.toolcall_adapters import normalize_inbound_tool_calls
 from infrastructure.ai.tool_compaction import (
     TOOL_CALLS_COMPACT_WHITELIST,
@@ -111,12 +112,17 @@ logger = logging.getLogger(__name__)
 # （2026-12-10：经历流 T0 预算要和执行侧用同一把尺子量压缩后形态）。
 # 本文件只保留实例方法薄壳，避免行为分叉。
 
+# 等工具结果时的巡视间隔（秒，spec 008）：每轮看一次结果到没到、「有人叫」没。
+# 工具一返回立刻醒（事件唤醒），这个间隔只决定「有人叫」被看到的粗细。
+TOOL_YIELD_POLL_S = 0.2
+
 
 class ChatCancelled(Exception):
     """LLM 节点抢占：preempt_kinds 内的新事件到达，在飞调用被放弃重拼。
 
     通用响应策略（response_policy.preempt_kinds，zhp 2026-11-16 定模型）：
-    会话循环两阶段按新事件到达施策——tool 节点=拼接等待（软注入现状）；
+    会话循环两阶段按新事件到达施策——tool 节点=有人叫时宽限内没完就让路
+    （spec 008 工具节点抢占，见 AIAgent._run_tool；此前是拼接等待）；
     LLM 节点=抛弃在飞调用、重拼事件、重新请求（业界 Realtime 的
     cancel→re-request）。半成品不落库：循环 catch 后 continue，下一轮
     _chat 的软注入自动拾取新事件。不暴力 kill HTTP——future 线程自然
@@ -232,6 +238,11 @@ class AIAgent:
     preempt_kinds: list[str] | tuple[str, ...] | None = None
     skip_memory: bool = True
     logs_dir: Path = field(default_factory=lambda: get_runtime_home() / "sessions")
+    # 工具让路策略（spec 008；response_policy.tool_yield + preempt_kinds）：
+    # 等工具期间有人叫 → 宽限内没完就转后台先回应，结局走 tool_result 事件。
+    # None = 不让路（裸实例、未配置都走原路径）；scheduler 构造时传入，
+    # 清单为空 / 开关关闭时策略自身 active 为假，同样走原路径。
+    tool_yield_policy: Any = None
 
     def __post_init__(self) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +255,9 @@ class AIAgent:
         self._cancel_event = None
         self._preempt_streak = 0
         self._preempt_disabled = False
+        # 工具让路计数（spec 008 FR-010）：一轮行动 = 一个 AIAgent，天然每轮归零；
+        # 超过策略上限本轮剩余部分不再让路（防拉扯）。
+        self._tool_yield_streak = 0
         _kinds = [k for k in (self.preempt_kinds or []) if str(k).strip()]
         if _kinds and self.instance_id:
             try:
@@ -463,6 +477,13 @@ class AIAgent:
         # 就是 user 消息；续接会话 prompt 在 wake_signal tool 消息里
         # （对话框同 chat 续接是主场景）。DB/日志侧仍持久化纯文本。
         self._wake_prompt_text = prompt
+        # 后台任务对账（spec 008 故事 4 / FR-006、FR-007）：重启前让了路的调用在
+        # 这里收尾——「执行中」没结局的补「被重启打断」，结局没送出的补送。
+        # 放在唤醒提示之后：结局消息在历史里排在触发它的回执后面。失败不影响唤醒。
+        try:
+            self._reconcile_tool_jobs(messages)
+        except Exception:
+            logger.debug("tool job reconcile failed", exc_info=True)
         # New session: load prior JSON content for merge.
         # Continuation: conversation_history already includes prior messages → no base needed.
         try:
@@ -848,6 +869,9 @@ class AIAgent:
                 function = call.get("function") or {}
                 name = function.get("name") or ""
                 arguments = self._parse_arguments(function.get("arguments"))
+                # 本次调用是否已让路（spec 008）：让路时 result 是「执行中」
+                # 回执而非真实结果——派发后按结果内容判断的钩子要据此跳过。
+                yielded = False
                 # 工具面即闸：面外工具不分派。只从清单里藏不够——模型仍可点名
                 # 调用且 dispatch 照样执行（2026-10-13 svc-657a5b078201：服务 PM
                 # 面外调 send_message 无 chat_id 被拦截→"未送达"）。面外调用
@@ -897,11 +921,17 @@ class AIAgent:
 
                             set_voice_prespeak_offset(_prespeak)
                             try:
-                                result = registry.dispatch(name, arguments, session_id=session_id)
+                                # 让路判定同样适用发消息（zhp 2026-12-17：不设豁免，
+                                # 发消息真卡满宽限也该让路）；上下文在派发那一刻拷，
+                                # 这里刚设的预读偏移带得过去。
+                                result, yielded = self._run_tool(
+                                    name, arguments, session_id, call.get("id"))
                             finally:
                                 reset_voice_prespeak_offset()
                         except Exception:
+                            # 预读路径自身的异常兜底：直接派发，保证只执行一次
                             result = registry.dispatch(name, arguments, session_id=session_id)
+                            yielded = False
                         # dispatch 已发声的回写（11-10 双重播报第二半的根修）：
                         # sent=true=TTS 路确认把 text[prespeak:] 念了出去 →
                         # 账本推进到完整 emitted。此后模型失败重试重发同文，
@@ -918,14 +948,16 @@ class AIAgent:
                         # 内第二个 send_message 复用旧偏移切错新文本）
                         self._voice_prespeak_chars = 0
                     else:
-                        result = registry.dispatch(name, arguments, session_id=session_id)
+                        result, yielded = self._run_tool(
+                            name, arguments, session_id, call.get("id"))
                 # V6 通用条件暴露 → 引擎本轮通行证: dispatch 后检测 preview=True
                 # + 工具声明了 reveals_tools_on → 发 wake 级授予, 下一轮模型能看到;
                 # 结果不含 preview (confirm/执行完毕) → 按来源收回本轮授予
+                # 让路回执（spec 008）不带 preview，不能当「预览消失」收回——yielded 跳过。
                 try:
                     result_json = json.loads(result) if isinstance(result, str) else result
                     entry = registry._tools.get(name)
-                    if entry and getattr(entry, "reveals_tools_on", ()):
+                    if not yielded and entry and getattr(entry, "reveals_tools_on", ()):
                         from domain import tool_visibility as _tv
                         from infrastructure.config import get_app_instance_id as _gid
 
@@ -3476,6 +3508,124 @@ class AIAgent:
             for e in events
         )
 
+    # ── 工具节点抢占（spec 008 慢工具让路）──────────────────────────────
+    # 响应策略的另一半：LLM 节点早已「有人叫就掐断重想」，工具节点此前是
+    # 拼接等待——工具不返回，主人说什么都得等着。现在等结果时盯同一份
+    # 「有人叫」清单：有新事件 → 宽限内没完就让路（转后台 + 回执），结局
+    # 稍后走 tool_result 事件回来。没人叫则一切照旧。
+
+    def _run_tool(self, name: str, arguments: dict[str, Any], session_id: str,
+                  tool_call_id: str | None = None) -> tuple[str, bool]:
+        """派发一次工具调用，等结果期间盯「有人叫」；返回 (结果文本, 是否已让路)。
+
+        没人叫 → 等到工具自己返回，行为与直接 registry.dispatch 逐字一致。
+        看到清单内新事件 → 从那一刻起再给 grace_s 宽限，仍未返回才让路：工具
+        转后台继续跑，这里回一张「执行中」回执。
+
+        永不重复派发：后台线程没起来 = 工具还没执行，这里直接派发（与改动前
+        一致）；此后巡视出任何问题都退回「照常等结果」。
+        """
+        import time as _time
+
+        policy = getattr(self, "tool_yield_policy", None)
+        instance_id = self.instance_id or ""
+        # 后台名额满了不在这里挡：任务线程自己排队等空位（先来的先上）。
+        if (policy is None or not policy.active or not instance_id
+                or getattr(self, "_tool_yield_streak", 0) >= policy.max_yields):
+            return registry.dispatch(name, arguments, session_id=session_id), False
+
+        try:
+            job = _tool_jobs.start_job(
+                instance_id=instance_id, session_id=session_id, tool_name=name,
+                tool_call_id=tool_call_id or "", arguments=arguments,
+                started_at=_time.time(), db=self.session_db, policy=policy,
+            )
+        except Exception:
+            logger.warning(
+                "TOOL_YIELD_START_FAILED tool=%s — 后台线程没起来，直接派发", name, exc_info=True,
+            )
+            return registry.dispatch(name, arguments, session_id=session_id), False
+        kinds = frozenset(policy.kinds)
+        grace_from: float | None = None
+        while True:
+            job.done.wait(TOOL_YIELD_POLL_S)
+            with job.lock:
+                if job.result is not None:
+                    return job.result, False   # 无人叫或宽限内返回：不留任何痕迹
+            if job.no_yield:
+                continue
+            now = _time.time()
+            try:
+                if grace_from is None:
+                    signalled = self._yield_signalled_since(job.started_at, kinds)
+                    if signalled is None:
+                        continue
+                    # 宽限从第一条新事件到达时算起（早于工具起点的按起点算）；
+                    # 后续事件不延长宽限——grace_from 只赋一次。
+                    grace_from = max(signalled, job.started_at)
+                if now - grace_from < policy.grace_s:
+                    continue
+                if not _tool_jobs.claim_yield(job, policy=policy):
+                    continue   # 工具恰在此刻返回，或落账失败（已置 no_yield）
+            except Exception:
+                logger.warning(
+                    "TOOL_YIELD_WAIT_FAILED job=%s tool=%s — 退回照常等结果",
+                    job.job_id, name, exc_info=True,
+                )
+                _tool_jobs.abandon(job)
+                continue
+            self._tool_yield_streak += 1
+            queued = _tool_jobs.is_waiting(job)
+            logger.info(
+                "TOOL_YIELD job=%s tool=%s waited=%.1fs grace=%.1fs streak=%d queued=%s "
+                "— 转后台%s，先回应新事件",
+                job.job_id, name, now - job.started_at, policy.grace_s,
+                self._tool_yield_streak, queued, "排队" if queued else "",
+            )
+            return _tool_jobs.receipt_text(job), True
+
+    def _yield_signalled_since(self, started: float, kinds: frozenset[str]) -> float | None:
+        """「有人叫」的信号时刻（epoch 秒）；没有则 None。
+
+        两处并集：内存信号池里有清单内、本 wake 未注入的事件（进程内路径，
+        就是事件队列本身——入池时刻未知，按工具起点算）；跨进程抢占标记的
+        mtime 晚于工具起点（事件在别的进程产生时，比等敲门往返快）。
+        """
+        try:
+            for ev in self._peek_signalled():
+                if (ev.get("kind") in kinds
+                        and ev.get("event_id") not in self._injected_signal_event_ids):
+                    return started
+        except Exception:
+            pass
+        try:
+            from domain.lifecycle.session_events import peek_preempt_mark
+
+            mark = float(peek_preempt_mark(self.instance_id, started) or 0.0)
+        except Exception:
+            mark = 0.0
+        return mark or None
+
+    def _reconcile_tool_jobs(self, messages: list[dict[str, Any]]) -> int:
+        """唤醒装好历史后对一次后台任务的账（spec 008 故事 4），返回补送的结局条数。
+
+        重启前让了路的调用在这里收尾：没结局的补「被重启打断」，结局没送出
+        的直接送进当前对话。文案与事件路径同源（yaml wake_prompt）。
+        """
+        if self.session_db is None or not self.instance_id or not self.session_id:
+            return 0
+
+        def _deliver(text: str) -> None:
+            messages.append({"role": "user", "content": text, "tool_name": "wake_signal"})
+            self._append_message(self.session_id, "user", text, tool_name="wake_signal")
+            if self.audit_ctx is not None:
+                try:
+                    self.audit_ctx.recall("wake_signal", text)
+                except Exception:
+                    logger.debug("Failed to dual-write reconciled tool job", exc_info=True)
+
+        return _tool_jobs.reconcile_tool_jobs(self.session_db, deliver=_deliver)
+
     def _revoke_rest_and_resume(self, rest_call: dict) -> bool:
         """撤销 rest() 的副作用，让 affair 回到 RUNNING 以便处理新事件。
 
@@ -4539,6 +4689,7 @@ _AUTO_CONSUME_SIGNAL_KINDS: frozenset[str] = frozenset({
     "perception_signal",  # feature 003：感知信号已是结构化理解，直接展示
     "voice_note",  # 环境语音（2026-12-03 语音 lane）：同为转写成品，直接展示
     "screen_frame",  # 视觉直达（2026-11-14）：截图帧事件，图在紧随的临时 user 消息
+    "tool_result",  # 后台工具结局（2026-12-17 spec 008）：已是给模型看的成品，全文注入
 })
 
 
@@ -4744,6 +4895,13 @@ def _render_signal_message(ev: dict[str, Any],
     kind = ev.get("kind", "") or ""
     payload = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
     display = str(ev.get("display_name") or kind or "")
+
+    # 后台工具结局（spec 008）：不是「新消息」，头不写到达/已读那一套。
+    # `[#<eid> · ` 前缀保留——事件投递去重按它计数（count_event_deliveries）。
+    if kind == "tool_result":
+        from infrastructure.ai.tool_jobs import render_result_text
+
+        return f"[#{eid} · 后台工具结果 - 会话中途送达]\n{render_result_text(payload)}"
 
     # 1. 走 yaml 模板（同源 wake_prompt）
     rendered_body = ""

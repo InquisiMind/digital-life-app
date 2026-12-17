@@ -577,6 +577,52 @@ event_types:
       include_proactive_policy: false
       include_recent_sent: false
       include_vector_recall: false
+  tool_result:
+    display_name: 后台工具结果
+    trigger_type: system
+    trigger_description: 一次被转到后台的工具调用有了结局（成功、失败、超时）——把结果送回给 TA
+    priority: 6
+    payload_schema:
+      job_id: string
+      tool: string
+      tool_call_id: string
+      session_id: string
+      status: string
+      status_label: string
+      reason: string
+      started_at: string
+      duration_s: integer
+      queue_wait_s: integer
+      when_block: string
+      result: string
+      truncated: boolean
+      result_file: string
+      result_block: string
+    description: 慢工具让路后，后台任务的结局作为独立消息回到 TA 手里
+    # 结局绝不合并：两个任务两个结局——防抖窗口必须为 0
+    debounce_window_s: 0
+    merge_policy: latest
+    consumption_policy: on_trigger
+    # 展示字段（status_label / when_block / result_block）由生产者算好，
+    # 模板只排版——SafeFormatter 缺键渲染空串，不留裸占位符
+    wake_prompt: |-
+      🔧 后台工具有了结局（这是我之前转到后台继续执行的那次调用）。
+      工具：{tool}（调用标识：{tool_call_id}）
+      结局：{status_label}；{when_block}
+      {result_block}
+    note: |-
+      这是之前转到后台的那次调用的结局，不是新任务：接着处理结果即可；若主人有新话，先回应主人。
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: false
+      include_daily: false
+      include_consciousness: true
+      include_session_digests: true
+      include_entity_recall: true
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
   awaiting_reply:
     display_name: 等待回复
     trigger_type: manual

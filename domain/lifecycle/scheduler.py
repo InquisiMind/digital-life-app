@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 # 闹钟不再为 failure recovery 服务（设计文档 5.5 / 22.1）。
 import importlib
 from domain.lifecycle.heartbeat import build_wake_prompt
+from domain.lifecycle.response_policy import load_preempt_kinds
 from domain.lifecycle.runtime_context import set_current_affair
 from domain.lifecycle.affairs.runtime import (
     init_db, clear_wait_intent, update_affair, record_heartbeat,
@@ -513,44 +514,21 @@ def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
         logger.debug("wake failure redrive/backoff scan failed: %s", exc)
 
 
-def _load_preempt_kinds(instance_id: str) -> list[str]:
-    """读 agent 定义/实例 app.yaml 的 ``response_policy.preempt_kinds``。
+def _append_tool_yield_prompt(full_system: str, policy: Any) -> str:
+    """工具让路的模型须知（spec 008 FR-014）：功能生效时追加到系统提示末尾。
 
-    LLM 节点抢占清单（zhp 2026-11-16 定模型）：kind 在清单内的新事件到达且
-    agent 在 LLM 调用中 → 取消在飞调用重拼重请求；不在清单 → 软注入。
-    配置归属 agent 定义层（服务走 def 目录，普通实例走实例目录）；缺省空 =
-    纯软注入，行为与旧版等价。
+    只对生效的实例追加——静态块吃 prefix cache，没开这个功能的实例系统
+    提示零变化。policy 为 None / 未启用 / 清单为空时原样返回。
     """
+    if policy is None or not getattr(policy, "active", False):
+        return full_system
     try:
-        import yaml as _yaml
+        from domain.identity.system_prompts import TOOL_YIELD_PROMPT
 
-        from infrastructure.config import get_project_root
-        from infrastructure.persistence.services_registry import resolve_service_def
-
-        candidates = []
-        try:
-            def_id = resolve_service_def(instance_id or "")
-            if def_id:
-                candidates.append(
-                    get_project_root() / "apps" / def_id / "config" / "app.yaml"
-                )
-        except Exception:
-            pass
-        if instance_id:
-            candidates.append(
-                get_project_root() / "apps" / instance_id / "config" / "app.yaml"
-            )
-        for path in candidates:
-            if not path.exists():
-                continue
-            data = _yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            pol = data.get("response_policy")
-            kinds = pol.get("preempt_kinds") if isinstance(pol, dict) else None
-            if isinstance(kinds, list):
-                return [str(k).strip() for k in kinds if str(k).strip()]
     except Exception:
-        pass
-    return []
+        logger.debug("tool yield prompt unavailable", exc_info=True)
+        return full_system
+    return f"{full_system}\n\n{TOOL_YIELD_PROMPT}" if full_system else TOOL_YIELD_PROMPT
 
 
 def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
@@ -1174,6 +1152,17 @@ def _wake_digital_life_inner_safe(
             p for p in [_l4_lifecycle, _persona, _extra_prompt] if p
         )
 
+        # 工具让路策略（spec 008 慢工具让路）：与 LLM 节点抢占共用
+        # response_policy.preempt_kinds；读失败不拦唤醒（读取点自身兜底）。
+        _tool_yield_policy = None
+        try:
+            from domain.lifecycle.response_policy import load_tool_yield_policy
+
+            _tool_yield_policy = load_tool_yield_policy(instance_id or "")
+        except Exception:
+            logger.debug("tool yield policy load failed", exc_info=True)
+        _full_system = _append_tool_yield_prompt(_full_system, _tool_yield_policy)
+
         # 零凭据体验兜底（2026-11-10 体验走查 B 群实锤）：跳过引导的普通用户
         # 发消息会石沉大海（无回复/无错误/无指路）——不发起注定失败的 LLM 调用。
         # 2026-11-11 zhp「新手引导=两页提示卡」定稿：对话式出生引导（序章直出
@@ -1221,10 +1210,13 @@ def _wake_digital_life_inner_safe(
             # LLM 节点抢占仅单事件链路启用（zhp：多事件批量唤醒的合批/风暴
             # 延后本就是其调度语义，不抢占）；清单来自 response_policy 配置。
             preempt_kinds=(
-                _load_preempt_kinds(instance_id)
+                load_preempt_kinds(instance_id)
                 if pending_events and len(pending_events) == 1
                 else []
             ),
+            # 工具让路不受「单事件」闸限制（spec 008）：那道闸是为「不掐断批量
+            # 唤醒的在飞思考」设的；让路不掐任何调用，只是不再干等。
+            tool_yield_policy=_tool_yield_policy,
         )
         # 抢占合并（2026-12-02 zhp 定案）：单事件抢占链路把本 wake 源事件挂到
         # agent——LLM 思考阶段被取消重拼时，与新到同类事件合并为一条重新投递

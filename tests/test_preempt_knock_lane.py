@@ -39,7 +39,7 @@ def test_preempt_fire_in_process_registry(monkeypatch):
 
     fired: list[tuple] = []
     monkeypatch.setattr(
-        "domain.lifecycle.scheduler._load_preempt_kinds",
+        "domain.lifecycle.response_policy.load_preempt_kinds",
         lambda iid: ["perception_signal"])
     monkeypatch.setattr(se, "fire_cancel",
                         lambda iid: fired.append(("ipc", iid)) or True)
@@ -55,7 +55,7 @@ def test_preempt_fire_cross_process_mark(monkeypatch):
 
     fired: list[tuple] = []
     monkeypatch.setattr(
-        "domain.lifecycle.scheduler._load_preempt_kinds",
+        "domain.lifecycle.response_policy.load_preempt_kinds",
         lambda iid: ["perception_signal"])
     monkeypatch.setattr(se, "fire_cancel", lambda iid: False)
     monkeypatch.setattr(se, "fire_cancel_cross_process",
@@ -68,7 +68,7 @@ def test_preempt_fire_kind_not_listed_noop(monkeypatch):
     """清单空（缺省）→ 纯软注入语义，fire 一个不发。"""
     import domain.lifecycle.session_events as se
 
-    monkeypatch.setattr("domain.lifecycle.scheduler._load_preempt_kinds",
+    monkeypatch.setattr("domain.lifecycle.response_policy.load_preempt_kinds",
                         lambda iid: [])
 
     def _no_fire(*a, **k):
@@ -94,7 +94,7 @@ def test_knock_branch_marks_preempt(monkeypatch):
             lambda eid: {"event_id": eid, "kind": "perception_signal",
                          "payload": {}})
         monkeypatch.setattr(
-            "domain.lifecycle.scheduler._load_preempt_kinds",
+            "domain.lifecycle.response_policy.load_preempt_kinds",
             lambda iid: ["perception_signal"])
         marked: list[str] = []
         monkeypatch.setattr(se, "fire_cancel", lambda iid: False)

@@ -47,6 +47,18 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
+CREATE TABLE IF NOT EXISTS tool_jobs (
+    job_id        TEXT PRIMARY KEY,
+    instance_id   TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    tool_name     TEXT NOT NULL,
+    tool_call_id  TEXT,
+    started_at    REAL NOT NULL,
+    deadline_at   REAL NOT NULL,
+    status        TEXT NOT NULL,
+    payload_json  TEXT,
+    event_id      INTEGER
+);
 """
 
 
@@ -431,6 +443,52 @@ class SessionDB:
                 (session_id, f"[#{event_id} ·%"),
             ).fetchone()
         return int(row[0]) if row else 0
+
+    # ── 后台工具任务账本（spec 008 工具节点抢占）────────────────────────
+    # 只记让了路的调用：让路时一行 running，收口时更新结局。醒来对账靠它
+    # 找出「执行中却没有结局」的回执（见 infrastructure.ai.tool_jobs）。
+
+    def insert_tool_job(self, *, job_id: str, instance_id: str, session_id: str,
+                        tool_name: str, tool_call_id: str | None,
+                        started_at: float, deadline_at: float) -> None:
+        """让路时记一行 ``running``。同一 job_id 重复写入报 IntegrityError（调用方兜）。"""
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO tool_jobs
+                   (job_id, instance_id, session_id, tool_name, tool_call_id,
+                    started_at, deadline_at, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'running')""",
+                (job_id, instance_id, session_id, tool_name, tool_call_id,
+                 float(started_at), float(deadline_at)),
+            )
+            self._conn.commit()
+
+    def finish_tool_job(self, job_id: str, *, status: str,
+                        payload_json: str | None = None) -> None:
+        """写出结局（ok / error / timeout / interrupted）。行不存在时静默（0 行）。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tool_jobs SET status=?, payload_json=? WHERE job_id=?",
+                (status, payload_json, job_id),
+            )
+            self._conn.commit()
+
+    def set_tool_job_event(self, job_id: str, event_id: int) -> None:
+        """回填结局的送达凭据：事件号，或 -1（没走事件、直接送进了对话）。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tool_jobs SET event_id=? WHERE job_id=?",
+                (int(event_id), job_id),
+            )
+            self._conn.commit()
+
+    def list_open_tool_jobs(self) -> list[sqlite3.Row]:
+        """还没了结的任务行：仍在 running，或已出结局但没送达（event_id 为空）。"""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM tool_jobs WHERE status='running' OR event_id IS NULL "
+                "ORDER BY started_at ASC"
+            ).fetchall()
 
     def get_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock:

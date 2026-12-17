@@ -59,8 +59,10 @@ Do not use legacy Hermes gateway commands for this repository.
 For active `full` or `lightweight` Spec Kit work, read the current feature plan
 after applying the Spec Kit gate. Do not load feature plans for ordinary tasks.
 
-Active feature plan: [specs/007-rich-message-rendering/plan.md](specs/007-rich-message-rendering/plan.md)
-(rich message rendering; branch `007-rich-message-rendering`; status: tasks ready 2026-12-04 — tasks.md 60 tasks, MVP=切片A 修小满附件不可见 bug; implementation gated on T002（zhp 先提交/收起 14 个重叠文件或同意叠改）; 设计产物 research.md / data-model.md / contracts/ / quickstart.md / tasks.md 同目录)
+Active feature plan: [specs/008-tool-node-preempt/plan.md](specs/008-tool-node-preempt/plan.md)
+(tool-node preemption 慢工具让路; branch `008-tool-node-preempt`; status: **step 1 implemented 2026-12-17, deployed to the live machine and verified there 2026-12-18** (zhp「完整整体测试验证到真机之后，算结束」; T001–T033 done; step 1 committed locally 2026-12-18, not pushed; full suite 3041 passed / 26 skipped / 0 failed; live engine running it since 2026-12-18 00:14); 第一步=让路 / 执行中回执 / 结果回流 tool_result 事件 / 重启对账（正常重启与进程被硬杀两条路都收成「被重启打断，没有结果」）/ 护栏（每轮让路 6 次、后台同时 6 个，名额满了排队）+ response_policy.tool_yield 配置; 第二步（未做）=界面三态 + 设置页开关; 不设工具豁免（zhp 2026-12-17）; 设计产物 research.md / data-model.md / contracts/ / quickstart.md 同目录; 真机验证证据在 tasks.md 的 T033，以后改动手动核对清单 = quickstart.md「怎么验」)
+Queued (landed locally, not pushed): [specs/007-rich-message-rendering/plan.md](specs/007-rich-message-rendering/plan.md)
+(rich message rendering; branch `007-rich-message-rendering`; 切片A/B/C 已于 2026-12-05 落本地提交; US6/US8/US9 + T027/T058 未做)
 Queued (planning complete, not active): [specs/004-lifecycle-single-executor/plan.md](specs/004-lifecycle-single-executor/plan.md)
 (lifecycle single executor; branch `004-lifecycle-single-executor`; status: planning complete; 六刀：唤醒收权→出生热身→保活→回流总线→模块进程化→服务池化；搬家对账表 checklists/migration-inventory.md 是零丢失唯一账本)
 <!-- SPECKIT END -->

@@ -1,0 +1,74 @@
+# Quickstart: 工具节点抢占（慢工具让路）
+
+**Feature Branch**: `008-tool-node-preempt` · **Date**: 2026-12-17 · 第一步（故事 1~5 + 配置文件项）
+
+## 它解决什么
+
+小满在等一条要跑一百秒的命令，这时你开口说话。改造前：命令不跑完，她说什么都得等着。改造后：你再给她最多 3 秒，还没完就把命令转到后台，先回应你；命令跑完，结果自动回到她手里。
+
+没人开口时一切照旧——让路是「有人叫了才让」，不是定时器。
+
+## 怎么开
+
+看实例的 `apps/<id>/config/app.yaml`：
+
+```yaml
+response_policy:
+  preempt_kinds: [perception_signal, message, group_message]   # 「有人叫」清单——有它就生效
+```
+
+- 已经配了 `preempt_kinds` 的实例（小满就是：语音、私聊、群聊三种）：**不用动任何东西**，缺省即启用。
+- 想关掉或调参：
+
+```yaml
+response_policy:
+  preempt_kinds: [perception_signal, message, group_message]
+  tool_yield:
+    enabled: false        # 关闭即原样
+    # grace_s: 3          # 有人叫之后再看几秒（0.5 ~ 60）
+    # max_runtime_s: 1800 # 后台任务最长运行时间（30 ~ 86400）
+    # max_yields: 6       # 一轮行动里最多让路几次（0 ~ 20）
+    # max_background: 6   # 同时最多几个后台任务（1 ~ 16）
+```
+
+配置每次唤醒时读，改了下一醒就生效，不用动运行数据。要重启引擎的是这套代码本身——第一次部署时重启一次。
+
+## 怎么验
+
+### 自动（第一步交付的测试）
+
+```bash
+.venv/bin/python3 -m pytest tests/test_tool_yield.py tests/test_tool_jobs.py \
+    tests/test_tool_result_event.py tests/test_response_policy.py -q
+```
+
+`tests/test_tool_yield.py` 覆盖会话循环里的行为：没人叫不让路 / 有人叫宽限后让路 / 宽限内返回不出回执 / 宽限从第一条事件算 / 发消息不豁免 / 每轮让路上限 / 名额满了排队（有人叫照样让路、没人叫排队后自己跑） / 重启对账 / 停机登记接线 / 配对清洗不丢结局 / 结局送达不重复 / 线程上下文带得过去 / 各类失败退回照常等。`tests/test_tool_jobs.py` 另有一组「停机」：实例停机时工具以失败返回 → 记成「被重启打断」且不发事件、下次唤醒补送。
+
+2026-12-18 真机实测：下面 1~7 项都在真机上走通过一遍，证据见 [tasks.md](tasks.md) 的 T033。
+
+### 手动（任一配了清单的实例）
+
+1. 对它说：`用 terminal 跑 sleep 60，等结果`。
+2. 命令跑起来约五秒后，再说一句话。
+3. 看日志（`digital-life logs -f` 或 ROOT `var/logs/digital-life.log`）：
+
+| 日志行 | 含义 |
+| --- | --- |
+| `TOOL_YIELD job=tj_… tool=terminal waited=5.1s grace=3.0s streak=1 queued=False — 转后台，先回应新事件` | 让路了：主循环不再干等，回了「执行中」回执。`queued=True` / 「转后台排队」= 当时后台名额已满，这次先排队、等有空位自动开跑 |
+| `TOOL_JOB_DONE job=tj_… tool=terminal status=ok duration=60s event=…` | 命令跑完，结局已作为 `tool_result` 事件送出 |
+| `TOOL_JOB_TIMEOUT job=tj_… tool=…` | 到最长运行时间仍未结束，按超时收尾；排队的任务到点没排上也走这条（结局文案是「排队超时，没有执行」） |
+| `TOOL_JOB_RECONCILED job=tj_… action=interrupted` | 重启后对账，补了「被重启打断」（进程被硬杀的情形） |
+| `TOOL_JOB_RECONCILED job=tj_… action=redelivered status=interrupted` | 正常重启：停机时已记成「被重启打断」（见下行），这次醒来补送进对话 |
+| `TOOL_JOB_INTERRUPTED_BY_SHUTDOWN job=tj_… tool=…` | 实例停机时后台命令被一并掐掉，按「被重启打断」记账（不当成工具失败），等下次唤醒补送 |
+
+4. 对照对话记录（会话详情）：那次 `terminal` 调用的结果是一张 `status: running` 的回执；约 60 秒后多了一条「后台工具有了结局」的消息，跟着小满对结果的汇报。
+5. 没人叫的对照：再让它跑一次 `sleep 20`，期间不说话——不出 `TOOL_YIELD`，对话记录里直接是命令结果。
+6. 重启的对照：让路之后（出了 `TOOL_YIELD`）等她这一轮收工，再重启引擎——重启后对她说一句话，这一醒的对话记录里应有一条「被重启打断，没有结果」（日志先有 `TOOL_JOB_INTERRUPTED_BY_SHUTDOWN`，醒来时 `TOOL_JOB_RECONCILED … action=redelivered status=interrupted`）。注意别在她回话的半途重启：会被记成「系统重启打断了我上一个工作段」，那是另一件事。
+7. 排队的对照（可选）：把 `max_background` 临时改成 1，等下一醒；让小满同时开两条慢命令，期间说一句话——第二条的回执带 `"queued": true`，日志是 `queued=True — 转后台排队`；第一条跑完后第二条自动开跑，结局里的用时带着「其中排队 N 秒」。验完把配置改回去。
+
+## 已知边界（第一步）
+
+- 后台线程杀不掉：到最长运行时间仍未结束时结局按超时回流、名额释放，但那个线程要等工具自己的超时才真正结束（`terminal` 前台最长 10 分钟、`execute_code` 5 分钟，都短于 30 分钟缺省值）。
+- 后台同时最多 6 件、一轮里最多转 6 个到后台（缺省，zhp 2026-12-17）。名额满了不卡人：再来的慢工具照样转后台，先排队等空位（先转后台的先上），回执里带 `queued: true`；没人叫时它也排在队里等，轮到了自己跑。排队时间算在 30 分钟里，排到点仍没轮到就收口成「排队超时，没有执行」。一轮里转满 6 个之后，再来的慢工具照常在前台等——不报错、不算超时，这是防模型来回重发的刹车。
+- 界面还是老样子：步骤卡在工具真正跑完前显示进行中，跑完显示结果。「已转后台」三态卡是第二步。
+- 结果超过 8000 字符时只把这一段送进消息，全文落在实例数据目录 `tool_results/` 下，消息里给文件位置。

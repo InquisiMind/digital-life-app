@@ -353,6 +353,14 @@ async def run_instance_gateway(instance_id: str) -> None:
 
     def _signal_handler(sig):
         logger.info("Instance %s received signal %s", instance_id[:8], sig)
+        # 先登记停机：之后收口的后台工具按「被重启打断」回流，不当成工具失败
+        # （整机停机会把工具子进程一并掐掉，见 tool_jobs 模块说明）
+        try:
+            from infrastructure.ai.tool_jobs import note_instance_stopping
+
+            note_instance_stopping(instance_id)
+        except Exception:
+            logger.debug("note_instance_stopping failed", exc_info=True)
         stop_event.set()
 
     loop = asyncio.get_running_loop()

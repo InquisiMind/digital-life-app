@@ -99,10 +99,13 @@ def reset_wake_suppressed(token: contextvars.Token) -> None:
 # 若被订阅闸拦下，工具返回变成谎言且无任何日志线索；工具自面孔事件
 # 是工具行为的一部分，不是外部馈源，不该过订阅审查）。
 _ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth", "screen_frame",
-                             "voice_note"}
+                             "voice_note", "tool_result"}
 # voice_note（2026-12-03 语音 lane 普通道）：同为"人发的语音必须能叫醒"——
 # 与 message 同语义；显式枚举订阅的实例没配它也不许静默失聪
 # （perception_signal 走实例既有订阅面，不动）。
+# tool_result（2026-12-17 spec 008 慢工具让路）：后台任务的结局——与
+# screen_frame 同理，是 TA 自己工具行为的收尾，不是外部馈源；被订阅闸拦下
+# = 结果永远回不来（FR-006 结果不丢）。
 
 
 # 出厂禁用清单缓存(mtime 变化即重读,写完即生效——与订阅闸同款约定)
@@ -838,13 +841,13 @@ def _preempt_fire_if_listed(instance_id: str, kind: str, eid: int) -> None:
     fire 无注册者，纯软注入行为不变。
     """
     try:
-        from domain.lifecycle.scheduler import _load_preempt_kinds
+        from domain.lifecycle.response_policy import load_preempt_kinds
         from domain.lifecycle.session_events import (
             fire_cancel,
             fire_cancel_cross_process,
         )
 
-        if kind in _load_preempt_kinds(instance_id):
+        if kind in load_preempt_kinds(instance_id):
             if fire_cancel(instance_id):
                 logger.info(
                     "PREEMPT_FIRED kind=%s event=%d instance=%s",

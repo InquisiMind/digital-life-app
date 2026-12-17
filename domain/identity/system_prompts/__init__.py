@@ -59,6 +59,18 @@ def render_l4_lifecycle(speech_tool: str = "send_message") -> str:
     return L4_LIFECYCLE_PROMPT.replace("{speech_tool}", speech_tool)
 
 
+# 慢工具让路的模型须知（spec 008 工具节点抢占）。不进 L4 全局文本——由
+# scheduler 只对功能生效的实例追加到系统提示末尾(没开的实例零变化)。
+# 与 L4 同一纪律: 静态文本, 不含时间戳。
+TOOL_YIELD_PROMPT = r"""# 🐢 慢工具让路
+
+我发起的工具调用如果跑得久,又恰逢有人叫我,系统会让它转到后台继续跑,我先拿到一张「执行中」回执(`status: running`)。
+
+- **回执不是结果**:这件事还没完——不要拿它当答案回答,也不要重复发起同一次调用。
+- **结果会自己回来**:工具跑完后,结局(成功、失败或超时)作为「后台工具结果」自动送到我手里——醒着就在下一次思考时带到,休息中会把我叫醒。
+- **等待期间该干嘛干嘛**:回应人、做别的事都可以。结局到了就接着处理;若主人有新话,先回应主人。""".strip()
+
+
 def _load_prompt_override() -> None:
     """从 config/app.yaml 加载 prompt 覆盖。
 

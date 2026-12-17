@@ -247,6 +247,11 @@ def _min_payload(kind: str) -> dict:
         "voice_note": {**common, "transcript": "转写"},
         "screen_frame": {**common, "summary": "画面摘要"},
         "instance_restarted": {"turn_age_s": 12, "interrupted_at": "T"},
+        "tool_result": {
+            "job_id": "tj_x", "tool": "terminal", "tool_call_id": "call_x",
+            "status": "ok", "status_label": "成功", "started_at": "T", "duration_s": 3,
+            "when_block": "开始于 T，用时 3 秒", "result": "文本", "result_block": "结果：\n文本",
+        },
         "awaiting_reply": {"last_sent_text": "原话", "target_session_id": "sid"},
     }.get(kind, common)
 
