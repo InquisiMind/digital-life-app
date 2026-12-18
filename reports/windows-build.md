@@ -1,19 +1,20 @@
-# windows-build @ a9e2b43 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/49531624386
+# windows-build @ ffc6e70 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50218140955
 
 ## job/step 结论
 ```
-job: engine-windows-test -> in_progress
+job: engine-windows-test -> failure
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> in_progress
-  step: Engine smoke (/health) -> pending
-  step: Upload test log -> pending
-  step: Publish report to ci-report branch -> pending
-  step: Post Run actions/setup-python@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
+  step: Run engine test suite -> failure
+  step: Engine smoke (/health) -> success
+  step: Upload test log -> success
+  step: Publish report to ci-report branch -> success
+  step: Post Run actions/setup-python@v5 -> skipped
+  step: Post Run actions/checkout@v4 -> success
+  step: Complete job -> success
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -29,8 +30,8 @@ job: windows-build -> in_progress
   step: Install + smoke test（真装真跑，两种安装路径各一遍） -> success
   step: Upload installer -> success
   step: Upload smoke report + screenshots -> success
-  step: Upload build logs -> success
-  step: Publish reports to ci-report branch -> in_progress
+  step: Upload build logs -> in_progress
+  step: Publish reports to ci-report branch -> pending
   step: Verdict：壳单测有失败 → 这次出的包不可用 -> pending
   step: Post Run swatinem/rust-cache@v2 -> pending
   step: Post Run actions/setup-node@v4 -> pending
@@ -56,7 +57,7 @@ job: windows-build -> in_progress
     [1m[96m|[0m                                 [1m[93m^^^^[0m
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life") generated 2 warnings
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 18s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 10s
        Built application at: D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe
         Info Patching D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe with bundle type information: nsis
         Info Verifying NSIS package
@@ -68,19 +69,19 @@ job: windows-build -> in_progress
         Info Target: x64
      Running makensis to produce D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.31_x64-setup.exe
     Finished 1 bundle at:
-        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.31_x64-setup.exe (63.94 MiB)
+        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.31_x64-setup.exe (63.96 MiB)
 
 ── 阶段结果 ──
 NSIS_OK
 ── 壳单测 ──
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 SHELL_TEST_OK
 ── exe 产物 ──
-total 65476
-drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:48 .
-drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
--rwxr-xr-x 1 runneradmin 197121 67044223 Dec 15 11:48 Digital Life_1.5.31_x64-setup.exe
+total 65496
+drwxr-xr-x 1 runneradmin 197121        0 Dec 18 03:41 .
+drwxr-xr-x 1 runneradmin 197121        0 Dec 18 03:39 ..
+-rwxr-xr-x 1 runneradmin 197121 67063889 Dec 18 03:41 Digital Life_1.5.31_x64-setup.exe
 ── 装包体检 ──
 
 ---
@@ -94,23 +95,23 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
 - 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\plain
 - 数据根：C:\Users\runneradmin\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-15 11:48:15
-- 安装目录：19,205 个文件，309 MB
+- 运行时间：2026-12-18 03:41:50
+- 安装目录：19,224 个文件，309 MB
 
 ## 逐项
 
 | 结果 | 检查项 | 说明 |
 | --- | --- | --- |
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\plain\digital-life.exe（第 1 次询问） |
-| ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
-| ✅ | 出厂预置已建（小满 + 小力） | 小力、小满（第 1 次询问） |
+| ✅ | 引擎健康（/health） | status=ok（第 3 次询问） |
+| ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
 | ✅ | 主页面能取（/app） | 状态 200，399,110 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 72 MB |
-| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 1056 字，截图 smoke-app.png |
+| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 1041 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤 | 65 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤 | 64 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 7 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 24 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
@@ -121,7 +122,7 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤· 含再次启动 | 124 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤· 含再次启动 | 122 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 28 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
@@ -139,8 +140,8 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
 - 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life
 - 数据根：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-15 11:48:54
-- 安装目录：19,205 个文件，309 MB
+- 运行时间：2026-12-18 03:43:06
+- 安装目录：19,224 个文件，309 MB
 
 ## 逐项
 
@@ -148,13 +149,13 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
 | --- | --- | --- |
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
-| ✅ | 出厂预置已建（小满 + 小力） | 小力、小满（第 1 次询问） |
+| ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
 | ✅ | 主页面能取（/app） | 状态 200，399,110 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 72 MB |
-| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 1056 字，截图 smoke-app.png |
+| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 1094 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤 | 52 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤 | 51 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤 | 65 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤 | 64 行，没有崩溃/缺模块/编码错 |
 | ✅ | stdout.log 没有硬伤 | 4 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
@@ -164,9 +165,9 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 15 11:45 ..
 | ✅ | 收尾：引擎树全部退出 | 一个进程都不剩（第 1 次询问） |
 | ✅ | 收尾：浏览器内核进程（WebView2）也退出 | 浏览器内核进程也都退了（第 1 次询问） |
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 115 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤· 含再次启动 | 113 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 7 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 124 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤· 含再次启动 | 122 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 9 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
