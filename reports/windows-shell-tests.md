@@ -1,20 +1,19 @@
-# windows-shell-tests @ ce0d9a4 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50241727999
+# windows-shell-tests @ a796a48 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50244713488
 
 ## job/step 结论
 ```
-job: engine-windows-test -> failure
+job: engine-windows-test -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
-  step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> skipped
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
+  step: Run engine test suite -> in_progress
+  step: Engine smoke (/health) -> pending
+  step: Upload test log -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -65,7 +64,7 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.01s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.45s
 [1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/d230a5e6a2d8415d\out\digital_life-d230a5e6a2d8415d.exe)
 
 running 7 tests
@@ -77,7 +76,7 @@ test platform::tests::page_init_script_is_origin_guarded_and_carries_the_capabil
 test platform::sys::windows_tests::recorded_engine_alive_rejects_a_foreign_program_on_that_pid ... ok
 test platform::sys::windows_tests::pid_alive_is_true_for_live_and_false_for_exited ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
 
 [1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/62ba4f51cbb7a958\out\ws_probe-62ba4f51cbb7a958.exe)
 
