@@ -13,6 +13,9 @@
   收口时拿到「失败」的任务一律按「被重启打断」记账、不发事件——整机停机会把工具
   子进程一并掐掉，那不是工具自己失败（2026-12-18 真机实测：照实回流会让模型瞎猜
   原因）。结局留给下次唤醒对账补送，与进程被硬杀走同一条路。
+- 界面（spec 008 第二步）：任务线程里工具的步骤事件由这里发、带任务号（派发自己的
+  观测让位），让路和收口各发一条 ``tool_job``——页面按任务号把「已转后台」「已结束」
+  落到对应那一步上。事件走工具步骤事件同一条通道，发不出去就丢，不影响让路和收口。
 
 线程安全约定：``Job`` 上的标志位只在 ``job.lock`` 内读写；持锁期间只碰
 ``SessionDB`` 与模块登记表（锁序恒为 任务锁 → 模块锁 / 库锁），不在持锁时
@@ -59,6 +62,9 @@ ARGS_INLINE_MAX = 600
 
 # 排队等后台名额时的巡视间隔（秒）。
 SLOT_POLL_S = 0.2
+
+# 给页面的入参 / 结果摘要长度（与派发自己的步骤观测同一口径）。
+PAGE_BRIEF = 140
 
 _STATUS_LABELS = {
     "ok": "成功",
@@ -215,6 +221,7 @@ def claim_yield(job: Job, *, policy: "ToolYieldPolicy") -> bool:
             return False
         job.timer = timer
         job.yielded = True
+    _announce_yield(job)      # 锁外发：不让界面的转送拖住「先回应人」
     return True
 
 
@@ -436,6 +443,12 @@ def _run_job(job: Job) -> None:
     try:
         if not _take_slot(job):
             return               # 排到截止仍没轮到：看门狗已按超时收口，不再派发
+        # 本线程自己的上下文副本里登记任务号：派发自己的步骤观测看到它就让位，
+        # 步骤事件从这里发（带任务号）。
+        from domain.lifecycle.runtime_context import set_current_tool_job_id
+
+        set_current_tool_job_id(job.job_id)
+        _step_event(job, "start", job.arguments, None)
         try:
             result = registry.dispatch(
                 job.tool_name, job.arguments, session_id=job.session_id,
@@ -448,8 +461,11 @@ def _run_job(job: Job) -> None:
         with job.lock:
             job.result = result
             finish = job.yielded and not job.closed
+            closed = job.closed
         job.done.set()
         _release_slot(job)
+        if not closed:
+            _step_event(job, "end", None, result)   # 已按超时收口的：结果要丢弃，不再报结束
         if finish:
             status = classify_result(result)
             if status == "error" and is_instance_stopping(job.instance_id):
@@ -473,6 +489,79 @@ def _on_deadline(job: Job) -> None:
             return
         job.closed = True
     _close(job, "timeout", None)
+
+
+# ── 给界面的事件（spec 008 第二步，界面三态）────────────────────────────
+
+
+def _page_brief(value: Any, limit: int = PAGE_BRIEF) -> str:
+    """给页面看的入参 / 结果摘要：字符串原样，别的转成一行 JSON，只留开头一段。"""
+    try:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    except Exception:
+        text = str(value)
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def _push_page_event(instance_id: str, event: dict[str, Any]) -> None:
+    """给界面的事件，走工具步骤事件同一条通道。
+
+    实例进程里（语音会话在主进程）经 HTTP 转给主进程再下发；会话就在本进程
+    （单进程模式）直接下发。没有语音会话、转送失败都静默丢弃——界面是附属品，
+    不许它影响让路和收口。
+    """
+    try:
+        from infrastructure.perception import web_voice
+
+        if not web_voice.push_event_cross_process(instance_id, event):
+            web_voice.get_web_voice_hub().push_json_event(instance_id, event)
+    except Exception:
+        logger.debug(
+            "TOOL_JOB_PAGE_EVENT_DROPPED instance=%s type=%s", instance_id, event.get("type"),
+            exc_info=True,
+        )
+
+
+def _step_event(job: Job, phase: str, args: Any, result: Any) -> None:
+    """工具步骤事件：与派发自己的观测（``registry.dispatch`` → ``agent_step``）同一个
+    形状，多带任务号——页面按它认出「这是哪一步」。"""
+    _push_page_event(job.instance_id, {
+        "type": "agent_step", "name": job.tool_name, "phase": phase,
+        "args": _page_brief(args) if args is not None else "",
+        "result": _page_brief(result) if result is not None else "",
+        "ts": round(time.time(), 3), "job_id": job.job_id,
+    })
+
+
+def _announce_yield(job: Job) -> None:
+    """告诉界面这次调用转到了后台（还在排队等后台名额的带上 ``queued``）。
+
+    让路发生在主循环线程上，调用方正等着拿回执去回应人：转送放进一次性守护线程，
+    不在这里等网络。
+    """
+    event = {
+        "type": "tool_job", "phase": "yield", "job_id": job.job_id, "tool": job.tool_name,
+        "args": _page_brief(job.arguments), "queued": is_waiting(job),
+        "started_at": job.started_at, "ts": round(time.time(), 3),
+    }
+    try:
+        threading.Thread(
+            target=_push_page_event, args=(job.instance_id, event),
+            daemon=True, name="tool-job-yield-note",
+        ).start()
+    except Exception:
+        logger.debug("TOOL_JOB_PAGE_EVENT_DROPPED job=%s — 让路通知的线程起不来", job.job_id)
+
+
+def _announce_end(job: Job, status: str, result: str | None, payload: dict[str, Any]) -> None:
+    """告诉界面这个后台任务结束了（成功 / 失败 / 超时）。停机收口不发：进程马上要退。"""
+    _push_page_event(job.instance_id, {
+        "type": "tool_job", "phase": "end", "job_id": job.job_id, "tool": job.tool_name,
+        "status": status, "label": _STATUS_LABELS.get(status, status),
+        "summary": _page_brief(result or payload.get("result_block") or "", 200),
+        "duration_s": payload.get("duration_s"), "queue_wait_s": payload.get("queue_wait_s"),
+        "ts": round(time.time(), 3),
+    })
 
 
 def _close(job: Job, status: str, result: str | None, *, emit: bool = True) -> None:
@@ -502,6 +591,8 @@ def _close(job: Job, status: str, result: str | None, *, emit: bool = True) -> N
         job.timer.cancel()
     _release_slot(job)      # 名额还回去：排着队的下一个可以上了
     _unregister(job)
+    if emit:
+        _announce_end(job, status, result, payload)
     if not emit:
         logger.info(
             "TOOL_JOB_INTERRUPTED_BY_SHUTDOWN job=%s tool=%s — 实例停机，"

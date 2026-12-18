@@ -156,13 +156,22 @@ class ToolRegistry:
     def dispatch(self, name: str, args: dict[str, Any] | None = None, **kwargs: Any) -> str:
         # 执行过程观测（2026-10-29 zhp：语音会话前端实时显示他在干什么）。
         # 全 try/except 零侵入：观测失败绝不影响工具执行。
+        # 后台任务线程里，步骤事件由后台任务管理器发（spec 008 第二步：带任务号，界面
+        # 按号认步）——这里让位；实例号照旧留给下面的安全守卫。
+        _steps_owned_by_job = False
+        try:
+            from domain.lifecycle.runtime_context import get_current_tool_job_id
+
+            _steps_owned_by_job = bool(get_current_tool_job_id())
+        except Exception:
+            _steps_owned_by_job = False
         _observer_iid = ""
         try:
             from infrastructure.config import get_app_instance_id
             from infrastructure.perception.web_voice import get_web_voice_hub
 
             _observer_iid = get_app_instance_id() or ""
-            if _observer_iid:
+            if _observer_iid and not _steps_owned_by_job:
                 get_web_voice_hub().notify_tool_event(_observer_iid, name, "start", args, None)
         except Exception:
             _observer_iid = ""
@@ -183,7 +192,7 @@ class ToolRegistry:
                     f"[安全守卫·已拦截] {_guard_result.get('reason', '未经授权')}\n"
                     f"（level={_guard_result.get('level')} risk={_guard_result.get('risk')}）"
                 )
-                if _observer_iid:
+                if _observer_iid and not _steps_owned_by_job:
                     try:
                         get_web_voice_hub().notify_tool_event(_observer_iid, name, "end", None, result)
                     except Exception:
@@ -193,7 +202,7 @@ class ToolRegistry:
             _guard_result = None   # 守卫自身异常不阻塞工具面（守卫 bug ≠ 拒服务）
 
         result = self._dispatch_inner(name, args, **kwargs)
-        if _observer_iid:
+        if _observer_iid and not _steps_owned_by_job:
             try:
                 from infrastructure.perception.web_voice import get_web_voice_hub
 

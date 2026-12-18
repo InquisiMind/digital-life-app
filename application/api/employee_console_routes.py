@@ -320,6 +320,17 @@ class EmployeeConsoleAPIService:
             "messages": normalized,
         })
 
+    async def _handle_console_tool_jobs(self, request: web.Request) -> web.Response:
+        """执行过程抽屉：这个会话里转到后台的工具任务及其结局（spec 008 第二步）。
+
+        对话记录里那次调用的答复停在「执行中」回执上，结局在这里按任务号查。
+        """
+        session_id = request.match_info["session_id"]
+        safe = session_id.replace("/", "").replace("\\", "")
+        if safe != session_id:
+            return web.json_response({"error": "invalid session_id"}, status=400)
+        return self._response(self.sessions.tool_jobs(safe))
+
     async def _handle_console_run_event_log(self, request: web.Request) -> web.Response:
         data = await self._input(request)
         return self._response(
@@ -1490,6 +1501,7 @@ def _add_console_api_routes(app: web.Application, api_prefix: str, service: Empl
     app.router.add_get(f"{api_prefix}/sessions/{{session_id}}", service._handle_console_session_detail)
     app.router.add_get(f"{api_prefix}/sessions/{{session_id}}/raw", service._handle_console_session_raw)
     app.router.add_get(f"{api_prefix}/sessions/{{session_id}}/full", service._handle_console_session_full)
+    app.router.add_get(f"{api_prefix}/sessions/{{session_id}}/tool-jobs", service._handle_console_tool_jobs)
     app.router.add_get(f"{api_prefix}/event-log/runs/{{run_id}}", service._handle_console_run_event_log)
     app.router.add_get(f"{api_prefix}/memories/{{name}}", service._handle_console_memories)
     app.router.add_get(f"{api_prefix}/memories/{{name}}/dates", service._handle_console_memory_dates)

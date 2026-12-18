@@ -153,6 +153,11 @@ def loop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tool_registry, "dispatch", _fake_dispatch)
 
+    # 给界面的事件只记录、不发：测试里不碰网络（spec 008 第二步）；顺序在这里断言。
+    page_events: list[dict] = []
+    monkeypatch.setattr(tool_jobs, "_push_page_event",
+                        lambda iid, event: page_events.append({"instance": iid, **event}))
+
     ag = AIAgent(
         model="test-model",
         base_url="http://127.0.0.1:9/v1",
@@ -206,6 +211,7 @@ def loop(tmp_path, monkeypatch):
         yield SimpleNamespace(ag=ag, db=db, run=_run, state=state, after=_after,
                               appends=appends, payloads=state["payloads"],
                               emitted=emitted, dispatches=state["dispatches"],
+                              page_events=page_events,
                               revokes=revokes, results=state["results"],
                               real_emit=real_emit, real_pop=real_pop,
                               real_unconsume=real_unconsume)
@@ -324,6 +330,16 @@ class TestSomebodyCalls:
         assert _wait(lambda: _rows(loop.db)[receipt["job_id"]]["event_id"] == 501
                      and tool_jobs.background_count(IID) == 0)
         assert len(_dispatches_of(loop, "terminal")) == 1     # 只派发了一次，没有重复
+
+        # 给界面的事件（第二步）：这次调用从起跑 → 让路 → 结束，都指向同一个任务号
+        # （后面那次「休息」是另一个任务，有自己的号）
+        mine = [e for e in loop.page_events if e["job_id"] == receipt["job_id"]]
+        notes = [e for e in mine if e["type"] == "tool_job"]
+        assert _wait(lambda: [n["phase"] for n in notes] == ["yield", "end"])
+        assert [s["phase"] for s in mine if s["type"] == "agent_step"] == ["start", "end"]
+        assert all(e["instance"] == IID for e in mine)
+        assert notes[0]["queued"] is False
+        assert notes[1]["status"] == "ok" and notes[1]["summary"] == REAL
 
     def test_returning_within_grace_leaves_no_trace(self, loop):
         """宽限内返回 → 真结果；没落账、没回执、没事件。"""

@@ -8,9 +8,12 @@
 - 醒来对账：死 running 补「被重启打断」、结局未送达的补送、已送达的不动；
 - 后台名额满了不挡：排队等空位、先来的先上；排到截止仍没轮到 → 按超时收口、不派发；
 - 实例停机后收口拿到「失败」→ 按「被重启打断」记账、不发事件，下次唤醒对账补送；
-- 后台线程与看门狗都带得走上下文（实例身份、事件通道）。
+- 后台线程与看门狗都带得走上下文（实例身份、事件通道）；
+- 给界面的事件（第二步）：工具步骤事件带任务号，让路 / 收口各发一条 tool_job，
+  停机收口不发；测试里只记录、不发（不碰网络）。
 """
 import json
+import re
 import threading
 import time
 
@@ -22,6 +25,7 @@ from domain.lifecycle.events import (
     set_instance_context,
 )
 from domain.lifecycle.response_policy import ToolYieldPolicy
+from domain.lifecycle.runtime_context import get_current_tool_job_id
 from infrastructure.ai import tool_jobs
 from infrastructure.ai.session_db import SessionDB
 from infrastructure.config import (
@@ -86,9 +90,13 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tool_registry, "dispatch", _fake_dispatch)
     monkeypatch.setattr("domain.lifecycle.events.emit_event", _fake_emit)
+    # 给界面的事件只记录、不发（spec 008 第二步）：测试不碰网络，顺序在这里断言
+    state["page_events"] = []
+    monkeypatch.setattr(tool_jobs, "_push_page_event",
+                        lambda iid, event: state["page_events"].append({"instance": iid, **event}))
     try:
         yield {"db": db, "emitted": emitted, "state": state, "root": tmp_path,
-               "result_text": result_text}
+               "result_text": result_text, "page_events": state["page_events"]}
     finally:
         state["gate"].set()
         deadline = time.time() + 2                     # 等这一轮的后台线程（含排队的）都收尾
@@ -117,12 +125,21 @@ def _start(env, *, tool="terminal", policy=None, db="use-default", **kw):
     )
 
 
+def _wait_dispatched(env, before: int, n: int = 1) -> None:
+    """等 n 个任务真的开始派发。拿到名额和开始派发之间有一小段空当（机器忙时线程会被
+    挂起几十毫秒），不等它，「后面排队的在等、前面占位的已经开跑」这类断言就没有着落
+    （2026-12-18 全量里撞上一次）。"""
+    assert _wait(lambda: len(env["state"]["thread_ids"]) >= before + n), "任务没开始派发"
+
+
 def _start_blocked(env, **kw):
     """起一个卡在闸上的慢工具并让路——返回 (job, policy)。调用方最后要 gate.set()。"""
     env["state"]["gate"].clear()
     policy = _policy(max_runtime_s=kw.pop("max_runtime_s", 60.0))
+    n0 = len(env["state"]["thread_ids"])
     job = _start(env, policy=policy, **kw)
     assert tool_jobs.claim_yield(job, policy=policy) is True
+    _wait_dispatched(env, n0)
     return job, policy
 
 
@@ -173,7 +190,8 @@ class TestJobLifecycle:
         assert payload["tool_call_id"] == "call_1" and payload["session_id"] == "s1"
         assert payload["status"] == "ok" and payload["status_label"] == "成功"
         assert payload["result"].startswith('{"ok"') and payload["truncated"] is False
-        assert payload["when_block"].startswith("开始于 ") and "用时 0 秒" in payload["when_block"]
+        # 用时是取整秒的数：机器忙时可能是 1 秒而不是 0 秒，只断言格式
+        assert payload["when_block"].startswith("开始于 ") and re.search(r"用时 \d+ 秒", payload["when_block"])
         # 给模型看的只有调用时间 / 调用入参 / 返回（zhp 2026-12-18 定的格式），只说事实
         assert payload["arguments"] == "cmd: x"
         assert payload["result_block"] == payload["result"]
@@ -254,6 +272,7 @@ class TestJobLifecycle:
 
     def test_crashing_handler_still_closes(self, env, monkeypatch):
         def _boom(name, arguments, session_id=""):
+            env["state"]["thread_ids"].append(get_app_instance_id())   # 同标准桩：起跑即记账
             env["state"]["gate"].wait(10)
             raise KeyboardInterrupt("stop")
 
@@ -342,10 +361,12 @@ class TestQueue:
         env["state"]["gate"].clear()
         policy = _policy(max_background=cap)
         held = []
+        n0 = len(env["state"]["thread_ids"])
         for i in range(cap):
             job = _start(env, policy=policy, tool_call_id=f"c0-{i}")
             assert tool_jobs.claim_yield(job, policy=policy) is True
             held.append(job)
+        _wait_dispatched(env, n0, cap)   # 等它们都真占住名额，后面的「排队」才有对照
         return policy, held
 
     def test_waiter_does_not_dispatch_until_a_slot_frees(self, env):
@@ -784,3 +805,118 @@ class TestSessionDB:
         db.finish_tool_job("nope", status="ok", payload_json=None)
         db.set_tool_job_event("nope", 1)
         assert db.list_open_tool_jobs() == []
+
+
+# ── 给界面的事件（spec 008 第二步：界面按任务号认步）────────────────────
+
+
+def _of(env, typ) -> list[dict]:
+    return [e for e in env["page_events"] if e["type"] == typ]
+
+
+class TestPageEvents:
+    """工具步骤事件从任务线程发出、带任务号；让路和收口各发一条 tool_job。"""
+
+    def test_tool_steps_carry_the_job_id_in_order(self, env):
+        """没让路的调用：起跑、结束两条步骤事件，都带任务号；没有任务事件。"""
+        job = _start(env)
+        assert job.done.wait(5)
+        assert _wait(lambda: [s["phase"] for s in _of(env, "agent_step")] == ["start", "end"])
+        start, end = _of(env, "agent_step")
+        assert start["instance"] == IID and end["instance"] == IID
+        assert start["job_id"] == end["job_id"] == job.job_id
+        assert start["name"] == end["name"] == "terminal"
+        assert start["args"] == '{"cmd": "x"}' and start["result"] == ""
+        assert end["args"] == "" and end["result"] == '{"ok": true, "tool": "terminal"}'
+        assert start["ts"] > 0 and end["ts"] >= start["ts"]
+        assert _of(env, "tool_job") == []
+
+    def test_yield_is_announced_and_the_end_says_how_it_went(self, env):
+        job, _ = _start_blocked(env)
+        assert _wait(lambda: _of(env, "tool_job"))             # 让路通知在守护线程里发
+        note = _of(env, "tool_job")[0]
+        assert note["phase"] == "yield" and note["job_id"] == job.job_id
+        assert note["tool"] == "terminal" and note["args"] == '{"cmd": "x"}'
+        assert note["queued"] is False and note["instance"] == IID
+        assert note["started_at"] == job.started_at
+
+        env["state"]["gate"].set()
+        assert _wait(lambda: _closed(env, job.job_id))
+        end = _of(env, "tool_job")[-1]
+        assert end["phase"] == "end" and end["status"] == "ok" and end["label"] == "成功"
+        assert end["job_id"] == job.job_id and end["tool"] == "terminal"
+        assert end["summary"] == '{"ok": true, "tool": "terminal"}'
+        # 用时取整秒：不断言「0 秒」（机器忙时可能过一秒），只断言和任务账里记的是同一个数
+        assert end["duration_s"] == json.loads(_rows(env)[job.job_id]["payload_json"])["duration_s"]
+        steps = _of(env, "agent_step")
+        assert [(s["phase"], s["job_id"]) for s in steps] == [
+            ("start", job.job_id), ("end", job.job_id)]
+
+    def test_a_failed_job_is_announced_as_failed(self, env):
+        env["result_text"]["text"] = json.dumps({"error": "boom"}, ensure_ascii=False)
+        job, _ = _start_blocked(env)
+        env["state"]["gate"].set()
+        assert _wait(lambda: _closed(env, job.job_id))
+        end = _of(env, "tool_job")[-1]
+        assert end["status"] == "error" and end["label"] == "失败" and "boom" in end["summary"]
+
+    def test_a_timed_out_job_is_announced_and_the_late_result_stays_quiet(self, env):
+        job, _ = _start_blocked(env, max_runtime_s=1.0)
+        assert _wait(lambda: _closed(env, job.job_id), timeout=6)
+        end = _of(env, "tool_job")[-1]
+        assert end["status"] == "timeout" and end["label"] == "超时未结束"
+        assert end["summary"] == "（超过最长运行时间 1 秒仍未结束，没有结果）"   # 没有结果：摘要是一句原因
+        assert end["duration_s"] == 1
+        env["state"]["gate"].set()                            # 迟到结果到达
+        assert job.done.wait(5)
+        time.sleep(0.2)
+        assert [s["phase"] for s in _of(env, "agent_step")] == ["start"]   # 不再报「结束」
+
+    def test_a_queued_yield_says_it_is_waiting_in_line(self, env, monkeypatch):
+        monkeypatch.setattr(tool_jobs, "SLOT_POLL_S", 0.02)
+        env["state"]["gate"].clear()
+        policy = _policy(max_background=1)
+        n0 = len(env["state"]["thread_ids"])
+        holder = _start(env, policy=policy, tool_call_id="c0")
+        assert tool_jobs.claim_yield(holder, policy=policy) is True
+        _wait_dispatched(env, n0)   # 等占位的真开跑，再来那条才是「排队」
+        waiter = _start(env, policy=policy, tool_call_id="c1")
+        assert _wait(lambda: tool_jobs.is_waiting(waiter))
+        assert tool_jobs.claim_yield(waiter, policy=policy) is True
+        assert _wait(lambda: len(_of(env, "tool_job")) == 2)
+        notes = {n["job_id"]: n for n in _of(env, "tool_job")}
+        assert notes[holder.job_id]["queued"] is False
+        assert notes[waiter.job_id]["queued"] is True
+        assert [s["job_id"] for s in _of(env, "agent_step")] == [holder.job_id]   # 排队的还没起跑
+        env["state"]["gate"].set()
+
+    def test_shutdown_close_is_not_announced(self, env):
+        """实例停机时按「被重启打断」收口、不发结局通知（进程马上要退）。"""
+        env["result_text"]["text"] = json.dumps({"error": "exit -15"}, ensure_ascii=False)
+        job, _ = _start_blocked(env)
+        tool_jobs.note_instance_stopping(IID)
+        try:
+            env["state"]["gate"].set()
+            assert _wait(lambda: _rows(env)[job.job_id]["status"] == "interrupted")
+            assert [n for n in _of(env, "tool_job") if n["phase"] == "end"] == []
+        finally:
+            tool_jobs._stopping.discard(IID)
+
+    def test_step_brief_keeps_the_head_and_marks_the_cut(self):
+        assert tool_jobs._page_brief("abc") == "abc"
+        assert tool_jobs._page_brief("x" * 200) == "x" * 140 + "…"
+        assert tool_jobs._page_brief({"a": 1}, 10) == '{"a": 1}'
+
+    def test_job_thread_announces_its_job_id_in_its_own_context(self, env, monkeypatch):
+        """任务线程里「当前任务号」是它自己（派发自己的步骤观测据此让位）；别的线程不受影响。"""
+        seen: list[str] = []
+
+        def _dispatch(name, arguments, session_id=""):
+            seen.append(get_current_tool_job_id())
+            return "{}"
+
+        monkeypatch.setattr(tool_registry, "dispatch", _dispatch)
+        job = _start(env)
+        assert job.done.wait(5)
+        assert seen == [job.job_id]
+        assert get_current_tool_job_id() == ""               # 主线程看不到任务线程的标记

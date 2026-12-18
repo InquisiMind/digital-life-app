@@ -161,3 +161,19 @@ def list_open_tool_jobs(self) -> list[sqlite3.Row]
 - 构造 `AIAgent(...)` 时加 `tool_yield_policy=load_tool_yield_policy(instance_id)`。
 - 不动系统提示（zhp 2026-12-18「不要啥都往系统提示词塞」）：原计划的 `TOOL_YIELD_PROMPT` 常驻块整个撤掉，`domain/identity/system_prompts/__init__.py` 回到改造前的样子，调度器里没有任何拼接；策略只用来构造 agent。`tests/test_tool_yield.py::TestSystemPromptUntouched` 守着。
 - `scheduler._load_preempt_kinds` 整体搬入 `domain.lifecycle.response_policy.load_preempt_kinds`；调度器（构造 agent）与 `events._preempt_fire_if_listed`（武装抢占）直接用它，原函数删除——不留兼容垫片（宪法 VII）。
+
+## 5. 给界面的通知 + 查结局的接口（第二步，2026-12-18）
+
+事件走页面已有的那条通道（实例进程 → 主进程 `/internal/voice/push_event` → 页面），壳原样转发：
+
+| 事件 | 字段 | 何时 |
+| --- | --- | --- |
+| `agent_step`（原有，加一个字段） | `phase: start\|end`、`name`、`args` / `result`（开头 140 字符）、`job_id`（这次调用在后台任务线程里跑时才有） | 工具派发前后。任务线程里的步骤事件只由任务管理器发（派发观测让位，见下） |
+| `tool_job`（新） | `phase: yield`、`job_id`、`tool`、`args`、`queued`、`started_at`、`ts` | 让路成立之后（回执落库之后、任务锁外；走守护线程，主循环不等界面） |
+| `tool_job`（新） | `phase: end`、`job_id`、`tool`、`status`、`label`（结局的说法）、`summary`（返回开头 200 字符）、`duration_s`、`queue_wait_s`、`ts` | 任务收口 |
+
+- 让位规则：`domain/lifecycle/runtime_context` 的 `set_current_tool_job_id` 标记「当前线程在跑后台任务」；`ToolRegistry.dispatch` 的执行过程观测看到标记就不发——否则同一步画两行、结局落不到对应的那一行。实例号照旧交给安全守卫：观测让位不等于守卫失明。
+- 投递失败只记 debug（`TOOL_JOB_PAGE_EVENT_DROPPED`），不影响任务本身；界面拿不到通知时靠时间线重画兜底。
+- 查结局：`GET /api/employee/sessions/{session_id}/tool-jobs` →
+  `{"session_id", "jobs": [{job_id, tool, tool_call_id, status, status_label, started_at, duration_s, queue_wait_s, reason, result, truncated, result_file, delivered}]}`。
+  新的在前、最多 200 条、只读（`PRAGMA query_only`）；`result` 只给开头 1500 字符，`truncated` 说明看到的不是全文；老的库没有 `tool_jobs` 表 = 空列表；库打不开 = 500。对话记录里那次调用的答复停在「执行中」回执上（给模型看的历史，不改），结局按回执里的 `job_id` 到这里对。

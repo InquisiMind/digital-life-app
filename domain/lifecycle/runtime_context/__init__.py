@@ -222,3 +222,19 @@ def reset_model_context(token) -> None:
     except Exception:
         pass
 
+
+# 当前线程正在跑的后台工具任务号（spec 008 第二步，界面三态）。只有任务线程自己的
+# 上下文副本里才有值：工具派发自己的「执行过程」观测看到它就让位——步骤事件改由
+# 后台任务管理器发，带上任务号，界面才能把「已转后台」「已结束」准确落到那一步上。
+_tool_job_id: ContextVar[str] = ContextVar("digital_life_tool_job_id", default="")
+
+
+def set_current_tool_job_id(job_id: str) -> None:
+    """后台任务线程体开头调用；线程用的是上下文副本，不影响别的线程。"""
+    _tool_job_id.set(str(job_id or ""))
+
+
+def get_current_tool_job_id() -> str:
+    """当前线程正在跑的后台任务号；不在任务线程里返回空串。"""
+    return _tool_job_id.get() or ""
+

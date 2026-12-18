@@ -182,6 +182,16 @@ FIELDS: tuple[ConfigField, ...] = (
             "厂商档位由模型家族声明：GLM 直连 low / high / xhigh。改完下次唤醒生效。"
         ),
     ),
+    # 慢工具让路（spec 008 第二步的设置页开关）：只管开不开；宽限、上限这些仍走配置文件。
+    ConfigField(
+        "response_policy.tool_yield", "慢工具让路", "tasks", "yaml", "boolean",
+        path="response_policy.tool_yield.enabled", default=True, restart_required=False,
+        description=(
+            "TA 在等一个慢工具（比如一条长命令）时你开口，工具转到后台继续跑、先回应你，"
+            "跑完把结果带回来。还需要这个实例配了「有人叫」的事件清单"
+            "（response_policy.preempt_kinds）才生效。改完下次唤醒生效。"
+        ),
+    ),
 
     # ════════════ 感知系统（feature 003-perception）════════════
     ConfigField(

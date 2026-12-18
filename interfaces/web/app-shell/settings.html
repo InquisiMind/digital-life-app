@@ -900,6 +900,11 @@ svg.ic{width:14px;height:14px}
           <div class="trow"><span class="ti">开机自启</span><label class="dl-sw"><input type="checkbox" id="autoSw"><i></i></label></div>
           <div class="pnote">主题色驱动气泡/选中态/氛围动效；在线、异常等状态色保持语义恒定。「跟随系统」读取 macOS 强调色（壳侧接线前回退星野蓝）。</div>
         </div>
+<div class="secname">回应</div>
+        <div class="card">
+          <div class="trow"><span class="ti">慢工具让路<small style="display:block;color:var(--muted);font-weight:400">TA 在等一个慢工具时你开口，先回应你，工具转到后台接着跑</small></span><label class="dl-sw"><input type="checkbox" id="tySw"><i></i></label></div>
+          <div class="pnote">关 = 等工具跑完再回应。改完下一次醒来生效，不用重启。</div>
+        </div>
 <div class="secname">用量</div>
         <div class="sysStats" id="tokStats"><span class="mutedNote">加载中…</span></div>
         <div class="card" id="tokDetail" style="padding:8px 12px"><span class="mutedNote" style="padding:2px 0">—</span></div>
@@ -2102,6 +2107,25 @@ $("cpSw").addEventListener("change",async()=>{
     if(r&&r.error){$("cpSw").checked=!on;toast("保存失败");return;}
     toast(on?"电脑控制已开启":"电脑控制已关闭（所有实例工具集下线）");
   }catch(_){$("cpSw").checked=!on;toast("保存失败");}
+});
+/* 慢工具让路开关（spec 008 第二步，FR-016 的设置页部分）：配置中心登记的
+   response_policy.tool_yield，写进当前实例的 app.yaml；引擎下一次醒来读到的就是它 */
+function tyFill(){
+  fetch("/api/employee/config").then(r=>r.json()).then(cc=>{
+    const f=(cc.sections||[]).flatMap(x=>x.fields||[]).find(x=>x.key==="response_policy.tool_yield");
+    if(f&&f.value!==""&&f.value!==undefined)$("tySw").checked=!!f.value&&f.value!=="false";
+  }).catch(()=>{});
+}
+tyFill();
+window.addEventListener("message",ev=>{if((ev.data||{}).type==="dl-settings-init")tyFill();});
+$("tySw").addEventListener("change",async()=>{
+  const on=$("tySw").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"response_policy.tool_yield":on})}).then(r=>r.json());
+    if(r&&r.error){$("tySw").checked=!on;toast("保存失败");return;}
+    toast(on?"慢工具让路已开启":"慢工具让路已关闭：TA 会等工具跑完再回应");
+  }catch(_){$("tySw").checked=!on;toast("保存失败");}
 });
 
 /* ── 事件与模块（原模块中心；2026-11-11 zhp：内置事件 tab 前置+两级模板）── */

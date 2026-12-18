@@ -9,6 +9,9 @@ from typing import Any
 from application.contracts import UseCaseResult
 from infrastructure.config import get_runtime_memories_dir, get_runtime_state_db_path
 
+# 给页面的结局正文只带开头一段（与执行过程里工具返回的截断同一口径）。
+JOB_RESULT_HEAD = 1500
+
 
 class SessionConsoleWorkflow:
     """Read session lists/details and attach session memory summaries."""
@@ -53,6 +56,56 @@ class SessionConsoleWorkflow:
             return True
         except sqlite3.OperationalError:
             return False
+
+    def tool_jobs(self, session_id: str) -> UseCaseResult:
+        """这个会话里转到后台的工具任务及其结局（执行过程抽屉按任务号对步，spec 008 第二步）。
+
+        对话记录里那次调用的答复停在「执行中」回执上——那是给模型看的历史，不改；
+        结局在 tool_jobs 表里。老库没有这张表 = 没有后台任务。
+        """
+        db = self._db()
+        if not db:
+            return UseCaseResult({"error": "state.db unavailable"}, 500)
+        try:
+            rows = db.execute(
+                "SELECT job_id, tool_name, tool_call_id, status, started_at, payload_json, event_id "
+                "FROM tool_jobs WHERE session_id=? ORDER BY started_at DESC LIMIT 200",
+                (session_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            db.close()
+        return UseCaseResult({"session_id": session_id,
+                              "jobs": [self._job_view(row) for row in rows]})
+
+    @staticmethod
+    def _job_view(row: sqlite3.Row) -> dict[str, Any]:
+        """一行任务给页面看的样子：结局正文只带开头一段（全文在对话记录的注入里）。"""
+        try:
+            payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+        except (TypeError, ValueError):
+            payload = {}
+        payload = payload if isinstance(payload, dict) else {}
+        status = row["status"] or ""
+        full = str(payload.get("result") or payload.get("result_block") or "")
+        return {
+            "job_id": row["job_id"],
+            "tool": row["tool_name"] or "",
+            "tool_call_id": row["tool_call_id"] or "",
+            "status": status,
+            # 还在跑的没有 payload：标签在这里给
+            "status_label": payload.get("status_label") or ("执行中" if status == "running" else status),
+            "started_at": row["started_at"],
+            "duration_s": payload.get("duration_s"),
+            "queue_wait_s": payload.get("queue_wait_s"),
+            "reason": payload.get("reason") or "",
+            "result": full[:JOB_RESULT_HEAD],
+            # 引擎那边截过、或这里只给了开头，都算「看到的不是全文」
+            "truncated": bool(payload.get("truncated")) or len(full) > JOB_RESULT_HEAD,
+            "result_file": payload.get("result_file") or "",
+            "delivered": row["event_id"] is not None,
+        }
 
     def list_sessions(self, limit: int = 20) -> UseCaseResult:
         db = self._db()

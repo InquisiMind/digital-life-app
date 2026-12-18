@@ -32,7 +32,7 @@ response_policy:
   - `load_preempt_kinds(instance_id) -> list[str]`：原 `scheduler._load_preempt_kinds` 的实现搬到此处；两个调用方（调度器构造 agent、`events._preempt_fire_if_listed`）直接用它，原函数删除、不留兼容垫片（宪法 VII）。
   - `load_tool_yield_policy(instance_id) -> ToolYieldPolicy`：冻结数据类，`kinds` 直接取上一条的返回值。
 - 每次唤醒构造 agent 时读一次（`domain/lifecycle/scheduler.py` 构造 `AIAgent` 处）。
-- 没有 schema 校验层、没有设置页写入：第一步只做「按配置文件配置」。
+- 没有 schema 校验层。设置页开关（第二步，2026-12-18）：配置中心登记字段 `response_policy.tool_yield`（boolean，缺省开，不用重启），写实例 `app.yaml` 的 `tool_yield.enabled`，同段别的键不动；宽限、上限等细调仍只走配置文件。
 
 ## 校验与回退
 
@@ -48,10 +48,12 @@ active = tool_yield.enabled is True and len(preempt_kinds) > 0
 - `active` 为真但某次调用让不了路（本轮让路次数已满 / 后台线程没起来）：同样走原路径——直接 `registry.dispatch`，不起线程；对话记录与改造前一致。不报错、不算超时：工具照常跑完或到它自己的超时，只是这段时间有人叫也不让路。
 - 后台名额已占满**不算「让不了路」**：再来的慢工具照样起后台线程，只是线程先排队等空位（先来的先上）；有人叫且宽限用完照样让路，回执带 `queued: true`。`max_background` 管的是同时几个在跑，不是同时几个能被接受。
 
+- **服务定义里写了 `tool_yield` 整段的实例**：读取取「第一个带这一段的文件」（定义目录在前），设置页开关写的是实例配置，会被定义文件压住——页面上看着是关了、实际没变。普通实例（小满）不涉及。
+
 ## 变更影响面（同一个改动里同步）
 
 | 面 | 位置 |
 | --- | --- |
 | 读取点 | `domain/lifecycle/response_policy.py`（新）、`domain/lifecycle/scheduler.py`（构造 agent 处；不碰系统提示） |
 | 持久文档 | `docs/design/tool-node-preempt.md`「配置」一节 |
-| 第二步（不在本次范围） | 设置页里的开关项、配置中心字段登记 |
+| 设置页开关（第二步，2026-12-18） | `application/console/config_center.py`（字段登记）、`interfaces/web/app-shell/settings.html`（「通用」页一行开关，PATCH `/api/employee/config`）；行为测试 `tests/test_tool_jobs_console.py` |

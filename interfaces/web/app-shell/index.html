@@ -1048,6 +1048,22 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 .step .x .full i{font-style:normal;font-size:9.5px;color:var(--muted);display:block;margin-top:4px}
 .hl .tn{color:var(--acc)}
 .hl .rok{font-style:normal;color:color-mix(in srgb,var(--ok) 80%,var(--text));margin-left:4px;font-size:10px}
+/* 工具调用三态（spec 008 第二步，FR-015）：执行中 / 已转后台 / 已结束 / 失败 / 没有返回。
+   状态色只用语义色（--acc 进行中、--warn 等结果、--ok 完成、--danger 失败），不随主题色变 */
+.tstate{flex:none;display:inline-block;font-style:normal;margin-left:6px;padding:0 6px;border-radius:8px;font-size:10.5px;font-weight:600;line-height:16px;white-space:nowrap;background:color-mix(in srgb,var(--muted) 12%,var(--bg));color:var(--muted)}
+.tstate.run{background:color-mix(in srgb,var(--acc) 13%,var(--bg));color:var(--acc)}
+.tstate.bg{background:color-mix(in srgb,var(--warn) 18%,var(--bg));color:color-mix(in srgb,var(--warn) 80%,var(--text))}
+.tstate.done{background:color-mix(in srgb,var(--ok) 14%,var(--bg));color:color-mix(in srgb,var(--ok) 80%,var(--text))}
+.tstate.fail{background:color-mix(in srgb,var(--danger) 12%,var(--bg));color:color-mix(in srgb,var(--danger) 84%,var(--text))}
+.tsteps .tstate{margin-left:2px;padding:0 5px}
+.tclk{font-weight:500;font-variant-numeric:tabular-nums;opacity:.9}
+.hl .rok.bad{color:color-mix(in srgb,var(--danger) 82%,var(--text))}
+/* 带状态标的调用行：工具名 + 状态占一行，入参摘要只占剩下的宽度、放不下就省略——
+   这一行要看的是状态，不能被入参挤到第二行（760 宽实测：挤下去后行高 32→44、还拖一条
+   孤尾巴）。不带状态标的行照旧（长入参折到第二行） */
+.st-tool .hl:has(.tstate){display:flex;align-items:center;gap:6px;min-width:0}
+.st-tool .hl:has(.tstate) .tstate{margin-left:0;max-width:70%;overflow:hidden;text-overflow:ellipsis}
+.st-tool .hl:has(.tstate) .prev{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .step-ts{margin-left:auto;flex:none;font-size:9.5px;color:var(--muted);opacity:.75}
 .say-to{margin-top:4px;font-size:9.5px;color:var(--muted);font-family:ui-monospace,Menlo,monospace}
 .mutedNote2{font-size:10.5px;color:var(--muted)}
@@ -3629,7 +3645,39 @@ function jumpToSession(sid,b,x,y){
   renderSessList();loadSessDetail(sid);
 }
 function _mdLite(s){return esc(String(s||""));}
-async function loadSessDetail(sid){
+/* 调用行三态（spec 008 第二步，FR-015）。对话记录里一次调用有三种样子：
+   ① 还没有返回行 = 执行中（带已用时长；同一轮里排在前一步后面的 = 等前一步）；
+   ② 返回的是「执行中」回执 = 已转后台，结局按任务号查后台任务：还在跑 / 已结束 / 失败 + 结果开头；
+   ③ 有真返回 = 照旧 ✓。太久没动静的不再写「执行中」——那是历史会话里没跑完的调用，如实写「没有返回」。 */
+const TOOL_PENDING_TTL_MS=30*60*1000;   // 比单个工具最长能跑的时间（缺省 30 分钟）再长一截才算「没动静」
+function _freshTurn(ts,nowMs){const ms=(+ts||0)*1000;return !!ms&&(nowMs-ms)<TOOL_PENDING_TTL_MS;}
+function _yieldReceipt(text){
+  const s=String(text||"");
+  if(!s.includes('"running"'))return null;
+  try{const o=JSON.parse(s);if(o&&typeof o==="object"&&o.status==="running"&&o.job_id)return {job_id:String(o.job_id),queued:!!o.queued,raw:s};}catch(_){}
+  return null;
+}
+function toolCallState(c,turnTs,jobs,nowMs,waiting){
+  const startedMs=(+turnTs||0)*1000,fresh=_freshTurn(turnTs,nowMs);
+  const clock=fresh?`<span class="tclk" data-t0="${startedMs}"></span>`:"";
+  if(c.bg){
+    const j=jobs[c.bg.job_id]||null,done=!!j&&!!j.status&&j.status!=="running";
+    if(done){
+      const fail=j.status!=="ok",res=String(j.result||"");
+      return {mark:`<i class="rok${fail?" bad":""}">${fail?"✗":"✓"}</i>`,
+        chip:`<i class="tstate ${fail?"fail":"done"}" title="在后台跑完了（${esc(j.status_label||"")}）：结果已作为一条独立消息交给 TA">${fail?esc(j.status_label||"失败"):"已结束"}</i>`,
+        body:`<i>返回结果（后台用时 ${esc(String(j.duration_s==null?"?":j.duration_s))} 秒${+j.queue_wait_s>0?`，其中排队 ${esc(String(j.queue_wait_s))} 秒`:""}）</i><pre>${esc(res||"（没有结果）")}</pre>`
+              +(j.truncated?`<i>只显示了开头一段${j.result_file?`，完整内容在文件：${esc(j.result_file)}`:""}</i>`:"")};
+    }
+    return {mark:"",
+      chip:`<i class="tstate bg" title="工具转到了后台继续跑，结局回来后更新到这里${c.bg.queued?"（当时后台名额已满，先排了队）":""}">${c.bg.queued?"已转后台 · 排队中":"已转后台"}${fresh?clock:""}</i>`,
+      body:`<i>返回结果</i><pre>（${fresh?"还在后台跑，结局回来后显示在这里":"没有等到结局"}）</pre><i>对话记录里这次调用的答复</i><pre>${esc(c.bg.raw)}</pre>`};
+  }
+  if(c.result)return {mark:'<i class="rok">✓</i>',chip:"",body:`<i>返回结果</i><pre>${esc(c.result)}</pre>`};
+  if(!fresh)return {mark:"",chip:'<i class="tstate">没有返回</i>',body:"<i>返回结果</i><pre>（无）</pre>"};
+  return {mark:"",chip:`<i class="tstate run" title="正在执行">${waiting?"等前一步":"执行中"}${clock}</i>`,body:"<i>返回结果</i><pre>（还没有返回）</pre>"};
+}
+async function loadSessDetail(sid,force){
   const t=$("turns");
   const idxP=loadDumpIdx(sid);   // 并行拉 dump 时间索引（「输入」chip 用）
   const fr=await fetch("/api/employee/sessions/"+sid+"/full");
@@ -3638,7 +3686,7 @@ async function loadSessDetail(sid){
   // 增量感知（2026-11-05 zhp"执行过程必须实时"）：签名=会话+条数+尾条长度，
   // 无新内容不重建；有新内容全量重渲时间线（活跃对话追加在同一 session）。
   const _sig=sid+":"+msgs.length+":"+String((msgs[msgs.length-1]||{}).content||"").length;
-  if(t.dataset.sig===_sig)return;
+  if(!force&&t.dataset.sig===_sig)return;
   t.dataset.sig=_sig;t.dataset.sid=sid;
   /* ── pass1：回合制组装（范式移植服务台「唤醒轨迹」）——唤醒/注入为章，
      一条 assistant 为一轮（思考/独白/调用兼容），rest 轮尾归一 ── */
@@ -3687,7 +3735,8 @@ async function loadSessDetail(sid){
         continue;
       }
       const it=m.tool_call_id?callById[m.tool_call_id]:null;
-      if(it)it.result=res;
+      const rc=_yieldReceipt(res);   // 「执行中」回执 = 这次调用转到了后台，结局按任务号另查
+      if(it){if(rc)it.bg=rc;else it.result=res;}
       else{curTurn=null;blocks.push({k:"orphan",txt:res,ts:m.ts});}
       continue;
     }
@@ -3695,6 +3744,14 @@ async function loadSessDetail(sid){
   }
   /* ── pass2：渲染 ── */
   dumpIdx=await idxP.catch(()=>[]);   // 「输入」chip 时间索引
+  // 转过后台的调用：按任务号查结局（这个会话的后台任务一览，只读）
+  const jobs={};
+  if(blocks.some(b=>b.k==="turn"&&(b.calls||[]).some(c=>c.bg))){
+    try{
+      const jr=await fetch("/api/employee/sessions/"+sid+"/tool-jobs");
+      ((await jr.json()).jobs||[]).forEach(j=>{jobs[String(j.job_id)]=j;});
+    }catch(_){}
+  }
   const chipHtml=(ts,isEvent)=>{
     const d=dumpForTs(ts,isEvent);
     return d?`<span class="dumpchip" title="查看这个时机的模型输入" onclick="event.stopPropagation();openDumpModal('${esc(d.file)}')">输入</span>`:"";
@@ -3704,6 +3761,7 @@ async function loadSessDetail(sid){
     return `<div class="step ${cls} fold" onclick="this.classList.toggle('exp')"><div class="k">${label}</div><div class="x"><span class="prev">${esc(one.slice(0,80))}${one.length>80?"…":""}</span><span class="full">${_mdLite(String(txt||"").slice(0,cap))}</span></div></div>`;
   };
   let h2=`<div class="mutedNote2">执行过程（${msgs.length} 条 · 时间正序）</div>`;
+  const nowMs=Date.now();
   blocks.forEach(b=>{
     if(b.k==="event"){
       const raw=String(b.txt||"");
@@ -3720,7 +3778,7 @@ async function loadSessDetail(sid){
     let inner="";
     if(b.think)inner+=foldStep("st-think","思考",b.think,20000);   // 思考给全文（原 1500 截断：一次推理常三五千字，zhp 2026-12-11「思考过程要能看」）；上限只防病态
     if(b.content)inner+=foldStep("st-input","独白",b.content,1200);
-    b.calls.forEach(c=>{
+    let openSeen=false;b.calls.forEach(c=>{const waiting=openSeen;if(!c.result&&!c.bg&&c.name!=="rest"&&_freshTurn(b.ts,nowMs))openSeen=true;
       if(c.name==="rest"){
         // 休息也展开看全量（zhp 2026-11-06：解析效果+原始调用两态）
         b.restRendered=true;
@@ -3728,7 +3786,7 @@ async function loadSessDetail(sid){
         inner+=`<div class="step st-rest fold" onclick="this.classList.toggle('exp')"><div class="k">休息</div><div class="x"><span class="prev">${esc(one.slice(0,90))||"进入休息，等待下次唤醒"}${one.length>90?"…":""}</span><span class="full"><i>给未来自己的留言</i><div>${_mdLite(b.restArgs)}</div><i>原始调用</i><pre>${esc(String(c.args).slice(0,2000))}</pre>`+(c.result?`<i>返回</i><pre>${esc(String(c.result).slice(0,800))}</pre>`:"")+`</span></div></div>`;
         return;
       }
-      if(c.name==="entity_recall"){
+      if(c.name==="entity_recall"&&!c.bg){
         // 联想专属卡（2026-11-10 zhp：执行记录里要看到联想渲染——此前只是通用
         // "调用"行不显眼）。摘要=命中统计行，展开=全部认知片段（_mdLite 渲染）
         const res=String(c.result||"");
@@ -3737,7 +3795,7 @@ async function loadSessDetail(sid){
         inner+=`<div class="step st-recall fold" onclick="this.classList.toggle('exp')"><div class="k">联想</div><div class="x"><span class="prev">${esc(one.slice(0,90))}${one.length>90?"…":""}</span><span class="full">${_mdLite(res.slice(0,1200))}</span></div></div>`;
         return;
       }
-      if(c.name==="send_chat_message"||c.name==="send_message"){
+      if((c.name==="send_chat_message"||c.name==="send_message")&&!c.bg){
         // 发言升格：默认解析后的可读正文，点击展开原始调用参数+返回（zhp 2026-11-06 两态）
         const failed=/"(sent|ok)":\s*false/.test(String(c.result||""));
         let body="",to="";
@@ -3752,7 +3810,8 @@ async function loadSessDetail(sid){
         return;
       }
       const argsOne=String(c.args||"").replace(/\s+/g," ");
-      inner+=`<div class="step st-tool fold" data-ct="${esc(argsOne.slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">调用</div><div class="x"><span class="hl"><b class="tn">${esc(c.name||"工具")}</b>${c.result?'<i class="rok">✓</i>':""}<span class="prev"> ${esc(argsOne.slice(0,70))}${argsOne.length>70?"…":""}</span></span><span class="full"><i>调用参数</i><pre>${esc(c.args)}</pre>`+(c.result?`<i>返回结果</i><pre>${esc(c.result)}</pre>`:`<i>返回结果</i><pre>（无）</pre>`)+`</span></div></div>`;
+      const ts=toolCallState(c,b.ts,jobs,nowMs,waiting);   // 三态：执行中 / 已转后台（+结局）/ 照旧
+      inner+=`<div class="step st-tool fold" data-ct="${esc(argsOne.slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">调用</div><div class="x"><span class="hl"><b class="tn">${esc(c.name||"工具")}</b>${ts.mark}${ts.chip}<span class="prev"> ${esc(argsOne.slice(0,70))}${argsOne.length>70?"…":""}</span></span><span class="full"><i>调用参数</i><pre>${esc(c.args)}</pre>${ts.body}</span></div></div>`;
     });
     if(b.rested&&!b.restRendered)inner+=`<div class="step st-rest"><div class="k">休息</div><div class="x">${esc("进入休息，等待下次唤醒"+(b.restArgs?" · "+b.restArgs.slice(0,80):""))}</div></div>`;   // 调用项缺失时的兜底（正常已在上方可展开渲染）
     if(inner){
@@ -3763,7 +3822,7 @@ async function loadSessDetail(sid){
   });
   const view=turnsSnap(t,sid);   // 重画前记下看的人的视图（展开态/滚动位/是否在底部，见下方 helper）
   t.innerHTML=h2||'<div class="mutedNote">本会话暂无明细</div>';
-  turnsRestore(t,view);
+  turnsRestore(t,view);tickElapsed();
 }
 /* ── 时间线视图状态：重画不拽走正在看的内容（2026-12-11 zhp「展开旧步骤在看，
    新消息一来就跳到底」）──
@@ -3875,24 +3934,87 @@ function toolLabel(name){
   if(TOOL_LABELS[n])return TOOL_LABELS[n];                 // 已知内部工具映射为中文
   return n?n.toLowerCase().replace(/_/g," "):"工具";       // 其余 snake_case → 小写空格
 }
-function renderStepLine(s){
-  const n=+s.dataset.n||1,det=s.dataset.det||"";
-  s.innerHTML=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>${esc(s.dataset.lb)}${n>1?` ×${n}`:""}${det?` · ${esc(det)}`:""}${s.dataset.ok?" ✓":""}`;
+/* 步骤三态（spec 008 第二步，FR-015）：没结束的写「执行中」并走秒，转到后台的写
+   「已转后台」，结束的带 ✓ / ✗ 和结局。此前「卡住了」和「在执行」在界面上长得一样
+   （同一个对勾图标，只差一个 ✓）。行上记：job=后台任务号（事件带号时按号认行）、
+   bg=转到过后台、q=当时在排队、fail=结局是失败、st=结局的说法、t0=起跑时刻（毫秒）。 */
+const STEP_ICON_OK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>';
+const STEP_ICON_RUN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/></svg>';
+const STEP_ICON_BAD='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/></svg>';
+function fmtElapsed(ms){
+  const s=Math.max(0,Math.round(ms/1000)),ss=String(s%60).padStart(2,"0");   // 秒数补两位：一分钟内字宽不变，同一行后面的字不跟着抖
+  return s<60?`${ss} 秒`:`${Math.floor(s/60)} 分 ${ss} 秒`;
 }
-function turnStep(icon,label,detail,ok){
-  const steps=curTurn?curTurn.querySelector(".tsteps"):null;if(!steps)return;
+function tickElapsed(){   // 已用时长每秒走一格：只改写着起跑时刻的小字，不重画
+  const now=Date.now();
+  document.querySelectorAll("#turns .tclk[data-t0]").forEach(el=>{el.textContent=" "+fmtElapsed(now-(+el.dataset.t0||now));});   // 只动计时小字：步骤行自己也带起跑时刻，选宽了会把整行冲掉
+}
+setInterval(tickElapsed,1000);
+function renderStepLine(s){
+  const n=+s.dataset.n||1,det=s.dataset.det||"",ok=!!s.dataset.ok;
+  const head=(s.dataset.fail?STEP_ICON_BAD:(ok?STEP_ICON_OK:STEP_ICON_RUN))+esc(s.dataset.lb)+(n>1?` ×${n}`:"");
+  let st;
+  if(!ok)st=`<i class="tstate ${s.dataset.bg?"bg":"run"}" title="${s.dataset.bg?"工具转到了后台继续跑，结局回来后更新到这里":"正在执行"}">${s.dataset.bg?(s.dataset.q?"已转后台 · 排队中":"已转后台"):"执行中"}<span class="tclk" data-t0="${+s.dataset.t0||Date.now()}"></span></i>`;
+  else if(s.dataset.fail)st=`<i class="tstate fail">${esc(s.dataset.st||"失败")}</i>`;
+  else if(s.dataset.bg)st=`<i class="tstate done">已结束</i>`;
+  else st=" ✓";
+  s.innerHTML=ok?`${head}${det?` · ${esc(det)}`:""}${st}`:`${head}${st}${det?` · ${esc(det)}`:""}`;
+  tickElapsed();
+}
+function stepByJob(job){   // 按任务号找步骤行：同名的前后两次调用分得开
+  return job?$("turns").querySelector(`.tsteps span[data-job="${CSS.escape(String(job))}"]`):null;
+}
+const _bgJobs=new Set();   // 收到过「转后台」通知的任务号：它们晚到的「结束」事件不再动界面
+function turnStep(icon,label,detail,ok,job){
+  const steps=curTurn?curTurn.querySelector(".tsteps"):null;if(!steps)return null;
   const lb=toolLabel(label);const det=String(detail||"").trim();
-  const last=steps.lastElementChild;
-  if(last&&last.dataset.lb===lb){   // 连续同名步骤聚合：`休息/设闹钟 ×3 ✓`，保留最后一个 detail
-    if(ok&&!last.dataset.ok){last.dataset.ok="1";renderStepLine(last);return;}   // 同一步的完成回执，不重复计数
+  const own=job?stepByJob(job):null;   // 带任务号的：落到它自己那一行，不看最后一行
+  const last=own||steps.lastElementChild;
+  if(job&&own&&!ok&&own.dataset.bg){   // 让路通知先到、已为这个任务立过行：这里只是起跑，补上入参
+    if(det)own.dataset.det=det;renderStepLine(own);return own;
+  }
+  // 连续同名步骤聚合：`休息/设闹钟 ×3 ✓`，保留最后一个 detail。带任务号的另起一行——
+  // 同名的前后两次调用（一次转后台、一次正常跑完）并成一行的话，前一次的结局就没处落了
+  if(last&&last.dataset.lb===lb&&!(job&&last.dataset.job!==job)){
+    if(ok&&!last.dataset.ok){last.dataset.ok="1";delete last.dataset.t0;renderStepLine(last);return last;}   // 同一步的完成回执，不重复计数
     last.dataset.n=(+last.dataset.n||1)+1;
     last.dataset.det=det||last.dataset.det||"";
     last.dataset.ok=ok?"1":"";
-    renderStepLine(last);return;
+    if(ok)delete last.dataset.t0;   // 新的一次同名调用：这一行从此代表这一次，上一次的后台 / 失败标记清掉
+    else{last.dataset.t0=String(Date.now());["bg","fail","q","st"].forEach(k=>delete last.dataset[k]);}
+    if(job)last.dataset.job=job;else delete last.dataset.job;
+    renderStepLine(last);return last;
   }
   const s=document.createElement("span");
   s.dataset.lb=lb;s.dataset.n="1";s.dataset.det=det;s.dataset.ok=ok?"1":"";
+  if(job)s.dataset.job=job;
+  if(!ok)s.dataset.t0=String(Date.now());
   renderStepLine(s);steps.appendChild(s);
+  return s;
+}
+function stepJobNote(m){   // 后台任务的两条通知：转后台 / 结束（带任务号）
+  const job=m.job_id?String(m.job_id):"";if(!job)return;
+  if(m.phase==="yield"){
+    _bgJobs.add(job);if(_bgJobs.size>500)_bgJobs.delete(_bgJobs.values().next().value);
+    const s=stepByJob(job)||turnStep(null,m.tool||"工具",m.args||"",false,job);
+    if(!s)return;
+    s.dataset.bg="1";if(m.queued)s.dataset.q="1";
+    if(m.started_at)s.dataset.t0=String(Math.round((+m.started_at)*1000));
+    renderStepLine(s);return;
+  }
+  if(m.phase!=="end")return;
+  const s=stepByJob(job);if(!s)return;   // 抽屉没开着、或重画后这一行已不在：结局由时间线按任务号查接口显示
+  s.dataset.ok="1";delete s.dataset.t0;
+  if(m.status&&m.status!=="ok"){s.dataset.fail="1";s.dataset.st=m.label||m.status;}
+  if(m.summary)s.dataset.det=String(m.summary).slice(0,80);
+  renderStepLine(s);
+}
+let _drawerKickT=null,_drawerKickF=false;
+function drawerKick(force){   // 工具起了 / 转后台 / 结束：让时间线尽快重画（节流 150ms；抽屉没开或没选会话不动）
+  if(!sessSelId||!$("drawer").classList.contains("open"))return;
+  if(force)_drawerKickF=true;   // 被催过「强制」就记住：后台任务的结局不落新消息，靠签名感知不到
+  if(_drawerKickT)return;
+  _drawerKickT=setTimeout(()=>{const f=_drawerKickF;_drawerKickT=null;_drawerKickF=false;loadSessDetail(sessSelId,f).catch(()=>{});},150);
 }
 function turnOut(text){   // 连续"输出 →"行：新输出替换上一条，不追加
   if(!curTurn)return;
@@ -4567,10 +4689,14 @@ switch(m.type){
     const running=(m.phase==="start")||m.status==="running";   // 引擎发 phase=start/end；m.status 从不存在（旧读法让每步都被判"完成"）
     // detail 键名对齐引擎实发（web_voice._step_event_payload：args/result brief）——
     // 此前读 args_summary/summary（引擎从不发）=步骤明细恒空
-    turnStep(null,tn,m.args_summary||m.args||m.result||m.summary||"",!running);
-    if(running)setActLine(tn==="__thinking__"?"思考中":(tn==="send_message"?"正在输入…":("调用 "+tn+"…")),true);
+    // 转到后台的那一步，晚到的「结束」不动界面（spec 008 第二步）：结局由随后的 tool_job 事件报；
+    // 她这时多半已在做别的事，顶部提示行不该被这条旧步骤清掉（第一步的已知毛病）
+    if(!running&&m.job_id&&_bgJobs.has(String(m.job_id)))break;
+    turnStep(null,tn,m.args_summary||m.args||m.result||m.summary||"",!running,m.job_id);
+    if(running){setActLine(tn==="__thinking__"?"思考中":(tn==="send_message"?"正在输入…":("调用 "+tn+"…")),true);if(tn!=="__thinking__")drawerKick();}
     else if(tn==="rest"){_restSeen=true;setBusyAnim(false);setActLine("休息了",false);}   // 判断结束进休息：常驻可见+律动落回柔和底（zhp：让人知道他行动完、在休息不输出）
     else setActLine(null,false);break;}
+  case "tool_job":stepJobNote(m);drawerKick(true);break;   // 后台任务转后台 / 结束（带任务号，spec 008 第二步）
   case "thinking_delta":_restSeen=false;turnThinking(m.text);
     setActLine("思考中"+(m.text?(" · "+m.text.replace(/\s+/g," ").trim().slice(-26)):"…"),true);break;   // 微信逻辑：头部临时行带思考尾
   case "thinking_end":turnThinkingEnd(m.text);setActLine(null,false);break;
