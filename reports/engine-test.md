@@ -1,5 +1,5 @@
-# engine-test @ ffc6e70 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50218140955
+# engine-test @ 1b139e5 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50232242084
 
 ## job/step 结论
 ```
@@ -8,7 +8,7 @@ job: engine-windows-test -> in_progress
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
+  step: Run engine test suite -> success
   step: Engine smoke (/health) -> success
   step: Upload test log -> success
   step: Publish report to ci-report branch -> in_progress
@@ -25,8 +25,8 @@ job: windows-build -> in_progress
   step: Cargo build (release, limited jobs) -> success
   step: Shell unit tests (cargo test --release) -> success
   step: Built binary carries no builder identity -> success
-  step: Build NSIS installer -> in_progress
-  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> pending
+  step: Build NSIS installer -> success
+  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> in_progress
   step: Upload installer -> pending
   step: Upload smoke report + screenshots -> pending
   step: Upload build logs -> pending
@@ -67,9 +67,9 @@ s....................................................................... [  2%]
 ........................................................................ [ 63%]
 ........................................................................ [ 66%]
 ........................................................................ [ 68%]
-........................................F............................... [ 71%]
+........................................................................ [ 71%]
 ........................................................................ [ 73%]
-..................................................................ss.... [ 75%]
+...................................................................ss... [ 75%]
 ........................................................................ [ 78%]
 ........................................................................ [ 80%]
 ........................................................................ [ 83%]
@@ -78,16 +78,8 @@ s....................................................................... [  2%]
 ........................................................................ [ 90%]
 ........................................................................ [ 93%]
 ........................................................................ [ 95%]
-....................................................................s... [ 98%]
-.X.......................................................                [100%]
-================================== FAILURES ===================================
-_____ TestSomebodyCalls.test_cross_process_preempt_mark_counts_as_a_call ______
-tests\test_tool_yield.py:380: in test_cross_process_preempt_mark_counts_as_a_call
-    _receipt(_tool_rows(loop)[0]["content"])
-tests\test_tool_yield.py:239: in _receipt
-    assert data["status"] == "running"
-           ^^^^^^^^^^^^^^
-E   KeyError: 'status'
+.....................................................................s.. [ 98%]
+..X.......................................................               [100%]
 ============================== warnings summary ===============================
 tests/test_attachment_multimodal.py::test_register_attachment_local_png_file
   D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:139: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
@@ -102,7 +94,5 @@ tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_impo
     loop = asyncio.get_event_loop()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-=========================== short test summary info ===========================
-FAILED tests/test_tool_yield.py::TestSomebodyCalls::test_cross_process_preempt_mark_counts_as_a_call - KeyError: 'status'
-1 failed, 2865 passed, 70 skipped, 1 xpassed, 3 warnings in 299.40s (0:04:59)
+2867 passed, 70 skipped, 1 xpassed, 3 warnings in 348.04s (0:05:48)
 ```
