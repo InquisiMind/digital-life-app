@@ -116,6 +116,12 @@ logger = logging.getLogger(__name__)
 # 工具一返回立刻醒（事件唤醒），这个间隔只决定「有人叫」被看到的粗细。
 TOOL_YIELD_POLL_S = 0.2
 
+# 判「跨进程标记是不是工具起跑之后落的」留的时钟余量（秒）。Windows 上系统时钟约
+# 15.6 毫秒才走一格，time.time() 和文件修改时间同源同粒度：工具起跑后一瞬间落的
+# 标记，修改时间与工具起点相等，严格「晚于」会把它当成起跑前的旧账漏掉（2026-12-18
+# 云端 Windows 上让路因此没发生）。同一格里落的按新事件算；早出一格之前的仍是旧账。
+PREEMPT_MARK_CLOCK_SLACK_S = 0.02
+
 
 class ChatCancelled(Exception):
     """LLM 节点抢占：preempt_kinds 内的新事件到达，在飞调用被放弃重拼。
@@ -3589,7 +3595,8 @@ class AIAgent:
 
         两处并集：内存信号池里有清单内、本 wake 未注入的事件（进程内路径，
         就是事件队列本身——入池时刻未知，按工具起点算）；跨进程抢占标记的
-        mtime 晚于工具起点（事件在别的进程产生时，比等敲门往返快）。
+        mtime 不早于工具起点（事件在别的进程产生时，比等敲门往返快；留一格
+        时钟余量，见 ``PREEMPT_MARK_CLOCK_SLACK_S``）。
         """
         try:
             for ev in self._peek_signalled():
@@ -3601,7 +3608,8 @@ class AIAgent:
         try:
             from domain.lifecycle.session_events import peek_preempt_mark
 
-            mark = float(peek_preempt_mark(self.instance_id, started) or 0.0)
+            mark = float(peek_preempt_mark(
+                self.instance_id, started - PREEMPT_MARK_CLOCK_SLACK_S) or 0.0)
         except Exception:
             mark = 0.0
         return mark or None

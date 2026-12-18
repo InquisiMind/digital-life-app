@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -388,6 +389,23 @@ class TestSomebodyCalls:
         loop.run(_reply("terminal", "c1"))
         assert _tool_rows(loop)[0]["content"] == REAL
         assert _rows(loop.db) == {}
+
+    def test_mark_written_in_the_same_clock_tick_as_the_tool_start_counts(self, loop):
+        """Windows 的系统时钟约 15.6 毫秒才走一格，time.time() 和文件修改时间同源
+        同粒度：工具起跑后一瞬间落的标记，修改时间与工具起点相等。严格「晚于」会把它
+        当成起跑前的旧账漏掉（2026-12-18 云端 Windows 上让路因此没发生）——同一格里
+        落的标记按新事件算；早出一格之前的仍是旧账。"""
+        # 取运行时目录要现取（夹具把它换成了临时目录；模块顶部导入的名字还是原函数）
+        from infrastructure.config import get_runtime_home
+
+        fire_cancel_cross_process(instance_id=IID)                # 先落一个标记
+        stamp = get_runtime_home() / "preempt" / f"{IID}.stamp"
+        started = time.time()
+        os.utime(stamp, (started, started))                       # 钉成与工具起点同一刻
+        assert loop.ag._yield_signalled_since(started, frozenset({"message"})) is not None
+        old = started - 0.05
+        os.utime(stamp, (old, old))                               # 起跑前 50 毫秒：旧账
+        assert loop.ag._yield_signalled_since(started, frozenset({"message"})) is None
 
 
 # ── 名额与上限 ────────────────────────────────────────────────────────
