@@ -1,5 +1,5 @@
-# engine-test @ ce0d9a4 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50241727999
+# engine-test @ 306ace3 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50244857342
 
 ## job/step 结论
 ```
@@ -8,7 +8,7 @@ job: engine-windows-test -> in_progress
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
+  step: Run engine test suite -> success
   step: Engine smoke (/health) -> success
   step: Upload test log -> success
   step: Publish report to ci-report branch -> in_progress
@@ -39,6 +39,25 @@ job: windows-build -> in_progress
 ```
 ## 日志尾部（pytest-win.log，最后 150 行）
 ```
+s....................................................................... [  2%]
+..........s....................ssssssssssss............................. [  4%]
+....sssssss............................................................. [  7%]
+........................................................................ [  9%]
+....................................................s................... [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 19%]
+...........................................................s............ [ 21%]
+.....s...............................sssssssss.......................... [ 24%]
+.sss.....ss................s............................................ [ 26%]
+........................................................................ [ 29%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+................................s...ssss..........s..................... [ 36%]
+.................ss.ss.s...s...s......s..s...s..s..sssss.s.............. [ 38%]
+........................................................................ [ 41%]
+........................................................................ [ 43%]
+........................................................................ [ 46%]
 ........................................................................ [ 48%]
 ........................................................................ [ 50%]
 ........................................................................ [ 53%]
@@ -49,7 +68,7 @@ job: windows-build -> in_progress
 ........................................................................ [ 65%]
 ........................................................................ [ 67%]
 ........................................................................ [ 70%]
-.........................FFFFF.......................................... [ 72%]
+........................................................................ [ 72%]
 ........................................................................ [ 75%]
 ..............................ss........................................ [ 77%]
 ........................................................................ [ 79%]
@@ -62,112 +81,6 @@ job: windows-build -> in_progress
 ........................................................................ [ 96%]
 ................................s....X.................................. [ 99%]
 .....................                                                    [100%]
-================================== FAILURES ===================================
-____________________ test_timeline_rows_show_three_states _____________________
-tests\test_tool_yield_page.py:223: in test_timeline_rows_show_three_states
-    R = _run(_TIMELINE)
-        ^^^^^^^^^^^^^^^
-tests\test_tool_yield_page.py:107: in _run
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:550: in run
-    stdout, stderr = process.communicate(input, timeout=timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1209: in communicate
-    stdout, stderr = self._communicate(input, endtime, timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1622: in _communicate
-    self._stdin_write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1143: in _stdin_write
-    self.stdin.write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\encodings\cp1252.py:19: in encode
-    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-_____________________ test_timeline_reload_can_be_forced ______________________
-tests\test_tool_yield_page.py:237: in test_timeline_reload_can_be_forced
-    R = _run(_TIMELINE)
-        ^^^^^^^^^^^^^^^
-tests\test_tool_yield_page.py:107: in _run
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:550: in run
-    stdout, stderr = process.communicate(input, timeout=timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1209: in communicate
-    stdout, stderr = self._communicate(input, endtime, timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1622: in _communicate
-    self._stdin_write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1143: in _stdin_write
-    self.stdin.write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\encodings\cp1252.py:19: in encode
-    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-_____ test_live_step_follows_a_background_job_without_clearing_the_header _____
-tests\test_tool_yield_page.py:332: in test_live_step_follows_a_background_job_without_clearing_the_header
-    R = _run(_LIVE)
-        ^^^^^^^^^^^
-tests\test_tool_yield_page.py:107: in _run
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:550: in run
-    stdout, stderr = process.communicate(input, timeout=timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1209: in communicate
-    stdout, stderr = self._communicate(input, endtime, timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1622: in _communicate
-    self._stdin_write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1143: in _stdin_write
-    self.stdin.write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\encodings\cp1252.py:19: in encode
-    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-____________________ test_live_plain_calls_look_as_before _____________________
-tests\test_tool_yield_page.py:342: in test_live_plain_calls_look_as_before
-    R = _run(_LIVE)
-        ^^^^^^^^^^^
-tests\test_tool_yield_page.py:107: in _run
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:550: in run
-    stdout, stderr = process.communicate(input, timeout=timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1209: in communicate
-    stdout, stderr = self._communicate(input, endtime, timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1622: in _communicate
-    self._stdin_write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1143: in _stdin_write
-    self.stdin.write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\encodings\cp1252.py:19: in encode
-    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-_______________ test_timeline_kick_is_debounced_and_remembered ________________
-tests\test_tool_yield_page.py:350: in test_timeline_kick_is_debounced_and_remembered
-    R = _run(_LIVE)
-        ^^^^^^^^^^^
-tests\test_tool_yield_page.py:107: in _run
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:550: in run
-    stdout, stderr = process.communicate(input, timeout=timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1209: in communicate
-    stdout, stderr = self._communicate(input, endtime, timeout)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1622: in _communicate
-    self._stdin_write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\subprocess.py:1143: in _stdin_write
-    self.stdin.write(input)
-C:\hostedtoolcache\windows\Python\3.12.10\x64\Lib\encodings\cp1252.py:19: in encode
-    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
 ============================== warnings summary ===============================
 tests/test_attachment_multimodal.py::test_register_attachment_local_png_file
   D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:139: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
@@ -182,11 +95,5 @@ tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_impo
     loop = asyncio.get_event_loop()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-=========================== short test summary info ===========================
-FAILED tests/test_tool_yield_page.py::test_timeline_rows_show_three_states - UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-FAILED tests/test_tool_yield_page.py::test_timeline_reload_can_be_forced - UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-FAILED tests/test_tool_yield_page.py::test_live_step_follows_a_background_job_without_clearing_the_header - UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-FAILED tests/test_tool_yield_page.py::test_live_plain_calls_look_as_before - UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-FAILED tests/test_tool_yield_page.py::test_timeline_kick_is_debounced_and_remembered - UnicodeEncodeError: 'charmap' codec can't encode characters in position 2546-2547: character maps to <undefined>
-5 failed, 2897 passed, 70 skipped, 1 xpassed, 3 warnings in 250.79s (0:04:10)
+2902 passed, 70 skipped, 1 xpassed, 3 warnings in 256.95s (0:04:16)
 ```
