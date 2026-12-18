@@ -1,18 +1,18 @@
-# windows-shell-tests @ ffc6e70 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50218140955
+# windows-shell-tests @ 1b139e5 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50232242084
 
 ## job/step 结论
 ```
-job: engine-windows-test -> failure
+job: engine-windows-test -> success
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run actions/setup-python@v5 -> success
   step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
+  step: Run engine test suite -> success
   step: Engine smoke (/health) -> success
   step: Upload test log -> success
   step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> skipped
+  step: Post Run actions/setup-python@v5 -> success
   step: Post Run actions/checkout@v4 -> success
   step: Complete job -> success
 job: windows-build -> in_progress
@@ -65,7 +65,7 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.92s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4.44s
 [1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/d230a5e6a2d8415d\out\digital_life-d230a5e6a2d8415d.exe)
 
 running 7 tests
@@ -74,10 +74,10 @@ test platform::sys::windows_tests::panel_browser_args_merge_env_into_wry_default
 test platform::tests::declared_native_voice_matches_the_compiled_voice_backend ... ok
 test platform::tests::page_capabilities_carry_every_key_the_page_routes_on ... ok
 test platform::tests::page_init_script_is_origin_guarded_and_carries_the_capabilities ... ok
-test platform::sys::windows_tests::pid_alive_is_true_for_live_and_false_for_exited ... ok
 test platform::sys::windows_tests::recorded_engine_alive_rejects_a_foreign_program_on_that_pid ... ok
+test platform::sys::windows_tests::pid_alive_is_true_for_live_and_false_for_exited ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
 
 [1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/62ba4f51cbb7a958\out\ws_probe-62ba4f51cbb7a958.exe)
 
