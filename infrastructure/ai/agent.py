@@ -4896,12 +4896,13 @@ def _render_signal_message(ev: dict[str, Any],
     payload = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
     display = str(ev.get("display_name") or kind or "")
 
-    # 后台工具结局（spec 008）：不是「新消息」，头不写到达/已读那一套。
-    # `[#<eid> · ` 前缀保留——事件投递去重按它计数（count_event_deliveries）。
+    # 后台工具结局（spec 008）：不是「新消息」，头不写到达/已读那一套，正文第一行
+    # 「后台工具调用结果返回了」就是标题。`[#<eid> · ` 前缀保留——事件投递去重按它
+    # 计数（count_event_deliveries）。
     if kind == "tool_result":
         from infrastructure.ai.tool_jobs import render_result_text
 
-        return f"[#{eid} · 后台工具结果 - 会话中途送达]\n{render_result_text(payload)}"
+        return f"[#{eid} · 会话中途送达]\n{render_result_text(payload)}"
 
     # 1. 走 yaml 模板（同源 wake_prompt）
     rendered_body = ""

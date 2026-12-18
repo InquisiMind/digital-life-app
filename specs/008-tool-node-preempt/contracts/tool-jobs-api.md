@@ -52,8 +52,8 @@ def _reconcile_tool_jobs(self, messages: list[dict]) -> int
 
 ```python
 RESULT_INLINE_MAX = 8000        # 结局正文进消息的上限；超过落文件
-RECEIPT_NOTE = "…"              # 回执里给模型的一句说明
-QUEUED_RECEIPT_NOTE = "…"       # 还在排队时的那句（「已排队，等有空位会自动开始执行」）
+RECEIPT_NOTE = "…"              # 回执里给模型的一句说明（只说事实，zhp 2026-12-18 定的措辞；全文见 data-model.md §回执）
+QUEUED_RECEIPT_NOTE = "…"       # 还在排队时的那句（「后台名额已满，这次调用已排队，等有空位会自动开始执行……」）
 SLOT_POLL_S = 0.2               # 排队等后台名额时的巡视间隔（秒）
 
 class Job:
@@ -95,7 +95,7 @@ def is_waiting(job: Job) -> bool
     """这次调用是否还在排队（回执与日志用）。"""
 
 def claim_yield(job: Job, *, policy: ToolYieldPolicy) -> bool
-    """锁内三步：起看门狗 → 落 running 行（含 deadline_at）→ 标记已让路，返回 True。
+    """锁内三步：起看门狗 → 落 running 行（含 deadline_at 与入参原文 arguments_json）→ 标记已让路，返回 True。
     结果已到返回 False；看门狗或落账失败也返回 False 且不留任何痕迹（置 no_yield、
     撤看门狗、不落行 / 不留注册）。与「工具返回」互斥。"""
 
@@ -112,13 +112,23 @@ def reconcile_tool_jobs(db, *, deliver: Callable[[str], None]) -> int
 
 def classify_result(result: str) -> str            # "ok" | "error"
 
-def build_payload(*, …, never_started: bool = False, queue_wait_s: int = 0) -> dict
+def dump_arguments(arguments: dict | None) -> str     # 入参原文（一行 JSON），落库用
+def load_arguments(text: str | None) -> dict | None   # 读回落库的原文；读不出来返回 None
+def arguments_text(arguments: dict | None) -> str
+    # 给模型看的：每个参数「键: 开头 ARGS_VALUE_HEAD（300）字符」、压成一行、「；」隔开；
+    # 整条超过 ARGS_INLINE_MAX（600）截断；有省略在末尾注明。没有入参是「（无）」
+
+def build_payload(*, …, never_started: bool = False, queue_wait_s: int = 0,
+                  arguments: str = "") -> dict
     # payload 多一个 queue_wait_s；排过队 when_block 附「（其中排队 N 秒）」；
-    # timeout 且 never_started（排队到截止没排上）→ 「排队超时，没有执行」
+    # timeout 且 never_started（排队到截止没排上）→ 「…这次调用没有执行」；
+    # arguments = 调用入参的展示文本（arguments_text 的产物）。给模型看的只有 started_at / arguments / result_block
 
-def build_result_payload(job: Job, status: str, result: str | None) -> dict   # 上面两个值从任务对象取
+def build_result_payload(job: Job, status: str, result: str | None) -> dict   # 上面几个值从任务对象取
 
-def render_result_text(payload: dict) -> str       # 走 yaml wake_prompt；渲染不出给兜底文案
+def render_result_text(payload: dict) -> str
+    # 走 yaml wake_prompt（调用时间 / 调用入参 / 返回）；渲染不出、或注册表只会给
+    # 通用的「我醒了」时，用模块自己的兜底——同一个格式
 ```
 
 线程安全约定：
@@ -130,12 +140,13 @@ def render_result_text(payload: dict) -> str       # 走 yaml wake_prompt；渲�
 
 ## 3. 会话库（`infrastructure/ai/session_db.py`）
 
-表 `tool_jobs` 进 `SCHEMA_SQL`（`CREATE TABLE IF NOT EXISTS`，老库打开即有；无数据迁移、回退 = 删表或不读）。四个方法，均在 `self._lock` 内执行并提交：
+表 `tool_jobs` 进 `SCHEMA_SQL`（`CREATE TABLE IF NOT EXISTS`，老库打开即有）。`arguments_json` 列（调用入参原文，一行 JSON）是 2026-12-18 补的：打开时发现表里没有就 `ALTER TABLE … ADD COLUMN`（与 `messages` 补列同一个做法）。回退 = 代码回退，多出来的一列无人读取。四个方法，均在 `self._lock` 内执行并提交：
 
 ```python
 def insert_tool_job(self, *, job_id: str, instance_id: str, session_id: str,
                     tool_name: str, tool_call_id: str | None,
-                    started_at: float, deadline_at: float) -> None
+                    started_at: float, deadline_at: float,
+                    arguments_json: str | None = None) -> None
 def finish_tool_job(self, job_id: str, *, status: str, payload_json: str | None) -> None
     # UPDATE … SET status=?, payload_json=?, WHERE job_id=?；不要求行必须存在（让路失败回退时允许 0 行）
 def set_tool_job_event(self, job_id: str, event_id: int) -> None
@@ -148,5 +159,5 @@ def list_open_tool_jobs(self) -> list[sqlite3.Row]
 ## 4. 调度器侧（`domain/lifecycle/scheduler.py`）
 
 - 构造 `AIAgent(...)` 时加 `tool_yield_policy=load_tool_yield_policy(instance_id)`。
-- 拼系统提示处：策略生效（`active`）时在 `_full_system` 末尾追加 `TOOL_YIELD_PROMPT`（`domain/identity/system_prompts/__init__.py` 新增的静态文本）。不生效时不追加。
+- 不动系统提示（zhp 2026-12-18「不要啥都往系统提示词塞」）：原计划的 `TOOL_YIELD_PROMPT` 常驻块整个撤掉，`domain/identity/system_prompts/__init__.py` 回到改造前的样子，调度器里没有任何拼接；策略只用来构造 agent。`tests/test_tool_yield.py::TestSystemPromptUntouched` 守着。
 - `scheduler._load_preempt_kinds` 整体搬入 `domain.lifecycle.response_policy.load_preempt_kinds`；调度器（构造 agent）与 `events._preempt_fire_if_listed`（武装抢占）直接用它，原函数删除——不留兼容垫片（宪法 VII）。

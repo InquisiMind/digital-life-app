@@ -15,11 +15,12 @@
 | `session_id` | str | 表 | 让路发生时的会话；只做溯源——结局送到实例当下在跑的会话（事件通道按实例，不按会话） |
 | `tool_name` | str | 表 | 工具名 |
 | `tool_call_id` | str | 表 | 对应模型那次调用的号 |
-| `arguments` | dict | 仅内存 | 工具参数（后台线程执行用，不落表——参数已在 assistant 行里） |
+| `arguments` | dict | 仅内存 | 工具参数（后台线程执行用）；原文另以 `arguments_json` 落表 |
 | `started_at` | float（epoch 秒） | 表 | 转后台的时刻（排队时间从这里算；真正开始派发的时刻只在内存里，`dispatch_started_at`） |
 | `deadline_at` | float（epoch 秒） | 表 | `started_at + max_runtime_s` |
 | `status` | str | 表 | 见下方状态机 |
 | `payload_json` | str \| NULL | 表 | 结局消息的 payload（结局落盘那一刻写入） |
+| `arguments_json` | str \| NULL | 表（2026-12-18 补列） | 调用入参原文（一行 JSON，`tool_jobs.dump_arguments`）；让路落行时写入——结局消息要带「调用入参」，进程被硬杀后对账补送时靠它。库里只存原文，给模型看的那一刻才按 `arguments_text` 简化 |
 | `event_id` | int \| NULL | 表 | 结局事件的号；`-1` = 没走事件、直接送进了对话；`NULL` = 还没送达 |
 
 ### 表定义（加进 `SessionDB.SCHEMA_SQL`，`CREATE TABLE IF NOT EXISTS`，老库打开即有）
@@ -35,9 +36,12 @@ CREATE TABLE IF NOT EXISTS tool_jobs (
     deadline_at   REAL NOT NULL,
     status        TEXT NOT NULL,
     payload_json  TEXT,
+    arguments_json TEXT,
     event_id      INTEGER
 );
 ```
+
+`arguments_json` 是 2026-12-18 补的列：`SessionDB` 打开时发现表里没有它就 `ALTER TABLE tool_jobs ADD COLUMN`（和 `messages` 补列同一个做法），旧行读出来是空。
 
 ### 状态机
 
@@ -53,8 +57,8 @@ CREATE TABLE IF NOT EXISTS tool_jobs (
 
 - `running`：后台线程在跑。只有让路了的任务才有这一行；宽限内返回的工具不留任何痕迹。
 - `ok` / `error`：工具返回。结局行先写、再发 `tool_result` 事件、最后回填 `event_id`。
-- `timeout`：到最长运行时间仍未返回。结局行 + 事件照常，后台线程随工具自身超时结束，迟到结果丢弃。排队中的任务到点仍没排上也是 `timeout`（文案「排队超时，没有执行」），线程不再派发。
-- `interrupted`：两条来路，结局文案相同（「被重启打断，没有结果」）。① 实例进程收到停机信号后工具以失败返回（整机停机把工具子进程一并掐掉，2026-12-18 真机实测）——后台线程当场记账，不发事件，`event_id` 留空；② 醒来对账时发现 `running` 却不活在内存里（进程被硬杀）。两条都由对账在下一次唤醒时直接写进当前对话，记 `event_id = -1`。停机前刚好跑完的是真结果，照常走 `ok` / `error`。
+- `timeout`：到最长运行时间仍未返回。结局行 + 事件照常，后台线程随工具自身超时结束，迟到结果丢弃。排队中的任务到点仍没排上也是 `timeout`（清单标题「<工具> 排队超时，没有执行」；消息里「返回」下写「后台名额一直占满，排队 N 秒仍没轮到，这次调用没有执行」），线程不再派发。
+- `interrupted`：两条来路，结局相同（清单标题「被重启打断，没有结果」；消息里「返回」下写「引擎在它跑完前重启，没有结果」）。① 实例进程收到停机信号后工具以失败返回（整机停机把工具子进程一并掐掉，2026-12-18 真机实测）——后台线程当场记账，不发事件，`event_id` 留空；② 醒来对账时发现 `running` 却不活在内存里（进程被硬杀）。两条都由对账在下一次唤醒时直接写进当前对话，记 `event_id = -1`。停机前刚好跑完的是真结果，照常走 `ok` / `error`。
 
 不变式（测试要钉住）：
 
@@ -84,10 +88,12 @@ CREATE TABLE IF NOT EXISTS tool_jobs (
 ```json
 {"status": "running", "job_id": "tj_…", "tool": "terminal",
  "started_at": "2026-12-17 20:15:03",
- "note": "这次调用已转到后台继续执行，这不是结果。跑完后结果会自动作为「后台工具结果」送达；期间可以继续做别的事或回应主人，不要重复发起同一次调用。"}
+ "note": "本次调用耗时超过阈值，已转为后台继续执行，执行完成后系统会告知你。"}
 ```
 
-还在排队等后台名额的回执多一个 `"queued": true` 键，`note` 换成「后台名额已满，这次调用已排队，等有空位会自动开始执行；这不是结果……不要重复发起同一次调用」。
+还在排队等后台名额的回执多一个 `"queued": true` 键，`note` 换成「后台名额已满，这次调用已排队，等有空位会自动开始执行；执行完成后系统会告知你」。
+
+说明只说事实，是 zhp 2026-12-18 定的措辞；这个功能不改系统提示，也不写行为指导。
 
 约束：
 - 必须小（远小于 8000，不会被截断、不触发旧结果压缩的 100 字符门槛之外的任何特殊处理）。
@@ -115,16 +121,30 @@ CREATE TABLE IF NOT EXISTS tool_jobs (
 | `status` | str | 是 | `ok` / `error` / `timeout` / `interrupted` |
 | `status_label` | str | 是 | 成功 / 失败 / 超时未结束 / 被重启打断，没有结果 |
 | `reason` | str | 是 | 一句话标题，如「terminal 执行完毕（成功）」（多事件清单的标题） |
-| `started_at` | str | 是 | 转后台的时刻（`YYYY-MM-DD HH:MM:SS`）；排过队的从这里起算总用时 |
+| `started_at` | str | 是 | 转后台的时刻（`YYYY-MM-DD HH:MM:SS`）——消息里的「调用时间」；排过队的从这里起算总用时 |
 | `duration_s` | int | 是 | 用时秒（含排队）；`timeout` 记最长运行时限，`interrupted` 记 `-1` |
 | `queue_wait_s` | int | 是 | 排队等后台名额花了多久；没排过队为 `0`，排队到截止没排上记最长运行时限 |
-| `when_block` | str | 是 | 给模板直接用的一行：「开始于 …，用时 N 秒」，排过队附「（其中排队 M 秒）」；超时 / 排队超时 / 被打断各有措辞 |
+| `when_block` | str | 是 | 给事件清单 / 日志 / 界面用的一行（不进消息）：「开始于 …，用时 N 秒」，排过队附「（其中排队 M 秒）」；超时 / 排队超时 / 被打断各有措辞 |
+| `arguments` | str | 是 | 调用入参的展示文本，消息里的「调用入参」：每个参数「键: 开头」、压成一行、「；」隔开，每个参数只留开头 300 字符、整条最多 600 字符，有省略在末尾注明（`arguments_text`） |
 | `result` | str | 是 | 结果正文的内联部分；超过 8000 字符只留前 8000；`timeout` / `interrupted` 为空串 |
 | `truncated` | bool | 是 | 正文是否被截 |
 | `result_file` | str | 是 | 完整结果落的文件（绝对路径）；没落文件为空串 |
-| `result_block` | str | 是 | 给模板直接用的结果段：「结果：\n…」，落了文件时附一行文件指引；没有结果时说明原因 |
+| `result_block` | str | 是 | 「返回：」下面的内容：结果原文，落了文件时附一行文件位置；没有结果时是一句原因（超时 / 排队超时 / 被重启打断 / 结局内容没留住） |
 
-展示字段（`status_label` / `when_block` / `result_block`）由生产者算好，模板只排版；`result` 原文不进模板（截断与落文件在 `result_block` 里交代）。
+给模型看的只有 `started_at` / `arguments` / `result_block` 三项——zhp 2026-12-18 定的格式，只说事实：
+
+```
+后台工具调用结果返回了
+调用时间：{started_at}
+调用入参：
+{arguments}
+返回：
+{result_block}
+```
+
+不写行为指导，也没有提示层（事件不设 `note`）。
+
+**入参是模型认出「这是哪次调用」的依据，所以不带调用编号**：`tool_call_id` 在 payload 里（事件清单 / 界面用），但不进消息——服务商把请求渲染成模型输入时把它滤掉了，模型读不到（2026-12-18 用小满在用的模型实测，见 research.md §1.8），它读得到的只有消息正文。入参也不原样重复全文（那是模型自己刚写过的，zhp「担心重复太多」），只留能认出来的开头；`started_at` 与回执里的 `started_at` 是同一个值。其余字段（`status_label` / `reason` / `when_block` / 用时等）给事件清单、日志和界面用，不进消息；`result` 原文不进模板（截断与落文件在 `result_block` 里交代）。
 
 结局判定：结果能解析成 JSON 字典且顶层 `error` 为真值、或 `status` 是 `error` / `timeout` → `error`；其余（含非 JSON 文本）→ `ok`。
 

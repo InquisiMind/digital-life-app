@@ -27,12 +27,10 @@ import pytest
 
 import infrastructure.ai.agent as agent_mod
 import interfaces.tools  # noqa: F401  — 包 __init__ 把 registry 子模块影子成实例
-from domain.identity.system_prompts import TOOL_YIELD_PROMPT
 from domain.lifecycle import events as ev
 from domain.lifecycle import runtime_context as rc
 from domain.lifecycle.events import reset_instance_context, set_instance_context
 from domain.lifecycle.response_policy import ToolYieldPolicy
-from domain.lifecycle.scheduler import _append_tool_yield_prompt
 from domain.lifecycle.session_events import (
     consume_signalled_events,
     fire_cancel_cross_process,
@@ -538,7 +536,7 @@ class TestPairing:
         _sanitize_payload_messages(history)
         assert [m["role"] for m in history] == ["user", "assistant", "tool", "user"]
         assert json.loads(history[2]["content"])["status"] == "running"
-        assert history[3]["content"].startswith("[#7 · 后台工具结果")
+        assert history[3]["content"].startswith("[#7 · 会话中途送达]")
 
     def test_why_the_result_must_not_be_a_second_tool_row(self):
         """同一个调用标识的第二条 tool 行会被当孤儿删掉——结局只能走 user 行。"""
@@ -564,7 +562,8 @@ def real_bus(loop, monkeypatch):
 def _emit_result(loop, *, job_id="tj_inject", result="合计 42 行") -> int:
     eid = ev.emit_event("tool_result", tool_jobs.build_payload(
         job_id=job_id, tool="terminal", tool_call_id="c1", session_id="s-yield",
-        started_at=time.time() - 3, status="ok", result=result))
+        started_at=time.time() - 3, status="ok", result=result,
+        arguments=tool_jobs.arguments_text({"command": "sleep 5"})))
     assert eid > 0
     signal_new_events(ev.pop_due_events(), instance_id=IID)
     return eid
@@ -581,10 +580,15 @@ class TestResultDelivery:
         assert AIAgent._inject_signalled_events(real_bus.ag, messages) is True
         row = _signal_rows(messages)[0]
         assert row["role"] == "user"
-        assert row["content"].startswith(f"[#{eid} · 后台工具结果 - 会话中途送达]")
-        assert "合计 42 行" in row["content"]
-        # 提示层随事件送达：告诉模型这不是新任务
-        assert any("不是新任务" in str(m.get("content")) for m in messages[1:])
+        lines = row["content"].split("\n")
+        # 头 + 只说事实的五段（调用时间 / 调用入参 / 返回）——zhp 2026-12-18 定的格式
+        assert lines[0] == f"[#{eid} · 会话中途送达]"
+        assert lines[1] == "后台工具调用结果返回了"
+        assert lines[2].startswith("调用时间：20")
+        assert lines[3:6] == ["调用入参：", "command: sleep 5", "返回："]
+        assert lines[6] == "合计 42 行"
+        # 没有提示层：除了这条结局消息，不再多出任何指导模型怎么做的话
+        assert not any("不是新任务" in str(m.get("content")) for m in messages[1:])
         # write-then-show：库里已有这条送达（去重钥匙）、事件已消费、信号池已清
         assert real_bus.db.count_event_deliveries("s-yield", eid) == 1
         assert ev.peek_unconsumed_event(eid) is None
@@ -618,12 +622,16 @@ class TestReconcileOnWake:
         loop.db.insert_tool_job(
             job_id="tj_dead", instance_id=IID, session_id="s-old", tool_name="terminal",
             tool_call_id="c_old", started_at=time.time() - 600, deadline_at=time.time() + 1200,
+            arguments_json='{"command": "sleep 5"}',      # 库里是入参原文
         )
         loop.run(_reply("terminal", "c1"))
-        delivered = [a for a in _signal_appends(loop) if "被重启打断" in a["content"]]
+        delivered = [a for a in _signal_appends(loop) if "引擎在它跑完前重启" in a["content"]]
         assert len(delivered) == 1
-        assert delivered[0]["role"] == "user" and "terminal" in delivered[0]["content"]
-        assert any("被重启打断" in str(m.get("content"))
+        # 只说事实：标题 / 调用时间 / 调用入参 / 返回——没有「被重启打断」这类标签话
+        lines = delivered[0]["content"].split("\n")       # 对账直接送进对话，没有中途送达的头
+        assert delivered[0]["role"] == "user" and lines[0] == "后台工具调用结果返回了"
+        assert lines[2:5] == ["调用入参：", "command: sleep 5", "返回："]
+        assert any("引擎在它跑完前重启" in str(m.get("content"))
                    for m in loop.payloads[0])                    # 模型这一醒第一轮就看到
         assert _rows(loop.db)["tj_dead"]["event_id"] == -1
 
@@ -639,7 +647,7 @@ class TestReconcileOnWake:
                                 payload_json=json.dumps(payload, ensure_ascii=False))
         loop.run()
         delivered = [a for a in _signal_appends(loop) if "丢了半路的结局" in a["content"]]
-        assert len(delivered) == 1 and "成功" in delivered[0]["content"]
+        assert len(delivered) == 1 and delivered[0]["content"].endswith("返回：\n丢了半路的结局")
         assert _rows(loop.db)["tj_lost"]["event_id"] == -1
 
     def test_reconcile_failure_does_not_break_the_wake(self, loop, monkeypatch):
@@ -744,23 +752,26 @@ class TestShutdownWiring:
         assert "note_instance_stopping(instance_id)" in handler
 
 
-# ── 模型须知 ──────────────────────────────────────────────────────────
+# ── 不动系统提示 ──────────────────────────────────────────────────────
 
 
-class TestModelNote:
-    def test_appended_only_when_the_policy_is_active(self):
-        base = "你是小满。"
-        active = ToolYieldPolicy(kinds=("message",))
-        assert _append_tool_yield_prompt(base, active) == f"{base}\n\n{TOOL_YIELD_PROMPT}"
-        assert _append_tool_yield_prompt(base, None) == base
-        assert _append_tool_yield_prompt(base, ToolYieldPolicy()) == base               # 清单为空
-        assert _append_tool_yield_prompt(
-            base, ToolYieldPolicy(kinds=("message",), enabled=False)) == base           # 关着
+class TestSystemPromptUntouched:
+    """这个功能不往系统提示里塞东西（zhp 2026-12-18「不要啥都往系统提示词塞」）：
+    回执和结局消息自己说清楚，系统提示一个字都不多。"""
 
-    def test_empty_system_gets_the_note_alone(self):
-        assert _append_tool_yield_prompt("", ToolYieldPolicy(kinds=("message",))) == TOOL_YIELD_PROMPT
+    def test_no_model_note_anywhere(self):
+        import domain.identity.system_prompts as sp
+        import domain.lifecycle.scheduler as scheduler_mod
 
-    def test_note_tells_the_model_the_receipt_is_not_the_answer(self):
-        assert "回执不是结果" in TOOL_YIELD_PROMPT
-        assert "不要重复发起" in TOOL_YIELD_PROMPT
-        assert "status: running" in TOOL_YIELD_PROMPT
+        assert not hasattr(sp, "TOOL_YIELD_PROMPT")
+        assert not hasattr(scheduler_mod, "_append_tool_yield_prompt")
+
+    def test_wake_assembly_reads_the_policy_but_leaves_the_system_prompt_alone(self):
+        import inspect
+
+        from domain.lifecycle import scheduler as scheduler_mod
+
+        source = inspect.getsource(scheduler_mod._wake_digital_life_inner_safe)
+        assert "TOOL_YIELD" not in source and "_append_tool_yield" not in source
+        # 策略照旧读出来交给 agent（让路靠它），只是不再拿它去改系统提示
+        assert "load_tool_yield_policy" in source and "tool_yield_policy=_tool_yield_policy" in source

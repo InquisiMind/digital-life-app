@@ -594,6 +594,7 @@ event_types:
       duration_s: integer
       queue_wait_s: integer
       when_block: string
+      arguments: string
       result: string
       truncated: boolean
       result_file: string
@@ -603,15 +604,16 @@ event_types:
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    # 展示字段（status_label / when_block / result_block）由生产者算好，
-    # 模板只排版——SafeFormatter 缺键渲染空串，不留裸占位符
+    # 消息只说事实：调用时间、调用入参、返回（zhp 2026-12-18 定的格式）。
+    # 不写行为指导，也不设当轮提示（note）。入参与返回由生产者截好，模板只排版
+    # ——SafeFormatter 缺键渲染空串，不留裸占位符
     wake_prompt: |-
-      🔧 后台工具有了结局（这是我之前转到后台继续执行的那次调用）。
-      工具：{tool}（调用标识：{tool_call_id}）
-      结局：{status_label}；{when_block}
+      后台工具调用结果返回了
+      调用时间：{started_at}
+      调用入参：
+      {arguments}
+      返回：
       {result_block}
-    note: |-
-      这是之前转到后台的那次调用的结局，不是新任务：接着处理结果即可；若主人有新话，先回应主人。
     context_policy:
       include_history: true
       max_turns: 12

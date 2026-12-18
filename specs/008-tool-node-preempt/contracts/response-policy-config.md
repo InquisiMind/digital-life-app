@@ -44,7 +44,7 @@ response_policy:
 active = tool_yield.enabled is True and len(preempt_kinds) > 0
 ```
 
-- `active` 为假：工具派发路径与改造前逐字一致（直接 `registry.dispatch`），不建线程、不落表、不发事件，系统提示里也不追加「慢工具让路」说明。
+- `active` 为假：工具派发路径与改造前逐字一致（直接 `registry.dispatch`），不建线程、不落表、不发事件。`active` 为真也不改系统提示——这个功能在任何情况下都不往系统提示里加东西（zhp 2026-12-18）。
 - `active` 为真但某次调用让不了路（本轮让路次数已满 / 后台线程没起来）：同样走原路径——直接 `registry.dispatch`，不起线程；对话记录与改造前一致。不报错、不算超时：工具照常跑完或到它自己的超时，只是这段时间有人叫也不让路。
 - 后台名额已占满**不算「让不了路」**：再来的慢工具照样起后台线程，只是线程先排队等空位（先来的先上）；有人叫且宽限用完照样让路，回执带 `queued: true`。`max_background` 管的是同时几个在跑，不是同时几个能被接受。
 
@@ -52,6 +52,6 @@ active = tool_yield.enabled is True and len(preempt_kinds) > 0
 
 | 面 | 位置 |
 | --- | --- |
-| 读取点 | `domain/lifecycle/response_policy.py`（新）、`domain/lifecycle/scheduler.py`（构造 agent 处、拼系统提示处） |
+| 读取点 | `domain/lifecycle/response_policy.py`（新）、`domain/lifecycle/scheduler.py`（构造 agent 处；不碰系统提示） |
 | 持久文档 | `docs/design/tool-node-preempt.md`「配置」一节 |
 | 第二步（不在本次范围） | 设置页里的开关项、配置中心字段登记 |

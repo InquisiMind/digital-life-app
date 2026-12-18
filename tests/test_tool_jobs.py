@@ -174,7 +174,9 @@ class TestJobLifecycle:
         assert payload["status"] == "ok" and payload["status_label"] == "成功"
         assert payload["result"].startswith('{"ok"') and payload["truncated"] is False
         assert payload["when_block"].startswith("开始于 ") and "用时 0 秒" in payload["when_block"]
-        assert payload["result_block"] == f"结果：\n{payload['result']}"
+        # 给模型看的只有调用时间 / 调用入参 / 返回（zhp 2026-12-18 定的格式），只说事实
+        assert payload["arguments"] == "cmd: x"
+        assert payload["result_block"] == payload["result"]
         assert payload["reason"] == "terminal 执行完毕（成功）"
         assert row["event_id"] == 101                      # 事件号回填
         assert tool_jobs.background_count(IID) == 0
@@ -267,7 +269,10 @@ class TestJobLifecycle:
         receipt = json.loads(raw)
         assert receipt["status"] == "running" and receipt["job_id"] == job.job_id
         assert receipt["tool"] == "terminal" and len(receipt["started_at"]) == 19
-        assert "不要重复发起" in receipt["note"] and "这不是结果" in receipt["note"]
+        # 说明只说事实（zhp 2026-12-18 定的措辞）；行为指导在系统提示里，回执不重复
+        assert receipt["note"] == (
+            "本次调用耗时超过阈值，已转为后台继续执行，执行完成后系统会告知你。")
+        assert "不要重复发起" not in raw and "主人" not in raw
         # 派发后钩子靠这些键判断——回执一个都不能带
         for forbidden in ("preview", "sent", "__l4_block__", "resting"):
             assert forbidden not in raw
@@ -351,7 +356,8 @@ class TestQueue:
         assert tool_jobs.background_count(IID) == 1             # 排队的不占名额
         receipt = json.loads(tool_jobs.receipt_text(waiter))
         assert receipt["status"] == "running" and receipt["queued"] is True
-        assert "排队" in receipt["note"] and "不要重复发起" in receipt["note"]
+        assert receipt["note"] == (
+            "后台名额已满，这次调用已排队，等有空位会自动开始执行；执行完成后系统会告知你。")
         assert "queued" not in json.loads(tool_jobs.receipt_text(held[0]))
 
         env["state"]["gate"].set()                               # 有空位了
@@ -438,17 +444,21 @@ def _insert_running(env, job_id, started=None):
     env["db"].insert_tool_job(
         job_id=job_id, instance_id=IID, session_id="s0", tool_name="terminal",
         tool_call_id="call_old", started_at=started, deadline_at=started + 1800,
+        arguments_json='{"command": "sleep 5"}',
     )
 
 
 class TestReconcile:
     def test_dead_running_row_gets_interrupted(self, env):
+        """进程被硬杀：行里只有账，入参原文是落库时一起存的——补送时再简化，带得上。"""
         _insert_running(env, "tj_dead")
         delivered: list[str] = []
         assert tool_jobs.reconcile_tool_jobs(env["db"], deliver=delivered.append) == 1
         assert len(delivered) == 1
-        assert "被重启打断" in delivered[0] and "terminal" in delivered[0]
-        assert "没有结果" in delivered[0]
+        lines = delivered[0].split("\n")
+        assert lines[0] == "后台工具调用结果返回了" and lines[2] == "调用入参："
+        assert lines[3] == "command: sleep 5"
+        assert lines[4:] == ["返回：", "（引擎在它跑完前重启，没有结果）"]
         row = _rows(env)["tj_dead"]
         assert row["status"] == "interrupted" and row["event_id"] == -1
         assert json.loads(row["payload_json"])["status"] == "interrupted"
@@ -483,7 +493,8 @@ class TestReconcile:
             "tj_dead", status="ok", payload_json=json.dumps(payload, ensure_ascii=False))
         delivered: list[str] = []
         assert tool_jobs.reconcile_tool_jobs(env["db"], deliver=delivered.append) == 1
-        assert "hello result" in delivered[0] and "成功" in delivered[0]
+        assert delivered[0].split("\n")[0] == "后台工具调用结果返回了"
+        assert delivered[0].endswith("hello result")
         assert _rows(env)["tj_dead"]["event_id"] == -1
 
     def test_finished_row_without_payload_still_gets_a_closure(self, env):
@@ -491,7 +502,7 @@ class TestReconcile:
         env["db"].finish_tool_job("tj_dead", status="ok", payload_json=None)
         delivered: list[str] = []
         assert tool_jobs.reconcile_tool_jobs(env["db"], deliver=delivered.append) == 1
-        assert "terminal" in delivered[0] and "成功" in delivered[0]
+        assert delivered[0].endswith("返回：\n（结局内容没有留住）")
 
     def test_one_bad_row_does_not_block_the_rest_and_self_heals(self, env):
         now = time.time()
@@ -581,7 +592,10 @@ class TestShutdown:
         tool_jobs._stopping.clear()
         delivered: list[str] = []
         assert tool_jobs.reconcile_tool_jobs(env["db"], deliver=delivered.append) == 1
-        assert "被重启打断" in delivered[0] and "没有结果" in delivered[0]
+        assert delivered[0].endswith("返回：\n（引擎在它跑完前重启，没有结果）")
+        # 停机前落账的是入参原文；对账补送时简化成「键: 开头」给模型看
+        assert _rows(env)[job.job_id]["arguments_json"] == '{"cmd": "x"}'
+        assert "\n调用入参：\ncmd: x\n" in delivered[0]
         assert _rows(env)[job.job_id]["event_id"] == -1
 
     def test_success_while_stopping_still_closes_normally(self, env):
@@ -619,11 +633,17 @@ class TestRender:
         payload = tool_jobs.build_payload(
             job_id="tj_x", tool="terminal", tool_call_id="call_x", session_id="s",
             started_at=time.time() - 3, status="ok", result="out",
+            arguments=tool_jobs.arguments_text({"command": "sleep 5"}),
         )
         text = tool_jobs.render_result_text(payload)
-        assert text.startswith("🔧 后台工具有了结局")
-        assert "terminal（调用标识：call_x）" in text and "结局：成功" in text
-        assert text.rstrip().endswith("结果：\nout")
+        assert text.split("\n") == [
+            "后台工具调用结果返回了",
+            f"调用时间：{payload['started_at']}",
+            "调用入参：",
+            "command: sleep 5",
+            "返回：",
+            "out",
+        ]
 
     def test_render_fallback_when_template_unavailable(self, monkeypatch):
         def _boom(*a, **k):
@@ -634,8 +654,48 @@ class TestRender:
             job_id="tj_x", tool="terminal", tool_call_id="c", session_id="s",
             started_at=time.time(), status="interrupted", result=None,
         )
-        text = tool_jobs.render_result_text(payload)
-        assert "terminal" in text and "被重启打断" in text and "没有结果" in text
+        lines = tool_jobs.render_result_text(payload).split("\n")
+        assert lines[0] == "后台工具调用结果返回了" and lines[2] == "调用入参："
+        assert lines[-1] == "（引擎在它跑完前重启，没有结果）"
+
+    def test_arguments_keep_the_head_of_each_value_on_one_line(self):
+        """入参是模型认出「哪次调用」的依据（调用编号它读不到，2026-12-18 实测）：
+        每个参数「键: 开头」、压成一行；全文在它自己那条调用记录里，不重复贴。"""
+        assert tool_jobs.arguments_text({"command": "sleep 5"}) == "command: sleep 5"
+        assert tool_jobs.arguments_text({"to": "小王", "text": "下午三点开会"}) == (
+            "to: 小王；text: 下午三点开会"
+        )
+        assert tool_jobs.arguments_text({"code": "import os\nimport sys\n\n\nprint(1)"}) == (
+            "code: import os import sys print(1)"
+        )
+        assert tool_jobs.arguments_text({"count": 3, "flag": True}) == "count: 3；flag: true"
+        assert tool_jobs.arguments_text(None) == "（无）"
+        assert tool_jobs.arguments_text({}) == "（无）"
+
+    def test_arguments_are_capped_and_say_so(self):
+        long = tool_jobs.arguments_text({"content": "x" * (tool_jobs.ARGS_VALUE_HEAD + 500)})
+        assert long.startswith("content: " + "x" * tool_jobs.ARGS_VALUE_HEAD)
+        assert long.endswith("…（后面的内容已省略）")
+        assert "\n" not in long
+        # 没省略就不注明
+        exact = tool_jobs.arguments_text({"content": "y" * tool_jobs.ARGS_VALUE_HEAD})
+        assert exact == "content: " + "y" * tool_jobs.ARGS_VALUE_HEAD
+        assert "已省略" not in exact
+        # 每个参数都没到自己的上限、合起来超了整条的上限：也注明
+        three = tool_jobs.arguments_text({"a": "x" * 300, "b": "y" * 300, "c": "z" * 300})
+        assert three.startswith("a: xxx") and "；b: yyy" in three and "c:" not in three
+        assert three.endswith("…（后面的内容已省略）")
+        assert len(three) <= tool_jobs.ARGS_INLINE_MAX + 20 and "\n" not in three
+
+    def test_stored_arguments_are_raw_json_and_simplified_only_when_rendered(self):
+        """库里存原文，给模型看的那一刻才简化——以后要让入参写详细些，只改展示、不动数据。"""
+        raw = tool_jobs.dump_arguments({"command": "sleep 5", "code": "a\nb"})
+        assert raw == '{"command": "sleep 5", "code": "a\\nb"}'
+        assert tool_jobs.load_arguments(raw) == {"command": "sleep 5", "code": "a\nb"}
+        assert tool_jobs.arguments_text(tool_jobs.load_arguments(raw)) == "command: sleep 5；code: a b"
+        assert tool_jobs.load_arguments("坏数据") is None and tool_jobs.load_arguments(None) is None
+        assert tool_jobs.load_arguments("[1, 2]") is None
+        assert tool_jobs.dump_arguments(None) == "{}"
 
 
 # ── 会话库 ────────────────────────────────────────────────────────────
@@ -646,7 +706,31 @@ class TestSessionDB:
         db = SessionDB(tmp_path / "new.db")
         cols = {r[1] for r in db._conn.execute("PRAGMA table_info(tool_jobs)")}
         assert {"job_id", "instance_id", "session_id", "tool_name", "tool_call_id",
-                "started_at", "deadline_at", "status", "payload_json", "event_id"} <= cols
+                "started_at", "deadline_at", "status", "payload_json", "arguments_json",
+                "event_id"} <= cols
+
+    def test_arguments_column_is_added_to_a_table_predating_it(self, tmp_path):
+        """入参列是后加的（2026-12-18）：真机的表早于它，打开时补列，旧行的入参读出来是空。"""
+        import sqlite3
+
+        path = tmp_path / "state.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE tool_jobs (job_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,"
+            " session_id TEXT NOT NULL, tool_name TEXT NOT NULL, tool_call_id TEXT,"
+            " started_at REAL NOT NULL, deadline_at REAL NOT NULL, status TEXT NOT NULL,"
+            " payload_json TEXT, event_id INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO tool_jobs VALUES"
+            " ('tj_old','i','s','terminal','c1',1.0,2.0,'running',NULL,NULL)"
+        )
+        conn.commit()
+        conn.close()
+        db = SessionDB(path)
+        cols = {r[1] for r in db._conn.execute("PRAGMA table_info(tool_jobs)").fetchall()}
+        assert "arguments_json" in cols
+        assert db.list_open_tool_jobs()[0]["arguments_json"] is None
 
     def test_table_appears_when_a_database_predating_it_opens(self, tmp_path):
         """真机上小满的 state.db 早于这张表：升级后第一次打开就得把表补出来。"""
@@ -664,6 +748,7 @@ class TestSessionDB:
         db.insert_tool_job(
             job_id="tj_1", instance_id="i", session_id="s", tool_name="terminal",
             tool_call_id="c1", started_at=100.0, deadline_at=1900.0,
+            arguments_json='{"cmd": "x"}',
         )
         db.insert_tool_job(
             job_id="tj_2", instance_id="i", session_id="s", tool_name="execute_code",
@@ -672,7 +757,8 @@ class TestSessionDB:
         rows = db.list_open_tool_jobs()
         assert [r["job_id"] for r in rows] == ["tj_2", "tj_1"]       # 按 started_at 升序
         assert rows[0]["status"] == "running" and rows[0]["event_id"] is None
-        assert rows[0]["tool_call_id"] is None
+        assert rows[0]["tool_call_id"] is None and rows[0]["arguments_json"] is None
+        assert rows[1]["arguments_json"] == '{"cmd": "x"}'
 
         db.finish_tool_job("tj_1", status="ok", payload_json='{"a": 1}')
         db.set_tool_job_event("tj_1", 77)

@@ -32,7 +32,9 @@
       reason: string
       started_at: string
       duration_s: integer
+      queue_wait_s: integer
       when_block: string
+      arguments: string
       result: string
       truncated: boolean
       result_file: string
@@ -42,15 +44,16 @@
     debounce_window_s: 0
     merge_policy: latest
     consumption_policy: on_trigger
-    # 展示字段（status_label / when_block / result_block）由生产者算好，
-    # 模板只排版——SafeFormatter 缺键渲染空串，不留裸占位符
+    # 消息只说事实：调用时间、调用入参、返回（zhp 2026-12-18 定的格式）。
+    # 不写行为指导，也不设当轮提示（note）。入参与返回由生产者截好，模板只排版
+    # ——SafeFormatter 缺键渲染空串，不留裸占位符
     wake_prompt: |-
-      🔧 后台工具有了结局（这是我之前转到后台继续执行的那次调用）。
-      工具：{tool}（调用标识：{tool_call_id}）
-      结局：{status_label}；{when_block}
+      后台工具调用结果返回了
+      调用时间：{started_at}
+      调用入参：
+      {arguments}
+      返回：
       {result_block}
-    note: |-
-      这是之前转到后台的那次调用的结局，不是新任务：接着处理结果即可；若主人有新话，先回应主人。
     context_policy:
       include_history: true
       max_turns: 12
@@ -65,8 +68,12 @@
 ```
 
 - 防抖窗口必须为 0：`_apply_debounce` 对窗口为 0 的种类直接放行。
-- 模板里每个占位符都必须是 payload 自带的键（`status_label`、`when_block`、`result_block` 由生产者算好），`SafeFormatter` 缺键渲染空串、不留裸花括号。
-- `{result}` 原文不进模板：超长结果的截断、落文件指引都写在 `result_block` 里，四种结局（含没有结果的两种）排版一致。
+- 模板里每个占位符都必须是 payload 自带的键：给模型看的只有 `started_at`、`arguments`、`result_block` 三项；`status_label` / `when_block` / `reason` 等其余字段给事件清单、日志和界面用，不进消息。`SafeFormatter` 缺键渲染空串、不留裸花括号。
+- `{result}` 原文不进模板：超长结果的截断说明写在 `result_block` 里；没有结果的结局（超时、被重启打断、排队超时）`result_block` 是一句原因，四种结局排版一致。
+- `arguments` 是调用入参的展示文本，由 `tool_jobs.arguments_text` 产出——每个参数「键: 开头」、压成一行、「；」隔开，每个参数只留开头 300 字符、整条最多 600 字符，有省略在末尾注明。库里存的是入参原文（`dump_arguments` → `tool_jobs.arguments_json`），进程被硬杀后对账补送时再简化。
+- 不带调用编号：`tool_call_id` 在 payload 里（事件清单 / 界面用），但不进消息——服务商把请求渲染成模型输入时把它滤掉了，模型读不到（2026-12-18 实测，见 research.md §1.8）。模型认「哪次调用」靠入参开头和调用时间。
+- 没有提示层：这个事件不设 `note`，`render_event_note` 对它返回空串——结局到达的那一轮不多出任何指导模型怎么做的话。
+- 注册表给不出这份模板时（没登记，或只会给通用的「我醒了」），`tool_jobs.render_result_text` 用模块自己的兜底，格式不变。
 
 ## 消费者（必须同一个改动里同步）
 
@@ -74,8 +81,8 @@
 | --- | --- | --- |
 | 会话中途注入 | `infrastructure/ai/agent.py` `_AUTO_CONSUME_SIGNAL_KINDS` | 加入 `tool_result`：全文注入 + 自动消费（信号池路径和扫库路径都认这个集合） |
 | 订阅闸 | `domain/lifecycle/events.py` `_ALWAYS_PASSTHROUGH_KINDS` | 加入 `tool_result`：实例自订了订阅清单也不会把结局丢掉 |
-| 中途注入文案 | `infrastructure/ai/agent.py::_render_signal_message` | `kind == "tool_result"` 时头写「后台工具结果 - 会话中途送达」，不写「新消息到达 / 已自动标记为已读」 |
-| 唤醒渲染 | `domain/lifecycle/heartbeat.py::render_event_facts / render_event_note` | 现成机制，无改动 |
+| 中途注入文案 | `infrastructure/ai/agent.py::_render_signal_message` | `kind == "tool_result"` 时头只写 `[#<eid> · 会话中途送达]`（正文第一行「后台工具调用结果返回了」就是标题），不写「新消息到达 / 已自动标记为已读」；`[#<eid> · ` 前缀留给投递去重计数 |
+| 唤醒渲染 | `domain/lifecycle/heartbeat.py::render_event_facts` | 现成机制，无改动；提示层 `render_event_note` 对它返回空串（没有 `note`） |
 | 多事件清单标题 | `heartbeat.py::_event_title` | 读 `payload.reason`，生产者必带 |
 | 巡检夹具 | `tests/test_event_note_channel.py::_min_payload` | 补 `tool_result` 的最小 payload |
 
@@ -89,5 +96,5 @@
 ## 不变量
 
 1. 一个 `job_id` 至多产生一条 `tool_result` 事件；`interrupted` 不产生事件。
-2. 事件 payload 的 `result` 不超过 8000 字符；超长时 `result_file` 必有且指向实例数据目录下真实存在的文件。
+2. 事件 payload 的 `result` 不超过 8000 字符；超长时 `result_file` 必有且指向实例数据目录下真实存在的文件。`arguments` 每个参数不超过 300 字符、整条不超过 600 字符加一句省略说明。
 3. `tool_result` 不在任何实例的 `preempt_kinds` 里（内置缺省不含；它不该触发模型思考抢占）。

@@ -514,23 +514,6 @@ def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
         logger.debug("wake failure redrive/backoff scan failed: %s", exc)
 
 
-def _append_tool_yield_prompt(full_system: str, policy: Any) -> str:
-    """工具让路的模型须知（spec 008 FR-014）：功能生效时追加到系统提示末尾。
-
-    只对生效的实例追加——静态块吃 prefix cache，没开这个功能的实例系统
-    提示零变化。policy 为 None / 未启用 / 清单为空时原样返回。
-    """
-    if policy is None or not getattr(policy, "active", False):
-        return full_system
-    try:
-        from domain.identity.system_prompts import TOOL_YIELD_PROMPT
-
-    except Exception:
-        logger.debug("tool yield prompt unavailable", exc_info=True)
-        return full_system
-    return f"{full_system}\n\n{TOOL_YIELD_PROMPT}" if full_system else TOOL_YIELD_PROMPT
-
-
 def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
     """wake 失败释放后的决策：有限次立即重驱，超过上限转事件指数退避。
 
@@ -1154,6 +1137,7 @@ def _wake_digital_life_inner_safe(
 
         # 工具让路策略（spec 008 慢工具让路）：与 LLM 节点抢占共用
         # response_policy.preempt_kinds；读失败不拦唤醒（读取点自身兜底）。
+        # 这个功能不动系统提示（zhp 2026-12-18）：回执和结局消息自己说清楚。
         _tool_yield_policy = None
         try:
             from domain.lifecycle.response_policy import load_tool_yield_policy
@@ -1161,7 +1145,6 @@ def _wake_digital_life_inner_safe(
             _tool_yield_policy = load_tool_yield_policy(instance_id or "")
         except Exception:
             logger.debug("tool yield policy load failed", exc_info=True)
-        _full_system = _append_tool_yield_prompt(_full_system, _tool_yield_policy)
 
         # 零凭据体验兜底（2026-11-10 体验走查 B 群实锤）：跳过引导的普通用户
         # 发消息会石沉大海（无回复/无错误/无指路）——不发起注定失败的 LLM 调用。

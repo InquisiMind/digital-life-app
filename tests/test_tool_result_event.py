@@ -5,7 +5,7 @@
 - 订阅闸永远放行：结局是 TA 自己工具行为的收尾，被闸拦下 = 结果永远回不来；
 - 发出去能入队、能被本实例取到（隔离的临时数据根里走真库）；
 - 会话中途送达的文案带 `[#<eid> ·` 头——投递去重按它计数；
-- 两层文案（事件层 wake_prompt / 提示层 note）同源且不漏裸占位符。
+- 消息只说事实（调用时间、调用入参、返回），没有提示层，不漏裸占位符。
 """
 from __future__ import annotations
 
@@ -54,14 +54,18 @@ def test_registered_as_a_base_event_type():
     assert et.debounce_window_s == (0, 0)          # 结局绝不合并
 
 
-def test_template_only_uses_precomputed_display_fields():
-    """模板只排版生产者算好的展示字段；结果原文 {result} 不进模板（截断/落文件在 result_block 里交代）。"""
+def test_message_is_just_call_time_arguments_and_return():
+    """消息只说事实：调用时间、调用入参、返回（zhp 2026-12-18 定的格式）；
+    没有提示层——不给模型塞行为指导。"""
     et = get_event_type("tool_result")
     assert et is not None
-    for field in ("tool", "tool_call_id", "status_label", "when_block", "result_block"):
-        assert "{" + field + "}" in et.prompt_template
-    assert "{result}" not in et.prompt_template
-    assert "不是新任务" in et.note_template
+    assert et.prompt_template.split("\n") == [
+        "后台工具调用结果返回了", "调用时间：{started_at}", "调用入参：",
+        "{arguments}", "返回：", "{result_block}",
+    ]
+    assert et.note_template == ""
+    for guidance in ("不要", "接着处理", "回应", "主人", "自行决定"):
+        assert guidance not in et.prompt_template
 
 
 def test_never_debounced():
@@ -150,12 +154,18 @@ def test_subscription_gate_cannot_drop_it_at_emit(bus):
 
 
 def test_mid_session_message_has_the_dedupe_header():
-    text = _render_signal_message(_ev(eid=42))
-    assert text.startswith("[#42 · 后台工具结果 - 会话中途送达]\n")
+    text = _render_signal_message(_ev(eid=42, arguments="command: sleep 5"))
+    assert text.startswith("[#42 · 会话中途送达]\n")
     assert text.startswith("[#42 ·")                 # count_event_deliveries 按这个前缀数
     body = text.split("\n", 1)[1]
-    assert body.startswith("🔧 后台工具有了结局")
-    assert "terminal（调用标识：call_x）" in body and "合计 42 行" in body
+    assert body.split("\n") == [
+        "后台工具调用结果返回了",
+        f"调用时间：{_payload()['started_at']}",
+        "调用入参：",
+        "command: sleep 5",
+        "返回：",
+        "合计 42 行",
+    ]
     assert "新消息" not in body and "已读" not in body   # 不是「有人发消息」那一套
 
 
@@ -169,29 +179,32 @@ def test_delivered_result_is_counted_for_dedupe(tmp_path):
     assert db.count_event_deliveries("s1", 43) == 0
 
 
-def test_wake_prompt_and_note_come_from_the_same_event():
+def test_wake_path_renders_the_same_facts_and_no_guidance_note():
     from domain.lifecycle.heartbeat import build_wake_prompt
 
     ap, _ref, covered, note = build_wake_prompt("tool_result", pending_events=[_ev(eid=7)])
     assert covered == [7]
-    assert "🔧 后台工具有了结局" in ap and "合计 42 行" in ap
-    assert "不是新任务" not in ap                 # 引导不进落历史的事件层
-    assert "不是新任务" in note and "先回应主人" in note
+    assert "后台工具调用结果返回了" in ap and "调用入参：" in ap and "合计 42 行" in ap
+    assert note == ""                    # 没有提示层：不给模型塞行为指导（zhp 2026-12-18）
 
 
 @pytest.mark.parametrize("payload", [
     _payload(),
+    _payload(arguments="command: sleep 5"),
     _payload(status="timeout"),
     _payload(status="interrupted", result=None),
     {"job_id": "tj_x"},                           # 缺字段：SafeFormatter 渲染空串
     {},
 ])
-def test_both_layers_render_without_bare_placeholders(payload):
+def test_message_renders_without_bare_placeholders(payload):
+    import re
+
     from domain.lifecycle.heartbeat import render_event_facts, render_event_note
 
     ev1 = {"event_id": 1, "kind": "tool_result", "payload": payload}
-    for text in (render_event_facts("tool_result", [ev1]), render_event_note("tool_result", [ev1])):
-        assert "{" not in text and "}" not in text
+    text = render_event_facts("tool_result", [ev1])
+    assert re.search(r"\{(started_at|arguments|result_block)\}", text) is None
+    assert render_event_note("tool_result", [ev1]) == ""
 
 
 def test_event_list_title_is_the_one_line_reason():
@@ -201,8 +214,24 @@ def test_event_list_title_is_the_one_line_reason():
     assert _event_title(_ev()) == "terminal 执行完毕（成功）"
 
 
-def test_timeout_and_interrupted_wording():
+def test_timeout_and_interrupted_keep_the_same_shape():
+    """没有结局也还是同一个格式，「返回」下面一句说清为什么没有。"""
     timeout = _render_signal_message(_ev(status="timeout", result=None, max_runtime_s=30))
-    assert "超时未结束" in timeout and "没有结果" in timeout and "30 秒" in timeout
+    assert "超过最长运行时间 30 秒仍未结束，没有结果" in timeout
     interrupted = _render_signal_message(_ev(status="interrupted", result=None))
-    assert "被重启打断" in interrupted and "没有结果" in interrupted
+    assert "引擎在它跑完前重启，没有结果" in interrupted
+    for text in (timeout, interrupted):
+        assert text.split("\n")[1] == "后台工具调用结果返回了"
+        assert "自行决定" not in text and "不要" not in text
+
+
+def test_fallback_text_has_the_same_shape_when_the_type_is_unregistered(monkeypatch):
+    """注册表给不出这份模板时（没登记 / 只会给通用的「我醒了」），用模块自己的兜底，格式不变。"""
+    import domain.lifecycle.heartbeat as hb
+
+    monkeypatch.setattr(hb, "render_event_facts", lambda *a, **k: "我醒了（唤醒原因：tool_result。先 sense_status 看时间）")
+    text = tool_jobs.render_result_text(_payload(arguments="command: sleep 5"))
+    assert text.split("\n")[1:4] == [
+        f"调用时间：{_payload()['started_at']}", "调用入参：", "command: sleep 5",
+    ]
+    assert "sense_status" not in text

@@ -11,8 +11,8 @@
 做法是把「有人叫」这套响应策略从模型节点延伸到工具节点：
 
 1. **让路**：工具派发到后台线程，主循环每 0.2 秒看一眼有没有清单内的新事件在排队。没有就一直等（行为与改造前逐条一致）；有就从那一刻起再给 3 秒，还没完就让它转后台，先回应主人。
-2. **回执**：让路时给模型一张「执行中」回执，作为这次调用在对话记录里的那一条答复——明确写了「不是结果、不要重复发起」。
-3. **回流**：后台跑完，结局（成功/失败/超时）作为一条独立的新事件 `tool_result` 送到模型手里——醒着就在下一次思考时带到，休息中会把它叫醒。
+2. **回执**：让路时给模型一张「执行中」回执，作为这次调用在对话记录里的那一条答复——原设计写的是「不是结果、不要重复发起」；2026-12-18 措辞调整成只说事实（zhp 定）；系统提示的常驻说明同日整个撤掉，见 tasks.md 的 T034、T035。
+3. **回流**：后台跑完，结局（成功/失败/超时）作为一条独立的新事件 `tool_result` 送到模型手里——醒着就在下一次思考时带到，休息中会把它叫醒。消息只说事实：调用时间、调用入参、返回（zhp 2026-12-18 定的格式），不写行为指导。
 4. **收尾**：让路的调用记进一张小表，重启后醒来对一次账，没结局的补「被重启打断」，结局没送出的补送。正常重启（整机停机把后台命令一并掐掉）时当场就按「被重启打断」记账，不当成工具失败（2026-12-18 真机实测补）。
 5. **排队**（zhp 2026-12-17「做」）：后台名额（缺省 6）满了不卡人——再来的慢工具照样转后台，先排队等空位（先转后台的先上），回执写明在排队。
 
@@ -41,7 +41,7 @@
 - 功能关闭或清单为空时，派发路径必须与改造前逐字一致。
 - 线程杀不掉：超时只能「收口结局、释放名额、丢弃迟到结果」，真实资源回收依赖工具自身超时。
 - 回执与结局的落点必须过得了现有的配对清洗与悬空修复（结局不能挂同一个 `tool_call_id`）。
-- 系统提示新增块必须静态（吃 prefix cache），且只对生效的实例追加。
+- （2026-12-18 作废）原计划往系统提示追加一个静态块——zhp「不要啥都往系统提示词塞」，整块撤掉，本功能不动系统提示。
 
 ## Constitution Check *(mandatory gate)*
 
@@ -58,7 +58,7 @@
 ## Impact Analysis *(mandatory)*
 
 - **Architecture Boundary Check**: 新增 `domain/lifecycle/response_policy.py`（只读 yaml、无 I/O 依赖倒置，与原调度器里的读取函数同性质）；`infrastructure/ai/tool_jobs.py` 依赖 `domain.lifecycle.events`（函数内惰性导入，避免导入环）与 `interfaces.tools.registry`（同 `agent.py` 既有先例）。边界护栏 `tests/test_architecture_layers.py` 回归。
-- **Contract Impact**: 事件 `tool_result`——生产者 `tool_jobs.py`；消费者四处同批改（见上）。配置 `response_policy.tool_yield.*`——读取点一处、文档一处。提示词 `TOOL_YIELD_PROMPT`——调度器按策略追加。会话库四个新方法——调用方只有 `tool_jobs.py`。`scheduler._load_preempt_kinds` 整体搬入 `response_policy.load_preempt_kinds`，两个调用方（调度器构造 agent、`events._preempt_fire_if_listed`）直接用它——不留兼容垫片（宪法 VII），`tests/test_preempt_knock_lane.py` 的 monkeypatch 目标随之改。
+- **Contract Impact**: 事件 `tool_result`——生产者 `tool_jobs.py`；消费者四处同批改（见上）。配置 `response_policy.tool_yield.*`——读取点一处、文档一处。（原计划的提示词 `TOOL_YIELD_PROMPT` 已于 2026-12-18 撤回：不动系统提示。）会话库四个新方法——调用方只有 `tool_jobs.py`。`scheduler._load_preempt_kinds` 整体搬入 `response_policy.load_preempt_kinds`，两个调用方（调度器构造 agent、`events._preempt_fire_if_listed`）直接用它——不留兼容垫片（宪法 VII），`tests/test_preempt_knock_lane.py` 的 monkeypatch 目标随之改。
 - **Multi-instance Impact**: 后台任务登记按 `instance_id` 分桶；后台线程用派发时刻的上下文副本，`emit_event` 落在让路发生的那条实例通道上；`tool_jobs` 表在每个实例自己的 `state.db` 里，对账只看本实例。
 - **Runtime Data Safety**: 见 Constitution 第四条。兼容：旧版本引擎跑过一阵再升回来，期间留下的 `running` 行会在下一次唤醒对账时被收成 `interrupted`——不会永久悬着。
 - **Migration and Compatibility**: 功能缺省启用，但只对配了 `preempt_kinds` 的实例生效；`tool_yield.enabled: false` 即原样。没有既有「回执」数据需要迁移。
@@ -72,10 +72,10 @@
 config/
   event_types.yaml                      # 新增 tool_result 条目
 domain/
-  identity/system_prompts/__init__.py   # 新增 TOOL_YIELD_PROMPT 静态块
+  identity/system_prompts/__init__.py   # （2026-12-18 撤回：不新增任何块，文件回到改造前）
   lifecycle/response_policy.py          # 新增：ToolYieldPolicy + 两个读取函数（preempt_kinds 的读取从调度器搬来）
   lifecycle/events.py                   # _ALWAYS_PASSTHROUGH_KINDS 加 tool_result；抢占武装处改读 response_policy
-  lifecycle/scheduler.py                # 删 _load_preempt_kinds（搬入 response_policy）；构造 agent、拼系统提示两处接线
+  lifecycle/scheduler.py                # 删 _load_preempt_kinds（搬入 response_policy）；构造 agent 一处接线（不动系统提示）
 infrastructure/
   ai/agent.py                           # AIAgent 字段；TOOL_YIELD_POLL_S；_run_tool / _yield_signalled_since / _reconcile_tool_jobs；两处派发点；钩子守卫；_render_signal_message 分支；_AUTO_CONSUME_SIGNAL_KINDS
   ai/session_db.py                      # tool_jobs 表 + 四个方法
@@ -101,7 +101,7 @@ tests/
 3. **事件种类**：`config/event_types.yaml` 加 `tool_result`；`_AUTO_CONSUME_SIGNAL_KINDS`、`_ALWAYS_PASSTHROUGH_KINDS` 加项；`_render_signal_message` 加分支；巡检夹具补最小 payload。测试：注册可发、防抖不合并、订阅闸放行、中途注入文案、单事件唤醒渲染、巡检通过。
 4. **任务管理器**（`infrastructure/ai/tool_jobs.py`）：`Job`、`start_job`（上下文副本 + 守护线程；后台名额满了线程先排队、先来的先上）、`claim_yield`（互斥协议）、收口（结局行 → 事件 → 回填事件号）、看门狗超时（排队的到点没排上同样收口、不派发）、`reconcile_tool_jobs`、payload 组装与超长落文件、`render_result_text`。测试：完成收口、超时与迟到结果丢弃、互斥（工具在让路一刻返回）、落账失败回退、投递失败后对账补送、超长落文件、结局分类、排队四组（有空位才派发 / 先来先上 / 到截止不派发 / 用时注明排队）。停机登记：`note_instance_stopping` / `is_instance_stopping`，实例信号处理器在置停机标志前调用（`infrastructure/http/server.py`）；收口时「已登记停机 + 工具失败」按 `interrupted` 记账、不发事件。测试五条 + 信号处理器接线一条（2026-12-18 真机实测后补）。
 5. **会话循环**（`agent.py`）：`tool_yield_policy` 字段与每轮让路计数；`_run_tool`（行为表见契约）与 `_yield_signalled_since`；两处派发点替换（预读兜底分支不动）；`reveals_tools_on` 钩子加 `yielded` 守卫；`run_conversation` 装好历史后调 `_reconcile_tool_jobs`。测试：没人叫不让路且对话记录逐字一致、有人叫让路、宽限内返回、宽限从第一条事件算、每轮让路上限、后台名额满了照样让路（排队）与没人叫排队后自己跑、跨进程标记触发、派发后钩子不被回执误触、回执行 + 结局 user 行过得了清洗与悬空修复、线程里读得到实例上下文。
-6. **模型须知**：`TOOL_YIELD_PROMPT` 静态块；调度器在策略生效时追加到系统提示。测试：生效时追加、不生效时不追加、文本静态无时间戳。
+6. **不动系统提示**（2026-12-18 zhp 改定）：原计划的常驻说明整个撤掉；回执和结局消息只说事实。测试换成「不许再多出任何说明」的护栏。
 7. **文档与登记**：`docs/design/tool-node-preempt.md`；`AGENTS.md` SPECKIT 块。
 8. **回归**：聚焦测试 → 事件/抢占/配对/边界护栏 → 全量与改动前基线对比。
 

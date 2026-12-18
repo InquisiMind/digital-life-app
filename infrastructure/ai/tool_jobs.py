@@ -42,16 +42,20 @@ logger = logging.getLogger(__name__)
 # 结局正文进消息的上限（= 注册表对工具结果的缺省截断上限）；超过落文件。
 RESULT_INLINE_MAX = 8000
 
-RECEIPT_NOTE = (
-    "这次调用已转到后台继续执行，这不是结果。跑完后结果会自动作为"
-    "「后台工具结果」送达；期间可以继续做别的事或回应主人，不要重复发起同一次调用。"
-)
+# 回执说明只说事实（zhp 2026-12-18 定的措辞）。不写「不要重复发起」「先回应谁」
+# 这类行为指导——这个功能不动系统提示，结局消息（render_result_text）同样只报事实。
+RECEIPT_NOTE = "本次调用耗时超过阈值，已转为后台继续执行，执行完成后系统会告知你。"
 
 QUEUED_RECEIPT_NOTE = (
-    "后台名额已满，这次调用已排队，等有空位会自动开始执行；这不是结果。"
-    "跑完后结果会自动作为「后台工具结果」送达；期间可以继续做别的事或回应主人，"
-    "不要重复发起同一次调用。"
+    "后台名额已满，这次调用已排队，等有空位会自动开始执行；执行完成后系统会告知你。"
 )
+
+# 结局消息里的「调用入参」：每个参数只留开头这么多个字符，整条入参再设一个总上限。
+# 模型看不到调用编号（服务商渲染时滤掉了，2026-12-18 实测），入参是它认出「这是哪次
+# 调用」的依据，所以要留够能认出来的一段；但入参是它自己刚写过的，不原样重复全文
+# （zhp 2026-12-18）。
+ARGS_VALUE_HEAD = 300
+ARGS_INLINE_MAX = 600
 
 # 排队等后台名额时的巡视间隔（秒）。
 SLOT_POLL_S = 0.2
@@ -203,7 +207,8 @@ def claim_yield(job: Job, *, policy: "ToolYieldPolicy") -> bool:
                 job_id=job.job_id, instance_id=job.instance_id,
                 session_id=job.session_id, tool_name=job.tool_name,
                 tool_call_id=job.tool_call_id, started_at=job.started_at,
-                deadline_at=job.deadline_at)):
+                deadline_at=job.deadline_at,
+                arguments_json=dump_arguments(job.arguments))):
             timer.cancel()
             _unregister(job)
             job.no_yield = True
@@ -249,22 +254,65 @@ def classify_result(result: str) -> str:
     return "ok"
 
 
+def dump_arguments(arguments: dict[str, Any] | None) -> str:
+    """调用入参原样落库：一行 JSON。对账补送时再按 ``arguments_text`` 简化。"""
+    return _value_text(arguments or {})
+
+
+def load_arguments(text: str | None) -> dict[str, Any] | None:
+    """把 ``dump_arguments`` 落库的文本读回来；读不出来返回 None（当成没有入参）。"""
+    try:
+        data = json.loads(text or "")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def arguments_text(arguments: dict[str, Any] | None) -> str:
+    """调用入参给模型看的文本：每个参数「键: 开头一小段」，压成一行，「；」隔开。
+
+    全文就在模型自己那条调用记录里，这里留个能认出来的开头，不重复贴。
+    """
+    if not isinstance(arguments, dict) or not arguments:
+        return "（无）"
+    items = [(str(key), " ".join(_value_text(value).split())) for key, value in arguments.items()]
+    full = "；".join(f"{key}: {text}" for key, text in items)
+    line = "；".join(f"{key}: {text[:ARGS_VALUE_HEAD]}" for key, text in items)[:ARGS_INLINE_MAX]
+    if line != full:
+        line += "…（后面的内容已省略）"
+    return line
+
+
+def _value_text(value: Any) -> str:
+    """字符串原样；别的转成一行 JSON；转不出来就 str()。"""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:
+        return str(value)
+
+
 def build_payload(*, job_id: str, tool: str, tool_call_id: str, session_id: str,
                   started_at: float, status: str, result: str | None,
                   finished_at: float | None = None,
                   max_runtime_s: float | None = None,
                   never_started: bool = False,
-                  queue_wait_s: int = 0) -> dict[str, Any]:
+                  queue_wait_s: int = 0,
+                  arguments: str = "") -> dict[str, Any]:
     """结局消息的 payload（事件与直接送达共用一份）。展示字段在这里算好。
 
+    给模型看的只有 ``started_at`` / ``arguments`` / ``result_block`` 三项（zhp 2026-12-18
+    定的格式：调用时间、调用入参、返回），只说事实；其余字段给事件清单、日志和界面用。
     ``never_started``：排队到截止仍没轮到、一次都没执行过。``queue_wait_s``：
-    排队等后台名额花了多久（没排过队是 0）。
+    排队等后台名额花了多久（没排过队是 0）。``arguments``：调用入参的展示文本。
     """
     label = _STATUS_LABELS.get(status, status)
     base = {
         "job_id": job_id, "tool": tool, "tool_call_id": tool_call_id or "",
         "session_id": session_id or "", "status": status, "status_label": label,
         "started_at": _fmt(started_at), "duration_s": -1, "queue_wait_s": 0,
+        "arguments": arguments or "",
         "result": "", "truncated": False, "result_file": "",
     }
     if status == "interrupted":
@@ -272,7 +320,7 @@ def build_payload(*, job_id: str, tool: str, tool_call_id: str, session_id: str,
             **base,
             "reason": f"{tool} 被重启打断",
             "when_block": f"开始于 {_fmt(started_at)}（引擎在它跑完前重启）",
-            "result_block": "（没有结果：引擎在它跑完前重启了。如工作未完成，自行决定是否重做。）",
+            "result_block": "（引擎在它跑完前重启，没有结果）",
         }
     if status == "timeout":
         limit = int(max(max_runtime_s or 0, 0))
@@ -283,22 +331,20 @@ def build_payload(*, job_id: str, tool: str, tool_call_id: str, session_id: str,
                 "reason": f"{tool} 排队超时，没有执行",
                 "when_block": f"{_fmt(started_at)} 转到后台排队，等了 {limit} 秒仍没排上"
                               "（后台名额一直占满）",
-                "result_block": "（没有结果：后台名额一直占满，超过最长运行时间仍没轮到，"
-                                "这次调用没有执行。是否重做由你决定。）",
+                "result_block": f"（后台名额一直占满，排队 {limit} 秒仍没轮到，这次调用没有执行）",
             }
         return {
             **base,
             "duration_s": limit,
             "reason": f"{tool} 超时未结束",
             "when_block": f"开始于 {_fmt(started_at)}，超过最长运行时间 {limit} 秒仍未结束",
-            "result_block": "（没有结果：超过最长运行时间仍未结束，已按超时收尾。"
-                             "工具自身的超时仍在生效，之后即使返回也不再采用。）",
+            "result_block": f"（超过最长运行时间 {limit} 秒仍未结束，没有结果）",
         }
     inline, truncated, result_file = _spill(job_id, result or "")
     duration = max(0, round((finished_at or time.time()) - started_at))
-    result_block = f"结果：\n{inline}"
+    returned = inline
     if result_file:
-        result_block += f"\n（完整结果已存文件：{result_file}，可 read_file / sense_file 查看）"
+        returned += f"\n（返回过长已截断，完整内容在文件：{result_file}）"
     when_block = f"开始于 {_fmt(started_at)}，用时 {duration} 秒"
     if queue_wait_s > 0:
         when_block += f"（其中排队 {queue_wait_s} 秒）"
@@ -308,7 +354,7 @@ def build_payload(*, job_id: str, tool: str, tool_call_id: str, session_id: str,
         "reason": f"{tool} 执行完毕（{label}）",
         "when_block": when_block,
         "result": inline, "truncated": truncated, "result_file": result_file,
-        "result_block": result_block,
+        "result_block": returned,
     }
 
 
@@ -316,20 +362,25 @@ def build_result_payload(job: Job, status: str, result: str | None) -> dict[str,
     with job.lock:
         never_started = job.waiting
         waited = (job.dispatch_started_at or job.started_at) - job.started_at
+        arguments = arguments_text(job.arguments)
     return build_payload(
         job_id=job.job_id, tool=job.tool_name, tool_call_id=job.tool_call_id,
         session_id=job.session_id, started_at=job.started_at, status=status,
         result=result, max_runtime_s=job.deadline_at - job.started_at,
         never_started=never_started, queue_wait_s=max(0, round(waited)),
+        arguments=arguments,
     )
 
 
 def render_result_text(payload: dict[str, Any]) -> str:
     """结局消息的文本：走 yaml ``wake_prompt``（与唤醒渲染同一份模板）。
 
-    渲染不出来（注册表没加载 / 模板异常）给兜底文案——结局绝不因为文案
-    层的问题送不出去。
+    渲染不出来、或事件种类没登记（注册表给的是通用的「我醒了」兜底）时，用本模块
+    自己的兜底——同一个格式，结局绝不因为文案层的问题送不出去或走样。
     """
+    started_at = str(payload.get("started_at") or "")
+    arguments = str(payload.get("arguments") or "")
+    result_block = str(payload.get("result_block") or "")
     try:
         from domain.lifecycle.heartbeat import render_event_facts
 
@@ -341,13 +392,16 @@ def render_result_text(payload: dict[str, Any]) -> str:
     except Exception:
         logger.debug("tool_result template render failed", exc_info=True)
         text = ""
-    if text:
+    if text and not text.startswith("我醒了（唤醒原因"):
         return text
-    return "\n".join(part for part in (
-        f"🔧 后台工具有了结局：{payload.get('tool', '')}（{payload.get('status_label', '')}）",
-        str(payload.get("when_block") or ""),
-        str(payload.get("result_block") or ""),
-    ) if part)
+    return "\n".join((
+        "后台工具调用结果返回了",
+        f"调用时间：{started_at}",
+        "调用入参：",
+        arguments,
+        "返回：",
+        result_block,
+    ))
 
 
 def reconcile_tool_jobs(db: "SessionDB", *, deliver: Callable[[str], None]) -> int:
@@ -481,6 +535,7 @@ def _reconcile_row(db: "SessionDB", row: Any, deliver: Callable[[str], None]) ->
             session_id=str(_row_get(row, "session_id") or ""),
             started_at=float(_row_get(row, "started_at") or 0.0),
             status="interrupted", result=None,
+            arguments=arguments_text(load_arguments(_row_get(row, "arguments_json"))),
         )
         db.finish_tool_job(
             job_id, status="interrupted", payload_json=json.dumps(payload, ensure_ascii=False),
@@ -505,7 +560,11 @@ def _reconcile_row(db: "SessionDB", row: Any, deliver: Callable[[str], None]) ->
             status=status if status in _STATUS_LABELS else "error",
             result=None,
             max_runtime_s=(_row_get(row, "deadline_at") or 0) - (_row_get(row, "started_at") or 0),
+            arguments=arguments_text(load_arguments(_row_get(row, "arguments_json"))),
         )
+        if payload["status"] in ("ok", "error"):
+            # 行上有结局、内容没留住：如实说，不给一个空的「返回」
+            payload["result_block"] = "（结局内容没有留住）"
     deliver(render_result_text(payload))
     db.set_tool_job_event(job_id, -1)
     logger.info(

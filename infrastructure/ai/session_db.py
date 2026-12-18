@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS tool_jobs (
     deadline_at   REAL NOT NULL,
     status        TEXT NOT NULL,
     payload_json  TEXT,
+    arguments_json TEXT,
     event_id      INTEGER
 );
 """
@@ -88,6 +89,12 @@ class SessionDB:
         # 兼容旧库：添加 chat_id 列（用于按 chat 检索 + 多 chat 上下文标识）
         if "chat_id" not in existing_cols:
             self._conn.execute("ALTER TABLE messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+            self._conn.commit()
+
+        # 兼容旧库：tool_jobs 补 arguments_json 列（结局消息要带调用入参）
+        tool_job_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(tool_jobs)").fetchall()}
+        if "arguments_json" not in tool_job_cols:
+            self._conn.execute("ALTER TABLE tool_jobs ADD COLUMN arguments_json TEXT")
             self._conn.commit()
 
         # 创建 segment 索引
@@ -450,16 +457,22 @@ class SessionDB:
 
     def insert_tool_job(self, *, job_id: str, instance_id: str, session_id: str,
                         tool_name: str, tool_call_id: str | None,
-                        started_at: float, deadline_at: float) -> None:
-        """让路时记一行 ``running``。同一 job_id 重复写入报 IntegrityError（调用方兜）。"""
+                        started_at: float, deadline_at: float,
+                        arguments_json: str | None = None) -> None:
+        """让路时记一行 ``running``。同一 job_id 重复写入报 IntegrityError（调用方兜）。
+
+        ``arguments_json``：调用入参原文（一行 JSON，``tool_jobs.dump_arguments``）——
+        进程被硬杀后对账补送时，结局消息里还要带得上入参，所以和行一起落库；
+        给模型看时再按 ``arguments_text`` 简化。
+        """
         with self._lock:
             self._conn.execute(
                 """INSERT INTO tool_jobs
                    (job_id, instance_id, session_id, tool_name, tool_call_id,
-                    started_at, deadline_at, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'running')""",
+                    started_at, deadline_at, status, arguments_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)""",
                 (job_id, instance_id, session_id, tool_name, tool_call_id,
-                 float(started_at), float(deadline_at)),
+                 float(started_at), float(deadline_at), arguments_json),
             )
             self._conn.commit()
 
