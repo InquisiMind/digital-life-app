@@ -104,7 +104,9 @@ def _page_code(html: str) -> str:
 
 def _run(code: str) -> dict:
     script = _STUBS + "\n" + _page_code(_html()) + "\n" + code + "\n"
-    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=60)
+    # encoding 必须显式：Windows 缺省 charmap 编不了脚本里的中文（云端 CI 5 条红）
+    r = subprocess.run(["node", "-"], input=script, capture_output=True, text=True,
+                       encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr[:2000]
     return json.loads(r.stdout.strip().splitlines()[-1])
 
