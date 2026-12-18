@@ -356,10 +356,11 @@ def _handle_update_cognition(args: Dict[str, Any], **_) -> str:
         if entity_name:
             entity_name = str(entity_name).strip() or None
         from domain.memory.memory.recall.unified.cognition_store import supersede_one
-        return _j(supersede_one(chunk_id, new_body,
-                                 new_authority=float(args.get("new_authority") or 0.8),
-                                 entity_name=entity_name,
-                                 new_payload=new_payload))
+        outcome = supersede_one(chunk_id, new_body,
+                                new_authority=float(args.get("new_authority") or 0.8),
+                                entity_name=entity_name,
+                                new_payload=new_payload)
+        return _j(outcome)
 
     # ── obsolete ──
     elif action == "obsolete":

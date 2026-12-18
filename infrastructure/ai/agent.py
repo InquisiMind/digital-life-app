@@ -980,6 +980,8 @@ class AIAgent:
                 if name in getattr(self, "_payload_face", set()) or name in getattr(self, "_payload_index", set()):
                     self._note_tool_usage(name)
                 tool_calls_seen.append({"name": name, "arguments": arguments, "result": result})
+                # 操作现场记账（DL_OP_RECALL=1 才启用，关=立即返回）
+                self._note_op_step(name, result, arguments)
                 messages.append({"role": "tool", "tool_call_id": call.get("id"), "name": name, "content": result})
                 self._append_message(session_id, "tool", result, tool_name=name, tool_call_id=call.get("id"))
                 self._write_log(messages)
@@ -1607,6 +1609,10 @@ class AIAgent:
         # inject 内，触发条件没到就一直烧）。
         with self._stage("prune"):
             self._prune_orphan_recalls(messages)
+        # 操作现场的经验联想（DL_OP_RECALL=1 才启用，关=立即返回）。
+        # 放在文字联想与孤儿裁剪之后：它注入的那一对不再被文字道当成新消息扫进去；
+        # 文字道已经带过的经验这里不再带。
+        self._inject_op_recall(messages)
         url = self._chat_url()
         headers = self._protocol.headers(self.api_key)
         # 两层压缩串联（计时包衰；2026-12-08 zhp 口径修正）：1. _compact_old_tool_messages
@@ -2320,6 +2326,66 @@ class AIAgent:
                         self._tool_index_shown = True
                         break
             break
+
+    # ─────────────── 操作现场的经验联想（钥匙 = 复盘写的「什么时候提醒我」行；DL_OP_RECALL=1 才启用） ───────────────
+
+    def _op_wake_id(self) -> str:
+        """本醒的标识：一个 agent 对象管一醒；令牌保证先后两醒不会撞号。"""
+        token = getattr(self, "_op_wake_token", None)
+        if not token:
+            token = os.urandom(6).hex()
+            self._op_wake_token = token
+        return f"{self.session_id or 'adhoc'}:{token}"
+
+    def _note_op_step(self, name: str, result: str, arguments: Any = None) -> None:
+        """工具派发后把这一步记进操作词频账本（少见程度从她自己的历史里数出来）。开关关=立即返回，零行为。"""
+        try:
+            from domain.memory.memory.recall.unified import op_recall_store
+
+            store = op_recall_store.get_store(self.instance_id or "")
+            if store is not None:
+                store.begin_wake(self._op_wake_id())
+                store.note(name, result, arguments)
+        except Exception:
+            logger.debug("op step note failed", exc_info=True)
+
+    def _inject_op_recall(self, messages: list[dict[str, Any]]) -> None:
+        """本醒最后一步失败了 → 按「和这次返回对得上多少」带一条经验（钥匙 = 经验的触发条件行）。
+
+        不走文字道的预检闸；一步只带最对得上的那一条，一醒同一条经验只带一次；
+        文字道已经带过的不再带；零模型调用。注入对沿用 entity_recall 的系统工具对写法
+        （落库、审计、去重账本同款）。
+        """
+        try:
+            from domain.memory.memory.recall.unified import op_recall, op_recall_store, step_fact
+
+            store = op_recall_store.get_store(self.instance_id or "")
+            if store is None:
+                return
+            store.begin_wake(self._op_wake_id())
+            rows = store.lookup(self._injected_memory_ids_as_chunk_ids())
+            if not rows or store.last_op is None:
+                return
+            tool, content = store.last_op
+            text = op_recall.render_cue(tool, step_fact.error_head(content), rows)
+            if not text:
+                return
+            assistant_msg, tool_msg = self._sys_tool_call("entity_recall", text)
+            messages.append(assistant_msg)
+            messages.append(tool_msg)
+            # 这一对不再让文字道当新消息扫进去（经验原文不该反过来变成召回查询）
+            self._last_scanned_msg_count = len(messages)
+            self._append_message(self.session_id, "assistant", None,
+                                 tool_calls=assistant_msg.get("tool_calls"))
+            self._append_message(self.session_id, "tool", text,
+                                 tool_name="entity_recall", tool_call_id=tool_msg.get("tool_call_id"))
+            self._injected_memory_ids.update(str(r["chunk_id"]) for r in rows)
+            if self.audit_ctx is not None:
+                self.audit_ctx.recall("entity_recall", text)
+            logger.info("op recall: %s after %s failed",
+                        ", ".join(str(r["chunk_id"]) for r in rows), tool)
+        except Exception:
+            logger.warning("op recall failed", exc_info=True)
 
     def _note_tool_usage(self, name: str) -> None:
         """分派即记账（best-effort；usage 缓存同步刷新，同醒晋升立即可见）。"""
