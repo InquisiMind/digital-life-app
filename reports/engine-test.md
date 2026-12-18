@@ -1,5 +1,5 @@
-# engine-test @ 306ace3 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50244857342
+# engine-test @ a796a48 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/50244713488
 
 ## job/step 结论
 ```
@@ -10,11 +10,11 @@ job: engine-windows-test -> in_progress
   step: Install engine + capabilities + dev -> success
   step: Run engine test suite -> success
   step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> in_progress
+  step: Upload test log -> in_progress
+  step: Publish report to ci-report branch -> pending
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: windows-build -> in_progress
+job: windows-build -> success
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run astral-sh/setup-uv@v5 -> success
@@ -25,17 +25,18 @@ job: windows-build -> in_progress
   step: Cargo build (release, limited jobs) -> success
   step: Shell unit tests (cargo test --release) -> success
   step: Built binary carries no builder identity -> success
-  step: Build NSIS installer -> in_progress
-  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> pending
-  step: Upload installer -> pending
-  step: Upload smoke report + screenshots -> pending
-  step: Upload build logs -> pending
-  step: Publish reports to ci-report branch -> pending
-  step: Verdict：壳单测有失败 → 这次出的包不可用 -> pending
-  step: Post Run swatinem/rust-cache@v2 -> pending
-  step: Post Run actions/setup-node@v4 -> pending
-  step: Post Run astral-sh/setup-uv@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
+  step: Build NSIS installer -> success
+  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> success
+  step: Upload installer -> success
+  step: Upload smoke report + screenshots -> success
+  step: Upload build logs -> success
+  step: Publish reports to ci-report branch -> success
+  step: Verdict：壳单测有失败 → 这次出的包不可用 -> skipped
+  step: Post Run swatinem/rust-cache@v2 -> success
+  step: Post Run actions/setup-node@v4 -> success
+  step: Post Run astral-sh/setup-uv@v5 -> success
+  step: Post Run actions/checkout@v4 -> success
+  step: Complete job -> success
 ```
 ## 日志尾部（pytest-win.log，最后 150 行）
 ```
@@ -95,5 +96,5 @@ tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_impo
     loop = asyncio.get_event_loop()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-2902 passed, 70 skipped, 1 xpassed, 3 warnings in 256.95s (0:04:16)
+2902 passed, 70 skipped, 1 xpassed, 3 warnings in 372.68s (0:06:12)
 ```
