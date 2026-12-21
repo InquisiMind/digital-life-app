@@ -275,6 +275,17 @@ def test_review_protocol_carries_the_trigger_line():
     assert "另起一行" in restater.NOTE_INSTRUCTIONS
 
 
+def test_add_cognition_schema_tells_the_model_to_write_the_line():
+    """现场写经验走的工具（add_cognition）的说明里也有同一行格式——不然当场写的经验没有钥匙。"""
+    from interfaces.tools import memory_cognition_tools  # noqa: F401  # 导入即注册
+    from interfaces.tools.registry import registry
+
+    schema = registry.get_schema("add_cognition")
+    assert schema, "add_cognition 应在工具注册表里"
+    desc = schema["parameters"]["properties"]["text"]["description"]
+    assert "什么时候提醒我" in desc
+
+
 # ── agent 级 ──
 
 def _agent(tmp_path):
