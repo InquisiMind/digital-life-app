@@ -38,10 +38,23 @@ def emit_to_service(
         )
         return 0
     if svc.get("status") != services_registry.SERVICE_STATUS_ACTIVE:
-        logger.info(
-            "SERVICE_EVENT_DROPPED service_id=%s kind=%s reason=archived", service_id, kind
-        )
-        return 0
+        # 12-22 zhp 定稿「归档服务收到事件投递时再打开」：休眠归档的服务被
+        # 投递即自动复活（转回 active 继续本轮投递）——长期未活跃零消耗与
+        # 「事件来了活过来」闭环。人工停用的强隔离由事件闸承担。
+        try:
+            services_registry.update_service_fields(
+                service_id, status=services_registry.SERVICE_STATUS_ACTIVE)
+            svc["status"] = services_registry.SERVICE_STATUS_ACTIVE
+            logger.info(
+                "SERVICE_REVIVED service_id=%s kind=%s（归档态收到投递自动复活）",
+                service_id, kind,
+            )
+        except Exception:
+            logger.warning(
+                "SERVICE_EVENT_DROPPED service_id=%s kind=%s reason=archived（复活失败）",
+                service_id, kind, exc_info=True,
+            )
+            return 0
     # 业务事件闸（挂起只放行消息类等业务规则）——经扩展点注册，基座不认识
     from infrastructure import extension
 
