@@ -168,13 +168,12 @@ _PLATFORM_PROBES = {
 PLATFORM_BRANCH_ALLOWED = {
     ("gateway/parent_watch.py", "os.name"): 2,   # 父死判据与自杀方式（Windows 换 env 里的父 pid 探活 + 硬退）
     ("application/api/voice_ws_routes.py", "sys.platform"): 1,   # 音色试听 tts_say 档：macOS 专属本机配音
-    ("infrastructure/computer/driver.py", "platform.system()"): 2,   # 电脑控制驱动只有 macOS 实现
+    # 2026-12-21 老七件套退役：driver.py / computer_tools.py 两行平台账随文件删除清零
     ("infrastructure/perception/voice/settings.py", "sys.platform"): 1,  # 音色候选按平台筛（say 专属声）
     ("infrastructure/perception/voice_output.py", "sys.platform"): 3,   # 配音链终点：mac=say，其余=kokoro/豆包
     ("interfaces/cli/cli.py", "os.name"): 1,       # 开发 CLI 的 IS_WINDOWS 开关（master 拉起参数按平台分）
     ("interfaces/cli/cli.py", "sys.platform"): 1,  # launchd KeepAlive 认养（macOS 运维面）
     ("interfaces/skills/__init__.py", "sys.platform"): 1,   # 技能声明的 platforms 过滤（拿当前平台名做匹配）
-    ("interfaces/tools/computer_tools.py", "sys.platform"): 1,   # 工具集可用性：电脑控制仅 macOS
 }
 
 

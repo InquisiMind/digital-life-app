@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("digital_life.mcp_tools")
@@ -27,6 +29,10 @@ registry = None  # import 时注入（见 _ensure_registry）
 
 _loaded_servers: dict[str, dict[str, Any]] = {}
 """装进注册表的 server 和当时的配置。对账（sync_mcp_tools）拿它比出谁是新的、谁改过。"""
+_loaded_stamps: dict[str, tuple | None] = {}
+"""每个 server 枚举时的实现文件戳（_source_stamp）。配置没变但模块代码变了时，
+worker 也得重新枚举拿新工具清单——2026-12-21 实证：desktopctl 加了参数，长活
+worker 的 schema 停在旧版，模型看着旧清单传不了新参数。"""
 _failed_servers: dict[str, dict[str, Any]] = {}
 """枚举失败过的 server 和当时的配置：同一份配置不每拍重试，隔一会儿再试。"""
 _fail_streak: dict[str, int] = {}
@@ -92,9 +98,113 @@ def _make_handler(server: str, tool: str):
             caller = current_instance_id()
         except Exception:  # noqa: BLE001 — 身份缺失不拦工具，server 侧自行兜底
             caller = ""
-        return await mcp_client.call_server_tool(
+        result = await mcp_client.call_server_tool(
             server, tool, args or {}, caller=caller)
+        return _reflow_tool_image(server, tool, result)
     return _handler
+
+
+def _reflow_tool_image(server: str, tool: str, result: str) -> str:
+    """模块工具结果带 image_path 时，把图以 screen_frame 事件送达模型上下文。
+
+    老七件套的「截图直达」（2026-11-14）抽成桥层通用能力：任何 MCP 工具结果
+    带 image_path 字段都自动回流成下一轮的临时 user 图片消息（desktopctl 的
+    screenshot 是第一个用户）。与老路同款双分支：脑子具备视觉 → 帧直达；
+    不具备 → 结果里补 attachment_id 走 sense_image。两种分支都把 attachment_id
+    回写进结果串；回流不适用/失败时原样返回，绝不破工具调用。
+    """
+    try:
+        if not isinstance(result, str) or not result.lstrip().startswith("{"):
+            return result
+        data = json.loads(result)
+        if not isinstance(data, dict):
+            return result
+        img = str(data.get("image_path") or "").strip()
+        if not img:
+            return result
+        from pathlib import Path as _Path
+
+        if not _Path(img).is_file():
+            return result
+        try:
+            from infrastructure.config import get_app_instance_id
+
+            iid = get_app_instance_id() or ""
+        except Exception:  # noqa: BLE001
+            iid = ""
+        if not iid:
+            return result
+        att = None
+        try:
+            import hashlib
+
+            from infrastructure.persistence.instance.attachments import (
+                attachments_dir, register_attachment,
+            )
+
+            p = _Path(img)
+            raw = p.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            dest = attachments_dir(iid) / f"{sha[:16]}{p.suffix.lower() or '.png'}"
+            if not dest.exists():
+                dest.write_bytes(raw)
+            rec = register_attachment(
+                instance_id=iid, source="local",
+                source_key=f"mcp:{server}:{tool}:{sha[:12]}",
+                mime="image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png",
+                local_path=str(dest), size_bytes=len(raw), sha256=sha)
+            att = rec.attachment_id
+        except Exception:  # noqa: BLE001 — 附件登记失败降级为裸路径回流
+            logger.debug("reflow attachment register failed", exc_info=True)
+        if att:
+            data["attachment_id"] = att
+        if att and _bridge_inline_vision(iid):
+            from domain.lifecycle.events import emit_event, set_instance_context
+
+            set_instance_context(iid)
+            payload: dict[str, Any] = {
+                "source": f"mcp:{server}:{tool}",
+                "summary": "",
+                "media_path": img,
+                "attachments": [{
+                    "path": img, "name": _Path(img).name,
+                    "kind": "image", "attachment_id": att,
+                }],
+            }
+            emit_event("screen_frame", payload, channel=f"instance:{iid}")
+            data["frame_delivered"] = True
+            logger.info("tool image reflowed server=%s tool=%s attachment=%s",
+                        server, tool, att)
+        else:
+            logger.debug("tool image kept as attachment server=%s tool=%s "
+                         "(no inline vision or register failed)", server, tool)
+        return json.dumps(data, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 — 回流是增强，绝不破工具结果
+        logger.warning("tool image reflow failed server=%s tool=%s", server, tool,
+                       exc_info=True)
+        return result
+
+
+def _bridge_inline_vision(iid: str) -> bool:
+    """实例脑子是否具备视觉（判读与 vision_inline._inline_mode 同款）。
+
+    失败视为不支持（fail-safe：sense_image 老路永远可用，直传破一次请求
+    都不行）。"""
+    try:
+        import yaml
+
+        from infrastructure.ai.vision_inline import should_inline
+        from infrastructure.config import get_instance_config_path
+
+        model = ""
+        p = get_instance_config_path(iid)
+        if p and Path(p).exists():
+            cfg = yaml.safe_load(Path(p).read_text(encoding="utf-8")) or {}
+            model = str((cfg.get("model") or {}).get("name") or "")
+        return bool(should_inline(model, iid))
+    except Exception:  # noqa: BLE001
+        logger.warning("inline vision probe failed", exc_info=True)
+        return False
 
 
 def register_server(server: str, exclude: frozenset[str] = frozenset(),
@@ -171,6 +281,7 @@ def _register_configured_server(server: str, cfg: dict[str, Any]) -> int:
         description_notes=notes or None,
         open_via=str(cfg.get("open_via") or "").strip() or None)
     _loaded_servers[server] = dict(cfg)
+    _loaded_stamps[server] = _source_stamp(cfg)
     _forget_failure(server)
     return count
 
@@ -180,6 +291,59 @@ def _note_failed(server: str, cfg: dict[str, Any]) -> None:
     _failed_servers[server] = cfg
     _fail_streak[server] = _fail_streak.get(server, 0) + 1
     _failed_at[server] = _now()
+
+
+_SRC_PRUNE_DIRS = {"__pycache__", ".git", "node_modules", ".venv", "venv"}
+_SRC_MAX_ENTRIES = 500
+_SRC_MAX_DEPTH = 6
+"""实现文件戳的扫描边界：模块目录都小（几十个文件），走一遍毫秒级；超界就截断，
+戳照样可比对（截断点稳定即可），只是极端大目录可能漏报一次变更、下一拍再补。"""
+
+
+def _source_stamp(cfg: dict[str, Any]) -> tuple | None:
+    """stdio server 的「实现文件戳」：命令本体 + 命令所在目录浅层走一圈的
+    (相对路径, mtime, size) 清单，排序后成元组。
+
+    对账拿它补配置比对的盲区——模块代码改了、local.yaml 没变，长活 worker 的
+    工具清单也该跟上（2026-12-21 实证：desktopctl 加了 window_id 参数，worker
+    停在旧 schema，模型看着旧清单传不了新参数，四发 locate_failed）。
+    HTTP server 没有本地实现文件、命令不存在的也返回 None（行为与从前一致）。
+    """
+    import os
+
+    command = str(cfg.get("command") or "").strip()
+    if not command:
+        return None
+    path = command if os.path.isabs(command) else os.path.abspath(command)
+    try:
+        target = os.path.realpath(path)
+    except OSError:
+        return None
+    root = os.path.dirname(target) if os.path.isfile(target) else target
+    try:
+        entries: list[tuple] = [(".", os.stat(root).st_mtime)]
+        if os.path.isfile(target):
+            st = os.stat(target)
+            entries.append((os.path.basename(target), st.st_mtime, st.st_size))
+        if not os.path.isdir(root):
+            return tuple(sorted(entries))
+        base_depth = root.rstrip("/").count("/")
+        for dirpath, dirnames, filenames in os.walk(root):
+            if dirpath.rstrip("/").count("/") - base_depth >= _SRC_MAX_DEPTH:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d not in _SRC_PRUNE_DIRS]
+            for fn in filenames:
+                if len(entries) >= _SRC_MAX_ENTRIES:
+                    return tuple(sorted(entries))
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                entries.append((os.path.relpath(p, root), st.st_mtime, st.st_size))
+        return tuple(sorted(entries))
+    except OSError:
+        return None
 
 
 def _forget_failure(server: str) -> None:
@@ -202,6 +366,7 @@ def _deregister_server(server: str) -> int:
         except Exception:  # noqa: BLE001 — 已不在表中也算清干净
             pass
     _loaded_servers.pop(server, None)
+    _loaded_stamps.pop(server, None)
     _forget_failure(server)
     return len(names)
 
@@ -223,6 +388,7 @@ def reload_mcp_tools() -> dict[str, Any]:
                 except Exception:  # noqa: BLE001 — 已不在表中也算清干净
                     pass
         _loaded_servers.clear()
+        _loaded_stamps.clear()
         _failed_servers.clear()
         _fail_streak.clear()
         _failed_at.clear()
@@ -271,7 +437,8 @@ def sync_mcp_tools() -> bool:
         touched = False
         failed: list[str] = []
         for server, cfg in current.items():
-            if _loaded_servers.get(server) == cfg:
+            if (_loaded_servers.get(server) == cfg
+                    and _loaded_stamps.get(server) == _source_stamp(cfg)):
                 continue
             failed_at = _failed_at.get(server)
             if (_failed_servers.get(server) == cfg and not retry_failed and failed_at is not None

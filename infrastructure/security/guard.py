@@ -33,18 +33,16 @@ _TOOL_RISK: dict[str, int] = {
     "terminal": RISK_EXECUTE,
     "execute_code": RISK_EXECUTE,
     "process": RISK_EXECUTE,
-    # L2 执行：电脑控制（2026-11-10 立项"控制这台电脑"）——click/type/key/scroll/
-    # activate_window 改变宿主机全局状态，能操作电脑=高危，与 terminal 同级
-    # （ask/strict 档弹授权卡，loose 档自动）；screenshot/list_windows 只读观察
-    # （同 sense_image 定级）。注册面 interfaces/tools/computer_tools.py，
-    # 驱动 infrastructure/computer/。
-    "computer_activate_window": RISK_EXECUTE,
-    "computer_click": RISK_EXECUTE,
-    "computer_type": RISK_EXECUTE,
-    "computer_key": RISK_EXECUTE,
-    "computer_scroll": RISK_EXECUTE,
-    "computer_screenshot": RISK_READONLY,
-    "computer_list_windows": RISK_READONLY,
+    # L2 执行：desktopctl 模块（2026-12-21 老七件套 computer_* 退役后的电脑操作，
+    # 同一张风险账——动作=改宿主机全局状态与 terminal 同级，观察=只读）。模块工具
+    # 必须显式登记：guard 对未登记名按 L4 fail-closed，不登记连截图都要确认。
+    "mcp_desktopctl_click": RISK_EXECUTE,
+    "mcp_desktopctl_type": RISK_EXECUTE,
+    "mcp_desktopctl_key": RISK_EXECUTE,
+    "mcp_desktopctl_scroll": RISK_EXECUTE,
+    "mcp_desktopctl_activate_window": RISK_EXECUTE,
+    "mcp_desktopctl_screenshot": RISK_READONLY,
+    "mcp_desktopctl_list_windows": RISK_READONLY,
     # L3 外发：对外世界
     "send_message": RISK_OUTBOUND,
     "send_chat_message": RISK_OUTBOUND,

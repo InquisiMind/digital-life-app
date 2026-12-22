@@ -156,6 +156,14 @@ def _put_request(body, iid="test-instance-0001"):
 
 
 def _patch_registry(monkeypatch):
+    # 先把工具装载完再换假注册表。ensure_loaded 进程内只生效一次（_loaded 旗标），
+    # 若首次调用落在假注册表窗口里，各工具模块会把注册打进假对象（装载器按
+    # 设计吞错），真注册表从此缺工具——2026-12-21 全量实锤（web_search/todo
+    # 消失）：以前 test_computer.py 字母序靠前先触发装载把债掩住，该文件随
+    # 老七件套退役后债显形。
+    from interfaces.tools import ensure_loaded
+
+    ensure_loaded()
     mod = importlib.import_module("interfaces.tools.registry")
     reg = type(
         "R",

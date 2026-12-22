@@ -1,0 +1,23 @@
+# desktopctl 模块声明——引擎「从目录安装」读的就是这一个文件。
+# 结构照 deskop 抄（2026-12-21 zhp 拍板：电脑操作收进模块机制，老七件套下线）。
+# 语义：这台 Mac 的通用电脑操作（截图/点击/打字/按键/滚轮/窗口）。
+# 定位（描述→坐标）走内置视觉定位模型（缺省 glm-4.5v），主脑只说"点哪句话"，
+# 不再自己报坐标——grounding 对照实验 2026-12-21：专职件 90%/1.7s 胜主脑直报 75%/2.5s。
+name: desktopctl
+version: 0.1.0
+author: zhp
+description: >-
+  Mac 电脑操作：截屏看画面、按一句"目标描述"点击/打字/按键/滚动、窗口枚举与激活。
+  坐标由内置专职定位模型解（坐标域自动换算），带定位失败/画面变动三态与点击前复验。
+runtime:
+  kind: none                 # 无常驻进程：MCP stdio 服务由宿主每次调用按需起
+                             # （deskop 的 managed serve 是它有 Unix-socket 常驻
+                             # 服务；desktopctl 的动作全在按连接起的 stdio 进程里）
+auth: {}                     # 无事件产出；无对外发送
+config_schema: []            # 业务参数在模块自己的状态目录（config.json）
+tools:
+  - mcp: desktopctl
+    transport: stdio
+    command: ./ctl           # 相对模块目录；宿主每次调用起一个进程
+    args: ["mcp"]
+cli: ./ctl                  # 模块自带的命令行（smoke 冒烟用）

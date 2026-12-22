@@ -56,15 +56,15 @@ DEFAULT_CORE_TOOLS = frozenset(
         "sense_status",
         "sense_event_detail",
         "get_latest_input",
-        # 电脑操作族（历史 890 次，场景聚集但整体高频——总闸 computer.enabled
-        # 关闭时 enabled_toolsets 已整体过滤，常驻清单与之交集自动生效）
-        "computer_click",
-        "computer_screenshot",
-        "computer_list_windows",
-        "computer_key",
-        "computer_type",
-        "computer_activate_window",
-        "computer_scroll",
+        # 电脑操作族（2026-12-21 老七件套退役 → desktopctl 模块工具，走
+        # toolset="mcp" 进场；常驻清单与 mcp 组交集自动生效）
+        "mcp_desktopctl_screenshot",
+        "mcp_desktopctl_click",
+        "mcp_desktopctl_type",
+        "mcp_desktopctl_key",
+        "mcp_desktopctl_scroll",
+        "mcp_desktopctl_list_windows",
+        "mcp_desktopctl_activate_window",
         # 查资料（MCP ddg 361 次 + SearXNG 聚合版 web_search，2026-12-01 接入）
         "mcp_ddg_search",
         "mcp_ddg_fetch",

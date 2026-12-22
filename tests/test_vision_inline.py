@@ -307,8 +307,9 @@ def test_build_event_images_user_message_no_images_returns_none():
 
 
 # ── 视觉跟随模式（2026-11-14 zhp：源与模式解耦）──────────────────────────
-import interfaces.tools.computer_tools  # noqa: F401,E402
-# desktop 源随导入注册——生产由 TOOL_MODULES 启动导入，测试镜像该现实
+import interfaces.tools.vision_follow_sources  # noqa: F401,E402
+# desktop 源随导入注册（2026-12-21 起自 vision_follow_sources，老 computer_tools
+# 退役）——生产由 TOOL_MODULES 启动导入，测试镜像该现实
 
 def _patch_cfg(monkeypatch, tmp_path):
     """打源头模块的 get_instance_config_path（vision_inline 函数内懒 import）。"""
@@ -370,8 +371,8 @@ def test_follow_source_registry():
 
 
 def test_desktop_source_registered_by_import():
-    """computer_tools 导入即注册 desktop 源（interfaces→infrastructure 单向供给）。"""
-    import interfaces.tools.computer_tools  # noqa: F401
+    """vision_follow_sources 导入即注册 desktop 源（interfaces→infrastructure 单向供给）。"""
+    import interfaces.tools.vision_follow_sources  # noqa: F401
     from infrastructure.ai.vision_inline import follow_source_names
 
     assert "desktop" in follow_source_names()

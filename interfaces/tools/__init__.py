@@ -26,7 +26,10 @@ TOOL_MODULES = [
     # web_search_tool：2026-12-01 重写为 SearXNG 版（zhp 拍板开源免费本地栈——
     # 旧博查 API 版与更早爬虫版同日退役；SearXNG 服务 ~/tools/searxng:8888）。
     "interfaces.tools.web_search_tool",
-    "interfaces.tools.computer_tools",
+    # computer_tools：2026-12-21 随老七件套整体退役（Quartz 驱动 + computer_*
+    # 工具面）——电脑操作移交 modules/desktopctl 模块（MCP 工具面 + 专职定位
+    # 模型）。恢复 = git 历史找回 computer_tools.py / driver.py 并恢复本行。
+    "interfaces.tools.vision_follow_sources",   # 视觉跟随源（自 computer_tools 迁出；desktop 源改走 desktopctl）
     "interfaces.tools.voice_tools",
     # "interfaces.tools.onboarding_tools",  # 2026-11-11 zhp 拍板退役：对话式
     # 出生引导下线（新手引导=壳两页提示卡），show_form_card 工具随模块删除
@@ -80,12 +83,8 @@ _PRUNED_TOOLS = {
     "send_chat_message", "deliver_group_file", "deliver_to_shared",
     # 灵感/教训写口零调用（沉淀走 add_cognition/record_thought；机制注入保留）
     "add_insight", "add_lesson",
-    # ── 电脑操作族下线（2026-12-04 zhp：按坐标点/打字/按键/滚动/截图让位给
-    # 「Mac 电脑操作」模块——走无障碍树、带核对和放行名单，经模块机制接入）。
-    # 实现代码保留在 computer_tools.py；恢复 = 从本清单删名。
-    # set_vision_follow 不在下线之列（视觉跟随是另一回事）。
-    "computer_screenshot", "computer_list_windows", "computer_activate_window",
-    "computer_click", "computer_type", "computer_key", "computer_scroll",
+    # ── 电脑操作族（2026-12-04 曾按名注销）——2026-12-21 实现随老七件套整体
+    # 退役（tools 模块不在 TOOL_MODULES，注册面不存在），从裁剪清单摘名。
 }
 
 
