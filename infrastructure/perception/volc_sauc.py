@@ -206,13 +206,34 @@ def _keepalive_step(buf: bytes) -> tuple[bytes, bytes]:
     return b"\x00" * FRAME_SIZE, b""
 
 
+# 已发音频 ↔ 采集环位置的对账只留最近这么多云端音频（字节）：采集环只留最近
+# ~120s 墙钟时间，已发音频不会比墙钟更长，更早的账目用不上
+_RING_MAP_SPAN = 150 * 32000
+# 查的位置比账本里最晚一段还靠后时，最多容这么多（保活静音垫在尾巴上的情形）
+_RING_MAP_TAIL = 32000
+
+
 class _Replay:
-    """发送队列里的一条「补送」：引擎自己补送的音频，发送环里不过节拍闸。"""
+    """发送队列里的一条「补送」：引擎自己补送的音频，发送环里不过节拍闸。
 
-    __slots__ = ("pcm",)
+    ring_abs（可选）= 这批音频首字节在采集环里的绝对字节位，对账用（见
+    VolcSaucStream.ring_abs_at）。"""
 
-    def __init__(self, pcm: bytes) -> None:
+    __slots__ = ("pcm", "ring_abs")
+
+    def __init__(self, pcm: bytes, ring_abs: int | None = None) -> None:
         self.pcm = pcm
+        self.ring_abs = ring_abs
+
+
+class _Live:
+    """发送队列里的一条带环坐标的活帧（过节拍闸，其余同普通活帧）。"""
+
+    __slots__ = ("pcm", "ring_abs")
+
+    def __init__(self, pcm: bytes, ring_abs: int) -> None:
+        self.pcm = pcm
+        self.ring_abs = ring_abs
 
 
 class VolcSaucStream:
@@ -222,6 +243,9 @@ class VolcSaucStream:
     # 补送口声明：本实现认 feed(..., replay=True)——web_voice._feed_replay 按它
     # 分流；没有这个属性的流（本地档/别的 provider/替身）走普通 feed
     accepts_replay = True
+    # 环坐标口声明：本实现认 feed(..., ring_abs=)——web_voice 只对声明了的流
+    # 带环坐标（替身/别的 provider 的 feed 没有这个参数）
+    accepts_ring_abs = True
 
     def __init__(
         self,
@@ -246,7 +270,7 @@ class VolcSaucStream:
         # 见 web_voice._make_correctors——协议适配器只归一协议不做内容语义）
         self._hotword_id = str(hotword_id or "").strip()
 
-        self._send_queue: "queue.Queue[bytes | _Replay | None]" = queue.Queue()
+        self._send_queue: "queue.Queue[bytes | _Replay | _Live | None]" = queue.Queue()
         self._ws: websocket.WebSocket | None = None
         self._ws_lock = threading.Lock()
         self._started = threading.Event()
@@ -261,6 +285,13 @@ class VolcSaucStream:
         # 计费，32 字节=1 毫秒）。_send_raw 里发成功才累加——排队没发出去的、
         # 重连窗口丢掉的不算。
         self._fed_bytes = 0
+        # 本条连接内已发的音频字节 = 云端时间轴的坐标（每条连接从 0 起算，
+        # _open 时清零；与上面跨连接累计的预算口径不是一回事）
+        self._epoch_fed = 0
+        # 对账账本：每项 [云端位置(字节), 采集环绝对位, 字节数]，首尾相接的并成
+        # 一段。见 _note_ring / ring_abs_at（2026-12-17 根修：上行是挑着发的，
+        # 「连接零点 + 位置」的直线换算越过一次安静就偏，切片切到静音）
+        self._ring_map: list[list[int]] = []
         # 协议级保活探测（见模块头 PING_INTERVAL）：发送线程发 ping、接收线程
         # 记 pong；每条连接重新起算（_open）
         self._last_ping_at = 0.0
@@ -287,7 +318,7 @@ class VolcSaucStream:
         # 零点必须跟着重锚（web_voice 每帧比较本值）。increment 只发生在
         # 建流成功后，等价于"这一刻起 bg/ed 的零点 = 连接首字节"。
         self.session_epoch = 0
-        # 上行留底（排障用）：开关文件在才开，一条云端流一份；见 asr_tap 模块头
+        # 上行留底（排障用）：系统设置开着才录，一条云端流一串文件；见 asr_tap 模块头
         self._tap: asr_tap.AsrTap | None = None
 
     @property
@@ -309,14 +340,22 @@ class VolcSaucStream:
         self._send_thread.start()
         return True
 
-    def feed(self, pcm: bytes, *, replay: bool = False) -> None:
+    def feed(self, pcm: bytes, *, replay: bool = False,
+             ring_abs: int | None = None) -> None:
         """一段上行音频入队。
 
         replay=True：引擎自己补送的音频（开流/重开时补喂的回看、预滚、交棒）——
-        发送环里不过节拍闸（见模块头「引擎自己补送的音频不过闸」）。"""
+        发送环里不过节拍闸（见模块头「引擎自己补送的音频不过闸」）。
+        ring_abs：这段音频首字节在采集环里的绝对字节位——带着它，真正发出去
+        时才记得上对账（ring_abs_at）；不传 = 行为同旧。"""
         if self._finished or self._error or not pcm:
             return
-        self._send_queue.put(_Replay(pcm) if replay else pcm)
+        if replay:
+            self._send_queue.put(_Replay(pcm, ring_abs))
+        elif ring_abs is not None:
+            self._send_queue.put(_Live(pcm, ring_abs))
+        else:
+            self._send_queue.put(pcm)
 
     def finish(self, timeout: float = 4.0) -> None:
         if self._finished:
@@ -368,7 +407,10 @@ class VolcSaucStream:
             self._fire_error(err)
             self._close_ws()
             return False
-        # 云端时间轴从这条连接起算——留底也在这里换新的一份，两边对齐
+        # 云端时间轴从这条连接起算——留底也在这里换新的一份，两边对齐；
+        # 对账账本同样从头记（新连接的位置从 0 起算）
+        self._epoch_fed = 0
+        self._ring_map = []
         self._release_tap()
         self._tap = asr_tap.start()
         self._recv_thread = threading.Thread(
@@ -490,6 +532,21 @@ class VolcSaucStream:
 
     def _send_loop(self) -> None:
         buf = b""
+        buf_abs: int | None = None    # buf[0] 在采集环里的绝对字节位；不知道 = None
+        tag_at, tag_abs = -1, None    # 待生效的环坐标：buf[tag_at] 起 = tag_abs（<0 = 没有；None = 从那儿起不知道）
+
+        def _pop(k: int) -> None:
+            """从缓冲头取走 k 字节，环坐标跟着挪（跨过标记点就接上）。"""
+            nonlocal buf, buf_abs, tag_at
+            buf = buf[k:]
+            if buf_abs is not None:
+                buf_abs += k
+            if tag_at >= 0:
+                tag_at -= k
+                if tag_at <= 0:
+                    buf_abs = None if tag_abs is None else tag_abs - tag_at
+                    tag_at = -1
+
         while True:
             # 接收侧死亡（会话超时/断连）→ 本线程统一重连（防双线程互踩），
             # 重连失败才算真错。长静音后服务端 45000081 判死会话可这样无感自愈。
@@ -505,26 +562,38 @@ class VolcSaucStream:
             except queue.Empty:
                 item = None
             if item is None and self._finished:
-                self._send_audio(buf or b"", last=True)  # 尾包带 last 标志
+                self._send_audio(buf or b"", last=True, ring_abs=buf_abs)  # 尾包带 last 标志
                 return
             replay_batch = False
             if item is not None:
                 # 补送口：引擎自己补送的音频不过节拍闸。上一批不足一帧的尾巴还
                 # 在缓冲里——它随这一批一起发出，整批按这一批的口径（尾巴 <100ms）
                 replay_batch = isinstance(item, _Replay)
-                buf += item.pcm if replay_batch else item
+                # 环坐标跟着数据走，每一批都从自己这儿重新起算：缓冲是空的，这批
+                # 的头就是下一个发出去的字节；否则排在现有缓冲之后再生效。没带
+                # 坐标的批（裸 bytes / 保活静音）从它起坐标作废——不能顺着上一批
+                # 往下数，它未必是采集环里紧接着的音频。
+                _abs = getattr(item, "ring_abs", None)
+                if not buf:
+                    buf_abs = _abs
+                else:
+                    tag_at, tag_abs = len(buf), _abs
+                buf += item.pcm if (replay_batch or isinstance(item, _Live)) else item
             while len(buf) >= FRAME_SIZE:
                 if not replay_batch and not self._pace_allow():
-                    buf = buf[FRAME_SIZE:]  # 超速帧：enforce 丢弃 / shadow 已记账放行
+                    _pop(FRAME_SIZE)    # 超速帧：enforce 丢弃 / shadow 已记账放行
                     continue
-                if not self._send_audio(buf[:FRAME_SIZE], last=False):
+                if not self._send_audio(buf[:FRAME_SIZE], last=False, ring_abs=buf_abs):
                     return
-                buf = buf[FRAME_SIZE:]
+                _pop(FRAME_SIZE)
             now = time.time()
             if now - self._last_sent_at >= KEEPALIVE_INTERVAL:
+                # 残块（<100ms）的环坐标有效；整包静音垫不在采集环里，没有坐标
+                _part_abs = buf_abs if buf else None
                 payload, buf = _keepalive_step(buf)  # 先冲残块再静音，别让尾巴卡死保活
-                if not self._send_audio(payload, last=False):
+                if not self._send_audio(payload, last=False, ring_abs=_part_abs):
                     return
+                buf_abs, tag_at = None, -1
             # 协议级保活探测（见模块头 PING_INTERVAL）：定时 ping；这条连接见过
             # pong 之后，最近一次 ping 距上一个 pong 超过 PONG_DEAD_S = 连接黑洞
             # → 置接收侧死亡标志，循环顶部统一重连（排队的音频重连后照发）
@@ -555,21 +624,22 @@ class VolcSaucStream:
             logger.warning("sauc ping failed: %s → reconnect", exc)
             return False
 
-    def _send_audio(self, frame: bytes, *, last: bool) -> bool:
+    def _send_audio(self, frame: bytes, *, last: bool,
+                    ring_abs: int | None = None) -> bool:
         data = make_frame(_HDR_AUDIO_LAST if last else _HDR_AUDIO, frame)
-        return self._send_raw(data, pcm=frame)
+        return self._send_raw(data, pcm=frame, ring_abs=ring_abs)
 
-    def _send_raw(self, data: bytes, *, pcm: bytes = b"") -> bool:
-        """发一帧。pcm = 这一帧里真正发上去的音频（留给留底用）。"""
+    def _send_raw(self, data: bytes, *, pcm: bytes = b"",
+                  ring_abs: int | None = None) -> bool:
+        """发一帧。pcm = 这一帧里真正发上去的音频（留给留底用）；ring_abs =
+        这一帧首字节在采集环里的绝对字节位（留给对账用，不知道就不传）。"""
         with self._ws_lock:
             ws = self._ws
         if ws is None or not self._started.is_set():
             return True  # 重连窗口：丢帧可接受
         try:
             ws.send_binary(data)
-            self._last_sent_at = time.time()
-            self._fed_bytes += len(pcm)
-            self._note_sent(pcm)
+            self._note_sent_ok(pcm, ring_abs)
             return True
         except Exception as exc:
             logger.warning("sauc send failed: %s → reconnect", exc)
@@ -584,9 +654,7 @@ class VolcSaucStream:
                 ws2 = self._ws
                 if ws2 is not None:
                     ws2.send_binary(data)
-                    self._last_sent_at = time.time()
-                    self._fed_bytes += len(pcm)
-                    self._note_sent(pcm)
+                    self._note_sent_ok(pcm, ring_abs)
                 return True
             except Exception as exc2:
                 self._error = f"send-after-reconnect: {exc2}"
@@ -594,6 +662,54 @@ class VolcSaucStream:
                 self._release_tap()
                 self._closed.set()
                 return False
+
+    def _note_sent_ok(self, pcm: bytes, ring_abs: int | None) -> None:
+        """一帧真的发上网络了：记预算、记对账、留底。"""
+        self._last_sent_at = time.time()
+        self._fed_bytes += len(pcm)
+        pos = self._epoch_fed
+        self._epoch_fed += len(pcm)
+        self._note_ring(pos, ring_abs, len(pcm))
+        self._note_sent(pcm)
+
+    def _note_ring(self, pos: int, ring_abs: int | None, n: int) -> None:
+        """对账记一笔：云端位置 pos 起的 n 字节 = 采集环 ring_abs 起的 n 字节。
+
+        首尾相接的并进上一段（一段 = 一次连续发送），账本保持很短。不知道环
+        坐标的音频（保活静音、没带坐标的调用方）只占云端位置、不记——它们就是
+        账本里两段之间的缝。"""
+        if ring_abs is None or n <= 0:
+            return
+        m = self._ring_map
+        if m and m[-1][0] + m[-1][2] == pos and m[-1][1] + m[-1][2] == ring_abs:
+            m[-1][2] += n
+        else:
+            m.append([pos, ring_abs, n])
+        floor = pos + n - _RING_MAP_SPAN
+        while len(m) > 2 and m[0][0] + m[0][2] < floor:
+            del m[0]
+
+    def ring_abs_at(self, pos_ms: int) -> int | None:
+        """云端时间轴上的位置（毫秒；definite 的 bg/ed 就在这个坐标上）→ 采集环
+        绝对字节位。
+
+        上行是挑着发的：VAD 门关着的帧不上云，保活静音不在采集环里——云端位置
+        与采集时间只在「中间没漏过帧」时才是直线关系。这里按真正发出去的每
+        一段音频对账。位置落在两段之间（没发的缝 / 保活静音）→ 就近取段边界；
+        对不上（比账本最早一段还早，或离最晚发出去的音频太远）→ None。"""
+        pos = int(pos_ms * 32)
+        last = None    # 已经走过的最晚一段：(云端尾, 环尾)
+        for p0, a0, n in list(self._ring_map):   # 发送线程在改，取快照
+            if pos < p0:
+                if last is None:
+                    return None
+                return last[1] if pos - last[0] <= p0 - pos else a0
+            if pos < p0 + n:
+                return a0 + (pos - p0)
+            last = (p0 + n, a0 + n)
+        if last is None:
+            return None
+        return last[1] if pos - last[0] <= _RING_MAP_TAIL else None
 
     # ── 内部：接收线程 ──────────────────────────────────────────────────────
 

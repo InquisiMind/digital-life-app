@@ -15,18 +15,31 @@ echo "── ① 同步引擎代码（排除用户数据与壳 ensure_root 拷�
 # 引擎一重启就 import 崩溃→壳反复拉起→页面反复白屏（"一直在刷新"的真根因）
 # 2026-12-04：排除项一律锚定在根目录（/apps 而不是 apps）。不带斜杠的 apps 会连
 # modules/<模块>/src/…/apps 这种子目录一起漏掉——deskop 在壳里因此缺了微信适配那一包。
-rsync -a --delete \
-  --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
-  --exclude '/apps' --exclude '/config' --exclude '/var' \
-  --exclude '/projects' --exclude '/models' --exclude '/data' \
-  --exclude '/specs' --exclude '/docs' --exclude '/tests' \
-  --exclude '/runtime' --exclude '/deps' \
-  --exclude '/mac-app' \
-  --exclude 'VERSION' --exclude '.installed_version' \
-  --exclude '*.db' --exclude '*.db-journal' --exclude '/experiments' --exclude 'logs' \
-  --exclude '/pypinyin' --exclude '/sherpa_onnx' \
-  --exclude '/sherpa_onnx-2.0.3.dist-info' --exclude '/sherpa_onnx_core-2.0.3.dist-info' \
-  "$REPO/" "$ROOT/"
+# 2026-12-17 事故修复：/workspaces（实例工作区：小满的脚本/交付物/文档）和 /backup 此前
+# 没排除——--delete 把仓库里没有的它们整棵删掉，只剩 .pyc/.db/logs（被排除的类型）。
+# 小满日记里 12-07、12-09 两次"源码被清掉"也是它。动 --delete 的排除清单前先想：
+# ROOT 顶层还有哪些目录是"运行时数据"而不是"仓库代码镜像"。
+# 2026-12-18：① 和 ①b 改用同一份排除清单。此前 ①b 自己抄了一份、漏了 /mac-app、.venv、
+# /runtime 等——照原样跑会把仓库里 10G 的 mac-app 和 1.2G 的 .venv 塞进 App 包并破坏
+# 签名封印（包内 8.8G target 的来历）。两处要推的是同一棵代码树，清单只能有一份；
+# .venv/.ruff_cache/.pytest_cache 是开发机本地产物，ROOT 里也不该有（此前漏排除）；
+# node_modules（员工控制台前端依赖）、.zcode/plans（会话计划稿）同理，都不是引擎代码。
+EXCLUDES=(
+  --exclude '.git' --exclude '__pycache__' --exclude '*.pyc'
+  --exclude '.venv' --exclude '.ruff_cache' --exclude '.pytest_cache' --exclude '.DS_Store'
+  --exclude 'node_modules' --exclude '/.zcode/plans'
+  --exclude '/apps' --exclude '/config' --exclude '/var'
+  --exclude '/projects' --exclude '/models' --exclude '/data'
+  --exclude '/specs' --exclude '/docs' --exclude '/tests'
+  --exclude '/runtime' --exclude '/deps'
+  --exclude '/mac-app' --exclude '/experiments'
+  --exclude 'VERSION' --exclude '.installed_version' --exclude 'logs'
+  --exclude '*.db' --exclude '*.db-journal' --exclude '*.db-shm' --exclude '*.db-wal'
+  --exclude '/pypinyin' --exclude '/sherpa_onnx'
+  --exclude '/sherpa_onnx-2.0.3.dist-info' --exclude '/sherpa_onnx_core-2.0.3.dist-info'
+  --exclude '/workspaces' --exclude '/backup' --exclude '/_quarantine_*'
+)
+rsync -a --delete "${EXCLUDES[@]}" "$REPO/" "$ROOT/"
 echo "  ✓ synced → $ROOT"
 
 # ── ①b 同步 bundle/engine（2026-11-05 关键坑：壳重启 ensure_root 会用
@@ -34,15 +47,7 @@ echo "  ✓ synced → $ROOT"
 BUNDLE_RES="/Applications/Digital Life.app/Contents/Resources"
 [[ -d "$BUNDLE_RES/deps" ]] || BUNDLE_RES="$REPO/mac-app/target/release/bundle/macos/Digital Life.app/Contents/Resources"
 if [[ -d "$BUNDLE_RES/engine" ]]; then
-  rsync -a --delete \
-    --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
-    --exclude '/apps' --exclude '/config' --exclude '/var' \
-    --exclude '/projects' --exclude '/models' --exclude '/data' \
-    --exclude '/specs' --exclude '/docs' --exclude '/tests' \
-    --exclude '/experiments' --exclude '*.db-journal' --exclude '*.db' \
-    --exclude '/pypinyin' --exclude '/sherpa_onnx' \
-    --exclude '/sherpa_onnx-2.0.3.dist-info' --exclude '/sherpa_onnx_core-2.0.3.dist-info' \
-    "$REPO/" "$BUNDLE_RES/engine/"
+  rsync -a --delete "${EXCLUDES[@]}" "$REPO/" "$BUNDLE_RES/engine/"
   echo "  ✓ synced → $BUNDLE_RES/engine（防壳回滚）"
 fi
 

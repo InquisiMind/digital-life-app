@@ -279,7 +279,43 @@ FIELDS: tuple[ConfigField, ...] = (
         restart_required=False,
         options=("user", "registered", "anyone"),
         option_labels=(("user", "仅我"), ("registered", "已注册声纹"), ("anyone", "任何人")),
-        description="谁的话能打断小满正在播报的声音：仅我=注册的本人；已注册声纹=档案库里任何注册者；任何人=不判声纹（回声防线仍在文本层）。",
+        description="谁的话能打断小满正在播报的声音。仅我 / 已注册声纹（旧叫法，现在同「仅我」）= 靠声音认：用「说话人标注（声纹）」里标过「是我」的句子建的「我的声音」，小满正说话时有人开口就边说边判，是我（或判不了）才停，别人不停、但照常记录和转交；要先开着「说话人标注」并标够 4 句「是我」，否则和「任何人」一样。喊停词、叫停词、叫她的名字不受这道门管，谁说都停。任何人=不判声纹（回声防线仍在文本层）。",
+    ),
+    # 上行留底（asr_tap.py 读同一片叶子）：此前是排障期手工建的临时开关文件
+    # + 6 小时滚动清理——2026-12-16 zhp 定为系统设置里的常驻开关，录下的
+    # 不自动删（排查期事后要能回放，删除逻辑另做）。
+    ConfigField(
+        "voice.asr_tap", "上行音频留底", "voice", "sysyaml", "boolean",
+        path="perception.stream_asr.tap", default=False,
+        restart_required=False,
+        description="把送去云端识别的音频（回声消除之后、真正发上网络的那一路）原样录成 WAV，落在数据根 var/run/voice/asr_tap/，用来事后回放「当时听到的是什么」。系统级，对所有实例生效；对下一条云端流生效，无需重启。录下的文件不会自动删除（云端流开着时每小时约 110MB），不用时请关掉并自行清理。",
+    ),
+    # 话语存档（utterance_archive.py 读同一片叶子）：一句话一份音频 + 文字，接
+    # 主窗口里的「是我 / 混 / 不是我」标注，后台每天出一张成绩单——只出数字，
+    # 不改线上任何判断（2026-12-17 zhp「我只管标注，后台自动加工」）。
+    ConfigField(
+        "voice.utterance_archive", "话语存档（标注用）", "voice", "sysyaml", "boolean",
+        path="perception.stream_asr.archive", default=False,
+        restart_required=False,
+        description="把对话里听到的每一句话单独存成一份音频，配上文字，落在各实例的 data/perception/utterance_archive/，用来配合主窗口里的「是我 / 混 / 不是我」标注，后台每天算一张「按声音分不分得开」的成绩单。存的是麦克风里所有人的话，所以默认关。关着时标注照样能存，只是没有音频可算；对下一句话生效，无需重启。存下的文件不会自动删除（按每天对话的量约 27MB），成绩单也只给人看、不改线上的任何判断。",
+    ),
+    # 说话人标注（speaker_tag.py 读同一片叶子）：声纹关着时每句话自动标上是谁——
+    # 是我标名字、不是标「其他说话人」，只标不拦（2026-12-18 zhp）。参考声音
+    # 来自话语存档里标了「是我」的句子。
+    ConfigField(
+        "voice.speaker_tag", "说话人标注（声纹）", "voice", "sysyaml", "boolean",
+        path="perception.stream_asr.speaker_tag", default=False,
+        restart_required=False,
+        description="对话记录里每句话自动标上是谁：是你说的标你的名字，不是你说的标「其他说话人」。只标是谁，不拦话——别人的话照常送给 TA。靠的是「话语存档」里你标过「是我」的句子：攒够 4 句才开始标，标 8 句左右更稳，离远说的也请标几句；新标一句，后面的话就用上，不用重启。判不了的句子（不到 1 秒，或还没攒够）仍显示「说话人」。对所有实例生效，从下一句话开始。",
+    ),
+    # 别人的话攒批（voice_batch.py 读同一片叶子）：「确定认不出」的旁人话先攒着，
+    # 安静几秒 / 点名 / 换成认得出的人说话，再合成一个事件（2026-12-21 zhp
+    # 「多句话能说在一起，避免形成多个事件」）。他、混、灰区、点名的话永不攒。
+    ConfigField(
+        "voice.batch_unknown", "别人的话攒批", "voice", "sysyaml", "boolean",
+        path="perception.stream_asr.batch_unknown", default=False,
+        restart_required=False,
+        description="旁边的人连着聊天时，把「认不出是谁」的话先攒着，安静几秒或换成认识的人说话，再合成一条消息送出——不再一句一个事件。你自己的话、混着的话、像你的灰区话、点她名的话都不攒、照旧秒到。要开着「说话人标注（声纹）」才有判断依据，它关着时这项不起作用。对所有实例生效，从下一句话开始。",
     ),
     ConfigField(
         "computer.enabled", "电脑控制总闸", "computer", "sysyaml", "boolean",

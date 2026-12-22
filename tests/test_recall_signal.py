@@ -371,7 +371,8 @@ def test_strip_envelope_anchored_inject_notice() -> None:
     text = ("[#5481 · 新消息到达 - 会话中途注入]\n"
             "⏰ 当前时间：2026-12-10 14:20\n"
             f"{body}\n"
-            "> 注：消息已自动标记为已读，不强制即时回复。")
+            )
+    assert "已自动标记为已读" not in text
     net, _etype = sig.strip_envelope(text)
     assert "新消息到达" not in net.split("💬")[0] or "💬" in net
     assert "新消息到达 - 会话中途注入" not in net
@@ -482,7 +483,7 @@ def test_extract_user_net_lines_mid_session_inject_and_plain_text() -> None:
     inject = (
         "[#5437 · 新消息到达 - 会话中途注入]\n\n⏰ 当前时间：2026-12-10 11:53 Thursday\n"
         "💬 新消息（私聊）。\n窗口：customer:zhp_voice（私聊）\n"
-        "发言：对方（zhp）：你先休息\n> 注：消息已自动标记为已读，不强制即时回复。"
+        "发言：对方（zhp）：你先休息"
     )
     out = extract_user_net_lines([{"role": "user", "content": inject}])
     assert out == ["你先休息"]
