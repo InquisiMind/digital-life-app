@@ -26,6 +26,9 @@
     命中放行；名字匹配不动（近音仍不算——放宽它只放进误触）。两个时长各有 env 回退口
   - 补送口（2026-12-12）：命中后补送云端的回看走补送口，不过云端客户端的节拍闸
     （闸一次性只放 3.1s，回看 3.4~3.6s 的最新 0.3~0.5s 曾被真丢）；活帧照旧过闸
+  - 多路错开（2026-12-18 zhp「唤醒词两路，没有其他问题就 OK」）：检测器节拍是固定周期，
+    同一段唤醒词落在哪个相位决定响不响（实录重放：一路按读音漏 0~四成，调阈值没用）；
+    KwsDetector 多开几条检测流、复位后依次错开起步，任一路响就算；会话侧接口不变
 """
 from __future__ import annotations
 
@@ -40,7 +43,7 @@ import infrastructure.perception.web_voice as web_voice
 from infrastructure.perception import web_voice as wv_mod
 from infrastructure.perception.audio_sense import standby as standby_mod
 from infrastructure.perception.audio_sense.standby import KwsDetector
-from infrastructure.perception.audio_sense.kws import KeywordHit, SherpaOnnxKWS
+from infrastructure.perception.audio_sense.kws import KeywordHit, SherpaOnnxKWS, _Lane
 from infrastructure.perception.config import PerceptionConfig
 from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.voice.floor import Holder
@@ -100,6 +103,30 @@ def cfg(tmp_path, monkeypatch):
                             stream_asr_provider="volc_sauc")
 
 
+class _InertRec:
+    """哑值守录音（2026-12-21 段起点线）：不给段起点。本文件多数用例锁的是
+    「没有段账 → 退固定回看 2s」的老路；段起点行为另有 _SegRec 两条专测。"""
+
+    def feed(self, pcm, vad, tts_active, abs_pos):
+        pass
+
+    def hit_onset(self):
+        return None
+
+
+class _SegRec:
+    """段账替身：hit_onset 返回测试给的环绝对位。"""
+
+    def __init__(self, onset):
+        self.onset = onset
+
+    def feed(self, pcm, vad, tts_active, abs_pos):
+        pass
+
+    def hit_onset(self):
+        return self.onset
+
+
 def _standby_session(cfg, pushed, kws: _FakeKws) -> WebVoiceSession:
     """真实会话进值守（kws 档在位）：VAD 恒判人声、无播报、探测器已探明。"""
     with patch.object(WebVoiceSession, "start", return_value=True):
@@ -108,6 +135,7 @@ def _standby_session(cfg, pushed, kws: _FakeKws) -> WebVoiceSession:
     session._kws = kws
     session._standby_kind = "kws"
     session._standby_ready = True
+    session._standby_rec = _InertRec()
     session.enter_silent_period(minutes=0, persist=True)
     return session
 
@@ -190,6 +218,117 @@ def test_kws_detector_adapts_bytes_and_rearms():
     assert det.feed(b"") is None
     det.rearm()
     assert fed == [(np.dtype(np.int16), 640, 7), (np.dtype(np.int16), 640, 9), "reset"]
+
+
+class _LaneStream:
+    """一条检测流替身：记下喂过几次；标了 hit 就当听到了唤醒词。"""
+
+    def __init__(self):
+        self.fed = 0
+        self.hit = False
+
+    def accept_waveform(self, rate, audio):
+        self.fed += 1
+
+
+class _LaneSpot:
+    """多检测流的 KeywordSpotter 替身：create_stream 每次给一条新流；流上标了
+    hit 就报「小满」；reset_stream 清掉命中并计数。"""
+
+    def __init__(self):
+        self.streams = []
+        self.resets = 0
+
+    def create_stream(self):
+        s = _LaneStream()
+        self.streams.append(s)
+        return s
+
+    def is_ready(self, stream):
+        return False
+
+    def decode_stream(self, stream):
+        pass
+
+    def get_result(self, stream):
+        return "小满" if stream.hit else ""
+
+    def reset_stream(self, stream):
+        self.resets += 1
+        stream.hit = False
+
+
+def test_kws_wrapper_multi_lane_staggers_start_and_reports_any_lane():
+    """多路错开（2026-12-18 zhp「唤醒词两路，没有其他问题就 OK」）：模型一份、
+    检测流多条；复位后第 i 路晚起步 i×(节拍周期/路数)；每一帧每一路都喂；
+    任一路命中就报，只复位命中的那条；reset 全部复位并重新错开。
+
+    Why: 检测器节拍固定周期，同一段唤醒词落在哪个相位决定响不响——一路漏检
+    是相位碰运气（实录 7 次成功唤醒的录音按线上 40ms 一帧重放 427 个相位：
+    一路漏 11.7%，三路 0.9%；见 voice/settings.py STANDBY_KWS_STREAMS 注）。"""
+    spot = _LaneSpot()
+    det = SherpaOnnxKWS.__new__(SherpaOnnxKWS)
+    det._kws = spot
+    det._stream = spot.create_stream()
+    det._last_result = ""
+    det._lanes = [_Lane(spot.create_stream()) for _ in range(2)]
+    det._stagger()
+    assert det.streams == 3
+    frame = np.zeros(640, dtype=np.int16)                 # 1280 字节 = 40ms
+    step_b = SherpaOnnxKWS.BEAT_S / 3 * SherpaOnnxKWS._BYTES_PER_S     # 0.533s
+    first_fed = [-(-int(i * step_b) // frame.nbytes) for i in range(3)]  # 让过的按整帧算
+    assert step_b / 32000 <= first_fed[1] * 0.04 < step_b / 32000 + 0.04
+    n = 50                                                 # 2s：三路都起过步
+    assert all(det.feed(frame) is None for _ in range(n))
+    assert [s.fed for s in spot.streams] == [n - f for f in first_fed]
+    spot.streams[2].hit = True                             # 第 3 路听到唤醒词
+    assert det.feed(frame).keyword == "小满"
+    assert spot.resets == 1                                # 只复位命中的那条
+    for _ in range(10):
+        assert det.feed(frame) is None                     # 同一次命中不重复报；三路照常每帧都喂
+    assert [s.fed for s in spot.streams] == [n + 11 - f for f in first_fed]
+    det.reset()
+    assert spot.resets == 4
+    base = [s.fed for s in spot.streams]
+    for _ in range(40):                                    # 1.6s：三路都重新起过步
+        det.feed(frame)
+    assert [s.fed - b for s, b in zip(spot.streams, base)] == [40 - f for f in first_fed]   # 重新错开，起点同上
+
+
+def test_build_kws_detector_opens_configured_streams(tmp_path, monkeypatch):
+    """构建时按路数开检测流：env DIGITAL_LIFE_STANDBY_KWS_STREAMS 覆盖，非法值
+    回缺省，夹在 1~4；显式 streams 优先。模型只建一份。"""
+    model = tmp_path / "kws-model"
+    model.mkdir()
+    (model / "tokens.txt").write_text("x\niǎo\nm\nǎn\n", encoding="utf-8")
+    made = []
+
+    class _Spot:
+        def __init__(self, model_dir, kf, *, keywords_threshold, streams=1):
+            made.append((keywords_threshold, streams))
+
+        def feed(self, samples):
+            return None
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(standby_mod, "default_model_dir", lambda: model)
+    monkeypatch.setattr(standby_mod, "kws_keywords_path",
+                        lambda md, words: tmp_path / "keywords.txt")
+    monkeypatch.setattr("infrastructure.perception.audio_sense.kws.SherpaOnnxKWS", _Spot)
+    default = int(voice_settings.STANDBY_KWS_STREAMS)
+    for env, want in (("3", 3), ("0", 1), ("9", 4), ("abc", default), (None, default)):
+        if env is None:
+            monkeypatch.delenv("DIGITAL_LIFE_STANDBY_KWS_STREAMS", raising=False)
+        else:
+            monkeypatch.setenv("DIGITAL_LIFE_STANDBY_KWS_STREAMS", env)
+        made.clear()
+        det = standby_mod.build_kws_detector("iid", ["小满"], threshold=0.25)
+        assert det is not None and made == [(0.25, want)]      # 一次构造 = 一份模型
+    made.clear()
+    standby_mod.build_kws_detector("iid", ["小满"], threshold=0.25, streams=1)
+    assert made == [(0.25, 1)]
 
 
 # ── 选型 ───────────────────────────────────────────────────────────────────
@@ -331,6 +470,36 @@ def test_kws_hit_switches_to_dialog_and_replays_wake_utterance(cfg, monkeypatch)
     assert bytes(cloud.fed) == ring[start:]
     assert session._stream_zero_ring_byte == start
     assert session._closed_onset_ring_pos is None
+
+
+def test_kws_hit_replays_from_the_recorded_segment_start(cfg, monkeypatch):
+    """值守录音记了段账：命中回放从「这句话所在段的起点」起，不再固定回看 2s
+    （zhp 2026-12-19「转写的时候，基于前面的 vad 分段还是啥的做分割」）——
+    整句进云端核对，不再只有名字前两秒。"""
+    monkeypatch.setenv("ASR_STANDBY_KWS_VERIFY", "off")
+    pushed: list = []
+    kws = _FakeKws(hit_after=301)
+    session = _standby_session(cfg, pushed, kws)
+    session._standby_rec = _SegRec(250 * FRAME_B)       # 这句话的段从第 250 帧起
+    with patch.object(session, "_kick_reopen", lambda: None):
+        for i in range(301):
+            session.feed_pcm(_frame(i))
+    assert session._closed_onset_ring_pos == 250 * FRAME_B   # 段起点，不是回看 2s
+
+
+def test_kws_hit_replay_falls_back_when_segment_point_left_the_ring(cfg, monkeypatch):
+    """段账给的位已不在环里（比如段早被 120s 环窗淘汰）→ 退固定回看，
+    不能拿一个够不着的位当回放起点。"""
+    monkeypatch.setenv("ASR_STANDBY_KWS_VERIFY", "off")
+    pushed: list = []
+    kws = _FakeKws(hit_after=301)
+    session = _standby_session(cfg, pushed, kws)
+    session._standby_rec = _SegRec(10 ** 12)            # 远超环窗的位
+    with patch.object(session, "_kick_reopen", lambda: None):
+        for i in range(301):
+            session.feed_pcm(_frame(i))
+    ring_end = 301 * FRAME_B
+    assert session._closed_onset_ring_pos == ring_end - BACK_B
 
 
 def test_kws_hit_replays_inside_open_stream_without_reopen(cfg, monkeypatch):
