@@ -105,7 +105,9 @@
               <el-tag size="small" :type="row.type === 'dm' ? 'success' : 'info'" effect="plain">
                 {{ row.type === 'dm' ? '私聊' : row.type === 'group' ? '群' : '会话' }}
               </el-tag>
-              <span style="font-size: 13px;">{{ row.name || '(未命名)' }}</span>
+              <!-- dm 窗口名跟着联系人走（2026-12-22：快照名是落账当时的显示名，
+                   联系人有真名后旧快照「对方/未知说话人」会顶着不换） -->
+              <span style="font-size: 13px;">{{ (row.type === 'dm' && row.contact_name) ? row.contact_name : (row.name || '(未命名)') }}</span>
             </div>
             <div v-if="row.notes" class="brand-sub" style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">
               {{ row.notes }}

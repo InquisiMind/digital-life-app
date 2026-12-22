@@ -222,6 +222,43 @@ def test_merge_moves_window_foreign_keys(temp_db):
     assert row["contact_id"] == tgt["id"]
 
 
+# ── 群窗口不绑人（2026-12-22 zhp：内部群绑着 agent 联系人，显示名联系人
+#    优先，群名被顶成「小力」成了「一个人的群聊」）────────────────────────
+
+def test_group_window_never_binds_contact(temp_db):
+    """写入守卫：群窗口落账带 contact_id 也不落库（成员多人，人不绑群）。"""
+    from domain.contacts import get_or_create_stub, list_chats
+    stub = get_or_create_stub("voice", "zhp", kind="human")
+    upsert_chat("app:group:demo", name="内部群", chat_type="group",
+                contact_id=stub["id"])
+    row = next(c for c in list_chats() if c["chat_id"] == "app:group:demo")
+    assert row["contact_id"] == "" and row["contact_name"] == ""
+    assert row["name"] == "内部群"
+
+
+def test_existing_group_binding_gets_cleaned(temp_db, monkeypatch):
+    """存量清洗：历史数据里已绑人的群行，下次启动（ensure_schema）清空。"""
+    import sqlite3
+
+    from domain.contacts import ensure_schema, list_chats, store
+    from infrastructure.config import get_runtime_state_db_path
+    ensure_schema()  # 先建表，绕过写入守卫直接塞一条历史坏数据
+    conn = sqlite3.connect(str(get_runtime_state_db_path()))
+    try:
+        conn.execute(
+            "INSERT INTO chats (chat_id, name, type, updated_at, contact_id) "
+            "VALUES ('app:group:bad', '内部群', 'group', '2026-01-01', 'stale-id')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # ensure_schema 有进程级缓存，重置模拟「引擎重启后首跑」——清洗发生在下次启动
+    monkeypatch.setattr(store, "_SCHEMA_READY", set())
+    ensure_schema()
+    row = next(c for c in list_chats() if c["chat_id"] == "app:group:bad")
+    assert row["contact_id"] == "" and row["contact_name"] == ""
+
+
 # ── 出厂配套：首建实例自动配马仔+内部群（2026-11-09 zhp 拍板）─────────────
 
 def test_provision_first_minion_full_set(tmp_path, monkeypatch):

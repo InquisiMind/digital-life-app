@@ -778,3 +778,21 @@ def test_instance_event_templates_api(isolated_project, app_with_one_instance):
     asyncio.run(put_instance_event_template(_make_request(
         "PUT", f"/api/app/instances/{iid}/event-templates/message",
         payload={"prompt": ""}, match_info={"instance_id": iid, "type_id": "message"})))
+
+
+def test_conversations_group_carries_members(isolated_project, app_with_one_instance):
+    """侧栏拼群头像：GET /api/app/conversations 的群会话项带成员名单（编号 + 名字），条数和 members_n 一致。"""
+    from application.api.app_config_routes import get_conversations
+    from domain.app_groups import create_group
+
+    iid = app_with_one_instance
+    create_group(name="测试群", members=[iid], creator=iid)
+    resp = asyncio.run(get_conversations(_make_request("GET", "/api/app/conversations")))
+    data = json.loads(resp.text)
+    groups = [c for c in data["conversations"] if c["type"] == "group"]
+    assert len(groups) == 1
+    assert groups[0]["members_n"] == 1
+    assert groups[0]["members"] == [{"id": iid, "name": "alpha"}]
+    direct = [c for c in data["conversations"] if c["type"] == "direct"]
+    assert [c["id"] for c in direct] == [iid]          # 单聊项不带 members，形状不变
+    assert all("members" not in c for c in direct)

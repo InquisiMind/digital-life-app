@@ -30,12 +30,16 @@ logger = logging.getLogger(__name__)
 # 不要裸比常量——存量行与存量档案才会被正确放行补名）。
 UNKNOWN_SPEAKER_NAME = "说话人"
 LEGACY_UNKNOWN_SPEAKER_NAMES = ("未知说话人",)
+# 「其他说话人」（2026-12-18 zhp：不是我说的话标「其他说话人」）——说的是「不是我」，
+# 不是哪一个人的名字：联系人补名同样不能把它当真名写进去。
+OTHER_SPEAKER_NAME = "其他说话人"
 
 
 def is_placeholder_speaker_name(name: str | None) -> bool:
-    """说话人占位名判定（含历史措辞）：占位不是名字，补名/写名守卫用它。"""
+    """说话人占位名判定（含历史措辞和「其他说话人」）：占位不是名字，补名/写名守卫用它。"""
     n = str(name or "").strip()
-    return not n or n == UNKNOWN_SPEAKER_NAME or n in LEGACY_UNKNOWN_SPEAKER_NAMES
+    return (not n or n == UNKNOWN_SPEAKER_NAME or n in LEGACY_UNKNOWN_SPEAKER_NAMES
+            or n == OTHER_SPEAKER_NAME)
 
 
 def _state_db_path() -> Path:
@@ -181,6 +185,13 @@ def ensure_schema() -> None:
                   )
                 """
             )
+        except sqlite3.Error:
+            pass
+        # 群窗口不绑人（2026-12-22 zhp）：历史数据里群行可能挂着联系人
+        # （内部群→小力，显示名联系人优先被顶成「一个人的群聊」），存量清洗。
+        # 幂等：每次 ensure_schema 都跑，群行 contact_id 恒为空。
+        try:
+            conn.execute("UPDATE chats SET contact_id = '' WHERE type = 'group' AND contact_id != ''")
         except sqlite3.Error:
             pass
         # ── contact_ids 唯一性防线：同一 (platform, platform_id) 只能挂一个联系人。
@@ -778,6 +789,11 @@ def upsert_chat(chat_id: str, name: str = "", chat_type: str = "",
         _type = ""  # 未知类型留空（中性），绝不猜
     _notes = "" if notes is None else notes.strip()
     _ct = (contact_id or "").strip()
+    if _type == "group":
+        # 群窗口不绑人（成员多人）——2026-12-22 zhp：内部群身上曾挂着 agent
+        # 联系人，显示名联系人优先，群名被顶成「小力」成了「一个人的群聊」。
+        # 写入守卫：群行一律不落 contact_id，历史坏数据由 ensure_schema 清洗。
+        _ct = ""
     ensure_schema()
     conn = sqlite3.connect(str(_state_db_path()))
     try:

@@ -20,6 +20,7 @@
 """
 from domain.contacts.store import (
     LEGACY_UNKNOWN_SPEAKER_NAMES,
+    OTHER_SPEAKER_NAME,
     UNKNOWN_SPEAKER_NAME,
     ensure_schema,
     is_placeholder_speaker_name,
@@ -53,6 +54,7 @@ from domain.contacts.store import (
 __all__ = [
     "UNKNOWN_SPEAKER_NAME",
     "LEGACY_UNKNOWN_SPEAKER_NAMES",
+    "OTHER_SPEAKER_NAME",
     "is_placeholder_speaker_name",
     "ensure_schema",
     "list_contacts",

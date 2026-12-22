@@ -888,28 +888,31 @@ async def put_system_model_defaults(request: web.Request) -> web.Response:
 async def get_computer_status(request: web.Request) -> web.Response:
     """GET /api/app/computer/status —— 电脑控制能力状态（2026-11-10 系统设置配置面）。
 
-    返回总闸（config/local.yaml computer.enabled）+ TCC 权限实测（纯预检不弹
-    授权窗）+ 工具清单与风险档位。设置页「电脑控制」卡消费。"""
+    2026-12-21 老七件套下线后改为报 desktopctl 模块的状态：模块是否注册
+    （mcp.servers 有无 desktopctl 条目）+ TCC 权限实测（纯预检不弹授权窗）
+    + 工具清单与风险档位。设置页「电脑控制」卡消费。"""
     import yaml as _yaml
 
-    from domain.lifecycle.wake import computer_enabled
-    from infrastructure.computer.driver import accessibility_trusted, screen_recording_trusted
+    from infrastructure.computer import permissions
     from infrastructure.computer import sc_picker
     from infrastructure.config import get_system_config_path
 
-    enabled = computer_enabled()
+    # 模块开关 = 系统配置 mcp.servers 里有无 desktopctl 条目（总闸同语义：
+    # 删条目 = 整组工具下线；模块机制"橙色停用"同模型）
+    enabled = False
     try:
         p = get_system_config_path()
-        raw = str(((_yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("computer") or {}).get("enabled"))
-        explicit = raw.lower() not in ("", "0", "false", "no", "off") if raw else True
+        servers = ((_yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("mcp") or {}).get("servers") or {}
+        enabled = "desktopctl" in (servers or {})
     except Exception:
-        explicit = True
+        enabled = False
     return web.json_response({
         "enabled": enabled,
-        "explicit_enabled": explicit,
+        "explicit_enabled": enabled,
+        "module": "desktopctl",
         "tcc": {
-            "screen_recording": bool(screen_recording_trusted()),
-            "accessibility": bool(accessibility_trusted()),
+            "screen_recording": bool(permissions.screen_recording_trusted()),
+            "accessibility": bool(permissions.accessibility_trusted()),
         },
         # macOS 15/26 新授权模型：系统设置开关不可用 → 选屏面板（面板即授权）
         "sc_picker": {
@@ -918,10 +921,11 @@ async def get_computer_status(request: web.Request) -> web.Response:
             "presenting": bool(sc_picker.presenting()),
         },
         "tools": {
-            "computer_screenshot": "readonly", "computer_list_windows": "readonly",
-            "computer_click": "execute", "computer_type": "execute",
-            "computer_key": "execute", "computer_scroll": "execute",
-            "computer_activate_window": "execute",
+            "mcp_desktopctl_screenshot": "readonly",
+            "mcp_desktopctl_list_windows": "readonly",
+            "mcp_desktopctl_click": "execute", "mcp_desktopctl_type": "execute",
+            "mcp_desktopctl_key": "execute", "mcp_desktopctl_scroll": "execute",
+            "mcp_desktopctl_activate_window": "execute",
         },
     })
 
@@ -934,16 +938,14 @@ async def post_computer_request_permissions(request: web.Request) -> web.Respons
     系统设置列表里找（换签名后旧残骸条目极易勾错，2026-11-14 实案）。
     幂等：已授权的系统不弹、直接回 already=true。
     """
-    from infrastructure.computer.driver import (
-        accessibility_request, accessibility_trusted,
-        screen_recording_request, screen_recording_trusted,
-    )
-    screen_already = screen_recording_trusted()
-    ax_already = accessibility_trusted()
+    from infrastructure.computer import permissions
+
+    screen_already = permissions.screen_recording_trusted()
+    ax_already = permissions.accessibility_trusted()
     if not screen_already:
-        screen_recording_request()
+        permissions.screen_recording_request()
     if not ax_already:
-        accessibility_request()
+        permissions.accessibility_request()
     return web.json_response({
         "ok": True,
         "screen_recording": {"already": screen_already, "requested": not screen_already},
@@ -956,7 +958,7 @@ async def post_computer_screen_consent(request: web.Request) -> web.Response:
     """POST /api/app/computer/screen-consent —— 弹系统选屏面板（2026-11-12）。
 
     macOS 15/26 屏幕录制新模型：面板本身就是授权，用户选「整个屏幕」后
-    选屏流建立，computer_screenshot 即可用。幂等：已有流不重复弹。"""
+    选屏流建立，desktopctl 的 screenshot 即可用。幂等：已有流不重复弹。"""
     from infrastructure.computer import sc_picker
 
     try:
@@ -991,6 +993,105 @@ async def get_attachment_raw(request: web.Request) -> web.Response:
         "Content-Type": att.mime or "application/octet-stream",
         "Cache-Control": "no-store",
     })
+
+
+_IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+
+
+def _resolve_workspace_image(path: str) -> Path:
+    """md 内联图片路径白名单三关校验（2026-12-22 md 内联图片改制）。
+
+    返回消解后的绝对路径；不满足任一关抛 HTTPBadRequest(403)/HTTPNotFound(404)，
+    不做任何兜底放宽（FR-032：页面绝不按 path 自行请求，授权只在服务端）。
+    三关：①resolve() 后必须落在 workspaces/ 根内（消解软链/.. 穿越）；②图片
+    扩展名；③文件真实存在。
+    """
+    if not path or "\x00" in path:
+        raise web.HTTPBadRequest(text="bad path")
+    raw = Path(path)
+    if not raw.is_absolute():
+        raw = _project_root() / raw
+    try:
+        resolved = raw.resolve()
+        root = (_project_root() / "workspaces").resolve()
+        resolved.relative_to(root)
+    except (ValueError, OSError):
+        raise web.HTTPForbidden(text="path outside workspaces")
+    if resolved.suffix.lower() not in _IMG_EXTS:
+        raise web.HTTPForbidden(text="not an image file")
+    if not resolved.is_file():
+        raise web.HTTPNotFound(text="file not found")
+    return resolved
+
+
+async def post_attachment_resolve(request: web.Request) -> web.Response:
+    """POST /api/app/attachments/resolve —— md 内联本地图片路径 → 附件 url。
+
+    body: {path, instance_id?}。路径过 _resolve_workspace_image 三关白名单后，
+    按 sha 去重登记进附件表（source="local"），回标准 raw 端点 url——页面只
+    消费 url，不按 path 拼地址。instance_id 缺省落当前默认实例（与 app 路由
+    同一鉴权面，无新增免鉴权口子）。
+    """
+    import os as _os
+
+    from infrastructure.persistence.instance.attachments import (
+        attachments_dir,
+        mime_from_ext,
+        register_attachment,
+    )
+
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="bad json")
+    path = (data or {}).get("path") or ""
+    try:
+        target = _resolve_workspace_image(path)
+    except web.HTTPException as e:
+        logger.info("md 内联图片 resolve 拒绝：%s（%s）", path, e.reason)
+        raise
+    ext = target.suffix.lower().lstrip(".")
+    mime = mime_from_ext(ext)
+    sha = _att_sha256(target)
+    iid = (data or {}).get("instance_id") or _default_attachment_instance()
+    dest = attachments_dir(iid) / f"{sha[:16]}.{ext}"
+    if not dest.exists():
+        import shutil as _sh
+
+        _sh.copy2(target, dest)
+    att = register_attachment(
+        instance_id=iid, source="local", source_key=str(target),
+        mime=mime, local_path=str(dest), size_bytes=target.stat().st_size,
+        sha256=sha,
+    )
+    return web.json_response({
+        "ok": True,
+        "attachment_id": att.attachment_id,
+        "url": "/api/app/attachments/" + _quote_id(att.attachment_id) + "/raw",
+        "name": target.name,
+        "kind": "image",
+    })
+
+
+def _quote_id(s: str) -> str:
+    from urllib.parse import quote
+    return quote(s, safe="")
+
+
+def _att_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _default_attachment_instance() -> str:
+    from infrastructure.config import get_app_instance_id
+
+    return get_app_instance_id()
 
 
 async def test_model_config(request: web.Request) -> web.Response:
@@ -1379,6 +1480,8 @@ def add_app_config_routes(app) -> None:
     app.router.add_post("/api/app/computer/request-permissions", post_computer_request_permissions)
     app.router.add_post("/api/app/computer/screen-consent", post_computer_screen_consent)
     app.router.add_get("/api/app/attachments/{attachment_id}/raw", get_attachment_raw)
+    # md 内联本地图片 resolve（2026-12-22：md 写本地路径即可出图，服务端白名单校验）
+    app.router.add_post("/api/app/attachments/resolve", post_attachment_resolve)
     app.router.add_get("/api/app/instances/{instance_id}/event-subscriptions", get_event_subscriptions)
     app.router.add_put("/api/app/instances/{instance_id}/event-subscriptions", put_event_subscriptions)
     app.router.add_get("/api/app/conversations", get_conversations)
@@ -1529,6 +1632,7 @@ async def get_conversations(request: web.Request) -> web.Response:
                 "id": g.get("gid") or "",
                 "name": g.get("name") or "",
                 "members_n": len(members),
+                "members": _group_members_view(g),   # 成员名单（id + 名字）：侧栏拼群头像用（2026-12-18）
                 "last_text": (f"{who}：{lm.get('text') or ''}" if who
                               else lm.get("text") or "")[:60],
                 "last_at": lm.get("created_at") or g.get("created_at") or "",
