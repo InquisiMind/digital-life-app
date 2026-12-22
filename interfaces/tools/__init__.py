@@ -64,12 +64,20 @@ _PRUNED_TOOLS = {
     "send_group_message", "send_team_message", "sense_employee_catalog",
     "group_todo_create", "group_todo_list", "group_todo_update",
     "group_file_list", "group_file_read", "group_file_write",
-    # 项目栈：调用极少（≤27），产品无此场景
-    "project_bootstrap", "project_complete", "project_deliver", "project_info",
-    "project_todo", "project_todo_create", "project_todo_list", "project_todo_update",
-    "project_file_list", "project_file_read", "project_file_write",
-    "resume_project", "suspend_project", "sense_projects", "sense_project_detail",
-    "sense_project_todos", "sense_project_peers", "task_from_deliverable",
+    # 项目栈：11-10 按「调用极少，产品无此场景」整域裁剪——判据已被咨询服务
+    # 平台推翻（2026-12-22 生产实证：协作原语就是服务型的唯一工具面，PM 靠
+    # terminal 直写数据库硬撑）。以下 12 件协作原语恢复注册（def yaml 全线
+    # 声明、collab_tools 注册 service_only、授权走 apply_role_face）：
+    # sense_project_peers / send_chat_message / deliver_to_shared（12-22 上午
+    # 已恢复）/ project_file_list-read-write / project_todo_create-list-update /
+    # suspend_project / resume_project / project_complete。
+    # 其余 instance 侧项目栈（project_bootstrap/project_deliver/project_info/
+    # project_todo/sense_projects/sense_project_detail/sense_project_todos/
+    # task_from_deliverable）无 def 声明，维持裁剪。
+    "project_bootstrap", "project_deliver", "project_info",
+    "project_todo",
+    "sense_projects", "sense_project_detail",
+    "sense_project_todos", "task_from_deliverable",
     # 自我文本细分口：write_file 万能口 1078 次在用，细分读写 12 件全零
     "update_context", "update_rules", "update_scratchpad",
     "write_diary", "sense_context", "sense_rules", "sense_scratchpad",

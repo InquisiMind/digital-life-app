@@ -8,11 +8,27 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from infrastructure.config import get_project_root
+
+
+def _load_business_collab_tools() -> bool:
+    """装载业务层协作工具（注册副作用）。business/ 是 gitignore 的部署副本，
+    可能不在 .venv 安装面里——按本文件位置推仓库根入 path；干净基座检出
+    没有它时返回 False（调用方按「业务层不在」跳过对应断言）。"""
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "business" / "consulting" / "collab_tools.py").is_file():
+        return False
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import business.consulting.collab_tools  # noqa: F401 — 注册副作用
+
+    return True
 
 
 def _iter_def_tool_faces():
@@ -31,6 +47,7 @@ def test_def_tool_declarations_resolve_in_registry():
     from interfaces.tools import ensure_loaded
 
     ensure_loaded()
+    has_business = _load_business_collab_tools()
     from interfaces.tools.registry import registry
 
     unresolved = []
@@ -39,6 +56,15 @@ def test_def_tool_declarations_resolve_in_registry():
             if name.startswith("mcp_") or name == "web_search":
                 continue  # 外部配置门控类：未配置时按设计不注册
             if registry.get_schema(name) is None:
+                if not has_business and name in {
+                    # 业务层 collab_tools 独供的协作原语（网关启动时激活；
+                    # 基座干净检出没有 business/，跳过不判）
+                    "sense_project_peers", "send_chat_message", "deliver_to_shared",
+                    "project_file_list", "project_file_read", "project_file_write",
+                    "project_todo_create", "project_todo_list", "project_todo_update",
+                    "suspend_project", "resume_project", "project_complete",
+                }:
+                    continue
                 unresolved.append(f"{def_id}: {name}")
     assert not unresolved, (
         "以下工具在 def 工具面中声明，但注册表中不存在"
@@ -75,7 +101,7 @@ def test_core_manifest_modules_register_tools():
     names = registry.get_all_tool_names()
     for marker, sample in (
         ("domain.todos.tools", "todo"),
-        ("domain.project.tools", "project_todo_"),
+        ("domain.project.tools", "project_todo"),
         ("interfaces.tools.terminal_tool", "terminal"),
         ("interfaces.tools.skills_tool", "skill_"),
     ):
@@ -97,11 +123,36 @@ def test_pruned_tools_stay_deregistered():
     from interfaces.tools.registry import registry
 
     names = set(registry.get_all_tool_names())
-    sample = {"send_chat_message", "create_work_group", "write_diary",
+    sample = {"deliver_group_file", "group_todo_create", "send_team_message",
+              "create_work_group", "write_diary",
               "sense_daily", "manage_work", "revise_memory", "recall_entity"}
     assert sample <= set(_PRUNED_TOOLS), "裁剪样本名不在清单——清单被漂移"
     leaked = sample & names
     assert not leaked, f"已裁工具重新出现在注册表: {sorted(leaked)}"
+
+
+def test_collab_primitives_stay_registered():
+    """正向哨兵（2026-12-22 哑嘴事故同根第二刀）：协作原语是服务型的唯一
+    工具面——12-22 生产实案 project_todo_*/project_file_* 整栈被裁，流水线
+    靠 terminal 直写数据库硬撑。这批名字只由业务层 collab_tools 注册（网关
+    启动激活），测试显式装载；基座裁剪清单不得再吞它们。"""
+    from interfaces.tools import ensure_loaded, _PRUNED_TOOLS
+
+    collab = {"sense_project_peers", "send_chat_message", "deliver_to_shared",
+              "project_file_list", "project_file_read", "project_file_write",
+              "project_todo_create", "project_todo_list", "project_todo_update",
+              "suspend_project", "resume_project", "project_complete"}
+    leaked = collab & set(_PRUNED_TOOLS)
+    assert not leaked, f"协作原语被裁剪清单吞掉: {sorted(leaked)}"
+
+    ensure_loaded()
+    if not _load_business_collab_tools():
+        pytest.skip("business 层部署副本不在（基座干净检出）")
+    from interfaces.tools.registry import registry
+
+    names = set(registry.get_all_tool_names())
+    missing = collab - names
+    assert not missing, f"协作原语未注册: {sorted(missing)}"
 
 
 # 已知刻意不接进任何场景集的 toolset（在所有唤醒路径都不可见）。
