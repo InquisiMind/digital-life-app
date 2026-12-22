@@ -51,6 +51,13 @@ def sweep_instance_events(db_path: Path, retention_days: int) -> int:
     cutoff = (now_dt() - timedelta(days=retention_days)).isoformat(timespec="seconds")
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
+        # 没有 events 表的库（只存会话/消息的布局）直接跳过——否则每轮各抛一张
+        # "no such table" 堆栈进主日志，是纯噪音
+        has_events = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone()
+        if not has_events:
+            return 0
         cur = conn.execute(
             "DELETE FROM events "
             "WHERE consumed_at IS NOT NULL AND consumed_at < ?",

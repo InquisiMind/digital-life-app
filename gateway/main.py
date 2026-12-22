@@ -89,7 +89,7 @@ def _setup_logging(instance_id: str = "") -> None:
     stream_handler.setFormatter(formatter)
     root.addHandler(stream_handler)
 
-    # 2) 主日志文件 — 每 1 天 rotate，保留 1 份历史（共 2 天：今天 + 昨天）
+    # 2) 主日志文件 — 每 1 天 rotate，超保留窗自动删（缺省 7 天，env LOG_RETENTION_DAYS）
     # 路径必须显式按 instance_id 解析：
     #   - instance 子进程 → apps/{id}/data/var/logs/digital-life.log（per-instance 审计）
     #   - master 进程     → 项目根 var/logs/digital-life.log（项目级审计）
@@ -97,8 +97,8 @@ def _setup_logging(instance_id: str = "") -> None:
     # 结果 3 个子进程的 logger 全绑到 zero 的文件 —— alpha/beta 的实例日志自启动起从未被打开。
     # master 必须避开 per-instance 路径（和 _var_run_dir / PID 文件那条同款姿势）。
     try:
-        from logging.handlers import TimedRotatingFileHandler
         from infrastructure.config import get_instance_data_dir
+        from infrastructure.scheduler import log_gc
         if instance_id:
             data_dir = get_instance_data_dir(instance_id)
             log_dir = data_dir / "var" / "logs"
@@ -106,16 +106,12 @@ def _setup_logging(instance_id: str = "") -> None:
             log_dir = _project_root() / "var" / "logs"
         log_path = log_dir / "digital-life.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = TimedRotatingFileHandler(
-            str(log_path),
-            when="midnight",      # 每天 0 点 UTC rotate
-            interval=1,           # 每天 1 次
-            backupCount=1,        # 保留 1 份历史（昨天）= 总共 2 天
-            encoding="utf-8",
-            utc=True,
-        )
+        # handler 的构造统一收在 log_gc（2026-12-17）：此前这里只把 suffix 改成
+        # "%Y-%m-%d.log"，extMatch 没跟着改，backupCount 从没删过东西；保留窗与
+        # 捕获日志的清理共用 LOG_RETENTION_DAYS 一个旋钮。
+        keep_days = log_gc.retention_days()
+        file_handler = log_gc.make_daily_file_handler(log_path, keep_days=keep_days)
         file_handler.setFormatter(formatter)
-        file_handler.suffix = "%Y-%m-%d.log"
         root.addHandler(file_handler)
     except Exception:
         # fall back: 仅 stdout

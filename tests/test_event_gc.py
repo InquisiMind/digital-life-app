@@ -96,3 +96,18 @@ def test_sweep_app_events_swallows_per_instance_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(eg, "sweep_instance_events", _boom)
     instances, removed = eg.sweep_app_events(tmp_path / "apps")
     assert instances == 1 and removed >= 1
+
+
+def test_sweep_skips_db_without_events_table(tmp_path, caplog):
+    """没有 events 表的库静默跳过——不该每轮抛一张 "no such table" 堆栈进日志。"""
+    db = tmp_path / "apps" / "legacy" / "data" / "state.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.execute("INSERT INTO messages (body) VALUES ('keep')")
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level("WARNING", logger="scheduler.event_gc"):
+        assert sweep_instance_events(db, retention_days=7) == 0
+    assert caplog.text == ""

@@ -83,3 +83,43 @@ def test_budget_bypass_does_not_report(alert_db, monkeypatch):
     ok, _, _ = should_allow_wake("message", "iid-x")
     assert ok is True
     assert alert_db.recent_alerts(max_age_s=3600) == []
+
+
+def test_test_run_never_writes_the_real_ledger(tmp_path, monkeypatch):
+    """在真机数据根里跑测试（cwd = 真机根）时，假实例的告警不许进真实账本
+    （2026-12-18 17:26：值守三类 16 条上了真机的告警条）。pytest 跑测试时
+    自带 PYTEST_CURRENT_TEST，没指定 L4_HOME 就落临时目录。"""
+    import os
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    from infrastructure.observability import alerts
+    monkeypatch.delenv("L4_HOME", raising=False)
+    monkeypatch.chdir(tmp_path)                       # 冒充「工作目录 = 数据根」
+    assert os.environ.get("PYTEST_CURRENT_TEST")      # 这条测试本身就在 pytest 里
+    assert not (tmp_path / "data" / "alerts.db").exists()
+
+    kind = "tts_failed_from_test_run"
+    alerts.report_alert(kind, "测试里造的告警", "iid-x")
+    assert not (tmp_path / "data").exists()           # 工作目录下没被写
+    out = [a for a in alerts.recent_alerts(max_age_s=60) if a["kind"] == kind]
+    assert out and out[0]["instance_id"] == "iid-x"   # 落在临时账本里，读得到
+
+    conn = sqlite3.connect(str(alerts._db_path()))
+    conn.execute("DELETE FROM alerts WHERE kind = ?", (kind,))
+    conn.commit()
+    conn.close()
+    assert alerts._db_path().is_relative_to(Path(tempfile.gettempdir()))
+
+
+def test_ledger_location_outside_tests(tmp_path, monkeypatch):
+    """不在测试里（或测试里指定了位置）时，账本位置和以前一样：
+    L4_HOME 优先，其次工作目录。"""
+    from infrastructure.observability import alerts
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("L4_HOME", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert alerts._db_path() == tmp_path / "data" / "alerts.db"
+    monkeypatch.setenv("L4_HOME", str(tmp_path / "home"))
+    assert alerts._db_path() == tmp_path / "home" / "data" / "alerts.db"
