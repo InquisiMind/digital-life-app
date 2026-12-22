@@ -17,6 +17,8 @@ zhp 四关标准（memory: frontend-screenshot-review）落到一条命令：
   ... --attach http://127.0.0.1:8765                              # 附着已有引擎
   ... --drawer                                                    # +⑥执行过程门
   ... --mode                                                      # +⑦模式切换门
+  ... --dup                                                       # +⑧单气泡门（TA 回复不双画）
+  ... --label                                                     # +⑨话语标注门（是我/混/不是我）
   ... --keep                                                      # 调试：引擎不杀
 """
 from __future__ import annotations
@@ -835,6 +837,290 @@ def mode_gate(page, base: str) -> None:
 
 
 # ── 主流程 ────────────────────────────────────────────────
+# ── ⑧单气泡门（2026-12-17 双渲染根治）：TA 回复的两个来路只画一次 ────────────────
+def _bub_count(page, text: str) -> int:
+    """消息区里正文恰好等于 text 的 TA 气泡数——认领对了恒为 1。"""
+    return int(page.evaluate(
+        "t=>[...document.querySelectorAll('.msg.agent .bub')].filter(b=>b.textContent===t).length",
+        text))
+
+
+def _append_out_rows(root: Path, rows: list[tuple[str, str]]) -> None:
+    """给每个实例的通道账本（messages.db）追加 voice 通道 out 行。
+
+    rows=(text, ts)。页面自动选中的实例不确定——逐库都落，断言按文本定位、与实例
+    无关。引擎在跑时直写安全：读侧每请求新连接（同 seed_rich_rows）。
+    """
+    import sqlite3
+
+    for app_dir in sorted((root / "apps").iterdir()):
+        db = app_dir / "data" / "messages.db"
+        if not (app_dir.is_dir() and db.exists()):
+            continue
+        conn = sqlite3.connect(str(db), timeout=5)
+        try:
+            for text, ts in rows:
+                # msg_ref 必须逐行唯一（UNIQUE(source, msg_ref) 签收约束）
+                conn.execute(
+                    "INSERT INTO messages (ts, direction, source, chat_id, sender_name, text,"
+                    " msg_ref, attachments_json, platform, chat_type, meta_json, format)"
+                    " VALUES (?, 'out', 'e2e:dup', 'customer:zhp_voice', '小满', ?, ?, '[]',"
+                    " 'voice', 'dm', '', '')",
+                    (ts, text, f"e2e-dup-{time.time_ns()}"))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def dup_gate(page, base: str, root: Path) -> None:
+    """⑧单气泡门：TA 的一条回复有实时事件、账本投影两个来路，谁先到都只画一次。
+
+    真机事故（2026-12-17 18:13）：页面整页重载后壳里的语音会话还在跑、hello 不再
+    来，页面停在"没在会话中"——投影走离线分支把 out 行再画一遍，叠在 agent_reply
+    的实时气泡上=同一条回复两个气泡。网页模式没有壳，这里直接摆出同一种状态
+    （running=false，事件照样进 dispatchVoiceEvent）验认领逻辑本身。
+
+    A 实时先到（真机顺序）  B 投影先到  C 旧行不认（认了=新回复丢）
+    D 连发不同文各归各      E markdown 流式全文原地收拢  F hello 入口重构冒烟
+    """
+    import datetime as dt
+
+    tok = str(int(time.time()) % 100000)
+    t1, t2, t3, t4, t5 = (f"{name}·{tok}" for name in
+                          ("实时先到", "投影先到", "旧历史行", "连发甲", "连发乙"))
+
+    def now_iso(offset_s: float = 0.0) -> str:
+        return (dt.datetime.now().astimezone()
+                + dt.timedelta(seconds=offset_s)).isoformat(timespec="milliseconds")
+
+    page.goto(f"{base}/app?t={int(time.time())}", wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    # A：agent_reply 先画 → 账本行随后落库 → 等一轮 3 秒投影（不催，走自然轮询这条兜底路）
+    page.evaluate("t=>dispatchVoiceEvent({type:'agent_reply',text:t})", t1)
+    check(_bub_count(page, t1) == 1, "⑧A 实时事件上屏 1 个气泡")
+    _append_out_rows(root, [(t1, now_iso())])
+    page.wait_for_timeout(4200)
+    n = _bub_count(page, t1)
+    check(n == 1, "⑧A 实时先到：投影认领同一气泡，不双画", f"气泡数={n}")
+    # B：账本行先被投影画出 → agent_reply 后到
+    _append_out_rows(root, [(t2, now_iso())])
+    page.evaluate("histKick()")
+    page.wait_for_timeout(700)
+    check(_bub_count(page, t2) == 1, "⑧B 投影上屏 1 个气泡")
+    page.evaluate("t=>dispatchVoiceEvent({type:'agent_reply',text:t})", t2)
+    page.wait_for_timeout(300)
+    n = _bub_count(page, t2)
+    check(n == 1, "⑧B 投影先到：实时事件认领同一气泡，不双画", f"气泡数={n}")
+    # C：两天前的历史行与新回复同文——历史行不能被认领，新回复必须另起气泡
+    _append_out_rows(root, [(t3, now_iso(-2 * 86400))])
+    page.evaluate("histKick()")
+    page.wait_for_timeout(700)
+    check(_bub_count(page, t3) == 1, "⑧C 旧历史行上屏 1 个气泡")
+    page.evaluate("t=>dispatchVoiceEvent({type:'agent_reply',text:t})", t3)
+    page.wait_for_timeout(300)
+    n = _bub_count(page, t3)
+    check(n == 2, "⑧C 旧行不认领：新回复另起气泡（防丢消息）", f"气泡数={n}")
+    # D：连发两句不同文——各归各，不能被误并
+    for t in (t4, t5):
+        page.evaluate("t=>dispatchVoiceEvent({type:'agent_reply',text:t})", t)
+    page.wait_for_timeout(300)
+    check(_bub_count(page, t4) == 1 and _bub_count(page, t5) == 1,
+          "⑧D 连发两句不同文：各 1 个气泡")
+    # E：markdown 流式——reply_delta 拼气泡，agent_reply 全文到达原地收拢（比源文不比渲染文本）。
+    # 先来一帧 event_sent 把上一条回复闭合（真机上新一轮回复必有人先说话；不闭合=replyFullSet
+    # 仍为真，流式段本就不进气泡，这项会假过）
+    page.evaluate("dispatchVoiceEvent({type:'event_sent',text:'接着说',speaker:''})")
+    parts = [f"**{t4}**\n\n", "第二段"]
+    page.evaluate(
+        "ps=>{for(const s of ps)dispatchVoiceEvent({type:'reply_delta',text:s,format:'markdown'});}",
+        parts)
+    page.wait_for_timeout(200)
+    streamed = int(page.evaluate(
+        "t=>[...document.querySelectorAll('.msg.agent .bub.md')].filter(b=>b.textContent.includes(t)).length",
+        t4))
+    check(streamed == 1, "⑧E 流式段已拼出 1 个 markdown 气泡（前提成立）", f"气泡数={streamed}")
+    page.evaluate(
+        "t=>dispatchVoiceEvent({type:'agent_reply',text:t,format:'markdown'})", "".join(parts))
+    page.wait_for_timeout(300)
+    n = int(page.evaluate(
+        "t=>[...document.querySelectorAll('.msg.agent .bub.md')].filter(b=>b.textContent.includes(t)).length",
+        t4))
+    check(n == 1, "⑧E markdown 流式全文到达：原地收拢成 1 个气泡", f"气泡数={n}")
+    # F：hello 入口重构成 onSessionAlive（补握手与它共用）——网页模式下走一遍不炸、running 置真
+    page.evaluate("running=false;dispatchVoiceEvent({type:'hello'})")
+    alive = page.evaluate("running")
+    check(alive is True, "⑧F hello → onSessionAlive：running 置真")
+    page.evaluate("endSession(false,true)")   # 复位，不留状态
+
+
+def _iso_now(offset_s: float = 0.0) -> str:
+    import datetime as dt
+
+    return (dt.datetime.now().astimezone()
+            + dt.timedelta(seconds=offset_s)).isoformat(timespec="milliseconds")
+
+
+def _append_in_rows(root: Path, rows: list[tuple[str, str, str]]) -> None:
+    """给每个实例的通道账本（messages.db）追加 voice 通道 in 行。rows=(text, sender_name, meta_json)。
+
+    页面自动选中的实例不确定——逐库都落，断言按文本定位（同 _append_out_rows）。
+    """
+    import sqlite3
+
+    for app_dir in sorted((root / "apps").iterdir()):
+        db = app_dir / "data" / "messages.db"
+        if not (app_dir.is_dir() and db.exists()):
+            continue
+        conn = sqlite3.connect(str(db), timeout=5)
+        try:
+            for text, sender, meta in rows:
+                conn.execute(
+                    "INSERT INTO messages (ts, direction, source, chat_id, sender_name, text,"
+                    " msg_ref, attachments_json, platform, chat_type, meta_json, format)"
+                    " VALUES (?, 'in', 'e2e:label', 'customer:zhp_voice', ?, ?, ?, '[]',"
+                    " 'voice', 'dm', ?, '')",
+                    (_iso_now(), sender, text, f"e2e-label-{time.time_ns()}", meta))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _row_id(root: Path, needle: str) -> int:
+    """账本行 id（标注按它存）：哪库里有这句就取哪库的。"""
+    import sqlite3
+
+    for app_dir in sorted((root / "apps").iterdir()):
+        db = app_dir / "data" / "messages.db"
+        if not (app_dir.is_dir() and db.exists()):
+            continue
+        conn = sqlite3.connect(str(db), timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT id FROM messages WHERE text LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"%{needle}%",)).fetchone()
+        finally:
+            conn.close()
+        if row:
+            return int(row[0])
+    return 0
+
+
+def label_gate(page, base: str, root: Path) -> None:
+    """⑨话语标注门（2026-12-17 zhp「说完话顺手标一下，后台自动加工」；2026-12-21 悬浮
+    工具条版）：悬停我说的话气泡旁浮出「是我 / 混 / 不是我 / ＋新成员」横条，点了立刻存
+    （POST /internal/voice/utterance_label，按账本行号），标过的行留一枚小签、重开页面
+    选中态还在；打字行、TA 的消息不挂。
+
+    A 语音行挂标签行，打字行/TA 消息不挂     B 点「是我」→ 请求体对 + 真落 labels.json + 选中态
+    C 重开页面选中态还在                     D 换标签 / 再点一下取消
+    E 存失败：选中态回弹，不留下假选中
+    """
+    tok = str(int(time.time()) % 100000)
+    t_voice, t_typed = f"这句是我说的吗·{tok}", f"这句是打字的·{tok}"
+    _append_in_rows(root, [(f"说话人：{t_voice}", "说话人", ""),
+                           (t_typed, "对方", '{"media": "text"}')])
+
+    def load() -> None:
+        page.goto(f"{base}/app?t={int(time.time())}", wait_until="domcontentloaded")
+        page.wait_for_timeout(2500)
+        page.evaluate("histKick()")
+        page.wait_for_timeout(700)
+
+    def row_of(text: str) -> dict | None:
+        return page.evaluate(
+            "t=>{const b=[...document.querySelectorAll('.msg.me .bub')].find(x=>x.textContent===t);"
+            "if(!b)return null;const m=b.closest('.msg');m.dispatchEvent(new MouseEvent('mouseenter'));"
+            "const s=m.querySelector('.ulab-pop .ulab-b.sel');"
+            "return {tx:m.classList.contains('tx'),on:!!m.querySelector('.ulab-chip'),"
+            "chips:[...m.querySelectorAll('.ulab-pop .ulab-b')].map(x=>x.textContent),sel:s?s.dataset.l:''};}",
+            text)
+
+    def click(text: str, label: str) -> None:
+        page.evaluate(
+            "([t,l])=>{const b=[...document.querySelectorAll('.msg.me .bub')].find(x=>x.textContent===t);"
+            "const m=b.closest('.msg');m.dispatchEvent(new MouseEvent('mouseenter'));"
+            "m.querySelector(`.ulab-b[data-l=\"${l}\"]`).click();}", [text, label])
+        page.wait_for_timeout(600)
+
+    def shown(d: dict | None) -> str:
+        return json.dumps(d, ensure_ascii=False) if d is not None else "没找到这一行"
+
+    load()
+    v, ty = row_of(t_voice), row_of(t_typed)
+    check(v is not None and v["chips"] == ["是我", "混", "不是我", "＋新成员"] and not v["tx"],
+          "⑨A 语音行悬停浮出「是我 / 混 / 不是我 / ＋新成员」工具条", shown(v))
+    check(ty is not None and ty["tx"] and ty["chips"] == [] and not ty["on"], "⑨A 打字行不挂标注", shown(ty))
+    check(page.evaluate("document.querySelectorAll('.msg.agent .ulab-wrap').length") == 0,
+          "⑨A TA 的消息不挂标注")
+    posts: list[dict] = []
+    page.on("request", lambda r: posts.append(r.post_data_json)
+            if r.url.endswith("/internal/voice/utterance_label") else None)
+    inst = str(page.evaluate("selId"))
+    rid = _row_id(root, t_voice)
+    labels_path = root / "apps" / inst / "data" / "perception" / "utterance_archive" / "labels.json"
+
+    def saved() -> dict:
+        return json.loads(labels_path.read_text(encoding="utf-8")) if labels_path.exists() else {}
+
+    # B：点「是我」
+    click(t_voice, "me")
+    check(posts[-1:] == [{"instance": inst, "row_id": rid, "label": "me", "text": t_voice}],
+          "⑨B 点「是我」→ 请求体 = 实例 + 账本行号 + me + 这句话", json.dumps(posts[-1:], ensure_ascii=False))
+    check(saved().get(str(rid), {}).get("label") == "me",
+          "⑨B 真落盘：labels.json 里这一行 = me", str(labels_path))
+    v = row_of(t_voice)
+    check(v is not None and v["sel"] == "me" and v["on"], "⑨B 页面立刻显示选中「是我」", shown(v))
+    # ②截图自查（选中态 + 悬停态——标签行平时半透明，鼠标移上去才清楚）。主题走真实
+    # 路径（PATCH 配置 + 重开），先记原值 finally 还原——测试不得留状态（同 ui_smoke）
+    def shot() -> None:
+        page.evaluate(
+            "t=>{const b=[...document.querySelectorAll('.msg.me .bub')].find(x=>x.textContent===t);"
+            "b.closest('.msg').scrollIntoView({block:'center'});}", t_voice)
+        page.wait_for_timeout(300)
+        page.locator(".msg.me", has_text=t_voice).first.hover()
+        page.wait_for_timeout(350)
+        name = page.evaluate("document.documentElement.dataset.theme") or "light"
+        page.screenshot(path=str(ARTIFACTS / f"label-{name}.png"))
+
+    def theme(t: str) -> None:
+        page.evaluate(
+            "t=>fetch('/api/employee/config',{method:'PATCH',"
+            "headers:{'Content-Type':'application/json'},body:JSON.stringify({'appearance.theme':t})})", t)
+
+    _orig = page.evaluate(
+        "fetch('/api/employee/config').then(r=>r.json()).then(d=>{"
+        "const vals={};for(const sec of (d.sections||[]))for(const f of (sec.fields||[]))vals[f.key]=f.value;"
+        "return vals['appearance.theme']??'';})")
+    try:
+        for t in ("light", "dark"):
+            theme(t)
+            load()
+            shot()
+        check(True, "②标签行双主题截图（label-light/dark.png）→ 人工审美自查")
+    finally:
+        theme(_orig or "")
+    # C：重开
+    load()
+    v = row_of(t_voice)
+    check(v is not None and v["sel"] == "me" and v["on"], "⑨C 重开页面：选中态还在", shown(v))
+    # D：换标签，再点一下取消
+    click(t_voice, "other")
+    check(posts[-1]["label"] == "other" and row_of(t_voice)["sel"] == "other", "⑨D 换成「不是我」")
+    click(t_voice, "other")
+    check(posts[-1]["label"] == "" and row_of(t_voice)["sel"] == "" and str(rid) not in saved(),
+          "⑨D 再点一下 = 取消：页面清掉、文件里也删掉这一行", json.dumps(posts[-1:], ensure_ascii=False))
+    load()
+    check(row_of(t_voice)["sel"] == "", "⑨D 重开页面：没有残留选中")
+    # E：存失败 → 回弹
+    page.route("**/internal/voice/utterance_label", lambda route: route.abort())
+    click(t_voice, "mixed")
+    v = row_of(t_voice)
+    check(v is not None and v["sel"] == "" and not v["on"], "⑨E 存失败：选中态回弹，不留假选中", shown(v))
+    check(page.evaluate("[...document.querySelectorAll('.sys')].some(x=>x.textContent.includes('标注没存上'))"),
+          "⑨E 存失败：提示「标注没存上」")
+    page.unroute("**/internal/voice/utterance_label")
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--seed-drawer":   # 内部子命令，见 _run_seed
         _seed_drawer_cli(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
@@ -844,6 +1130,8 @@ def main() -> int:
     ap.add_argument("--rich", action="store_true", help="追加⑤富消息门（007 切片A；需隔离引擎）")
     ap.add_argument("--drawer", action="store_true", help="追加⑥执行过程门（思考行+看旧内容不被拽走；需隔离引擎）")
     ap.add_argument("--mode", action="store_true", help="追加⑦模式切换门（菜单顺序+双击对话⇄值守；需隔离引擎）")
+    ap.add_argument("--dup", action="store_true", help="追加⑧单气泡门（TA 回复实时/投影两路只画一次；需隔离引擎）")
+    ap.add_argument("--label", action="store_true", help="追加⑨话语标注门（是我/混/不是我：点了就存、重开还在；需隔离引擎）")
     ap.add_argument("--with-creds", action="store_true", help="注入真实 root 豆包凭据")
     ap.add_argument("--attach", help="附着已有引擎 URL（如 http://127.0.0.1:8765），只读冒烟")
     ap.add_argument("--wav", help="④假麦克风音源（默认取真实 root 最新录音）")
@@ -858,8 +1146,8 @@ def main() -> int:
     engine: IsolatedEngine | None = None
     if args.attach:
         base, port = args.attach.rstrip("/"), int(args.attach.rsplit(":", 1)[1])
-        if args.rich or args.drawer or args.mode:
-            print("❌ --rich/--drawer/--mode 需要隔离引擎（种子落临时 root），与 --attach 互斥")
+        if args.rich or args.drawer or args.mode or args.dup or args.label:
+            print("❌ --rich/--drawer/--mode/--dup/--label 需要隔离引擎（种子落临时 root），与 --attach 互斥")
             return 1
     else:
         # 引擎起后任何一步失败都必须收引擎（2026-12-05 教训：种子 SQL 挂在
@@ -907,6 +1195,10 @@ def main() -> int:
                     drawer_gate(page, base, engine.tmp)
                 if args.mode:
                     mode_gate(page, base)
+                if args.dup:
+                    dup_gate(page, base, engine.tmp)   # type: ignore[arg-type]
+                if args.label:
+                    label_gate(page, base, engine.tmp)   # type: ignore[arg-type]
                 if args.voice:
                     voice_chain(page, base, wav, port)   # type: ignore[name-defined]
             finally:

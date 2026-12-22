@@ -1011,7 +1011,23 @@ svg.ic{width:14px;height:14px}
             <option value="registered">已注册声纹</option>
             <option value="anyone">任何人</option>
           </select></div>
-          <div class="pnote">下次语音会话生效。</div>
+          <div class="pnote">下次语音会话生效。「仅我」靠声音认：要先开着「说话人标注（声纹）」、标够 4 句「是我」，不够时和「任何人」一样；喊停、叫停、叫她的名字不受影响，谁说都停。「已注册声纹」是旧叫法，现在同「仅我」。</div>
+        </div>
+        <div class="card">
+          <div class="trow"><span class="ti">上行音频留底<small style="display:block;color:var(--muted);font-weight:400">把送去识别的那一路声音录成文件，事后能回放「当时听到的是什么」</small></span><label class="dl-sw"><input type="checkbox" id="vcAsrTap"><i></i></label></div>
+          <div class="pnote">系统级，对所有实例生效，下一条云端流起生效。文件在数据根 var/run/voice/asr_tap/，<b>不会自动删除</b>（云端流开着时每小时约 110MB），不用时关掉并自行清理。</div>
+        </div>
+        <div class="card">
+          <div class="trow"><span class="ti">话语存档（标注用）<small style="display:block;color:var(--muted);font-weight:400">把对话里听到的每句话单独存一份音频，配合主窗口里的「是我 / 混 / 不是我」标注</small></span><label class="dl-sw"><input type="checkbox" id="vcUttArchive"><i></i></label></div>
+          <div class="pnote">系统级，对所有实例生效，下一句话起生效。存的是麦克风里所有人的话，所以默认关。关着时标注照样能存，只是没有音频可算。后台每天出一张成绩单（只给人看，不改线上的任何判断）。文件在各实例的 data/perception/utterance_archive/，<b>不会自动删除</b>（每天约 27MB）。</div>
+        </div>
+        <div class="card">
+          <div class="trow"><span class="ti">说话人标注（声纹）<small style="display:block;color:var(--muted);font-weight:400">对话记录里每句话自动标上是谁：是你说的标你的名字，不是你说的标「其他说话人」</small></span><label class="dl-sw"><input type="checkbox" id="vcSpeakerTag"><i></i></label></div>
+          <div class="pnote">只标是谁，不拦话：别人的话照常送到 TA 那里。靠的是「话语存档」里你标过「是我」的句子——攒够 4 句才开始标，标 8 句左右更稳，离远说的也请标几句；新标一句，后面的话就用上，不用重启。判不了的句子（不到 1 秒，或还没攒够）仍显示「说话人」。对所有实例生效，从下一句话开始。</div>
+        </div>
+        <div class="card">
+          <div class="trow"><span class="ti">别人的话攒批<small style="display:block;color:var(--muted);font-weight:400">旁边人连着聊天时，几句合成一条消息送出，不再一句一个事件</small></span><label class="dl-sw"><input type="checkbox" id="vcVoiceBatch"><i></i></label></div>
+          <div class="pnote">只攒「认不出是谁」的话：安静几秒、或换成认识的人（你或别的声纹成员）开口，就把攒着的几句合成一条消息；你自己的话、混着的话、点她名的话照旧秒到。要开着「说话人标注（声纹）」才有判断依据，它关着时这项不起作用。对所有实例生效，从下一句话开始。</div>
         </div>
       <div class="secname">声纹识别</div>
         <div class="card">
@@ -1464,6 +1480,10 @@ async function initSettingsPanel(){
       $("vcAsrApiKey").value=vals["voice.doubao_api_key"]||"";
       $("vcTtsVoice").value=vals["voice.tts_voice"]||"";   // 系统级音色（2026-11-11 起写 local.yaml，实例未配置时全局生效）
       $("vcBargeScope").value=vals["voice.barge_in_scope"]||"user";
+      $("vcAsrTap").checked=!!vals["voice.asr_tap"];   // 上行音频留底：系统级常驻开关（voice.asr_tap → config/local.yaml）
+      $("vcUttArchive").checked=!!vals["voice.utterance_archive"];   // 话语存档（标注用）：同上，系统级常驻开关
+      $("vcSpeakerTag").checked=!!vals["voice.speaker_tag"];   // 说话人标注（声纹）：同上，系统级常驻开关
+      $("vcVoiceBatch").checked=!!vals["voice.batch_unknown"];   // 别人的话攒批：同上，系统级常驻开关
       $("secPolicy").value=vals["security.policy"]||"loose";
       renderAccentSw(vals["appearance.theme_accent"]||"blue");   // 界面主题色板（2026-11-07）
       { // 工作区真实路径（=实例数据文件夹，config_path 去掉尾部 config/app.yaml）
@@ -2031,6 +2051,46 @@ async function _vcDownload(kind){
 }
 $("vcTtsDl").addEventListener("click",()=>_vcDownload("tts_vits"));
 $("vcAsrDl").addEventListener("click",()=>_vcDownload("asr_sensevoice"));
+// 上行音频留底：即改即存（系统级开关 voice.asr_tap → config/local.yaml，不走底部「保存」）
+$("vcAsrTap").addEventListener("change",async()=>{
+  const on=$("vcAsrTap").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"voice.asr_tap":on})}).then(r=>r.json());
+    if(r&&r.error){$("vcAsrTap").checked=!on;toast("保存失败");return;}
+    toast(on?"上行音频留底已开启（文件不会自动删除）":"上行音频留底已关闭");
+  }catch(_){$("vcAsrTap").checked=!on;toast("保存失败");}
+});
+// 话语存档（标注用）：即改即存（系统级开关 voice.utterance_archive → config/local.yaml，不走底部「保存」）
+$("vcUttArchive").addEventListener("change",async()=>{
+  const on=$("vcUttArchive").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"voice.utterance_archive":on})}).then(r=>r.json());
+    if(r&&r.error){$("vcUttArchive").checked=!on;toast("保存失败");return;}
+    toast(on?"话语存档已开启（文件不会自动删除）":"话语存档已关闭（标注仍可保存）");
+  }catch(_){$("vcUttArchive").checked=!on;toast("保存失败");}
+});
+// 说话人标注（声纹）：即改即存（系统级开关 voice.speaker_tag → config/local.yaml，不走底部「保存」）
+$("vcSpeakerTag").addEventListener("change",async()=>{
+  const on=$("vcSpeakerTag").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"voice.speaker_tag":on})}).then(r=>r.json());
+    if(r&&r.error){$("vcSpeakerTag").checked=!on;toast("保存失败");return;}
+    toast(on?"说话人标注已开启（从下一句话开始）":"说话人标注已关闭");
+  }catch(_){$("vcSpeakerTag").checked=!on;toast("保存失败");}
+});
+// 别人的话攒批：即改即存（系统级开关 voice.batch_unknown → config/local.yaml，不走底部「保存」）
+$("vcVoiceBatch").addEventListener("change",async()=>{
+  const on=$("vcVoiceBatch").checked;
+  try{
+    const r=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({"voice.batch_unknown":on})}).then(r=>r.json());
+    if(r&&r.error){$("vcVoiceBatch").checked=!on;toast("保存失败");return;}
+    toast(on?"攒批已开启（从下一句话开始）":"攒批已关闭");
+  }catch(_){$("vcVoiceBatch").checked=!on;toast("保存失败");}
+});
 document.querySelectorAll("[data-vc-sample]").forEach(b=>b.addEventListener("click",async()=>{
   const kind=b.dataset.vcSample;b.disabled=true;const old=b.textContent;b.textContent="合成中…";
   try{
@@ -3030,6 +3090,857 @@ function showModAdd(preModule){
   })();
 }
 function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+
+</script>
+<style id="dl-v2">
+/* ═══ 系统设置 · 骨架层（2026-12-18）═══
+   跟实例配置弹窗同一套规矩：不套盒子；行 = 名字在左、控件在右、说明在下；字号三档（正文 13 / 辅助 12 / 标题 15）。 */
+.syshead{font-size:15px;font-weight:600;padding:16px 14px 12px 20px}
+.sysnav{width:164px;padding:14px 10px}
+.sysnavitem{padding:8px 12px;border-radius:8px;font-size:13px;font-weight:500}
+.sysnavitem.on{font-weight:600}
+.syscontent{padding:18px 28px 24px;gap:0}
+.syspage{max-width:680px;gap:0}
+.syspage .secname{font-size:15px;font-weight:600;letter-spacing:0;color:var(--text);margin:24px 0 0}
+.syspage .secname:first-child{margin-top:0}
+/* 卡片拍平：卡片之间只用一条细线分节 */
+.syspage .card{background:none;border:none;box-shadow:none;border-radius:0;padding:0}
+.syspage .card+.card{margin-top:16px;padding-top:18px;border-top:1px solid var(--hairline)}
+.syspage .secname+.card,.syspage>div:first-child+.card{margin-top:12px;padding-top:0;border-top:none}
+.syspage .cardtitle{font-size:13px;font-weight:600;letter-spacing:0;color:var(--text);margin-bottom:8px}
+.syspage .cardtitle .ckey{margin-left:8px !important;font-family:inherit;font-size:12px;font-weight:500;color:var(--muted);opacity:1}
+/* 行 */
+.syspage .trow,#sysOverlay .trow{background:none;border:none;border-radius:0;padding:10px 0;gap:12px;align-items:flex-start;flex-wrap:nowrap}
+.syspage .card>.trow+.trow{border-top:1px solid var(--hairline)}
+.syspage .trow .ti{flex:1;min-width:0;font-size:13px;font-weight:500;color:var(--text);white-space:normal;line-height:1.5}
+.syspage .trow small{display:block;margin-top:2px;font-size:12px !important;line-height:1.55;font-weight:400 !important;
+  white-space:normal !important;overflow:visible !important;text-overflow:clip !important}
+.syspage .trow>label.dl-sw,.syspage .trow>.dl-seg,.syspage .trow>label:last-child,.syspage .trow>span:last-child{flex:none;margin-left:auto}
+.syspage .trow>span:last-child{display:flex;align-items:center;min-height:20px}
+.syspage .trow .ti b{font-size:13px;font-weight:600}
+.syspage .trow .skscope{font-size:12px;padding:1px 7px;vertical-align:1px}
+/* 清单：一行一条、细线分隔 */
+.syspage .sklist,#sysOverlay .sklist{gap:0}
+.syspage .sklist>*+*{border-top:1px solid var(--hairline)}
+#provList>div{border:none !important;border-radius:0 !important;padding:10px 0 10px 12px !important;margin:0 !important}
+#provList>div+div{border-top:1px solid var(--hairline) !important}
+#provList>div:first-child{padding-top:4px !important}
+#provList>div.v2-sys{box-shadow:inset 2px 0 0 var(--acc)}
+#provList>div>div:first-child{flex-wrap:nowrap}
+#provList>div>div:first-child>span:last-child{flex:none;gap:8px}
+#provList .saveBtn,#provList .dangerBtn{font-size:12px !important;min-height:26px;height:26px;padding:0 10px !important;border-radius:8px}
+#provList b{font-size:13px !important;font-weight:600}
+#provList small{font-size:12px;line-height:1.55}
+#provList .skscope{font-size:12px;padding:1px 7px}
+#provList .trow .ti{font-weight:400}
+#provList .trow [data-mname]{font-weight:500}
+/* 表单行 */
+.syspage .fvrow{display:flex;align-items:center;gap:12px;margin:0 0 10px}
+.syspage .fvrow label{width:100px;font-size:13px;color:var(--text);line-height:1.4}
+.syspage .fvrow label .pnote{font-size:12px;margin:0 0 0 6px}
+.syspage .fvrow:has(label .pnote) label{width:auto;min-width:100px;max-width:300px;white-space:nowrap}
+.syspage input:not([type=checkbox]):not([type=radio]),.syspage select{max-width:430px;font-size:13px;padding:0 10px;border-radius:8px;background:var(--panel);height:32px}
+/* 写代码 / 模板的大输入框：占满页宽（小输入框才限 430） */
+.syspage textarea{max-width:none;font-size:12px !important;padding:8px 10px;border-radius:8px;background:var(--panel);line-height:1.6}
+.syspage .fvrow .saveBtn,#secPathAdd{min-height:32px;height:32px;font-size:13px !important;border-radius:8px}
+#accentSw button{width:26px !important;height:26px !important}
+.syspage .pnote,.syspage .mutedNote{font-size:12px;line-height:1.6;color:var(--muted)}
+.syspage .pnote{margin-top:8px}
+/* 用量 / 状态 */
+.sysStats{gap:10px;margin-top:10px}
+.sysStats .ss{background:var(--panel);border:1px solid var(--hairline);border-radius:10px;padding:10px 14px}
+.sysStats .v{font-size:18px;font-weight:600}
+.sysStats .l{font-size:12px;color:var(--muted);margin-top:2px}
+#tokDetail{margin-top:10px;background:var(--panel);border:1px solid var(--hairline);border-radius:10px}
+/* 分段选择 / 子页签 */
+#sysOverlay .dl-seg,.syspage .dl-seg{background:var(--panel);border-radius:9px;padding:3px;gap:2px}
+#sysOverlay .dl-seg span,.syspage .dl-seg span{padding:5px 14px;border-radius:7px;font-size:13px;line-height:1.35}
+#sysOverlay .dl-seg .segsub,.syspage .dl-seg .segsub{font-size:11px;margin-top:1px}
+.syspage .cfgtabs{margin:0 0 8px !important;padding:3px;border-radius:9px;background:var(--surface2)}
+.syspage .ctab{font-size:13px;font-weight:500;padding:6px 14px;border-radius:7px}
+.syspage .ctab.sel{background:var(--panel);color:var(--acc);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+/* 按钮 */
+.syspage .saveBtn,#sysOverlay .saveBtn,.sysfoot .saveBtn{box-shadow:none;border-radius:8px;font-weight:600}
+.syspage .trow .saveBtn,.syspage .trow .dangerBtn{font-size:12px !important;min-height:26px;padding:3px 10px !important}
+.sysfoot .saveBtn{height:32px;padding:0 20px;min-width:96px;font-size:13px}
+.syspage .dangerBtn{border-radius:8px}
+/* 注册页 / 模块页表头 */
+.syspage .rghead{align-items:center;margin:0 0 6px}
+.syspage .rghead .ti{font-size:15px;font-weight:600;color:var(--text)}
+.syspage .rghead .ti small{font-size:12px;margin-top:2px}
+.syspage .rgadd{width:30px;height:30px;font-size:17px}
+.syspage>div[style*="margin-bottom:10px"]>div:first-child,.syspage>div[style*="margin-bottom:10px"]>div>div:first-child{font-size:15px !important;font-weight:600 !important}
+#modList .modrow{background:none;border:none;border-radius:0;margin:0;padding:10px 0}
+#modList .modrow+.modrow{border-top:1px solid var(--hairline)}
+#modList .modico{display:none}
+.syspage .modbadge{font-size:12px;padding:1px 8px}
+.syspage .modname{font-size:13px;font-weight:500}
+.syspage .modrow>.modbadge,.syspage .modrow>.dangerBtn,.syspage .modrow>.dl-sw{flex:none;align-self:center}
+.syspage .modrow>.dangerBtn{font-size:12px !important;min-height:26px;padding:3px 10px !important}
+.syspage .modbtn{font-size:12px !important;min-height:26px}
+.syspage .modsec{background:none;border:none;border-radius:0;padding:12px 0;border-top:1px solid var(--hairline) !important}
+.syspage .modsec-b{padding:10px 0}
+.syspage .modsec-h{font-size:13px;font-weight:600;letter-spacing:0;color:var(--text);background:none;padding:10px 0}
+.syspage .modsec-h .modact{margin-left:auto}
+#modAddBtn{white-space:nowrap;flex:none;min-height:32px;height:32px;padding:0 16px;font-size:13px !important;border-radius:8px}
+#sysModules.syspage{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;column-gap:14px}
+#sysModules>div[style*="margin-bottom:10px"]{grid-column:1/-1}
+#sysModules>div[style*="margin-bottom:10px"]>div>.pnote{font-size:12px}
+#sysModules>.cfgtabs{grid-column:1;grid-row:2;margin:0 !important;flex-wrap:nowrap}
+#sysModules .ctab{white-space:nowrap;flex:none}
+#evTplWrap{grid-column:1/-1;grid-row:3}
+/* 模块区本身是层壳（JS 只拿它切显隐）：摊平，让里面的子页签和上一级的页签排在同一行 */
+#modArea:not([style*="display:none"]):not([style*="display: none"]){display:contents !important}
+#modArea>.cfgtabs{grid-column:2;grid-row:2;margin:0 !important;align-self:center;background:none;padding:0;border-radius:0}
+#modArea>.ctab{padding:6px 10px;border-radius:0;border-bottom:2px solid transparent;color:var(--muted)}
+#modArea>.ctab.sel{background:none;box-shadow:none;border-bottom-color:var(--acc);color:var(--acc)}
+#modWrap,#modEvWrap{grid-column:1/-1}
+#modWrap{margin-top:8px}
+#modEvWrap{margin-top:2px}
+#modEvTable th,#modEvTable td{padding-left:0 !important;padding-right:8px !important}
+#modEvTable .pnote{display:block}
+#modEvTable code{font-size:12px}
+.syspage .modkv{font-size:12.5px;gap:12px;padding:6px 0;border:none}
+.syspage .modkv b{font-size:12.5px;font-weight:500;min-width:96px;color:var(--text)}
+.syspage .modkv code{font-size:12px}
+.syspage .modmeta,.syspage .moddesc{font-size:12px}
+/* 小字归位（原页到处是 9~11.5px） */
+.syspage .vprow{font-size:13px;padding:8px 0}
+#vpList{gap:0}
+#vpList>*+*{border-top:1px solid var(--hairline)}
+.syspage .vprow .a,.syspage .chiprow .chip,.syspage .fchip,.syspage .modform label{font-size:12px}
+.syspage .modform label{color:var(--text)}
+.syspage .tyfix,.syspage .evp{font-size:11px}
+.syspage [style*="font-size:9px"],.syspage [style*="font-size:9.5px"],.syspage [style*="font-size:10px"],
+.syspage [style*="font-size:10.5px"],.syspage [style*="font-size:11px"]{font-size:12px !important}
+.syspage [style*="font-size:11.5px"],.syspage [style*="font-size:12px"],.syspage [style*="font-size:12.5px"]{font-size:13px !important}
+.syspage [style*="font-weight:550"],.syspage [style*="font-weight:650"]{font-weight:600 !important}
+/* 内置事件清单：合成一张整表，不再一条一个盒子（这些行全是内联样式，只能压过去） */
+#evTplList details.evtcard{border:none !important;border-radius:0 !important;padding:0 !important;margin:0 !important}
+#evTplList details.evtcard+details.evtcard{border-top:1px solid var(--hairline) !important}
+#evTplList summary{padding:10px 0 !important;gap:10px !important}
+#evTplList summary::-webkit-details-marker{display:none}
+#evTplList summary>span:first-child{font-size:13px !important;font-weight:600 !important}
+#evTplList summary>span:nth-child(2){font-size:12px !important}
+#evTplList details>div{border-top:none !important;margin-top:0 !important;padding:2px 0 12px !important}
+#evTplList details [style*="font-size:11px"]{font-size:12px !important}
+#evTplList .saveBtn{min-height:28px;font-size:12px !important;padding:4px 14px !important;border-radius:8px}
+/* 安全页「家之外写入需授权」清单：按文件夹分组（分组标题由脚本生成），文件名单行排 */
+/* 开关看着还是 36×20，可点范围向四周各大 4~6 像素 */
+.syspage .dl-sw::before{content:"";position:absolute;inset:-4px -6px}
+#secPaths>*{border-top:none !important}
+#secPaths>div[style]{padding:6px 0 !important;gap:10px !important}
+#secPaths>div[style]+div[style]{border-top:1px solid var(--hairline) !important}
+#secPaths div[style]>span[style]{font-size:13px !important;word-break:normal !important;overflow-wrap:anywhere}
+#secPaths div[style]>button{font-size:12px !important;min-height:24px;padding:2px 10px !important;border-radius:6px;flex:none}
+#secPaths .v2-group{font-size:12px;line-height:1.5;color:var(--muted);padding:12px 0 2px;overflow-wrap:anywhere}
+#secPaths .v2-base{padding-top:6px}
+#secPaths>div[style]:first-child{padding-top:6px !important}
+.sysfoot{padding:12px 20px}
+/* ═══ 减字（2026-12-18）：说明收进悬浮提示；长说明只留一行 ═══ */
+#v2Tip{position:fixed;z-index:10060;max-width:320px;padding:8px 11px;border-radius:9px;background:var(--surface2);
+  color:var(--text);font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--hairline);
+  box-shadow:var(--shadow);pointer-events:none;opacity:0;visibility:hidden;transition:opacity .12s}
+#v2Tip.show{opacity:1;visibility:visible}
+.v2-info::after{content:"ⓘ";display:inline-block;margin-left:6px;font-size:11px;line-height:1;font-style:normal;color:var(--muted);cursor:help;vertical-align:1px}
+.v2-info:hover::after{color:var(--acc)}
+/* 长说明只留一行（后面的省略号浏览器自己加），鼠标放上去看全文 */
+.v2-clamp,#cfgDrawer .skdesc.v2-clamp,#cfgDrawer .tr-h>.skdesc.v2-clamp{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+.syspage .trow small.v2-clamp{display:-webkit-box !important;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden !important}   /* 这些 small 带着行内 display:block，得压过去 */
+/* ═══ 第四轮（2026-12-18）：zhp 看落地版提的 9 条 ═══ */
+/* ⑤ 分段选择：一行放完；「推荐 / 免费 / 115MB」是标签，跟在名字后面 */
+#sysOverlay .dl-seg .segsub,.syspage .dl-seg .segsub{display:inline-block;margin:0 0 0 6px;padding:0 5px;border-radius:5px;font-size:11px;line-height:16px;
+  vertical-align:1px;background:rgba(127,127,127,.18);color:var(--muted)}
+#sysOverlay .dl-seg input:checked+span .segsub,.syspage .dl-seg input:checked+span .segsub{color:#fff;background:rgba(255,255,255,.24)}
+/* ⑦ 能力注册：每个页签顶上那行（「自定义工具…」+ 一排方式按钮）收掉，入口只留右上角「＋ 新建」 */
+.syspage[data-sp="registry"] .rghead{display:none}
+.syspage[data-sp="registry"]>div[style*="margin-bottom:10px"]>div:first-child{display:flex;align-items:center;gap:8px}
+#v2RegNew{margin-left:auto;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px 0 14px;border:none;border-radius:8px;background:var(--acc);
+  color:#fff;font-family:inherit;font-size:13px !important;font-weight:600 !important;cursor:pointer;white-space:nowrap;flex:none}
+#v2RegNew:hover{filter:brightness(1.08)}
+#v2RegNew svg{width:12px;height:12px;opacity:.85;transition:transform .12s}
+#v2RegNew.v2-open svg{transform:rotate(180deg)}
+#v2Menu{position:fixed;z-index:70;min-width:240px;padding:4px;background:var(--surface);border:1px solid var(--hairline);border-radius:10px;
+  box-shadow:0 12px 34px rgba(0,0,0,.32);display:none}
+#v2Menu.on{display:block}
+#v2Menu>div{padding:8px 10px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:500;color:var(--text);line-height:1.35}
+#v2Menu>div:hover{background:color-mix(in srgb,var(--text) 7%,transparent)}
+#v2Menu>div small{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:1px}
+.syspage[data-sp="registry"] .ctab[data-rt].v2-info::after{margin-left:2px}
+/* ⑥ 事件与模块：只留一层页签；「哪个事件来自哪个模块」那张表挪到唤醒事件清单下面，默认收着（只在「内置事件」页签下出现；
+   原页面切到「模块」时把 evTplWrap 写成 display:none 或 display: none，两种都认） */
+#modArea>.cfgtabs{display:none !important}
+#sysModules:has(#evTplWrap:is([style*="display:none"],[style*="display: none"])) #v2EvOwner{display:none}
+#v2EvOwner{grid-column:1/-1;margin-top:6px;border-top:1px solid var(--hairline)}
+#v2EvOwner>button.v2-fold{display:flex;align-items:center;gap:6px;width:100%;padding:11px 0;border:none;background:none;color:var(--text);
+  font-family:inherit;font-size:13px;font-weight:500;cursor:pointer;text-align:left}
+#v2EvOwner>button.v2-fold::before{content:"";width:0;height:0;border-left:5px solid currentColor;border-top:4px solid transparent;border-bottom:4px solid transparent;opacity:.55}
+#v2EvOwner.open>button.v2-fold::before{transform:rotate(90deg)}
+#v2EvOwner>button.v2-fold>span{margin-left:auto;font-size:12px;font-weight:400;color:var(--muted)}
+#v2EvOwner #modEvWrap{display:none !important}
+#v2EvOwner.open #modEvWrap{display:block !important;padding-bottom:6px}
+#v2EvOwner #modEvWrap>.pnote,#v2EvOwner #modEvTable>.pnote{display:none}
+#modEvTable table th{font-size:12px !important;font-weight:500;padding-top:4px !important;padding-bottom:4px !important}
+#modEvTable table td{font-size:13px !important;padding-top:5px !important;padding-bottom:5px !important}
+#modEvTable code{font-size:12px}
+/* ═══ 第五轮·层级（2026-12-18）：zhp「模块的划分非常不清晰，声纹识别是配置项还是模块名？」 ═══
+   第二轮拍平卡片以后：模块之间和配置项之间是同一条细线，模块名 / 配置项名 / 页标题是同一种字。
+   规矩（照 macOS 系统设置的读法）：页标题 = 每页第一行；模块名 = 盒子上方那一行；模块 = 一个带边框的盒子，
+   模块之间靠留白分、不画线；配置项 = 盒子里的每一行（名字在左、控件在右，行间一条细线）；子分组名 = 盒子里再分组的标题。 */
+/* 页标题 */
+.syspage>.secname.v2-ptitle{font-size:15px;font-weight:600;line-height:20px;margin:0 0 14px}
+/* 模块名：盒子上方那一行 */
+.syspage .secname:not(.v2-ptitle),.syspage .v2-cap{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:22px 2px 0;padding:0;
+  font-size:13px;font-weight:600;line-height:18px;letter-spacing:0;color:var(--text)}
+.syspage>.v2-ptitle+.secname{margin-top:0}
+.syspage .v2-cap .cardtitle{font-size:13px;font-weight:600;letter-spacing:0;color:var(--text);margin:0}
+.syspage .v2-cap .ckey,.syspage .secname .ckey{font-family:inherit;font-size:12px;font-weight:400;line-height:18px;color:var(--muted);opacity:1}
+.syspage .v2-cap>button{margin-left:auto}
+/* 模块 = 盒子 */
+.syspage .card,.syspage .card+.card,.syspage .secname+.card,.syspage>div:first-child+.card{margin:8px 0 0;padding:2px 16px 6px;
+  background:none;border:1px solid var(--hairline);border-radius:12px;box-shadow:none}
+.syspage>.v2-ptitle+.card,.syspage>.secname.v2-cap+.card{margin-top:0}
+.syspage #tokDetail{margin-top:10px;background:var(--panel);border-radius:10px}
+/* 配置项 = 盒子里的行：名字常规字重；行与行之间一条细线（细线只出现在盒子里面） */
+.syspage .card>.trow{padding:9px 0}
+.syspage .trow .ti{font-weight:400}
+.syspage .card>*+.trow,.syspage .card>.trow+div[data-tts],.syspage .card>.trow+#vpList,.syspage .card>#vpList+div,
+.syspage .card>.trow+#provList,.syspage .card>.trow+.v2-sub,.syspage .card>#secPaths+div{border-top:1px solid var(--hairline)}
+.syspage .card>.trow+div[data-tts],.syspage .card>.trow+#vpList{padding-top:0}
+.syspage .card>#vpList+div{padding-top:10px;margin-top:0 !important}
+.syspage .card>#secPaths+div{padding-top:10px}
+.syspage .card>.trow+#provList{padding-top:4px}
+.syspage .card>.pnote{margin-top:0}
+.syspage .card>.fvrow,.syspage .card>div[data-tts]>.fvrow{margin:9px 0}
+.syspage .card>.fvrow+.fvrow,.syspage .card>div[data-tts]>.fvrow+.fvrow{margin-top:0}
+.syspage .card>.fvrow+.pnote,.syspage .card>div[data-tts]>.fvrow+.pnote{margin-top:-3px}
+.syspage .card>.pnote:last-child{margin-bottom:10px}
+/* 子分组名：盒子里再分组的标题 */
+.syspage .v2-sub,#secPaths .v2-group{font-size:12px !important;font-weight:600 !important;line-height:1.5;color:var(--muted) !important;margin:14px 0 0;padding:0}
+.syspage .v2-sub{margin:12px 0 0 !important;padding:0 !important}
+.syspage .v2-sub+*:not(.v2-sub){margin-top:0 !important}
+.syspage .v2-sub>*{color:inherit !important}
+/* 清单整块装进盒子（事件与模块：事件清单 / 模块清单 / 事件订阅表） */
+#evTplList,#modEvWrap>#modEvTable,#modWrap>#modList{border:1px solid var(--hairline);border-radius:12px;padding:2px 16px 6px;margin-top:8px}
+#modList .modrow+.modrow{border-radius:0}
+/* 模块详情：原页面本来就是一个模块一个盒子（.modsec 带标题 .modsec-h 和内容 .modsec-b），第二轮被我拍平成了「细线分隔」——改回盒子 */
+.syspage .modsec{margin:22px 0 0;padding:0;border:none;border-radius:12px;background:none}
+.syspage .modsec-h{font-size:13px;font-weight:600;letter-spacing:0;color:var(--text);background:none;padding:0 2px;margin:0 0 8px}
+.syspage .modsec-b{margin:0;padding:2px 16px 6px;border:1px solid var(--hairline);border-radius:12px}
+.syspage .modkv{padding:9px 0}
+.syspage .modkv+.modkv{border-top:1px solid var(--hairline)}
+.syspage .modkv b{font-weight:400}
+/* 本地转写模型装好以后，按钮和右边的状态都写「已就绪」——按钮藏起来，只留右边那个 */
+.syspage .saveBtn.v2-done{display:none}
+/* ═══ 第六轮（2026-12-18）：zhp「事件与模块上面的 table 切换非常不好看，点起来真的好困难」
+   「模型与凭据好几个保存按钮，也很奇怪」「执行过安全闸，都不知道什么意思」 ═══ */
+/* 页标题的选择器放宽：事件与模块页的标题是自制 div，不是 .secname */
+.syspage>.v2-ptitle{font-size:15px;font-weight:600;line-height:20px;margin:0 0 14px}
+/* 事件与模块：页签回到两格——照通用页「主题」的分段选择器（dl-seg）做：轨道 + 选中填色，
+   选中那格不再吞掉旁边格子的字（原来的病根：选中底色和轨道同色、邻格又是灰字，连成一片）。
+   第二级页签（已装模块/事件订阅）照旧藏掉；原页面初始给 modArea 写的行内 display:none 不再强制掀开，
+   显隐归页签逻辑管。 */
+#sysModules .cfgtabs:not(.v2-seg){display:none !important}
+#sysModules .v2-seg{display:inline-flex;margin:0;background:var(--surface);border:1px solid var(--hairline);border-radius:9px;padding:2px;gap:2px}
+#sysModules .v2-seg .ctab{border:none;background:transparent;padding:5px 16px;border-radius:7px;font-size:12.5px;font-weight:500;line-height:18px;color:var(--muted);cursor:pointer}
+#sysModules .v2-seg .ctab.sel{background:var(--acc);color:#fff;font-weight:600;box-shadow:none}
+#sysModules .v2-seg .ctab:not(.sel):hover{color:var(--text)}
+/* 第二轮给这页定的「页签在左、内容在右」两栏网格退场：现在页签在页头右侧，内容回到全宽堆叠
+   （不收掉的话 evTplWrap 被塞进窄列、折页抢到内容上面，整页错位） */
+#sysModules.syspage{display:block}
+#sysModules>.cfgtabs{grid-column:auto;grid-row:auto}
+#sysModules>div:first-child>div:first-child{font-size:15px !important;font-weight:600 !important;line-height:20px;letter-spacing:0;color:var(--text)}
+#sysModules>div:first-child .pnote{margin-top:0}
+#sysModules .v2-cap{margin-top:0}
+/* 辅助模型：视觉 + 向量化并成一个盒子，子分组名隔开；唯一的保存钉在盒底 */
+.syspage .card>.v2-sub:not(:first-child){border-top:1px solid var(--hairline);margin-top:12px}
+.syspage .card>.v2-sub+.trow{border-top:none}
+.syspage .v2-auxfoot{display:flex;align-items:center;gap:8px;margin-top:10px;border-top:1px solid var(--hairline);padding-top:10px}
+.syspage .v2-auxfoot .pnote{margin:0}
+/* 「沿用主力模型」那格：原生勾选框 + 「沿用」两个字改成和别处一致的开关（行名同时改成跟随主力模型） */
+.syspage label:has(>#visFollow) span{display:none}
+.syspage #visFollow{appearance:none;-webkit-appearance:none;width:34px;height:20px;flex:none;border-radius:10px;margin:0;
+  background:color-mix(in srgb,var(--text) 16%,transparent);position:relative;cursor:pointer;transition:background .15s}
+.syspage #visFollow:checked{background:var(--acc)}
+.syspage #visFollow::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.25);transition:left .15s}
+.syspage #visFollow:checked::after{left:16px}
+</style>
+<script>
+
+/* ═══ 系统设置 · 骨架层配套（2026-12-18）═══
+   说明句换成大白话（原文对不上就不动）；供应商卡片里的「系统默认」标挪进说明行，名字一行放得下。 */
+(function(){
+
+  /* 悬浮提示：全页只有一个浮层，挂在 body 上（不怕被滚动区裁掉）；放上去约 0.25 秒出现，移开 / 滚动 / 点别处就消失 */
+  const v2tip=document.createElement("div");v2tip.id="v2Tip";v2tip.setAttribute("role","tooltip");document.body.appendChild(v2tip);
+  let v2tipT=0;
+  const v2tipHide=()=>{clearTimeout(v2tipT);v2tipT=0;v2tip.classList.remove("show");};
+  const v2tipAnchor=e=>e.target&&e.target.closest?e.target.closest("[data-tip]"):null;
+  document.addEventListener("mouseover",e=>{
+    const a=v2tipAnchor(e);if(!a)return;
+    if(e.relatedTarget&&a.contains(e.relatedTarget))return;
+    clearTimeout(v2tipT);
+    if(a.classList.contains("v2-clamp")&&a.scrollHeight<=a.clientHeight+1)return;   // 一行放得下就不用提示
+    const text=(a.dataset.tip||"").trim();if(!text)return;
+    v2tipT=setTimeout(()=>{
+      v2tip.textContent=text;v2tip.classList.add("show");
+      const r=a.getBoundingClientRect(),w=v2tip.offsetWidth,h=v2tip.offsetHeight;
+      let L=r.left+r.width/2-w/2;L=Math.max(8,Math.min(L,innerWidth-w-8));
+      let T=r.top-h-8;
+      if(r.top<140||T<4)T=r.bottom+8;                 // 标题贴着窗口上沿的（弹窗里第一行）：往下弹，不然盖住弹窗标题
+      if(T+h>innerHeight-8)T=Math.max(4,r.top-h-8);
+      v2tip.style.left=L+"px";v2tip.style.top=Math.max(4,T)+"px";
+    },250);
+  });
+  document.addEventListener("mouseout",e=>{const a=v2tipAnchor(e);if(a&&!(e.relatedTarget&&a.contains(e.relatedTarget)))v2tipHide();});
+  document.addEventListener("scroll",v2tipHide,true);
+  document.addEventListener("mousedown",v2tipHide,true);
+  document.addEventListener("keydown",v2tipHide,true);
+
+  /* 减字执行器。DIET 每行 = [说明现在的开头, drop|tip|short|self, 挂到哪, 提示 / 缩成什么（不写 = 用原说明）]
+     drop = 整句收进提示；short = 缩成几个字；self = 留一句话在屏幕上、解释进提示（第 4 项是函数：(现在的文字, 元素) => [留的话, 提示] 或 null）
+     「挂到哪」：# 开头全页找；^ = 上一级元素本身；#编号~选择器 = 编号元素所在那一行里的某个元素；
+       @容器|目标 = 往上找到最近的容器，在它里面找排在这句说明前面最近的目标；
+       其余先在说明所在的那一块（card / modsec / chcard / trow / fvrow）里找，找不到再往上一级找，最后找往上最近的 */
+  const v2Card=n=>n.closest(".card,.modsec,.chcard,.trow,.fvrow");
+  const v2Find=(n,sel)=>{
+    if(!sel)return null;
+    if(sel[0]==="#"){
+      const i=sel.indexOf("~");if(i<0)return document.querySelector(sel);
+      const e=document.querySelector(sel.slice(0,i));return e?(e.closest(".trow,.fvrow,.modform,.modsec")||e.parentElement).querySelector(sel.slice(i+1)):null;
+    }
+    if(sel[0]==="^")return n.parentElement;
+    if(sel[0]==="@"){
+      const parts=sel.slice(1).split("|"),c=n.closest(parts[0]);if(!c)return null;
+      const prev=[...c.querySelectorAll(parts[1])].filter(e=>e.compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
+      return prev[prev.length-1]||c.querySelector(parts[1]);
+    }
+    const c=v2Card(n),cap=c&&c.previousElementSibling;                   // 第五轮：卡片的标题挪到了卡片外面、上面（.v2-cap）——说明还是挂回那个标题
+    if(cap&&cap.classList.contains("v2-cap")){const t=cap.matches(sel)?cap:cap.querySelector(sel);if(t)return t;}
+    return (c&&c.querySelector(sel))||(c&&c.matches(sel)?c:null)||n.parentElement.querySelector(sel)||n.closest(sel);
+  };
+  /* ⓘ 跟在标题文字后面（标题里混着按钮 / 标签的，把开头的文字单独包一层），提示挂在这层文字上，鼠标放到标题上才出现 */
+  const v2Mark=(a,text)=>{
+    const tw=document.createTreeWalker(a,NodeFilter.SHOW_TEXT);let nd=null;
+    while((nd=tw.nextNode())){if(nd.nodeValue.trim()&&!nd.parentElement.closest("button,select"))break;nd=null;}
+    let host;
+    if(!nd)host=a;
+    else if(nd.parentElement!==a)host=nd.parentElement;                      // 标题文字本身包在一层里（比如 <b>）：标记那一层
+    else{
+      host=a.querySelector(":scope > .v2-info");
+      if(!host){host=document.createElement("span");host.className="v2-info";a.insertBefore(host,nd);}
+      if(nd.parentNode!==host){let t=nd,nx;while(t&&t.nodeType===3){nx=t.nextSibling;host.appendChild(t);t=nx;}}   // 这句标题文字挪进去
+    }
+    host.classList.add("v2-info");
+    host.dataset.tip=text;
+    return host;
+  };
+  const v2Diet=(root,DIET,NOTE_SEL)=>{
+    if(!root)return;
+    root.querySelectorAll(NOTE_SEL).forEach(n=>{
+      const t=(n.textContent||"").replace(/\s+/g," ").trim();
+      const hit=s=>DIET.find(x=>typeof x[0]==="string"?s.startsWith(x[0]):x[0].test(s));   // 开头可以写成正则
+      const byT=t&&hit(t);                                                 // 先按现在的文字找；缩过句的（自己留一句）按原句找
+      const byO=!byT&&n.dataset.v2orig&&hit(n.dataset.v2orig);
+      const r=byT||byO;
+      if(!r){if(n.dataset.v2diet){n.style.display=n.dataset.v2diet==="hide"?"":n.style.display;delete n.dataset.v2diet;}delete n.dataset.v2orig;return;}
+      if(r[1]==="short"){
+        if(n.dataset.v2diet!=="short"||n.textContent!==r[3]){n.dataset.v2diet="short";n.textContent=r[3];}
+        return;
+      }
+      if(r[1]==="self"){
+        const src=byT?t:n.dataset.v2orig,v=r[3](src,n);
+        if(!v){delete n.dataset.v2orig;if(n.dataset.v2self){delete n.dataset.v2self;n.classList.remove("v2-info");delete n.dataset.tip;}return;}
+        n.dataset.v2orig=src;
+        const key=v[0]+"|"+v[1];
+        if(n.dataset.v2self!==key||n.textContent!==v[0]){        // 页面自己把原句写回来了（比如重开一次页签）也得再缩一遍
+          n.dataset.v2self=key;if(n.textContent!==v[0])n.textContent=v[0];n.dataset.tip=v[1];n.classList.toggle("v2-info",!!v[1]);}
+        return;
+      }
+      if(r[1]==="tip"){
+        const a=v2Find(n,r[2]);if(!a)return;
+        const holder=a.__v2tip||a,cur=holder.dataset.tip||"",txt=r[3]||t;
+        const next=!cur?txt:(cur.indexOf(txt)<0?cur+"\n"+txt:cur);      // 同一个标题下有几段说明的，并进一条提示
+        if(next!==cur){a.__v2tip=v2Mark(a,next);}
+      }
+      if(n.dataset.v2diet!=="hide"){n.dataset.v2diet="hide";n.style.display="none";}
+    });
+  };
+  /* 长说明只留一行：全文放进悬浮提示（一行放得下时提示不出现） */
+  const v2Clamp=(root,sel)=>{
+    if(!root)return;
+    root.querySelectorAll(sel).forEach(n=>{
+      if(n.closest("details:not([open])")||n.style.display==="none")return;
+      n.classList.add("v2-clamp");
+      const t=(n.textContent||"").replace(/\s+/g," ").trim();
+      if(t&&n.dataset.v2clampText!==t){n.dataset.v2clampText=t;n.dataset.tip=t;}
+    });
+  };
+
+  const COPY=[
+    ["主题色驱动气泡/选中态/氛围动效；在线、异常等状态色保持语义恒定。「跟随系统」读取 macOS 强调色（壳侧接线前回退星野蓝）。","主题色用在气泡、选中和背景氛围上；在线、异常这类状态色不跟着变。「跟随系统」读的是这台 Mac 的强调色（壳还没接上时先显示蓝色）。"],
+    ["火山控制台拿单串 API Key（X-Api-Key 一把通吃 TTS/听写，2026-12-12 单钥匙收口）；TTS 同选 API 档共用这一把。","在火山引擎控制台拿一把 API Key，听写和语音合成都用它。下面语音输出选「API · 豆包」时，共用的就是这一把。"],
+    ["与 ASR 同一份豆包授权；音色 ID 在火山控制台「语音合成 · 音色管理」试听后填入。","和上面听写用的是同一把 Key。音色去火山引擎控制台「语音合成 › 音色管理」试听，挑好了把音色 ID 填进来。"],
+    ["只有「主要用户」的声音会叫醒 TA · TA 自己的播报声由回声防护拦截","只有标成「主要用户」的声音才能叫醒 TA；TA 自己说话不会把自己叫醒"],
+    ["每个声音最多记 8 份高置信样本（不同环境、语气各占一份），录得越多认得越稳。点「新增/重录」后照着屏幕上那段话自然读完即可（够 12 秒自动完成，也可随时点「读完了，完成」），注册期间 TA 不会被对话打断。","每个声音最多录 8 段样本，环境、语气各不相同才认得稳。点「新增声纹」或「重录」后，照着屏幕上那段话自然读完就行（读满 12 秒自动完成，也可以随时点「读完了，完成」）。录的时候 TA 不会被对话打断。"],
+    ["关 = 所有实例的电脑控制工具集整体下线（订了也不跑）。配置全局一份，与本实例无关。","关掉后，所有实例都用不了电脑控制（订阅了也不算数）。这一项是全局的，不分实例。"],
+    ["TA 可以截屏看屏幕、读窗口、移动/点击鼠标、敲键盘——执行类动作（点击/输入/按键/滚动）始终过安全档位闸（询问/锁紧档每次弹授权卡）。实例侧在实例配置里按场景工具集授予后才会拿到这些工具。","TA 可以截屏看屏幕、读窗口、移动和点击鼠标、敲键盘。点击、输入、按键、滚动这类动作都会先过「安全」页的档位：选了「询问」或「锁紧」，每次都先弹卡问你。实例还要在各自的「实例配置 › 工具」里打开这些工具，TA 才拿得到。"],
+    ["主力模型自带视觉时开启，图片直传最省事","主力模型自己能看图时就打开，图片直接发给它最省事"],
+    ["开启：用户发的图直接注入对话，主力模型自己看。关闭：图片不再注入，以 URL 形式随消息存在，模型自主调用 image_view 工具查看——关闭后展开的三项就是 image_view 的视觉后端。","开着：你发的图直接进对话，主力模型自己看。关掉：图不直接进去，TA 需要时自己调用看图工具（image_view）去看；下面三项就是这个工具用的接口、型号和 Key。"],
+    ["装完各实例可在配置抽屉订阅 · 外来内容未经审查，skill_view 阅读时留意可疑指令","装好以后，各实例在「实例配置 › 技能」里订阅。第三方的技能没经过审查，看里面内容时留意可疑的指令"],
+    ["上方列表=全量技能目录（内置 + 已注册）。zip 内需含 SKILL.md（frontmatter name 定名），≤2MB。删除需点两次确认。内置技能启停在实例配置抽屉。","上面是全部技能：内置的，加上你自己注册的。上传的 zip 里要有 SKILL.md（名字以文件开头的 name 为准），不超过 2MB。删除要点两次。内置技能的开和关在「实例配置 › 技能」里。"],
+    ["Python handler（args 入 / 文本出），也可做 webhook 转发。注册后到具体实例的配置抽屉勾选订阅才会装配。","用 Python 写：进来的是参数，出去的是一段文本，也能拿来转发 webhook。注册好以后，要到「实例配置 › 工具」里打开，TA 才用得上。"],
+    ["保存即热载进引擎工具面（mcp_服务名_工具名），各实例在配置抽屉的工具面白名单里启停。鉴权头/环境变量只存本地 config/local.yaml，不回显。","保存后马上生效，工具名是「mcp_服务名_工具名」。各实例要不要用，在「实例配置 › 工具」里开关。鉴权头和环境变量只存在本机的 config/local.yaml 里，保存后不再显示。"],
+    ["通用技能 / 工具 / MCP 的系统级注册 · 实例只在配置抽屉里订阅","在这里登记技能、工具、MCP 服务和命令行工具，登记完全部实例都能用；每个实例用不用，去「实例配置」里开关"],
+    ["内置只读 + 已注册通用 · 各实例自行订阅","内置的只能看，自己注册的可以改。各实例自己决定订不订阅"],
+    ["注册即热载 · 各实例在配置抽屉订阅；引擎内置工具不在这里","注册后马上生效。引擎自带的工具不在这里，在「实例配置 › 工具」里开关"],
+    ["连接 MCP Server · 工具自动进引擎工具面","接上 MCP 服务后，它的工具自动出现在工具清单里"],
+    ["常用推荐 · 安装后 TA 终端直接可用","常用的命令行工具，装好 TA 就能直接用"],
+    ["事件叫醒 TA · 模板怎么叫 TA 说了算 · 装了什么决定 TA 会什么","事件负责叫醒 TA，模板决定叫醒时跟 TA 说些什么；装了哪些模块，决定 TA 会做什么"],
+    ["每类事件都有一条「唤醒提示」决定 TA 被叫醒时看到什么。全局=所有实例生效。保存立即生效，无需重启。","每类事件都有一句「唤醒提示」，就是 TA 被叫醒时看到的话。这里改了对所有实例生效，保存后马上生效，不用重启。"],
+    ["填 CLI 名（如 jq）或安装命令（如 brew install pandoc）——自动安装并登记，下个 wake 进 TA 索引。已装好的填名字即可。","填命令行工具的名字（如 jq）或安装命令（如 brew install pandoc），会自动安装并登记，TA 下次醒来就能用。已经装好的，填名字就行。"],
+  ];
+  const COPY_BY=Object.fromEntries(COPY);
+  const HTML=[   // 里面带 <b> 的整段说明：按原文整段对上才换
+    ["展开卡片 · 点型号前的 <span style=\"color:var(--acc)\">☆</span> 设为系统默认","点供应商名字展开型号；点型号前面的 <span style=\"color:var(--acc)\">☆</span>，把它设成系统默认"],
+    ["系统级，对所有实例生效，下一条云端流起生效。文件在数据根 var/run/voice/asr_tap/，<b>不会自动删除</b>（云端流开着时每小时约 110MB），不用时关掉并自行清理。","对所有实例生效，从下一条云端语音开始。文件存在数据目录的 var/run/voice/asr_tap/ 下，<b>不会自动删除</b>（云端语音开着时每小时约 110MB），不用了就关掉，记得自己清理。"],
+    ["系统级，对所有实例生效，下一句话起生效。存的是麦克风里所有人的话，所以默认关。关着时标注照样能存，只是没有音频可算。后台每天出一张成绩单（只给人看，不改线上的任何判断）。文件在各实例的 data/perception/utterance_archive/，<b>不会自动删除</b>（每天约 27MB）。","对所有实例生效，从下一句话开始。它存的是麦克风里听到的所有人的话，所以默认关着。关着时标注照样能存，只是没有音频可对照。后台每天出一张成绩单，只给人看，不影响 TA 的判断。文件在各实例的 data/perception/utterance_archive/ 下，<b>不会自动删除</b>（每天约 27MB）。"],
+    ["授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。<b>屏幕录制（macOS 15+）：</b>系统设置里已没有可用开关——点「弹出选屏面板」，在屏幕上出现的系统面板里选「整个屏幕」即完成授权（面板本身就是授权，系统把画面流直接给 TA）。","授权分三步：点右边的「打开系统设置」→ 在对应面板里勾上 Digital Life → 回到这里，等状态自己变绿。少了「辅助功能」权限时，macOS 会悄悄丢掉鼠标键盘操作，看起来点了其实没反应。改完权限后，TA 的新会话才用得上，正在进行的会话不受影响。<b>屏幕录制（macOS 15 及以上）：</b>系统设置里已经没有这个开关，点「弹出选屏面板」，在弹出的系统面板里选「整个屏幕」就算授权好了。"],
+    ["Key 从哪来：打开 <b>open.bigmodel.cn</b>（智谱开放平台）→ 注册/登录 → 控制台「API Keys」页 → 新建并复制，粘到上方 Key 框。接口地址和型号保持默认（智谱 embedding-3）即可——检索端点默认走智谱，也可换成任何兼容 /embeddings 的服务。不配也不影响使用，记忆召回自动降级为关键词全文检索。注意：换向量型号后语义空间会变，需删除对应实例 memories/memory_vectors.db 重建索引。","这一项给记忆召回算「意思相近」用。Key 的拿法：打开 <b>open.bigmodel.cn</b>（智谱开放平台）→ 登录 → 控制台「API Keys」→ 新建一个，粘到上面。接口地址和型号保持默认就行，也可以换成任何兼容 /embeddings 的服务。不配也能用，记忆召回会退回按关键词找。注意：换了向量型号以后，要删掉对应实例的 memories/memory_vectors.db，让它重建一次。"],
+  ];
+  const norm=s=>s.replace(/\s+/g," ").trim();
+  /* ── 减字（2026-12-18）：各页的说明句——删 / 缩 / 收进标题旁的 ⓘ；长说明只留一行 ──
+     每行 = [说明现在的开头, 怎么处理, 挂到哪, 提示 / 缩成什么]（写法见共用执行器） */
+  const DIET=[
+    /* —— 通用 —— */
+    ["主题色用在气泡、选中和背景氛围上","tip","#accentSw~.ti"],
+    /* —— 模型与凭据 —— */
+    ["点供应商名字展开型号","drop"],
+    ["新增供应商（全局一份","short","","新增供应商"],
+    ["可选——留空先建档","short","","可选"],
+    ["先选一家（或自定义），再填下面的信息","drop"],
+    ["主力模型自己能看图时就打开","drop"],
+    ["开着：你发的图直接进对话","tip",".cardtitle"],
+    ["系统级 · 记忆召回消费","short","","记忆召回用"],
+    ["这一项给记忆召回算「意思相近」用","tip",".cardtitle"],
+    /* —— 语音 —— */
+    ["在火山引擎控制台拿一把 API Key","tip",".cardtitle"],
+    ["和上面听写用的是同一把 Key","tip",".cardtitle"],
+    ["下次语音会话生效。","drop"],
+    ["把送去识别的那一路声音录成文件","tip","#vcAsrTap~.ti"],
+    ["对所有实例生效，从下一条云端语音开始","tip","#vcAsrTap~.ti"],
+    ["把对话里听到的每句话单独存一份音频","tip","#vcUttArchive~.ti"],
+    ["对所有实例生效，从下一句话开始","tip","#vcUttArchive~.ti"],
+    ["只有标成「主要用户」的声音才能叫醒 TA","tip",".ti"],
+    ["每个声音最多录 8 段样本","tip","@.syspage|.secname"],
+    ["只标是谁，不拦话","tip","#vcSpeakerTag~.ti"],                     // 别的会话 12-24 加的「说话人标注」：四行长说明收进 ⓘ（屏幕上留它名字下那句）
+    /* —— 电脑控制 —— */
+    ["关掉后，所有实例都用不了电脑控制","tip","#cpSw~.ti"],
+    ["TA 可以截屏看屏幕、读窗口","tip","#cpSw~.ti"],
+    ["授权分三步：","self","",t=>{
+      const i=t.indexOf("屏幕录制");
+      return ["点右边的「打开系统设置」→ 勾上 Digital Life → 回来等状态变绿",
+              "少了「辅助功能」权限时，macOS 会悄悄丢掉鼠标和键盘操作，看起来点了其实没反应；改完权限后，TA 的新会话才用得上，正在进行的会话不受影响。"+(i>=0?"\n"+t.slice(i):"")];
+    }],
+    [/^computer_[a-z_]+$/,"drop"],                                            // 工具清单每行下面那行英文内部名（中文名上面已经有了）
+    /* —— 安全 —— */
+    ["· TA 要写外面的文件夹时会弹卡问你","tip","^"],
+    /* —— 能力注册 —— */
+    ["在这里登记技能、工具、MCP 服务和命令行工具","tip","@.syspage|div[style*='font-weight']"],
+    ["内置的只能看，自己注册的可以改","tip",".ti"],
+    ["装好以后，各实例在「实例配置 › 技能」里订阅","drop"],                  // 安装框里没干活时的那句空提示（有结果时会换字，自动恢复显示）
+    ["上面是全部技能：","tip","@#regWrapSkills|.rghead .ti"],
+    ["注册后马上生效。引擎自带的工具不在这里","tip",".ti"],
+    ["用 Python 写：","tip","@#regWrapTools|.rghead .ti"],
+    ["接上 MCP 服务后，它的工具自动出现","tip",".ti"],
+    ["保存后马上生效，工具名是","tip","@#regWrapMcp|.rghead .ti"],
+    ["粘贴 mcpServers 配置（","short","","粘贴配置（和 Claude / Cursor 的 mcpServers 同款，可一次导入多个）："],
+    ["常用的命令行工具，装好 TA 就能直接用","tip",".ti"],
+    ["未装条目的「安装」按钮","tip","@#regWrapClis|.rghead .ti"],
+    ["填命令行工具的名字（如 jq）","short","","填命令名（如 jq）或安装命令（如 brew install pandoc）"],
+    /* —— 事件与模块 —— */
+    ["事件负责叫醒 TA，","tip","@#sysModules|div[style*='font-weight']"],
+    ["每类事件都有一句「唤醒提示」","tip","@#sysModules|div[style*='font-weight']"],
+    ["两级准入：","tip","@#sysModules|div[style*='font-weight']"],
+    ["订阅/免打扰的实例级开关","drop"],
+    ["实例在 app.yaml 的 skills","drop"],
+    ["网关按 payload schema 校验","tip","@#modDetail|.modsec-h"],
+    ["Token 仅在签发/轮换时","tip","@#modDetail|.modsec-h"],
+    ["字段由模块声明的","tip","@#modDetail|.modsec-h"],
+    ["卸载会停掉托管进程","short","","卸载会停掉进程、清掉它的凭据和数据。"],
+  ];
+  const NOTE_SEL=".syspage .pnote,.syspage .trow .ti > small,.syspage .rghead .ti > small,.syspage .cardtitle .ckey,.syspage .card > div > span[style]";
+  const walk=()=>{
+    const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;
+    while(n=w.nextNode()){const k=n.nodeValue.trim();if(COPY_BY[k])n.nodeValue=n.nodeValue.replace(k,COPY_BY[k]);}
+    document.querySelectorAll(".syspage .pnote").forEach(el=>{
+      const h=norm(el.innerHTML);const hit=HTML.find(x=>norm(x[0])===h);if(hit)el.innerHTML=hit[1];});
+    document.querySelectorAll('#provList .skscope[title^="新实例"]').forEach(b=>{
+      const head=b.closest("div");if(!head)return;
+      const small=head.querySelector("small");
+      if(small&&b.parentElement!==small){small.prepend(b);b.style.marginRight="6px";}
+      const card=head.parentElement;if(card&&card.parentElement&&card.parentElement.id==="provList")card.classList.add("v2-sys");
+    });
+    secPaths();
+    if(typeof v2Diet==="function"){v2Diet(document,DIET,NOTE_SEL);v2Clamp(document,".syspage .sklist .trow .ti > small,.syspage .moddesc");}   // 带减字层时才跑
+  };
+  /* 安全页授权清单：按文件夹分组——多数条目共用的那个文件夹写一次，分组标题只写相对路径，下面只列文件名。
+     只改显示（悬停看完整路径），撤销照旧。顺序和文字都没变就什么都不动（动了会再次触发自己） */
+  const secPaths=()=>{
+    const box=document.getElementById("secPaths");if(!box)return;
+    const rows=[...box.querySelectorAll(":scope > div[style]")].filter(r=>r.querySelector("span[style]")&&r.querySelector("button[data-i]"));
+    if(!rows.length)return;
+    const full=r=>{const s=r.querySelector("span[style]");if(!s.dataset.full)s.dataset.full=s.textContent;return s.dataset.full;};
+    rows.sort((a,b)=>{const x=full(a),y=full(b);return x<y?-1:x>y?1:0;});
+    const dirOf=r=>{const f=full(r),cut=f.lastIndexOf("/");return cut>0?f.slice(0,cut+1):"/";};
+    const dirs=[...new Set(rows.map(dirOf))];
+    let base="",hit=1;   // 被最多条目共用的文件夹（带减字层时才把它的名字省掉）
+    if(typeof v2Diet==="function")dirs.forEach(d=>{const k=dirs.filter(x=>x.startsWith(d)).length;if(k>=2&&(k>hit||(k===hit&&d.length>base.length))){base=d;hit=k;}});
+    const short=s=>s.replace(/^\/Users\/[^/]+/,"~");
+    const items=[];let said=false,dir="";
+    rows.forEach(r=>{
+      const f=full(r),d=dirOf(r),name=f.slice(d.length);
+      if(d!==dir){
+        if(base&&d.startsWith(base)&&!said){items.push(["base","多数在 "+short(base)+" 下"]);said=true;}
+        items.push(["group",base&&d.startsWith(base)?(d===base?"（这个文件夹本身）":d.slice(base.length)):short(d),d]);dir=d;
+      }
+      items.push(["row",r,name]);
+    });
+    const kids=[...box.children];let same=kids.length===items.length;
+    for(let i=0;same&&i<items.length;i++){const k=kids[i],it=items[i];
+      if(it[0]==="row"){if(k!==it[1]||k.querySelector("span[style]").textContent!==it[2])same=false;}
+      else if(!k.classList.contains("v2-group")||k.dataset.kind!==it[0]||k.textContent!==it[1])same=false;}
+    if(same)return;
+    box.querySelectorAll(":scope > .v2-group").forEach(e=>e.remove());
+    let prev=null;
+    const put=e=>{if(prev)box.insertBefore(e,prev.nextSibling);else box.insertBefore(e,box.firstChild);prev=e;};
+    items.forEach(it=>{
+      if(it[0]==="row"){const r=it[1],s=r.querySelector("span[style]");if(s.textContent!==it[2])s.textContent=it[2];s.title=full(r);put(r);}
+      else{const h=document.createElement("div");h.className="v2-group"+(it[0]==="base"?" v2-base":"");h.dataset.kind=it[0];h.textContent=it[1];if(it[2])h.title=it[2];put(h);}
+    });
+  };
+/* ═══ 第四轮（2026-12-18）═══ */
+(function(){
+  const $id=id=>document.getElementById(id);
+  /* ⑦ 能力注册：入口只留右上角「＋ 新建」。有多种方式的是下拉；点下去还是触发原页面自己的那些按钮 / 单选项，表单是原页面自己的弹窗 */
+  const REG={
+    skills:{label:"新建技能",more:[["手写技能","写一份 Markdown，文件开头的 name 就是技能名","new"],
+                                  ["上传 zip 包","里面有 SKILL.md，不超过 2MB","zip"],
+                                  ["从链接安装","git 仓库 / SKILL.md 直链 / 本地路径","url"]]},
+    tools:{label:"新建工具"},
+    mcp:{label:"接入服务",more:[["粘贴配置","和 Claude / Cursor 的 mcpServers 同款，可以一次导入多个","json"],
+                                 ["填写表单","一个服务，一项一项填","url"]]},
+    clis:{label:"安装 CLI"}
+  };
+  const TIP={
+    skills:"内置的只能看，自己注册的可以改。各实例自己决定订不订阅。",
+    tools:"注册后马上生效。引擎自带的工具不在这里，在「实例配置 › 工具」里开关。",
+    mcp:"保存后马上生效，工具名是「mcp_服务名_工具名」。各实例要不要用，在「实例配置 › 工具」里开关。鉴权头和环境变量只存在本机的 config/local.yaml 里，保存后不再显示。",
+    clis:"常用的命令行工具，装好 TA 就能直接用。"
+  };
+  const radio=(name,v)=>{const r=document.querySelector(`input[name="${name}"][value="${v}"]`);if(!r)return;
+    r.checked=true;r.dispatchEvent(new Event("change",{bubbles:true}));};
+  const GO={skills:v=>radio("regSkillMode",v),tools:()=>$id("regToolNew").click(),mcp:v=>radio("regMcpMode",v),clis:()=>$id("regCliNew").click()};
+  const page=document.querySelector('.syspage[data-sp="registry"]'),title=page&&page.querySelector(':scope > div[style*="margin-bottom:10px"] > div:first-child');
+  if(page&&title&&$id("regToolNew")){
+    const btn=document.createElement("button");btn.id="v2RegNew";btn.type="button";
+    btn.innerHTML='＋ <span></span> <svg class="v2-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+    title.appendChild(btn);
+    const lbl=btn.querySelector("span"),caret=btn.querySelector("svg");
+    const menu=document.createElement("div");menu.id="v2Menu";document.body.appendChild(menu);
+    const place=()=>{
+      const r=btn.getBoundingClientRect(),mw=menu.offsetWidth,mh=menu.offsetHeight;
+      let L=r.right-mw;L=Math.max(8,Math.min(L,innerWidth-mw-8));
+      let T=r.bottom+6;if(T+mh>innerHeight-8)T=Math.max(8,r.top-mh-6);
+      menu.style.left=L+"px";menu.style.top=T+"px";
+    };
+    const shut=()=>{menu.classList.remove("on");btn.classList.remove("v2-open");};
+    const sync=()=>{
+      const t=page.querySelector(".ctab[data-rt].sel"),k=t?t.dataset.rt:"skills",cfg=REG[k]||REG.skills;
+      if(lbl.textContent!==cfg.label)lbl.textContent=cfg.label;
+      caret.style.display=cfg.more?"":"none";
+    };
+    btn.addEventListener("click",e=>{
+      e.stopPropagation();
+      const t=page.querySelector(".ctab[data-rt].sel"),k=t?t.dataset.rt:"skills",cfg=REG[k]||REG.skills;
+      if(!cfg.more){GO[k]();return;}
+      if(menu.classList.contains("on")){shut();return;}
+      menu.innerHTML=cfg.more.map(([a,b,v])=>`<div data-v="${v}">${a}<small>${b}</small></div>`).join("");
+      menu.querySelectorAll("[data-v]").forEach(d=>d.addEventListener("click",()=>{shut();GO[k](d.dataset.v);}));
+      menu.classList.add("on");btn.classList.add("v2-open");place();
+    });
+    document.addEventListener("click",e=>{if(menu.classList.contains("on")&&!menu.contains(e.target))shut();});
+    document.addEventListener("keydown",e=>{if(e.key==="Escape"&&menu.classList.contains("on")){e.stopImmediatePropagation();shut();}},true);
+    window.addEventListener("resize",()=>{if(menu.classList.contains("on"))place();});
+    document.querySelectorAll(".ctab[data-rt]").forEach(t=>{
+      t.addEventListener("click",()=>{shut();sync();});
+      if(TIP[t.dataset.rt]){t.dataset.tip=TIP[t.dataset.rt];t.classList.add("v2-info");}
+    });
+    sync();
+  }
+  /* ⑥ 事件与模块：第二层页签不显示；「哪个事件来自哪个模块」那张表挪到唤醒事件清单下面，默认收着 */
+  const evWrap=$id("evTplWrap"),me=$id("modEvWrap");
+  if(evWrap&&me&&evWrap.parentNode){
+    const owner=document.createElement("div");owner.id="v2EvOwner";
+    const fold=document.createElement("button");fold.type="button";fold.className="v2-fold";
+    fold.innerHTML='哪个事件来自哪个模块<span></span>';
+    owner.appendChild(fold);
+    evWrap.parentNode.insertBefore(owner,evWrap.nextSibling);
+    owner.appendChild(me);
+    const fill=()=>{
+      const n=(typeof _allTypes!=="undefined"&&_allTypes)?_allTypes.length:0,sp=fold.querySelector("span"),txt=n?n+" 类事件":"";
+      if(sp.textContent!==txt)sp.textContent=txt;
+    };
+    fold.addEventListener("click",async()=>{
+      const open=owner.classList.toggle("open");if(!open)return;
+      if(typeof _allTypes!=="undefined"&&_allTypes&&_allTypes.length){if(typeof renderModEvents==="function")renderModEvents();}
+      else if(typeof loadModulesPane==="function"){await loadModulesPane();if(typeof renderModEvents==="function")renderModEvents();}
+      fill();
+    });
+    fill();
+  }
+})();
+  let t=0;
+  new MutationObserver(()=>{clearTimeout(t);t=setTimeout(walk,0);}).observe(document.body,{childList:true,subtree:true});
+  walk();
+})();
+
+/* ═══ 第五轮·层级（2026-12-18）═══
+   ① 页标题打标记（通用页原来没有页标题——第一行就是模块「应用」——补一个）
+   ② 没标题的卡片按 IA 表归模块：join = 并进「含那个控件的卡片」，first = 排在那个模块最前面；cap = 自己成一个模块，名字和范围写在这
+   ③ 有标题的卡片：标题挪到卡片外面、上面，成了模块名；个别名字说短点
+   ④ 子分组打标记（安全页的两处、声纹档案清单）
+   ⑤ 模块名后面那格写范围：没写的补上（声纹识别 = 系统级，原页面自己的说明里写着「对所有实例生效」）
+   ⑥ 两处小收尾：说话人标注并进「声纹识别」后行名里的「（声纹）」去掉；本地转写模型只留一个「已就绪」
+   表里记的是卡片里那个带 id 的控件：控件不在（别的会话改了原页面）就什么都不做。重复跑也不重复挪。 */
+(function(){
+  const PAGES=[...document.querySelectorAll(".syspage")];
+  const general=document.querySelector('.syspage[data-sp="general"]');
+  if(general&&!general.querySelector(":scope > .v2-ptitle")){      // 通用页原来没有页标题（第一行就是模块「应用」）
+    const t=document.createElement("div");t.className="secname v2-ptitle";t.textContent="通用";general.insertBefore(t,general.firstChild);
+  }
+  PAGES.forEach(pg=>{const f=pg.querySelector(":scope > .secname");if(f)f.classList.add("v2-ptitle");});
+  const cardOf=id=>{const e=document.getElementById(id);return e?e.closest(".syspage .card"):null;};
+  const IA=[
+    ["vcUttArchive",{join:"vcAsrTap"}],                     // 话语存档 → 并进「录音与留底」
+    ["vcSpeakerTag",{join:"vpSw",first:true}],              // 说话人标注 → 并进「声纹识别」，排最前
+    ["vcAsrTap",{cap:"录音与留底",scope:"系统级"}],          // 上行音频留底所在的卡片 → 自己成一个模块
+  ];
+  IA.forEach(([id,r])=>{
+    if(!r.join)return;
+    const src=cardOf(id),dst=cardOf(r.join);
+    if(!src||!dst||src===dst)return;
+    const at=r.first?dst.querySelector(":scope > .trow"):null;
+    [...src.children].forEach(el=>dst.insertBefore(el,at));
+    src.remove();
+  });
+  IA.forEach(([id,r])=>{
+    if(!r.cap)return;
+    const c=cardOf(id);if(!c)return;
+    const p=c.previousElementSibling;
+    if(p&&p.classList.contains("v2-cap")&&p.dataset.v2cap===id)return;
+    const cap=document.createElement("div");cap.className="secname v2-cap";cap.dataset.v2cap=id;
+    cap.innerHTML="<span>"+r.cap+"</span>"+(r.scope?'<span class="ckey">'+r.scope+"</span>":"");
+    c.parentNode.insertBefore(cap,c);
+  });
+  const RENAME={                       // 现在的标题 → [模块名, 范围字（写在标题后面的灰字；原来有就不动）]
+    "供应商档案（系统级）":["供应商档案","系统级"],
+    "视觉模型配置":["视觉模型","系统级"],
+    "系统权限（macOS）":["系统权限","macOS"],
+    "ASR · 声音转写（影响听清率）":["声音转写","ASR · 系统级"],
+    "TTS · 声音输出（影响听感）":["声音输出","TTS · TA 的声音 · 本实例"],
+  };
+  PAGES.forEach(pg=>{
+    pg.querySelectorAll(".card").forEach(card=>{
+      if(card.closest("#sysOverlay"))return;
+      const first=card.firstElementChild;if(!first)return;
+      let head=null;
+      if(first.classList.contains("cardtitle")){                       // 光秃秃一个标题：包一层，和「标题 + 按钮」同一种结构
+        head=document.createElement("div");card.replaceChild(head,first);head.appendChild(first);
+      }else if(first.tagName==="DIV"){
+        const t=first.firstElementChild;
+        if(t&&t.classList.contains("cardtitle")&&[...first.children].slice(1).every(e=>e.tagName==="BUTTON"))head=first;
+      }
+      if(!head)return;
+      if(!head.classList.contains("v2-cap")){head.classList.add("v2-cap");card.parentNode.insertBefore(head,card);}
+      const title=head.querySelector(".cardtitle"),tw=document.createTreeWalker(title,NodeFilter.SHOW_TEXT);
+      let nd=tw.nextNode();while(nd&&!nd.nodeValue.trim())nd=tw.nextNode();
+      const r=nd&&RENAME[nd.nodeValue.trim()];
+      if(r){
+        nd.nodeValue=nd.nodeValue.replace(nd.nodeValue.trim(),r[0]);
+        const k=title.querySelector(".ckey");
+        if(r[1]&&!k){const s=document.createElement("span");s.className="ckey";s.textContent=r[1];title.appendChild(s);}
+      }
+    });
+  });
+  const SCOPE={"向量化模型":"系统级 · 记忆召回用","声纹识别":"系统级"};   // 模块名 → 标题后面那格写的范围（没有就补，不一样就换）
+  PAGES.forEach(pg=>{
+    pg.querySelectorAll(":scope > .secname:not(.v2-ptitle), :scope > .v2-cap").forEach(cap=>{
+      const title=cap.querySelector(".cardtitle")||cap;
+      const tw=document.createTreeWalker(title,NodeFilter.SHOW_TEXT);
+      let nd=tw.nextNode();while(nd&&!nd.nodeValue.trim())nd=tw.nextNode();
+      const want=nd&&SCOPE[nd.nodeValue.trim()];if(!want)return;
+      let k=title.querySelector(".ckey");
+      if(!k){k=document.createElement("span");k.className="ckey";title.insertBefore(k,nd.parentElement.nextSibling);}
+      if(k.textContent.trim()!==want)k.textContent=want;
+    });
+  });
+  const st=document.getElementById("vcSpeakerTag");
+  if(st){
+    const row=st.closest(".trow"),ti=row&&row.querySelector(".ti");
+    if(ti){const tw=document.createTreeWalker(ti,NodeFilter.SHOW_TEXT);let n;
+      while((n=tw.nextNode()))if(n.nodeValue.includes("说话人标注（声纹）"))n.nodeValue=n.nodeValue.replace("说话人标注（声纹）","说话人标注");}
+  }
+  const dl=document.getElementById("vcAsrDl"),ds=document.getElementById("vcAsrDlState");
+  if(dl&&ds){
+    const sync=()=>{dl.classList.toggle("v2-done",dl.textContent.trim()==="已就绪");};
+    new MutationObserver(sync).observe(dl,{childList:true,characterData:true,subtree:true});
+    sync();
+  }
+  const sub=(el)=>{if(el&&!el.classList.contains("v2-sub"))el.classList.add("v2-sub");};
+  document.querySelectorAll('.syspage[data-sp="security"] .card > *').forEach(el=>{
+    const t=(el.textContent||"").trim();if(/^家目录/.test(t)||/^家之外写入需授权/.test(t))sub(el);
+  });
+  const vp=document.getElementById("vpList");
+  if(vp&&!(vp.previousElementSibling&&vp.previousElementSibling.classList.contains("v2-sub"))){
+    const h=document.createElement("div");h.className="v2-sub";
+    const cap=vp.closest(".card").previousElementSibling;              // 模块名那行
+    const info=cap&&cap.querySelector(":scope > .v2-info[data-tip]");
+    if(info){                                                          // 那段说明讲的是「怎么录声纹样本」，跟着「声纹档案」走更贴切（元素整个挪，提示不丢）
+      const nm=document.createElement("span");nm.textContent=info.textContent;
+      cap.replaceChild(nm,info);h.appendChild(info);info.textContent="声纹档案";
+    }else h.textContent="声纹档案";
+    vp.parentNode.insertBefore(h,vp);
+  }
+  /* ═══ 第六轮（2026-12-18）═══ */
+  // ① 事件与模块：两级页签只留第一级（内置事件 / 模块），换成正经的分段选择器挪到页头右侧；
+  //    显隐、加载照走原页面自己的页签逻辑（zhp「应该是要分成两个 tab 了」——拆成堆叠不对，
+  //    要的是能切换，但得是像样的页签：轨道 + 选中填色，字不吞、好点）
+  {
+    const pg=document.getElementById("sysModules");
+    if(pg){
+      const seg=[...pg.querySelectorAll(".cfgtabs")].find(t=>t.querySelector("[data-mt]"));
+      const hdr=pg.firstElementChild;
+      if(seg&&hdr&&!seg.classList.contains("v2-seg")){
+        seg.classList.add("v2-seg");
+        seg.style.margin="0";
+        hdr.appendChild(seg);                      // 页头那行是 space-between，添进去就靠右
+      }
+      const ew=document.getElementById("evTplWrap");
+      if(ew&&!(ew.firstElementChild&&ew.firstElementChild.classList.contains("v2-cap"))){
+        const cap=document.createElement("div");cap.className="secname v2-cap";   // 放 wrapper 里面，跟着页签一起显隐
+        cap.innerHTML='<span>内置事件</span><span class="ckey">全局 · 实例可覆写</span>';
+        ew.insertBefore(cap,ew.firstChild);
+      }
+      const mw=document.getElementById("modWrap");
+      const add=document.getElementById("modAddBtn");
+      if(mw&&!(mw.previousElementSibling&&mw.previousElementSibling.classList.contains("v2-cap"))){
+        const cap=document.createElement("div");cap.className="secname v2-cap";   // 在 modArea 里，跟着「模块」页签显隐
+        cap.innerHTML="<span>模块</span>";
+        if(add)cap.appendChild(add);               // 显示/隐藏归原页面的页签逻辑（只在模块页签亮）
+        mw.parentNode.insertBefore(cap,mw);
+      }
+    }
+  }
+  // ② 模型与凭据：视觉 + 向量化并成一个「辅助模型」盒子，只留一个保存（zhp「好几个保存按钮，也很奇怪」）
+  {
+    const visCard=(document.getElementById("visFollow")||{}).closest?document.getElementById("visFollow").closest(".card"):null;
+    const embCard=(document.getElementById("emb2Model")||{}).closest?document.getElementById("emb2Model").closest(".card"):null;
+    if(visCard&&embCard&&visCard!==embCard){
+      const dropFoot=c=>{[...c.children].forEach(el=>{if(el.querySelector&&el.querySelector("#visOut,#emb2Out"))el.remove();});};
+      dropFoot(visCard);dropFoot(embCard);
+      const sub1=document.createElement("div");sub1.className="v2-sub";sub1.textContent="视觉模型";
+      visCard.insertBefore(sub1,visCard.firstElementChild);
+      const sub2=document.createElement("div");sub2.className="v2-sub";sub2.textContent="向量化模型";
+      visCard.appendChild(sub2);
+      [...embCard.children].forEach(el=>visCard.appendChild(el));
+      const capOf=c=>{const p=c.previousElementSibling;return p&&p.classList.contains("v2-cap")?p:null;};
+      const capE=capOf(embCard);
+      if(capE){                                                          // 向量化那行的ⓘ说明跟着子分组名走，别删丢；
+        const info=capE.querySelector(".v2-info");                       // ⓘ里自带的字清掉（子分组名就是它的字，带过去就重复了）
+        if(info){info.textContent="";sub2.appendChild(info);}
+        capE.remove();
+      }
+      const capV=capOf(visCard);
+      if(capV){
+        const tw=document.createTreeWalker(capV.querySelector(".cardtitle")||capV,NodeFilter.SHOW_TEXT);let n;
+        while((n=tw.nextNode()))if(n.nodeValue.includes("视觉模型")){n.nodeValue=n.nodeValue.replace("视觉模型","辅助模型");break;}
+      }else{
+        const cap=document.createElement("div");cap.className="secname v2-cap";
+        cap.innerHTML='<span>辅助模型</span><span class="ckey">系统级</span>';
+        visCard.parentNode.insertBefore(cap,visCard);
+      }
+      const foot=document.createElement("div");foot.className="v2-auxfoot";
+      foot.innerHTML='<span class="pnote" id="v2AuxOut" style="flex:1;text-align:right"></span><button class="saveBtn" id="v2AuxSave" style="padding:6px 14px;font-size:12px">保存</button>';
+      visCard.appendChild(foot);
+      const out=foot.querySelector("#v2AuxOut");
+      foot.querySelector("#v2AuxSave").addEventListener("click",async()=>{
+        out.textContent="保存中…";
+        const g=id=>(document.getElementById(id).value||"").trim();
+        const body={vision:{follow_main:document.getElementById("visFollow").checked,model:g("visModel"),base_url:g("visBase")},
+                    embedding:{model:g("emb2Model"),base_url:g("emb2Base")}};
+        const k1=g("visKey");if(k1)body.vision.api_key=k1;
+        const k2=g("emb2Key");if(k2)body.embedding.api_key=k2;
+        try{
+          const r=await fetch("/api/app/system/aux-models",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+          const d=await r.json().catch(()=>({}));
+          if(d.ok){out.textContent="✓ 已保存";document.getElementById("visKey").value="";document.getElementById("emb2Key").value="";
+            if(typeof loadAuxModels==="function")loadAuxModels();}
+          else out.textContent="✗ "+(d.reason||d.error||"保存失败");
+        }catch(e){out.textContent="✗ 请求失败";}
+        setTimeout(()=>{if(out.textContent.startsWith("✓"))out.textContent="";},3000);
+      });
+      embCard.remove();
+      ["visSave","emb2Save","visOut","emb2Out"].forEach(id=>{const e=document.getElementById(id);if(e)e.style.display="none";});
+    }
+    // 「沿用主力模型」→「跟随主力模型」（开关换了长相，名字也跟上）
+    const vf=document.getElementById("visFollow");
+    if(vf){
+      const row=vf.closest(".trow"),ti=row&&row.querySelector(".ti");
+      if(ti){const tw=document.createTreeWalker(ti,NodeFilter.SHOW_TEXT);let n;
+        while((n=tw.nextNode()))if(n.nodeValue.includes("沿用主力模型")){n.nodeValue=n.nodeValue.replace("沿用主力模型","跟随主力模型");break;}}
+    }
+  }
+  // ③ 电脑控制：标签直接写白话（只看 / 动手），工具清单名下加一行说明——zhp 2026-12-18：
+  // 「工具清单里面只读和执行，到底代表什么含义」——悬停提示不够，含义要摆在明面上
+  {
+    const cpt=document.getElementById("cpTools");
+    if(cpt){
+      const fix=()=>cpt.querySelectorAll(".trow span").forEach(s=>{
+        const t=s.textContent;
+        if(t==="只读 · 不弹卡")s.textContent="只看";
+        else if(t==="执行 · 过安全闸")s.textContent="动手";
+      });
+      fix();
+      new MutationObserver(fix).observe(cpt,{childList:true,subtree:true});   // 列表每次刷新都会重画
+      const card=cpt.closest(".card"),cap=card.previousElementSibling;
+      if(cap&&cap.classList.contains("v2-cap")&&!cap.querySelector(".v2-info")){
+        const i=document.createElement("span");i.className="v2-info";
+        i.dataset.tip="只看 = 只获取屏幕上的信息（截屏、列窗口），不动电脑。动手 = 会替你点鼠标、敲键盘、滚动——每次调用都按「安全」页的档位拦一道，询问/锁紧档每次都弹卡问你。";
+        cap.appendChild(i);
+      }
+      if(card&&!card.querySelector(".v2-cpnote")){
+        const n=document.createElement("div");n.className="pnote v2-cpnote";
+        n.textContent="只看 = 只获取屏幕上的信息（截屏、列窗口）；动手 = 会替你点鼠标、敲键盘，动之前按「安全」页的档位拦一道。";
+        cap.insertAdjacentElement("afterend",n);
+      }
+    }
+  }
+  // ④ 通用页的「回应 · 慢工具让路」开关整个收掉（zhp 2026-12-18：「这个不需要配置，直接生效就好了」）——
+  //    后端默认就是开着（response_policy.tool_yield 默认 true，真机现值也是 true），收掉开关 = 恒走默认
+  {
+    const sw=document.getElementById("tySw");
+    if(sw){
+      const card=sw.closest(".card");
+      if(card){
+        const prev=card.previousElementSibling;
+        card.remove();
+        if(prev&&prev.classList.contains("secname")&&prev.textContent.trim()==="回应")prev.remove();
+      }
+    }
+  }
+})();
 
 </script>
 </body>
