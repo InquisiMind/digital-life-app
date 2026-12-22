@@ -92,3 +92,21 @@ def test_refresh_after_probe_rewrites(isolated_env):
     assert due_index.next_due() == "2027-06-01T00:00:00+00:00"
     due_index.refresh_after_probe("svc-y", None)
     assert due_index.registered_owners() == []
+
+
+def test_orphan_sweep_semantics(isolated_env):
+    """孤儿自动归档：无项目+无簿登记+2 天无活动 → archived；订闹钟的不动。"""
+    from business.consulting.governance import sweep_orphan_services
+
+    sid_old = services_registry.create_service("echo-def", display_name="老孤儿")["service_id"]
+    _write_pending_event(isolated_env, sid_old, fire_at=None)  # created_at 写死 2026-01-01 = 久无活动
+    sid_booked = services_registry.create_service("echo-def", display_name="订闹钟")["service_id"]
+    _write_pending_event(isolated_env, sid_booked, fire_at=None)
+    due_index.register(sid_booked, "2030-01-01T00:00:00+00:00")
+
+    r = sweep_orphan_services()
+    assert sid_old in r["archived"], "久无活动且无挂靠的孤儿应归档"
+    assert sid_booked not in r["archived"], "订了闹钟的不动"
+    assert services_registry.lookup_service(sid_old)["status"] == "archived"
+    assert services_registry.lookup_service(sid_booked)["status"] == "active"
+    due_index.unregister(sid_booked)

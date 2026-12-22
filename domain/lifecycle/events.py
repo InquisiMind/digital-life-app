@@ -509,6 +509,20 @@ def emit_event(
         )
         raise
 
+    # 12-22 目录簿兜口：服务型运行体直调 emit_event 的延迟事件也登记
+    # （emit_to_service/set_alarm 之外的第三写口；实例事件走实例 cron 不进簿）
+    if fire_at:
+        try:
+            from infrastructure.config import get_app_instance_id
+            from infrastructure.persistence.services_registry import resolve_service_def
+            from infrastructure.scheduler import due_index
+
+            owner = get_app_instance_id()
+            if owner and resolve_service_def(owner):
+                due_index.register(owner, fire_at)
+        except Exception:
+            logger.debug("due_index register skipped", exc_info=True)
+
     # ⭐ 唯一叫醒入口:新建事件(fire_at is None)→ 立刻决定 wake / inject。
     #    定时事件(fire_at ≠ None)走 alarm 通道,到期时由 cron 取走叫醒。
     #    服务事件(set_wake_suppressed)例外:服务无常驻进程,由服务调度循环叫醒。
