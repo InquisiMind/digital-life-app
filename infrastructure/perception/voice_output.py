@@ -1931,7 +1931,9 @@ def _send_web_tts(audio_bytes: bytes, text: str, iid: str = "", seq: int = -1,
         except Exception:
             logger.debug("cross-process tts push failed", exc_info=True)
     # 页面不可达：静默丢弃（唯一出声位=页面，无本地兜底——断线时正确行为
-    # =只回文字）。文字链路不受影响。
+    # =只回文字）。文字链路不受影响，正文账本里本来就有。不告警（zhp
+    # 2026-12-22「这个又不是异常」：控制台整体连的就是小满，别的实例没人听
+    # 是正常拓扑——上过半天告警，他看完撤掉）。
     logger.info("voice dropped (no web session): %d chars", len(text))
     return False
 

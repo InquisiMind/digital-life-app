@@ -135,12 +135,29 @@ def kws_keywords_path(model_dir: Path, wake_words: list[str]) -> Path:
     return base / "var" / "run" / "voice" / "kws" / f"keywords-{tag}.txt"
 
 
+def kws_streams() -> int:
+    """检测流路数：env DIGITAL_LIFE_STANDBY_KWS_STREAMS 覆盖，缺省
+    voice_settings.STANDBY_KWS_STREAMS；非法值回缺省，夹在 1~4（1=旧行为）。"""
+    try:
+        from infrastructure.perception.voice import settings as voice_settings
+
+        default = int(voice_settings.STANDBY_KWS_STREAMS)
+    except Exception:
+        default = 1
+    try:
+        return max(1, min(4, int(os.environ.get("DIGITAL_LIFE_STANDBY_KWS_STREAMS") or default)))
+    except Exception:
+        return default
+
+
 def build_kws_detector(instance_id: str, wake_words: list[str], *,
-                       threshold: float = 0.25) -> KwsDetector | None:
+                       threshold: float = 0.25, streams: int | None = None) -> KwsDetector | None:
     """构建关键词探测器；模型缺失 / 词表全被剔除 / 起不来 → None（调用方降级）。
 
     词表由 keywords_file_for 现生成（拼音 token + @原词，逐 token 对照模型
-    vocab）。模型目录见 default_model_dir。"""
+    vocab）。模型目录见 default_model_dir。streams 缺省取 kws_streams()：
+    多于 1 路时检测器多开几条检测流错开起步（见 SherpaOnnxKWS 类注），模型
+    仍只加载一份。"""
     words = [str(w).strip() for w in (wake_words or []) if str(w).strip()]
     model_dir = default_model_dir()
     if model_dir is None or not words:
@@ -154,10 +171,11 @@ def build_kws_detector(instance_id: str, wake_words: list[str], *,
             return None
         from infrastructure.perception.audio_sense.kws import SherpaOnnxKWS
 
-        spotter = SherpaOnnxKWS(model_dir, kf, keywords_threshold=threshold)
+        n = kws_streams() if streams is None else max(1, int(streams))
+        spotter = SherpaOnnxKWS(model_dir, kf, keywords_threshold=threshold, streams=n)
         detector = KwsDetector(spotter, words)
-        logger.info("standby kws armed: model=%s keywords=%s threshold=%.2f",
-                    model_dir.name, words, threshold)
+        logger.info("standby kws armed: model=%s keywords=%s threshold=%.2f streams=%d",
+                    model_dir.name, words, threshold, n)
         return detector
     except Exception as exc:
         logger.info("standby kws build failed: %s", exc)

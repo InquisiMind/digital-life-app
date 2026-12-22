@@ -6,9 +6,14 @@
 （16k / 16bit / 单声道，与上行一致）。保活静音帧同样入带：它们也推进
 云端的时间轴，这样 WAV 的时间轴与云端返回的 bg/ed 毫秒数一一对上。
 
-开关 = 开关文件存在（switch_path）；缺省不存在 = 不录、零开销。开关在
-每条云端流建立时看一次，改开关不用重启。录的是对方的声音：只在排障
-期间打开，用完删掉开关文件；留底到期自动清。任何出错只记日志，不影响
+开关 = 系统设置「语音 · 上行音频留底」（config/local.yaml 的
+perception.stream_asr.tap，设置页写、本模块读；缺省关 = 不录、零开销）。
+每条云端流建立时看一次，改开关不用重启。它是常驻开关，不是排障期手工
+建的临时开关文件（2026-12-16 zhp 定）：录下的不自动删、不过期——事后
+要能回放「当时听到的是什么」，删除逻辑另做。一条流开多久就录多久：单份
+写满 MAX_SECONDS 换下一份，发上去的字节一个不丢；同一条流的文件名共用
+开头的时间戳，后缀 -p001、-p002 … 是第几份（补零，按文件名排序 = 时间
+先后）。录的是屋里所有人的声音，不用时关掉。任何出错只记日志，不影响
 上行——留底是旁观者，不能反过来伤到识别。
 """
 
@@ -18,54 +23,95 @@ import logging
 import time
 import wave
 from pathlib import Path
+from typing import Any
 
-from infrastructure.config import get_project_root
+import yaml
+
+from infrastructure.config import get_project_root, get_system_config_path
 
 logger = logging.getLogger(__name__)
 
 RATE = 16000                 # 上行格式：16k / 16bit / 单声道
 BYTES_PER_SAMPLE = 2
-MAX_SECONDS = 600            # 一条流最多留 10 分钟（约 19MB）
-KEEP_SECONDS = 6 * 3600      # 留底最多留 6 小时
+MAX_SECONDS = 600            # 单份最多 10 分钟（约 19MB），写满换下一份
 _SUFFIX = ".wav"
+_SWITCH_LEAF = ("perception", "stream_asr", "tap")   # config/local.yaml 里的叶子
 
 
 def tap_dir() -> Path:
     return Path(get_project_root()) / "var" / "run" / "voice" / "asr_tap"
 
 
-def switch_path() -> Path:
-    return Path(get_project_root()) / "var" / "run" / "voice" / "asr_tap.on"
+def enabled() -> bool:
+    """系统设置的开关值。没配、读不了、写的是别的类型 → 关。"""
+    try:
+        path = get_system_config_path()
+        if not path.exists():
+            return False
+        node: Any = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for key in _SWITCH_LEAF:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node is True or str(node).strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        logger.warning("sauc tap switch unreadable → off", exc_info=True)
+        return False
+
+
+def _part_path(directory: Path, stream: str, number: int) -> Path:
+    return directory / f"{stream}-p{number:03d}{_SUFFIX}"
 
 
 class AsrTap:
-    """一条云端流 = 一个 WAV 文件。只在一个发送线程里用，不加锁。"""
+    """一条云端流 = 一串首尾相接的 WAV 文件。只在一个发送线程里用，不加锁。"""
 
-    def __init__(self, path: Path, *, max_seconds: int = MAX_SECONDS) -> None:
-        self.path = path
-        self.frames = 0            # 已写入的采样数（16k：毫秒数 = frames // 16）
-        self.capped = False        # 写到时长上限，之后不再写
-        self._limit = RATE * max_seconds
+    def __init__(self, directory: Path, stream: str, *, max_seconds: int = MAX_SECONDS) -> None:
+        self._directory = directory
+        self._stream = stream                 # 文件名开头：这条流的开始时间
+        self.paths = [_part_path(directory, stream, 1)]   # 这一串文件，按时间先后
+        self.frames = 0            # 当前这份里已写入的采样数（16k：毫秒数 = frames // 16）
+        self._limit = RATE * max(max_seconds, 1)   # 上限为 0 会让 write 里换份换不完
+        self._file = self._open(self.paths[0])
+
+    @property
+    def path(self) -> Path:
+        """当前正在写的那一份。"""
+        return self.paths[-1]
+
+    @staticmethod
+    def _open(path: Path) -> wave.Wave_write:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = wave.open(str(path), "wb")
-        self._file.setnchannels(1)
-        self._file.setsampwidth(BYTES_PER_SAMPLE)
-        self._file.setframerate(RATE)
+        file = wave.open(str(path), "wb")
+        file.setnchannels(1)
+        file.setsampwidth(BYTES_PER_SAMPLE)
+        file.setframerate(RATE)
+        return file
 
     def write(self, pcm: bytes) -> None:
-        """追加一段已经发上网络的上行 PCM。wave 模块每次写完都回填文件头，
-        进程中途被杀，已落盘的部分仍是一段能播的 WAV。"""
-        if self.capped or not pcm:
-            return
-        room = (self._limit - self.frames) * BYTES_PER_SAMPLE
-        if room <= 0:
-            self.capped = True
-            logger.info("sauc tap capped at %ds: %s", self._limit // RATE, self.path)
-            return
-        chunk = pcm if len(pcm) <= room else pcm[:room]
-        chunk = chunk[:len(chunk) // BYTES_PER_SAMPLE * BYTES_PER_SAMPLE]   # 半个采样不入带
-        self._file.writeframes(chunk)
-        self.frames += len(chunk) // BYTES_PER_SAMPLE
+        """追加一段已经发上网络的上行 PCM。当前这份写满了就换下一份，这段
+        没写完的尾巴带过去。wave 模块每次写完都回填文件头，进程中途被杀，
+        已落盘的部分仍是一段能播的 WAV。"""
+        while pcm:
+            room = (self._limit - self.frames) * BYTES_PER_SAMPLE
+            if room <= 0:
+                self._roll()
+                continue
+            chunk = pcm[:room]
+            chunk = chunk[:len(chunk) // BYTES_PER_SAMPLE * BYTES_PER_SAMPLE]   # 半个采样不入带
+            if not chunk:
+                return
+            self._file.writeframes(chunk)
+            self.frames += len(chunk) // BYTES_PER_SAMPLE
+            pcm = pcm[len(chunk):]
+
+    def _roll(self) -> None:
+        """当前这份写满：关掉，接着录进下一份。"""
+        self._file.close()
+        path = _part_path(self._directory, self._stream, len(self.paths) + 1)
+        file = self._open(path)
+        self.paths.append(path)
+        self.frames = 0
+        self._file = file
+        logger.info("sauc tap rolled over: %s", path)
 
     def close(self) -> None:
         try:
@@ -74,35 +120,19 @@ class AsrTap:
             logger.debug("sauc tap close failed", exc_info=True)
 
 
-def _drop_stale(directory: Path, *, keep_seconds: int = KEEP_SECONDS) -> int:
-    """删掉过期的留底，返回删了几个。"""
-    cutoff = time.time() - keep_seconds
-    removed = 0
-    for old in directory.glob(f"*{_SUFFIX}"):
-        try:
-            if old.stat().st_mtime < cutoff:
-                old.unlink()
-                removed += 1
-        except OSError:
-            continue   # 已被删、或正被别的流写着：不管
-    return removed
-
-
 def start() -> AsrTap | None:
-    """开关文件在 → 为一条新起的云端流开一份留底；不在 → None（不录）。"""
+    """开关开 → 为一条新起的云端流开一份留底；关 → None（不录）。"""
     try:
-        if not switch_path().exists():
+        if not enabled():
             return None
         directory = tap_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        _drop_stale(directory)
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
-        path = directory / f"{stamp}{_SUFFIX}"
-        n = 1
-        while path.exists():          # 同一毫秒里连开两条流：别让后者覆盖前者
+        stream, n = stamp, 1
+        while _part_path(directory, stream, 1).exists():   # 同一毫秒里连开两条流：别让后者覆盖前者
             n += 1
-            path = directory / f"{stamp}-{n}{_SUFFIX}"
-        tap = AsrTap(path)
+            stream = f"{stamp}-{n}"
+        tap = AsrTap(directory, stream)
         logger.info("sauc tap on: %s", tap.path)
         return tap
     except Exception:

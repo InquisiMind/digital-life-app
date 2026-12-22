@@ -131,7 +131,14 @@ def _reads_passage(text: str) -> bool:
     return len(pb & tb) >= max(2, min(len(tb), 6) // 2)
 
 
-def _feed_replay(stream, data: bytes) -> None:
+def _ring_kw(stream, ring_abs: int | None) -> dict:
+    """feed() 的环坐标参数：流认这个口（accepts_ring_abs）且坐标已知才带。"""
+    if ring_abs is not None and getattr(stream, "accepts_ring_abs", False):
+        return {"ring_abs": ring_abs}
+    return {}
+
+
+def _feed_replay(stream, data: bytes, ring_abs: int | None = None) -> None:
     """引擎自己补送的音频进云流（开流/重开时补喂的回看、预滚、交棒）。
 
     标成「补送」而不是普通活帧：云端客户端的节拍闸只管壳侧进料，补送是一次性
@@ -140,11 +147,14 @@ def _feed_replay(stream, data: bytes) -> None:
     紧跟着说的字没了）。活帧（feed_pcm 里逐帧喂的那一路）照旧过节拍闸。
 
     流自己声明认不认这个口（accepts_replay，见 volc_sauc.VolcSaucStream）；
-    不认的（本地档/别的 provider/替身）走普通 feed，行为同旧。"""
+    不认的（本地档/别的 provider/替身）走普通 feed，行为同旧。ring_abs =
+    data 首字节在采集环里的绝对字节位：流认环坐标口才带——真正发出去时据此
+    对账云端位置（2026-12-17 切片根修，见 _slice_sentence_pcm）。"""
     if not data:
         return
+    kw = _ring_kw(stream, ring_abs)
     if getattr(stream, "accepts_replay", False):
-        stream.feed(data, replay=True)
+        stream.feed(data, replay=True, **kw)
     else:
         stream.feed(data)
 
@@ -181,8 +191,8 @@ class WebVoiceSession:
 
     # 语音模式文案（payload.notes 的 mode 段→提示层，2026-10-29 挂机收音）
     MODE_NOTE_DIALOG = (
-        "注意：对方在通过语音和我交流（可能在等我说）。建议先简短回应一句表示收到，"
-        "让对方知道我在，然后再做事，做完再汇报结果。回复要口语化、简短，适合听。"
+        "注意：对方在通过语音和我交流，点名或提问了——**第一个工具调用必须是 send_message 应声**"
+        "（证明我在、我听见了），应完声再做事，做完再汇报结果。回复要口语化、简短，适合听。"
         "⚠️ 一次回复只用一个 send_message 调用说完整段话（分句由系统自动切块"
         "流式播出，不会等全文生成完）——多一次调用就多一整轮模型生成（约5秒/轮），"
         "拆着说是延迟杀手，除非内容确实要分批产出。"
@@ -194,7 +204,7 @@ class WebVoiceSession:
         # 进度状态（还在说/说完了）由 voice_progress_note 动态拼入。
         "口语简短，一次说完（系统自动切块流式播出，多调用=多一轮生成）。"
         "要不要回应看内容：对方没说完或在和别人讨论时别插话；点名了我=在"
-        "等我，先应一声再干活。接活先应声、干活报进展、决定不展开也要极简"
+        "等我——第一个工具调用必须是 send_message 应声（证明我在），应完声再干活。接活先应声、干活报进展、决定不展开也要极简"
         "回执（嗯/收到，跟当轮一起说）；说话人标注仅供参考，回应与否以"
         "内容为准。"
     )
@@ -295,6 +305,20 @@ class WebVoiceSession:
         self._pending_speaker_att = False          # 归属段说话人是否在关注集合
         self._current_speaker_att = False          # 最近一句说话人是否在关注集合
         self._pending_speaker_label = _unknown_speaker()  # 显示名（主人/占位「说话人」/其他档案名）
+        # 说话人标注（2026-12-18 zhp：每句标上是谁，只标不拦）——speaker_tag.judge 的结论
+        # {"who": "me"/"other"/""（空=没标）, "score", "line", "n_ref", "label"}。
+        # 标上了就把 _current/_pending_speaker_label 从占位换成名字，后面的路
+        # （出队加前缀 / 落账 / 上屏）不用改。
+        self._current_speaker_tag: dict = {}   # 最近一句的标注
+        self._pending_speaker_tag: dict = {}   # 当前队列归属那一句的标注
+        self._tag_no_profile_logged = False    # 「我的声音」还没建起来：每个会话只记一行
+        # 打断资格（2026-12-18 zhp「只有我的话能打断」）：小满正说着话时有人开口，这句话
+        # 是不是我的——边说边判（speaker_tag.SpeechProbe）。一句话一个判官，按开口起点
+        # （环内字节）认是不是同一句话。
+        self._speech_probe: Any = None
+        self._speech_probe_bg: int | None = None
+        self._standby_rec: Any = None         # 值守录音（VAD 段落盘+段边界账），见 audio_sense.standby_rec
+        self._voice_batch_q: Any = None       # 别人话攒批队列（voice_batch.BatchQueue，懒建）
 
         self._utterance_open = False      # 本轮 utterance 进行中（首句→终断 flush）
         self._last_loud_at = 0.0  # 能量门控：最近一次过门槛人声时刻
@@ -333,6 +357,9 @@ class WebVoiceSession:
         self._annotatables: dict[int, dict] = {}   # aid → {pcm, text, speaker, quality, at}
         self._next_aid: int = 0
         self._utt_pcm_chunks: list[bytes] = []   # 本 utterance 的句切片累积（flush 消费后清）
+        # 话语存档（2026-12-17）：同一批句切片另攒一份给 utterance_archive（落账后
+        # 连同行号交出去）。与声纹分支的 _utt_pcm_chunks 互不相干——声纹关着也攒。
+        self._archive_chunks: list[bytes] = []
         # 声纹注册模式（2026-11-06 zhp"放到系统设置入口"）：>0=注册中剩几句。
         # 注册期句子只入档不进队列——agent 零打扰（口令触发已废除）。
         # _enroll_left 为注册中哨兵（>0=在录）；完成判据=累计时长 _enroll_have
@@ -679,6 +706,18 @@ class WebVoiceSession:
         threading.Thread(
             target=self._prewarm_voiceprint, name="voice-vp-prewarm", daemon=True
         ).start()
+        # 说话人标注开着 → 后台先把「我的声音」建好（标过的「是我」每句提一次
+        # 声纹，不能等首句成句时在成句线程里做）。
+        try:
+            from infrastructure.perception import speaker_tag
+
+            if not getattr(self, "_vp_force_off", False) and speaker_tag.enabled():
+                threading.Thread(
+                    target=speaker_tag.prewarm, args=(self.instance_id,),
+                    name="voice-speaker-tag-prewarm", daemon=True,
+                ).start()
+        except Exception:
+            logger.debug("speaker tag prewarm skipped", exc_info=True)
         # 应用打开默认静默值守（2026-11-06 zhp）：ASR+TTS（豆包单钥匙共用）
         # 已配且开关开 → 语音会话一建立即静默值守。说话只收集不插话，喊
         # 名字/关键词才唤醒；退出=agent 显式 end / 关掉设置开关。
@@ -710,6 +749,99 @@ class WebVoiceSession:
             _get_extractor()
         except Exception:
             pass
+
+    def _tag_speaker(self, pcm: bytes | None) -> None:
+        """说话人标注（2026-12-18 zhp：每句标上是谁，只标不拦）：结论记在
+        _current_speaker_tag，标上了就把显示名从占位换成名字。只加不改——
+        不碰任何门、不碰 is_user；标注出错等于没标。日志：标上了每句一行；
+        「我的声音」还没建起来每个会话提醒一次；太短/提不出声纹只记 debug。"""
+        try:
+            from infrastructure.perception import speaker_tag
+
+            tag = speaker_tag.judge(self.instance_id, pcm)
+        except Exception:
+            logger.warning("web-voice speaker tag failed", exc_info=True)
+            return
+        if tag.get("who"):
+            if (
+                tag["who"] == speaker_tag.OTHER
+                and (tag.get("score") or 0) >= speaker_tag.PLAYBACK_MAYBE_ME
+                and (is_tts_active(self.instance_id) or self._tts_echo_suspect())
+            ):
+                # 她播报的余音混在这句话里（像度到不了线但明显高于纯回声）：不冤
+                # 标成「其他说话人」，按实情标「混」——zhp 手工标注的同款词
+                # （2026-12-19 早实弹：他在麦前的话混着播报余音，0.538~0.549
+                # 差 0.012 没过线，被冤标成了别人）。
+                tag = {**tag, "who": "mixed", "label": speaker_tag.MIXED_SPEAKER_NAME}
+                logger.info(
+                    "web-voice speaker tag: mixed (her TTS residue in this sentence)"
+                    " score=%s line=%s n_ref=%s",
+                    tag.get("score"), tag.get("line"), tag.get("n_ref"),
+                )
+            else:
+                logger.info(
+                    "web-voice speaker tag: who=%s score=%s line=%s n_ref=%s",
+                    tag["who"], tag.get("score"), tag.get("line"), tag.get("n_ref"),
+                )
+        self._current_speaker_tag = tag
+        if tag.get("who"):
+            self._current_speaker_label = tag["label"]
+        elif tag.get("why") == "no_profile":
+            if not self._tag_no_profile_logged:
+                self._tag_no_profile_logged = True
+                logger.info("web-voice speaker tag: no profile yet "
+                            "(needs %d+ sentences labeled me in the archive)",
+                            speaker_tag.MIN_REF)
+        else:
+            logger.debug("web-voice speaker tag: undecidable (%s)", tag.get("why"))
+
+    def _speaker_tag_on(self) -> bool:
+        """说话人标注那条线在管「是谁」：旧声纹关着（系统配置关 / 环境变量）、不是客户
+        匿名会话（那种会话一律不认人）、开关开着。"""
+        from infrastructure.perception import speaker_tag
+
+        return ((bool(os.getenv("DL_VOICEPRINT_OFF")) or _voiceprint_disabled_by_cfg())
+                and not getattr(self, "_vp_force_off", False) and speaker_tag.enabled())
+
+    def _batch_queue(self) -> Any:
+        """攒批队列（懒建）：合条出口回到本投递口——重入闸保证直通不攒回去。
+
+        合并文本：每条进来时已带「某说话人：」前缀，合条只留第一条的前缀，
+        后续各条剥掉（一条消息里多句话，不是一串重复的抬头）。
+        """
+        if getattr(self, "_voice_batch_q", None) is None:
+            from infrastructure.perception.voice_batch import BatchQueue
+
+            def merge(held: list[dict]) -> dict:
+                label = str(held[0].get("speaker_label") or "")
+                prefix = f"{label}：" if label else ""
+                parts: list[str] = []
+                for h in held:
+                    t = str(h.get("text") or "").strip()
+                    if prefix and t.startswith(prefix):
+                        t = t[len(prefix):]
+                    if t:
+                        parts.append(t)
+                return {"text": (prefix + "\n".join(parts)) if parts else ""}
+
+            self._voice_batch_q = BatchQueue(lambda kw: self._emit_to_instance(**kw),
+                                             merge=merge)
+        return self._voice_batch_q
+
+    def _voice_batch_offer(self, text: str, speaker_tag: dict | None, **rest: Any) -> bool:
+        """攒批口：True=这句已攒下（调用方别再送）。只攒「确定认不出」的话；
+        说话人标注没在管「是谁」= 整条旁路（分不出类就一个都不攒）。绝不抛。"""
+        from infrastructure.perception import speaker_tag as st_mod, voice_batch
+
+        if not voice_batch.on(self.instance_id) or not self._speaker_tag_on():
+            return False
+        verdict = voice_batch.classify(speaker_tag)
+        if verdict is None:
+            verdict = voice_batch.UNKNOWN   # 判不了（太短/提不出声纹）按「认不出」兜
+        named = bool(text) and bool(self._interrupt_triggered(text))
+        return self._batch_queue().offer(verdict, named=named,
+                                         kwargs={"text": text,
+                                                 "speaker_tag": speaker_tag, **rest})
 
     def set_binary_push(self, fn: Callable[[bytes], None]) -> None:
         """注入二进制下行通道（routes 层提供，音频走 WS binary 帧）。"""
@@ -757,12 +889,86 @@ class WebVoiceSession:
         words = list(self._configured_interrupt_words()) + list(self._agent_names)
         return tuple(dict.fromkeys(w for w in words if w))
 
-    def _other_allowed(self) -> bool:
-        """说话人有没有拿发言权的资格：声纹明确"不是关注的人"才算没有
-        （判不了 = 有）。注意力/声纹关着时恒有资格。"""
+    def _other_allowed(self, text: str = "", *, bg_ms: int | None = None, ed_ms: int | None = None,
+                       bg_abs: int | None = None, final: bool = False) -> bool:
+        """对方这次说话有没有资格拿发言权；小满正拿着发言权时 = 能不能打断她。
+
+        任何人可打断 → 有。旧声纹开着 → 归旧声纹（明确不是关注的人才算没有，判不了 = 有）。
+        旧声纹关着（2026-12-06 起）→ 走说话人标注那条线（2026-12-18 zhp「只有我的话能
+        打断」）：小满没拿着发言权时不判、有资格（谁说话她照样等）；她正说着才问「这句
+        话是不是我」——边说边判：是我 / 判不了 → 有；不是我 / 还没判出来 → 没有。
+        喊停、叫停词、点名不受声纹管（zhp 2026-12-18：谁说都算）。
+        text = 这次转写；bg_ms/ed_ms/bg_abs = 这句话的区间（成句时 final=True、带整句区间）。"""
         if self._barge_scope == "anyone":
             return True
-        return self._speaker_is_user_now() is not False
+        if not self._speaker_tag_on():
+            return self._speaker_is_user_now() is not False
+        if text and self._interrupt_triggered(text):
+            return True
+        from infrastructure.perception.voice.floor import Holder
+
+        if self._core is None or self._core.holder is not Holder.AGENT:
+            return True
+        return self._speech_is_mine(bg_ms=bg_ms, ed_ms=ed_ms, bg_abs=bg_abs, final=final) is not False
+
+    def _speech_is_mine(self, *, bg_ms: int | None = None, ed_ms: int | None = None,
+                        bg_abs: int | None = None, final: bool = False) -> bool | None:
+        """这句话（从开口到现在 / 说完了的整句）是不是我说的——打断资格的事实来源
+        （speaker_tag.SpeechProbe，边说边判）。True 我 / False 不是我或还没判出来 /
+        None 判不了。一句话一个判官，按开口起点（环内字节）认是不是同一句话；对不上
+        起点、取不到音频 = 判不了。绝不抛：判不了就放行，和没有这道门一样。"""
+        try:
+            from infrastructure.perception import speaker_tag
+
+            if bg_abs is None:
+                return None
+            probe, start = self._speech_probe, self._speech_probe_bg
+            if probe is None or start is None or abs(bg_abs - start) > 16000:   # 起点差半秒以上 = 另一句话
+                probe = self._speech_probe = speaker_tag.SpeechProbe()
+                self._speech_probe_bg = bg_abs
+            pcm = (self._slice_sentence_pcm(bg_ms, ed_ms, max_bytes=960000) if final
+                   else self._utterance_pcm_now(bg_ms))
+            if pcm is None:
+                logger.debug("web-voice barge gate: no audio for this utterance → allowed")
+                return None
+            verdict = probe.feed(self.instance_id, pcm, final=final)
+            if verdict is None:
+                # 判不了（还没建起「我的声音」/ 说完了还不够长 / 出错）：保守放行
+                logger.log(logging.INFO if final else logging.DEBUG,
+                           "web-voice barge gate: cannot judge this utterance → allowed")
+            if verdict == speaker_tag.OTHER:
+                score = getattr(probe, "last_score", None)
+                if score is not None and score >= speaker_tag.PLAYBACK_MAYBE_ME:
+                    # 她播报的余音混在话里：像度到不了 0.55 但明显高于纯回声
+                    # → 算「可能是我」，放行（灰区见 speaker_tag.PLAYBACK_MAYBE_ME）。
+                    logger.info("web-voice barge gate: mixed voice score=%.3f ≥ %s → maybe me, allow",
+                                score, speaker_tag.PLAYBACK_MAYBE_ME)
+                    return None
+            return {speaker_tag.ME: True, speaker_tag.OTHER: False, speaker_tag.PENDING: False}.get(verdict)
+        except Exception:
+            logger.warning("web-voice barge gate failed → allowed", exc_info=True)
+            return None
+
+    def _utterance_pcm_now(self, bg_ms: int | None) -> bytes | None:
+        """这句话从开口到「现在」的环内音频（边说边判用）：起点按 bg 对账（同
+        _slice_sentence_pcm），终点取环尾。才开口不到半秒 → b""（还不够判，等下一份）；
+        对不上账 → None（这句话判不了）。"""
+        if bg_ms is None:
+            return None
+        stream = self._stream
+        mapper = stream.ring_abs_at if getattr(stream, "accepts_ring_abs", False) is True else None
+        if mapper is not None:
+            start_abs = mapper(bg_ms)
+        elif self._stream_zero_ring_byte is not None:
+            start_abs = self._stream_zero_ring_byte + int(bg_ms * 32)
+        else:
+            return None
+        if start_abs is None:
+            return None
+        start_b, end_b = start_abs - self._pcm_dropped, len(self._pcm_ring)
+        if end_b - start_b < 16000:
+            return b""
+        return bytes(self._pcm_ring[max(start_b, end_b - 960000):end_b])
 
     def _speaker_allowed_cached(self) -> bool:
         """同上，但只读声纹缓存的现成结论、不触发新计算（shadow 模式用：
@@ -1395,6 +1601,17 @@ class WebVoiceSession:
                 "值守已降级为本地转写档", getattr(self, "instance_id", ""))
         return det
 
+    def _standby_recorder(self):
+        """值守录音器（懒建）：VAD 段落盘 + 记段边界，命中回放起点用它
+        （zhp 2026-12-19「值守要录音，只是不转写；触发关键词就转写，
+        转写按前面的 VAD 分段做分割」）。详见 audio_sense.standby_rec。"""
+        if self._standby_rec is None:
+            from infrastructure.perception.audio_sense.standby_rec import (
+                StandbyRecorder,
+            )
+            self._standby_rec = StandbyRecorder(getattr(self, "instance_id", ""))
+        return self._standby_rec
+
     def _kws_feed(self, pcm: bytes) -> None:
         """值守待机的一帧：全帧喂关键词检测。
 
@@ -1450,9 +1667,23 @@ class WebVoiceSession:
         if self._kws_woke or self._kws_verify_at:
             return
         now = time.time()
+        # 回放起点：这句话所在段的起点优先（值守录音记的段边界；zhp 2026-12-19
+        # 「转写基于前面的 VAD 分段做分割」）——整句进云端核对，不再只有名字前
+        # 2s；没有段账（命中在静默里 / 记录器不在）退回固定回看。
         onset = max(self._pcm_dropped,
                     self._pcm_dropped + len(self._pcm_ring)
                     - int(voice_settings.KWS_REPLAY_BACK_S * 32000))
+        try:
+            _seg_onset = self._standby_rec.hit_onset() if self._standby_rec else None
+        except Exception:
+            _seg_onset = None
+        if _seg_onset is not None and \
+                self._pcm_dropped <= _seg_onset < self._pcm_dropped + len(self._pcm_ring):
+            if _seg_onset != onset:
+                logger.info("standby kws hit replay: from vad segment (%.1fs back; fixed replay was %.1fs)",
+                            (self._pcm_dropped + len(self._pcm_ring) - _seg_onset) / 32000.0,
+                            (self._pcm_dropped + len(self._pcm_ring) - onset) / 32000.0)
+            onset = _seg_onset
         # 命中=真话证据：按人声帧同款刷新余晖——其后 SPEAK_HOLD_S 内的帧
         # 持续走门；开流被退避/关流在途挡下时，靠它每帧续发重开（不指望
         # VAD 恰好认出这段话）。
@@ -1487,7 +1718,8 @@ class WebVoiceSession:
                     self._note_stream_zero(onset)
                     if end_b > onset - self._pcm_dropped:
                         _feed_replay(self._stream, bytes(
-                            self._pcm_ring[onset - self._pcm_dropped:end_b]))
+                            self._pcm_ring[onset - self._pcm_dropped:end_b]),
+                            ring_abs=onset)
                     # 预滚 ⊂ 刚补喂的环账区间：清掉，否则本帧稍后「门开」
                     # 补喂预滚时同一段音频再进一遍（与 _reopen_stream 回放
                     # 路同款防双喂）。
@@ -2133,6 +2365,19 @@ class WebVoiceSession:
         # 杂音都进不了 ASR；人声后 settings.SPEAK_HOLD_S 内全量放行（含句尾静音，
         # ASR 要听到静音才能断句）。VAD 不可用时降级能量门控（物理阈值）。
         vad_speech = self._vad.feed(pcm)
+        # 值守录音（zhp 2026-12-19）：VAD 段落盘 + 记段边界；音频本体仍在环里，
+        # 命中回放从段起点取（_kws_on_hit）。只在值守 kws 档录——核对窗归云端、
+        # 对话态有转写，都不重复录。出错只少一段录音，不碰语音链路。
+        if (self._in_standby() and not self._kws_verify_at
+                and getattr(self, "_standby_kind", None) == "kws"):
+            try:
+                self._standby_recorder().feed(
+                    pcm, vad_speech,
+                    is_tts_active(self.instance_id) or self._tts_echo_suspect(),
+                    self._pcm_dropped + len(self._pcm_ring) - len(pcm))
+            except Exception:
+                logger.warning("standby recorder failed", exc_info=True)
+                self._standby_rec = None
         # ── 降噪剥离判据（zhp 规则：剥离为空不投递）──────────────────
         # 只在睡着期（流缺位）裁决开流；对话中零干预。shadow 只记分歧
         # （原始 VAD 说有人声、剥离后没有=幽灵）；enforce 剥离空不开流。
@@ -2274,8 +2519,9 @@ class WebVoiceSession:
                         if _ep is not None and _ep != getattr(self, "_stream_zero_epoch", None):
                             self._stream_zero_conn = None
                             self._stream_zero_epoch = _ep
-                        self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(pcm))
-                        self._stream.feed(pcm)
+                        _live_abs = self._pcm_dropped + len(self._pcm_ring) - len(pcm)
+                        self._note_stream_zero(_live_abs)
+                        self._stream.feed(pcm, **_ring_kw(self._stream, _live_abs))
                     else:
                         self._preroll_extend(pcm)
             else:
@@ -2302,6 +2548,13 @@ class WebVoiceSession:
         if len(self._preroll) > cap:
             del self._preroll[: len(self._preroll) - cap]
 
+    def _preroll_abs(self) -> int:
+        """预滚首字节在采集环里的绝对字节位（补喂时带上，云端位置才能对账）。
+
+        各补喂点都在锁内、预滚尾就是环尾（当前帧已入环、还没进预滚），与紧挨
+        着的 _note_stream_zero 同一个算式。"""
+        return self._pcm_dropped + len(self._pcm_ring) - len(self._preroll)
+
     def _gate_opened(self) -> None:
         """门开瞬间：补喂预滚；云端流缺位则按需重开（异步，不堵事件循环）。"""
         if not self._cloud_lazy:
@@ -2309,7 +2562,7 @@ class WebVoiceSession:
                 with self._stream_lock:
                     if self._stream is not None:
                         self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
-                        _feed_replay(self._stream, bytes(self._preroll))
+                        _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                         self.debug_log("preroll_fed", bytes=len(self._preroll))
                         self._preroll.clear()
             return
@@ -2322,7 +2575,7 @@ class WebVoiceSession:
                     self._kick_reopen()   # 恰逢关流：转补开（preroll 留存）
                 else:
                     self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
-                    _feed_replay(self._stream, bytes(self._preroll))
+                    _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                     self.debug_log("preroll_fed", bytes=len(self._preroll))
                     self._preroll.clear()
 
@@ -2459,14 +2712,14 @@ class WebVoiceSession:
                         self._preroll.clear()
                         if start_b < len(self._pcm_ring):
                             data = bytes(self._pcm_ring[start_b:])
-                            _feed_replay(stream, data)
+                            _feed_replay(stream, data, ring_abs=self._pcm_dropped + start_b)
                             zero_abs = self._pcm_dropped + start_b
                             logger.info(
                                 "voice-asr handoff replay: %.1fs（唤醒句收口切点）",
                                 len(data) / 32000.0,
                             )
                         if self._preroll:
-                            _feed_replay(stream, bytes(self._preroll))
+                            _feed_replay(stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                             self._preroll.clear()
                     elif onset is not None:
                         start_b, _hi_b = voice_stream.replay_start(
@@ -2497,17 +2750,17 @@ class WebVoiceSession:
                         self._preroll.clear()
                         if start_b < len(self._pcm_ring):
                             data = bytes(self._pcm_ring[start_b:])
-                            _feed_replay(stream, data)
+                            _feed_replay(stream, data, ring_abs=self._pcm_dropped + start_b)
                             zero_abs = self._pcm_dropped + start_b
                             self.debug_log("ring_replay_fed", bytes=len(data), start_b=start_b)
                         # 回放发送期间到达的帧紧接补喂消缝（时间轴不断；
                         # 发布 self._stream 后到达的由活喂自然接管）
                         if self._preroll:
-                            _feed_replay(stream, bytes(self._preroll))
+                            _feed_replay(stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                             self._preroll.clear()
                     elif self._preroll:
                         zero_abs = self._pcm_dropped + len(self._pcm_ring) - len(self._preroll)
-                        _feed_replay(stream, bytes(self._preroll))
+                        _feed_replay(stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                         self.debug_log("preroll_fed_reopen", bytes=len(self._preroll))
                         self._preroll.clear()
                     if zero_abs is not None:
@@ -2526,7 +2779,7 @@ class WebVoiceSession:
                     # preroll 里的活帧按序补喂——门开着也没人冲预滚，缺排水
                     # 这段话就从流里消失（ASR 断文）
                     if self._preroll:
-                        _feed_replay(self._stream, bytes(self._preroll))
+                        _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                         self._preroll.clear()
             if orphan is not None:
                 orphan.finish()
@@ -2696,21 +2949,60 @@ class WebVoiceSession:
             self._stream_zero_epoch = getattr(conn, "session_epoch", None)
             self.debug_log("stream_zero_anchored", byte=first_abs)
 
-    def _slice_sentence_pcm(self, bg_ms: int, ed_ms: int) -> bytes | None:
+    def _slice_sentence_pcm(self, bg_ms: int, ed_ms: int, *,
+                            max_bytes: int = 128000) -> bytes | None:
         """按 definite bg/ed 从环缓切出本句的 PCM。不在范围内返回 None。
 
         bg/ed 零点=流连接的音频起点（见 _note_stream_zero）——按连接锚
-        对账，不按采集坐标系。"""
-        zero = self._stream_zero_ring_byte
-        if zero is None:
-            return None  # 无已锚定连接，bg/ed 无从对账（调用方尾 2s 兜底）
-        start_b = zero + int(bg_ms * 32) - self._pcm_dropped
-        end_b = zero + int(ed_ms * 32) - self._pcm_dropped
+        对账，不按采集坐标系。max_bytes：超长裁尾的上限（声纹用缺省的尾 4s；
+        话语存档要整句，另传大值）。
+
+        2026-12-17 根修（真机实测：连接内第 2/3/4 句偏早 1.4s/10s/20s，切到
+        的全是静音或别处）：上行是挑着发的——VAD 门关着的帧不进云流，所以
+        云端位置和采集环位置只在「连接以来没漏过帧」时才是直线关系，越过一次
+        安静/播报就整体偏早，越久越偏。流自己记着「真正发出去的每一段音频 ↔
+        采集环位置」的账（ring_abs_at）时按账对账；不记账的流（本地档/别的
+        provider/替身）退回直线换算。只认明确声明了的流（accepts_ring_abs is
+        True）——泛用替身身上 getattr 什么都「有」，不能拿它当声明。"""
+        _stream = self._stream
+        mapper = (_stream.ring_abs_at
+                  if getattr(_stream, "accepts_ring_abs", False) is True else None)
+        if mapper is not None:
+            _s, _e = mapper(bg_ms), mapper(ed_ms)
+            if _s is None or _e is None:
+                return None  # 对不上账（比账本还早，或离最晚发出去的音频太远）
+            start_b = _s - self._pcm_dropped
+            end_b = _e - self._pcm_dropped
+        else:
+            zero = self._stream_zero_ring_byte
+            if zero is None:
+                return None  # 无已锚定连接，bg/ed 无从对账（调用方尾 2s 兜底）
+            start_b = zero + int(bg_ms * 32) - self._pcm_dropped
+            end_b = zero + int(ed_ms * 32) - self._pcm_dropped
         if start_b < 0 or end_b > len(self._pcm_ring) or end_b - start_b < 16000:
             return None  # 已被环缓淘汰或太短
-        if end_b - start_b > 128000:  # >4s 裁尾（火山大段 definite 稀释声纹，实测 sim 0.32 全不中）
-            start_b = end_b - 128000
+        if end_b - start_b > max_bytes:  # >4s 裁尾（火山大段 definite 稀释声纹，实测 sim 0.32 全不中）
+            start_b = end_b - max_bytes
         return bytes(self._pcm_ring[start_b:end_b])
+
+    def _archive_utterance(self, text: str, speaker_label: str, row_id: int | None,
+                           *, silent: bool) -> None:
+        """话语存档钩子（2026-12-17）：上一行之后攒的句切片连同行号交给
+        utterance_archive，然后清空。静默期的汇总行不收（那一段的音频不是
+        「这一句」的）。只加不改：不碰声纹分支的 _utt_pcm_chunks，旧 hover
+        标注不会因此回来。"""
+        chunks, self._archive_chunks = self._archive_chunks, []
+        if silent or row_id is None or not chunks:
+            return
+        body = (text[len(speaker_label) + 1:]
+                if speaker_label and text.startswith(speaker_label + "：") else text)
+        try:
+            from infrastructure.perception import utterance_archive
+
+            utterance_archive.capture(self.instance_id, row_id, body, speaker_label,
+                                      b"".join(chunks)[-960000:], at=time.time())   # 单行 30s 上限
+        except Exception:
+            logger.debug("utterance archive failed", exc_info=True)
 
     # ── 日常标注（2026-11-09 zhp 闭环：话语级 PCM 保留 + hover 标注入档）──
 
@@ -2893,6 +3185,7 @@ class WebVoiceSession:
         self._flush_transcript()
         self._annotatables.clear()   # 隐私红线：标注音频只留内存，会话止即清
         self._utt_pcm_chunks = []
+        self._archive_chunks = []
         return summary
 
     # ── RTASR 回调（接收线程）──────────────────────────────────────────────
@@ -2943,7 +3236,8 @@ class WebVoiceSession:
         _want_floor = self.floor_active
         _v = self._core_event(
             "transcript", _t0, final=False,
-            other_allowed=self._other_allowed() if _want_floor else self._speaker_allowed_cached(),
+            other_allowed=(self._other_allowed(_t0, bg_ms=key, bg_abs=_bg_p) if _want_floor
+                           else self._speaker_allowed_cached()),
         )
         _floor = _want_floor and _v is not None   # 核心刚出错（_v=None）= 这一条退回旧门
         _legacy_drop = bool(_t0) and self._tts_echo_suspect() and _t0_is_echo
@@ -3637,6 +3931,22 @@ class WebVoiceSession:
         t = self._turn_timing
         if t is not None and key not in t:
             t[key] = time.time()
+        if key == "speak" and os.environ.get(
+                "VOICE_SILENCE_ANCHOR_SPEAK", "on").strip().lower() \
+                not in ("off", "0", "false"):
+            # 自动静默锚补「产出」环（2026-12-15 zhp 拍板通用改）。
+            # 锚原只认「声音真实下发/播完」——模型反复插话被让位/扣住/作废
+            # 的段从没走到下发口，锚死掉 → 模型明明在不停说话却被 90s 判
+            # 静默踢值守（zhp 实案「我说一半他断了」）。speak 入队=模型把话
+            # 送进语音管线的单一咽喉（本地入队/worker→master 转交/resume
+            # 全经此），在此刷新=插话失败也算「他在说话」。
+            # 只前进：不覆盖播完点的未来估计值（note_agent_voice_play_end
+            # 允许 est 为未来时刻）。干活循环模型不出声（无 speak）锚不动，
+            # 自动静默照旧（12-14 现状不变）；发送裁决拦下的整句未入队也不
+            # 刷——那句确实没产出语音，模型随后再产出自然刷新。
+            now = time.time()
+            if now > self._last_agent_spoke_at:
+                self._last_agent_spoke_at = now
 
     @staticmethod
     def _brief(value: Any, limit: int = 140) -> str:
@@ -3894,7 +4204,8 @@ class WebVoiceSession:
         _v = (
             self._core_event(
                 "transcript", text, final=True,
-                other_allowed=(self._other_allowed() if _want_floor
+                other_allowed=(self._other_allowed(text, bg_ms=bg_ms, ed_ms=ed_ms, bg_abs=_feed_bg,
+                                                    final=True) if _want_floor
                                else self._speaker_allowed_cached()),
             )
             if (_src != "queue" or _queue_takes) else None   # 队列不收：没有新话可判
@@ -3941,19 +4252,34 @@ class WebVoiceSession:
                     _bg_abs, _ed_abs, self._consumed_abs_hi, (text or "")[:30],
                 )
             elif _bg_abs < self._consumed_abs_hi:
-                logger.info(
-                    "ledger note: definite partially-overlaps consumed bg=%d ed=%d hi=%d",
-                    _bg_abs, _ed_abs, self._consumed_abs_hi,
-                )
+                    logger.info(
+                        "ledger note: definite partially-overlaps consumed bg=%d ed=%d hi=%d",
+                        _bg_abs, _ed_abs, self._consumed_abs_hi,
+                    )
+
+        # ── 话语存档（2026-12-17 zhp「我只管标注，后台自动加工」）──────────
+        # 开关开着才切片：整句留给 utterance_archive（落账后连同行号交出去），
+        # 不要只留尾 4 秒。队列不收的重发/重叠句不留（省得一句音频里混两句）。
+        # 说话人标注（2026-12-18）开着也切同一片——判「是谁」用，不多切一遍。
+        from infrastructure.perception import speaker_tag, utterance_archive
+
+        _vp_off = bool(os.getenv("DL_VOICEPRINT_OFF")) or _voiceprint_disabled_by_cfg()
+        _arch_on = utterance_archive.capturing()
+        _tag_on = self._speaker_tag_on()
+        _arch_pcm: bytes | None = None
+        if (_arch_on or _tag_on) and (_src != "queue" or _queue_takes):
+            _arch_pcm = self._slice_sentence_pcm(bg_ms, ed_ms, max_bytes=960000)
+            if _arch_pcm is not None and _arch_on:
+                self._archive_chunks.append(_arch_pcm)
 
         # ── 渐进式声纹识别（2026-10-30 zhp：自动注册，不需要提前录）──
         # 安全容器：声纹模型不可用/崩溃 → 直接跳过，绝不阻塞成句链路
         self._current_speaker_id = ""
         self._current_speaker_label = _unknown_speaker()
+        self._current_speaker_tag = {}
         # TTS 回声在声纹段之后的公共路径有覆盖率门（echo gate dropped，
         # :echo_cov 0.6 + ≥6 字）——单机版无声纹时同样可达，不在此重复设门。
-        if (os.getenv("DL_VOICEPRINT_OFF") or _voiceprint_disabled_by_cfg()
-                or getattr(self, "_vp_force_off", False)):
+        if (_vp_off or getattr(self, "_vp_force_off", False)):
             pass  # 声纹禁用（系统配置关 / 客户匿名会话强制关）→ 跳过
         else:
           try:
@@ -4259,6 +4585,12 @@ class WebVoiceSession:
             self._turn_timing["speech_end"] = max(t.get("speech_end", 0.0), cand)
             self._turn_timing["last_asr"] = now  # 断句口径锚点：最后确认句（2026-11-02 zhp）
         self._last_asr_activity_at = time.time()  # 确认句也是 ASR 流活动
+        # ── 说话人标注（2026-12-18 zhp：每句标上是谁，只标不拦）──
+        # 放在「白字上屏 → 停播」之后：提一次声纹要几十到几百毫秒，字幕、打断
+        # 停播都不能等它——只有真走到入队口的句子才标。标上了显示名就从占位
+        # 换成名字，下面的归属 / 换人隔断 / 出队前缀照常走。
+        if _tag_on:
+            self._tag_speaker(_arch_pcm)
         # ── 说话人切换硬隔断（2026-11-01 zhp："有明确间隔的应该硬隔断"）──
         # 多人环境（旁人连续聊天）里，句级声纹的说话人切换点就是 utterance
         # 边界：旁人接话瞬间把上一说话人的积压立即终断送出——用户的话不被
@@ -4280,12 +4612,29 @@ class WebVoiceSession:
                 self._pending_speaker or "未知", _speaker or "未知",
             )
             self._flush_pending(force=True)
+        # ── 说话人标注的换人隔断（2026-12-18 zhp：每句标上是谁）──
+        # 积压里那句和这一句标成了两个人（我 ↔ 其他说话人）→ 分开成两段，不把
+        # 两个人的话并成一句。判不了的短句（who 为空）跟着积压走，不隔断。
+        _tag = self._current_speaker_tag
+        _ptag = self._pending_speaker_tag
+        if (
+            self._buf.has_unflushed()
+            and _tag.get("who")
+            and _ptag.get("who")
+            and _tag["who"] != _ptag["who"]
+        ):
+            logger.info(
+                "web-voice speaker tag switch %s→%s: flush pending utterance",
+                _ptag["who"], _tag["who"],
+            )
+            self._flush_pending(force=True)
         if not self._buf.has_unflushed():
             # 归属判据只看已定稿未消费（has_unflushed）——pending_content 含
             # live，连续说话时恒真=归属更新死锁（2026-11-07 五连命中标未知根因）
             self._pending_speaker = _speaker  # 无积压：新 utterance 归属本说话人
             self._pending_speaker_label = self._current_speaker_label
             self._pending_speaker_att = self._current_speaker_att
+            self._pending_speaker_tag = _tag
             # 取证（2026-11-07 标签断点）：归属更新三点对账之二
             logger.info(
                 "web-voice utterance owner set: %r label=%r att=%s",
@@ -4706,6 +5055,7 @@ class WebVoiceSession:
         self._flush_fire_reason = reason
         _flush_speaker = self._pending_speaker  # 组装出队文本前捕获（下面清空）
         _flush_label = self._pending_speaker_label or _unknown_speaker()
+        _flush_tag = dict(getattr(self, "_pending_speaker_tag", None) or {})  # 声纹标注随行（分道判主人用，槽下面清空）
         # 取证（2026-11-07 标签断点）：flush 投递三点对账之三
         logger.info("web-voice flush as %r (id=%r)", _flush_label, _flush_speaker)
         # 信号成立：从队首按 FIFO 全部出队（zhp：投递所有消息，清空队列）。
@@ -4715,6 +5065,7 @@ class WebVoiceSession:
         self._core_event("other_done")   # 判定门核心（B3）：对方的话出队，发言权归还
         self._pending_speaker = None
         self._pending_speaker_label = _unknown_speaker()
+        self._pending_speaker_tag = {}
         if not text:
             return
         self._last_flush_at = time.time()
@@ -4817,6 +5168,7 @@ class WebVoiceSession:
         self._emit_to_instance(text, in_progress=False,
                                speaker_label=_flush_label,
                                speaker_is_user=_flush_speaker not in ("", None),
+                               speaker_tag=_flush_tag,
                                interrupted_agent_text=_intr_text or None,
                                playback_stopped_at=_cut_pos)
         # emit 返回 = 事件已落库（锚点②完成）
@@ -5255,7 +5607,10 @@ class WebVoiceSession:
         # recent 均为带说话人前缀与 [HH:MM] 的行，前端剥前缀与时间戳。
         # speaker_label 取触发句的真实说话人前缀（此前写死固定人名——前端
         # 剥前缀对不上会整句带前缀上气泡）
-        _fl = trigger_sentence.split("：", 1)[0] if "：" in trigger_sentence else _unknown_speaker()
+        if trigger_sentence:
+            _fl = trigger_sentence.split("：", 1)[0] if "：" in trigger_sentence else _unknown_speaker()
+        else:
+            _fl = ""   # 无触发句（手动结束静默期）：不冒充某个说话人
         # 静默期暂存的打断材料随唤醒汇总事件带出（新鲜度 120s：暂存太久
         # 的位置/文本已失语境，丢弃防污染——与断点注入时效同参）
         pend = getattr(self, "_silent_intr_pending", None)
@@ -5328,6 +5683,7 @@ class WebVoiceSession:
     def _emit_to_instance(self, text: str, *, in_progress: bool = False,
                           speaker_label: str = "",
                           speaker_is_user: bool = False,
+                          speaker_tag: dict | None = None,
                           silent_ack: bool = False,
                           silent_meta: dict | None = None,
                           from_silent_flush: bool = False,
@@ -5353,6 +5709,21 @@ class WebVoiceSession:
         # 发出——zhp 实测"值守叫小满没反应"根因）：flush 是投递语义，直达。
         if not from_silent_flush and self._silent_collect(text, speaker_label):
             return
+        # 别人的话攒批（2026-12-21 zhp「多句话能说在一起，避免形成多个事件」）：
+        # 只攒「确定认不出」的话；他/混/灰区/点名秒到且顺手把积压冲出去。半截句
+        # （in_progress）和值守 flush 不归它管；说话人标注没在管「是谁」= 整条旁路。
+        if not in_progress and not from_silent_flush:
+            try:
+                if self._voice_batch_offer(text, speaker_tag,
+                                           speaker_label=speaker_label,
+                                           speaker_is_user=speaker_is_user,
+                                           silent_ack=silent_ack,
+                                           silent_meta=silent_meta,
+                                           interrupted_agent_text=interrupted_agent_text,
+                                           playback_stopped_at=playback_stopped_at):
+                    return                    # 已攒下：不进下面的投递
+            except Exception:
+                logger.warning("web-voice voice batch seam failed", exc_info=True)
         breakpoint_info = None
         try:
             from infrastructure.perception.voice_output import consume_breakpoint
@@ -5487,7 +5858,8 @@ class WebVoiceSession:
             from infrastructure.perception.voice_lane import Lane, judge_lane
 
             _lane = judge_lane(self.instance_id, text,
-                               dialog_active=self._dialog_warm())
+                               dialog_active=self._dialog_warm(),
+                               speaker_tag=speaker_tag)
             _res = submit_voice_channel_message(
                 instance_id=self.instance_id, text=text, media="voice",
                 channel_id=self.channel_id,
@@ -5516,6 +5888,9 @@ class WebVoiceSession:
                 # 日常标注投影（2026-11-09）：aid=可标注段引用（前端 hover
                 # 标注用），quality=质量档（前端警示低质量段）。aid=0=无音频
                 _aid, _quality = self._register_annotatable(text, speaker_label)
+                # 话语存档（2026-12-17）：这一行对应的音频交给存档；静默期汇总行不收
+                self._archive_utterance(text, speaker_label, _res.get("row_id"),
+                                        silent=bool(silent_ack or silent_meta))
                 # text 随下行（2026-10-30 zhp：前端把这段 utterance 落成用户消息气泡）
                 # row_id 随下行（12-08 丢行挂账根修）：账本行 id 贯穿 ws 帧——
                 # 前端 tickHist 会话中分支以「id > 已见」判 ws 漏发的语音行并

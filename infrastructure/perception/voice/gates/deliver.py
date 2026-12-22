@@ -5,7 +5,11 @@
 **两出口模型（2026-12-10 zhp 拍板）**：
     确定了就提交；没确定但转不出字了，也提交。
 
-  出口① 确定道：队列全定稿（章到了）→ 停嘴 0.5s 投权威版。
+  出口① 确定道：队列全定稿（章到了）→ 停嘴 0.5s 投权威版；
+         或云停吐 ≥CONFIRMED_STALL_S（2026-12-18 zhp 拍板独立定档 0.5s：
+         嘈杂环境本地 VAD 被旁人说话钉死、停嘴静默永不成立——12-18 实证
+         确定道 ~35% 被拖到旧 1.5s 档才投；章在手=云已判完结，云 0.5s
+         无新字即投，时效优先、换气拆句可接受）。
   出口② 不清楚道：有未确认内容（章没来/草稿还在）→
          - 云字停 ≥1.5s（_last_asr_activity_at 锚：partial/definite 都没有）
          投手里的草稿版。
@@ -43,8 +47,9 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
       1. 队列空       → 不投（没东西可投）
       2. force        → 投（会话停/说话人切换/收尾，信号强制成立）
       3. 出口①确定道：队列全定稿 → 停顿闸任一证据 ≥0.5s 即投
-         （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云字停 ≥CLOUD_STALL_S
-         （章已到、声学层被杂音钉死时，字停即收口）
+         （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云停吐
+         ≥CONFIRMED_STALL_S（0.5s，声学层被环境声钉死时的云兜底，
+         独立于不清楚道的 CLOUD_STALL_S）
       4. 出口②不清楚道：有未确认内容 → 云字停 ≥CLOUD_STALL_S（1.5s）；
          禁手窗内不交半句
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
@@ -74,9 +79,13 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     _stall_hit = (
         _asr_idle is not None and _asr_idle >= settings.CLOUD_STALL_S
     )
+    _confirmed_stall = (
+        _asr_idle is not None and _asr_idle >= settings.CONFIRMED_STALL_S
+    )
     confirmed = buf.is_fully_confirmed()
     if confirmed:
-        # 出口①确定道：章到了，停嘴 0.5s 投权威版；声学层全瞎时字停兜底
+        # 出口①确定道：章到了，停嘴 0.5s 投权威版；声学层被环境声钉死时
+        # 云停吐 0.5s 兜底（2026-12-18 独立定档，不等不清楚道的 1.5s）
         pause_s = settings.DELIVERY_PAUSE_CONFIRMED_S
         quiet_hits = [
             name for name, hit in (
@@ -85,7 +94,7 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
                     and _gate_silence >= pause_s),
                 ("停嘴静默", silence is None and _gate_silence is None
                     and _idle >= pause_s),
-                ("ASR停吐", _stall_hit),
+                ("云停吐", _confirmed_stall),
             ) if hit
         ]
         if not quiet_hits:

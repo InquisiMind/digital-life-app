@@ -100,6 +100,56 @@ def test_invalid_mode_falls_back_off():
         assert judge_lane("iid-x", "今天天气不错") is Lane.FAST
 
 
+# ── 主人声纹判据（2026-12-19 zhp 拍板「只要是我的声纹都走快车道」）──────────
+
+
+def test_owner_voiceprint_fast_without_wake_word():
+    """声纹标注 who=me → FAST：主人说话多数不点名，惯性窗一过也保住快道。"""
+    with _patch_cfg(_cfg("keyword", ["小满"])):
+        assert judge_lane("iid-x", "帮我把这个查一下",
+                          speaker_tag={"who": "me"}) is Lane.FAST
+
+
+def test_other_voiceprint_keeps_keyword_logic():
+    """不是主人 → 照旧走判据模式（唤醒词未命中=普通道）。"""
+    with _patch_cfg(_cfg("keyword", ["小满"])):
+        assert judge_lane("iid-x", "今天天气不错",
+                          speaker_tag={"who": "other"}) is Lane.NORMAL
+
+
+def test_mixed_or_unjudged_tag_keeps_keyword_logic():
+    """混播（TTS 余音混入）/判不了/没传标注 → 判据不触发，照旧走模式。"""
+    with _patch_cfg(_cfg("keyword", ["小满"])):
+        assert judge_lane("iid-x", "今天天气不错",
+                          speaker_tag={"who": "mixed"}) is Lane.NORMAL
+        assert judge_lane("iid-x", "今天天气不错",
+                          speaker_tag={"who": ""}) is Lane.NORMAL
+        assert judge_lane("iid-x", "今天天气不错",
+                          speaker_tag={}) is Lane.NORMAL
+        assert judge_lane("iid-x", "今天天气不错") is Lane.NORMAL
+
+
+def test_owner_fast_off_switch():
+    """perception.voice_lane.owner_fast: off → 主人声纹判据整体关掉（回退现状）。"""
+    cfg = _cfg("keyword", ["小满"])
+    cfg["perception"]["voice_lane"]["owner_fast"] = "off"
+    with _patch_cfg(cfg):
+        assert judge_lane("iid-x", "帮我把这个查一下",
+                          speaker_tag={"who": "me"}) is Lane.NORMAL
+
+
+def test_owner_fast_config_missing_defaults_on():
+    """owner_fast 配置缺失 → 缺省 on（12-19 拍板=新缺省行为）；配置读不到
+    也照旧 on——判据以标注事实为前提，标注没开时天然不触发。"""
+    cfg = _cfg("keyword", ["小满"])          # voice_lane 里没有 owner_fast 键
+    with _patch_cfg(cfg):
+        assert judge_lane("iid-x", "帮我把这个查一下",
+                          speaker_tag={"who": "me"}) is Lane.FAST
+    with _patch_cfg(None):                   # 整个配置读不到
+        assert judge_lane("iid-x", "帮我把这个查一下",
+                          speaker_tag={"who": "me"}) is Lane.FAST
+
+
 def test_kind_mapping_and_predicate():
     assert kind_for_lane(Lane.FAST) == KIND_FAST == "perception_signal"
     assert kind_for_lane(Lane.NORMAL) == KIND_NORMAL == "voice_note"

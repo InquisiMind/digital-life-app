@@ -15,10 +15,21 @@
   3. 投影单飞（_histBusy/_histAgain）：两轮拿同一个游标会把同一行画两遍；
   4. 3 秒轮询保留，是断线漏帧的兜底——同一个入口。
 
+续篇（2026-12-17 双渲染根治）：TA 的 out 行同样有实时事件（agent_reply）、账本投影
+两个来路，此前靠 running 标记二选一——标记只认 hello，页面整页重载后壳里的会话
+还在跑、hello 不再来（壳 start_session 对「已在会话中」直接回成功），页面停在
+「没在会话中」，两条路同时画=同一条回复两个气泡。收口：
+  5. 补握手：voice_start 回成功后向引擎对账（session_state），会话已活着就补一次
+     握手（onSessionAlive，与 hello 共用）；
+  6. out 行单一事实：两个来路互相认领（_outTake），谁先到都只画一次；agent_reply
+     到达即 histKick 催投影当拍对账。
+
 契约（本测试守卫）：
   A. 静态：活帧不渲染、单入口函数只有一个调用面、单飞在位、旧两路零件已退役；
   B. 行为：把页面里真实的 tickHist / histKick / _histMsgEl / _vpRowNote /
-     event_sent 分支原样抽进 node，按实锤时序回放——谁先到都只画一次。
+     event_sent 分支原样抽进 node，按实锤时序回放——谁先到都只画一次；
+  C. out 行：真实的 _outTake / replySetText 一并抽进 node——实时先到、投影先到
+     都只画一次；旧历史行同文不认领（认了=新回复丢）。
 """
 from __future__ import annotations
 
@@ -32,6 +43,8 @@ REPO = Path(__file__).resolve().parents[1]
 INDEX = REPO / "interfaces" / "web" / "app-shell" / "index.html"
 
 SPOKEN = "说话人：豆包豆包，我有一件事情。"
+REPLY = "嗯，你是让我看这一周的什么呀？话好像没说完。"   # 2026-12-17 18:13 双画的那一条
+MD_SRC = "**连发甲**\n\n第二段"   # markdown 流式：气泡里是渲染后的 HTML，源文在 _mdSrc
 FRAME = {
     "type": "event_sent",
     "text": SPOKEN,
@@ -81,9 +94,25 @@ def test_projection_is_single_flight():
     assert body.index("_histBusy=true;") < body.index("try{"), "单飞闸必须在发请求之前"
     assert "if(_histBusy){_histAgain=true;return;}" in body
     assert "if(_histAgain){_histAgain=false;tickHist();return;}" in body, "被催过必须立刻再来一轮"
-    assert html.count("function histKick()") == 1 and html.count("histKick();") == 3, \
-        "histKick 应只有一处定义、三处催（语音实时帧 1 + 打字发送 2）"
+    assert html.count("function histKick()") == 1 and html.count("histKick();") == 4, \
+        "histKick 应只有一处定义、四处催（语音实时帧 1 + TA 回复 1 + 打字发送 2）"
     assert "kickProjection" not in html, "打字路的本地催函数应并入 histKick"
+
+
+def test_utter_label_is_a_hover_toolbar_with_zero_rest_footprint():
+    """话语标注（2026-12-21 悬浮工具条版，zhp「常驻一行丑、竖着的没见过」）：平时零占地
+    ——工具条默认不显示、悬停消息行/钉住才现；横排一条绝不竖叠（max-content + nowrap +
+    子项 flex:none；真机教训：列布局里 wrappable 行会被算成窄宽挤成竖条）；绝对定位
+    贴气泡侧面、不动版面。"""
+    html = _html()
+    assert ".ulab-pop{display:none;" in html, "工具条必须默认藏着（平时零占地）"
+    assert ".msg:hover .ulab-pop,.ulab-pop.pin{display:flex}" in html, "悬停/钉住才现"
+    assert "position:absolute;right:calc(100% + 8px)" in html, "贴侧面绝对定位，不动版面"
+    assert "flex-wrap:nowrap" in html and "width:max-content" in html, "横排一条：不许换行竖叠"
+    assert html.count("font-family:inherit;flex:none}") == 2, "键和输入框不许被压扁（flex:none）"
+    assert 'wrap.className="ulab ulab-wrap"' in html, "挂点带 .ulab：续批层的钩子（data-saved→「不是我」灰底、非常驻收放、贴气泡左）不哑"
+    assert "#msgs>.msg:hover,#msgs>.msg:has(.ulab-pop.pin){z-index:2}" in html, "悬停/钉住的行抬一级：工具条不被后到的消息行盖住（#msgs>* 各自 z1、后行盖前行）"
+    assert "#msgs .ulab.on>.ulab-b:not(.sel){display:none}" in html, "层旧规则限定直接子键（>），别藏工具条里的键"
 
 
 def test_two_path_parts_retired():
@@ -110,12 +139,44 @@ def test_voiceprint_annotate_handoff_and_instance_switch_reset():
     assert load and "_voiceRowEl.clear();_vpAnnot.clear();" in load.group(0), "切实例未清登记"
 
 
+# ── A′. 静态契约：out 行单一事实 + 补握手（2026-12-17）────────────────────
+
+def _case(html: str, head: str, nxt: str) -> str:
+    a = html.index(head)
+    return html[a:html.index(nxt, a)]
+
+
+def test_out_rows_two_sources_claim_each_other():
+    """TA 回复的两个来路必须互相认领：投影画 out 行前先找实时气泡（_outLive），
+    agent_reply 新开气泡前先找投影刚画的行（_outProj），到达即催投影当拍对账。"""
+    html = _html()
+    assert html.count("function _outTake(") == 1, "认领函数应只有一处定义"
+    hist = _fn(html, "function _histMsgEl(it){")
+    assert "_outTake(_outLive," in hist and "_outProj.push(" in hist, "投影画 out 行未走认领"
+    settext = _fn_block(html, "function replySetText(t,fmt,atts){")
+    assert "_outTake(_outProj," in settext, "agent_reply 新开气泡前未认领投影已画的行"
+    reply_case = _case(html, 'case "agent_reply":', 'case "turn_timing"')
+    assert "histKick();" in reply_case, "agent_reply 到达必须催投影立刻对账（不等 3 秒轮询）"
+
+
+def test_rehandshake_after_page_reload():
+    """running 只在 onSessionAlive 里置真；hello 与补握手共用它；voice_start 回成功后
+    向引擎对账，会话已活着就补握手（页面整页重载后 hello 不再来的场景）。"""
+    html = _html()
+    alive = _fn_block(html, "function onSessionAlive(){")
+    assert "running=true;" in alive, "onSessionAlive 必须置 running"
+    assert html.count("running=true;") == 1, "running=true 应只在 onSessionAlive 一处"
+    assert 'case "hello":onSessionAlive();break;' in html, "hello 必须走 onSessionAlive"
+    assert "if(!running&&await voiceSessionAlive())onSessionAlive();" in html, \
+        "voice_start 回成功后未向引擎对账补握手"
+
+
 # ── B. 行为：真实页面函数回放实锤时序 ───────────────────────────────────
 
 # 环境桩：只复刻被测代码用到的上屏/网络契约，不含任何被测逻辑
 _STUBS = r"""
 'use strict';
-const OUT={rows:[],ann:[],fetches:[]};
+const OUT={rows:[],ann:[],ulab:[],fetches:[],agents:[]};
 let selGroup=null,running=true,selId="i1",ws={readyState:1};const TAURI_MODE=false,NATIVE_VOICE=false,WebSocket={OPEN:1};   // NATIVE_VOICE：壳未声明原生语音（tickHist 读它判断 in 行是否只由投影上屏）
 const msgsEl={scrollTop:0,scrollHeight:1};
 function tickGrp(){}
@@ -127,12 +188,17 @@ function addUserMsg(text,ts,src,kind){
   o.querySelector=s=>s===".who"?{set innerHTML(v){o.who=v;}}:{set textContent(v){o.text=v;}};
   OUT.rows.push(o);return o;
 }
-function addAgentMsg(ts){OUT.agent=(OUT.agent||0)+1;return {ts};}
-function renderMessageBody(el){el.bodyRendered=true;}
+function addAgentMsg(ts){   // TA 气泡： isConnected 恒真（没离开 DOM），.bub 可读写正文
+  const bub={textContent:"",classList:{add(){}}};
+  const el={ts,isConnected:true,querySelector:s=>s===".bub"?bub:null};
+  OUT.agents.push(el);return el;
+}
+function renderMessageBody(el,view){if(!view)return;el.querySelector(".bub").textContent=String(view.text||"");el.bodyRendered=true;}
 function renderSilentQuote(){}
 function renderSilentFlush(sm,speaker,ts){OUT.flush=(OUT.flush||0)+1;const el=addUserMsg("silent:"+(sm.trigger||""),ts,null,speaker?"":"tx");el.querySelector(".who").innerHTML=(speaker||"我")+" · "+when(ts);return el;}
 function attachVpAnnotate(el,aid,quality){OUT.ann.push({el,aid,quality});}
-function closeReply(){}function pillSay(){}let curTurn=null,_restSeen=false;
+function attachUtterLabel(el,it){OUT.ulab.push({el,it});return el;}   // 话语标注（2026-12-17）：语音行才挂「是我 / 混 / 不是我」
+function pillSay(){}let curTurn=null,_restSeen=false;
 function _isMetaText(){return false;}
 globalThis.setTimeout=()=>1;globalThis.clearTimeout=()=>{};
 const pending=[];   // 未决的投影请求，按发出顺序；测试给出响应
@@ -145,13 +211,17 @@ const settle=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};
 const lastAfter=()=>OUT.fetches[OUT.fetches.length-1].split("after=")[1];
 const voiceRow=(id,txt)=>({id,direction:"in",text:txt,sender_name:"说话人",created_at:"2026-12-11T16:58:24.821+08:00",meta:{}});
 const outRow=(id,txt)=>({id,direction:"out",text:txt,sender_name:"小满",created_at:"2026-12-11T16:58:26.687+08:00",meta:{}});
+const freshOut=(id,txt)=>({id,direction:"out",text:txt,sender_name:"小满",created_at:new Date().toISOString(),meta:{}});
+const agentCount=()=>OUT.agents.length;
 function reset(){
   histChAfter=0;_wsLiveAt=Date.now();_histBusy=false;_histAgain=false;
-  _voiceRowEl.clear();_vpAnnot.clear();
-  OUT.rows.length=0;OUT.ann.length=0;OUT.fetches.length=0;delete OUT.agent;delete OUT.flush;pending.length=0;
+  _voiceRowEl.clear();_vpAnnot.clear();_outLive.length=0;_outProj.length=0;
+  closeReply();
+  OUT.rows.length=0;OUT.ann.length=0;OUT.ulab.length=0;OUT.fetches.length=0;OUT.agents.length=0;delete OUT.agent;delete OUT.flush;pending.length=0;
 }
 const R={};
 const annOnFirstRow=()=>OUT.ann.length===1&&OUT.ann[0].el===OUT.rows[0]&&OUT.ann[0].aid===31;
+const ulabOnFirstRow=()=>OUT.ulab.length===1&&OUT.ulab[0].el===OUT.rows[0]&&OUT.ulab[0].it.id===7;
 """
 
 _SCENARIOS = r"""
@@ -162,7 +232,7 @@ _SCENARIOS = r"""
   const rowsBeforeFrame=OUT.rows.length;
   await onEventSent(FRAME);
   const fetchesAfterFrame=OUT.fetches.length;reply([]);await settle();
-  R.pollFirst={rowsBeforeFrame,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow(),fetchesAfterFrame,after:lastAfter()};
+  R.pollFirst={rowsBeforeFrame,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow(),ulab:OUT.ulab.length,ulabOnRow:ulabOnFirstRow(),fetchesAfterFrame,after:lastAfter()};
 
   // S2 常规时序：帧先到（催出的那一轮拉到这一行），之后的周期轮询只推进游标
   reset();
@@ -173,7 +243,7 @@ _SCENARIOS = r"""
   p=tickHist();reply([outRow(8,"好，你说。")]);await p;
   const rowsAfterOut=OUT.rows.length;
   p=tickHist();reply([]);await p;
-  R.frameFirst={fetchesOnFrame,rowsAfterFrame,rowsAfterOut,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow(),agent:OUT.agent||0,after:lastAfter()};
+  R.frameFirst={fetchesOnFrame,rowsAfterFrame,rowsAfterOut,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow(),ulab:OUT.ulab.length,ulabOnRow:ulabOnFirstRow(),agent:agentCount(),after:lastAfter()};
 
   // S3 帧撞在途轮询：在途请求是落库前发出的（响应里没有这一行）→ 不并发，跑完立刻再来一轮
   reset();
@@ -183,7 +253,7 @@ _SCENARIOS = r"""
   reply([]);await p;
   const fetchesAfterRun=OUT.fetches.length;
   reply([voiceRow(7,SPOKEN)]);await settle();
-  R.kickDuringFlight={fetchesAtKick,fetchesAfterRun,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow()};
+  R.kickDuringFlight={fetchesAtKick,fetchesAfterRun,rows:OUT.rows.length,ann:OUT.ann.length,annOnRow:annOnFirstRow(),ulab:OUT.ulab.length,ulabOnRow:ulabOnFirstRow()};
 
   // S4 断线漏帧：没有实时帧，只剩轮询——行照样上屏，且只上一次
   reset();
@@ -194,11 +264,11 @@ _SCENARIOS = r"""
   // S5 打字行：会话中 / 未连会话 / 重开回放 三处同一个样子
   const typed={id:9,direction:"in",text:"对方：帮我查下天气",sender_name:"对方",created_at:"2026-12-11T17:00:00+08:00",meta:{media:"text"}};
   const look=o=>({kind:o.kind,who:o.who,text:o.text});
-  reset();p=tickHist();reply([typed]);await p;const inSession=look(OUT.rows[0]);
+  reset();p=tickHist();reply([typed]);await p;const inSession=look(OUT.rows[0]);const ulabIn=OUT.ulab.length;
   reset();running=false;p=tickHist();reply([typed,outRow(10,"好的。")]);await p;
-  const idle=Object.assign(look(OUT.rows[0]),{rows:OUT.rows.length,agent:OUT.agent||0});running=true;
+  const idle=Object.assign(look(OUT.rows[0]),{rows:OUT.rows.length,agent:agentCount()});running=true;const ulabIdle=OUT.ulab.length;
   reset();const replay=look(_histMsgEl(typed));
-  R.typed={inSession,idle,replay};
+  R.typed={inSession,idle,replay,ulab:ulabIn+ulabIdle+OUT.ulab.length};   // 打字行三处都不挂话语标注
 
   // S6 静默注入行：折叠原料来自账本 meta.silent
   reset();
@@ -206,6 +276,38 @@ _SCENARIOS = r"""
                 meta:{silent:{background:[],omitted:false,head:"",recent:[],trigger:"说话人：小满"}}};
   p=tickHist();reply([silent]);await p;
   R.silent={flush:OUT.flush||0,rows:OUT.rows.length,text:OUT.rows[0]&&OUT.rows[0].text,who:OUT.rows[0]&&OUT.rows[0].who};
+
+  // S7 2026-12-17 实锤（18:13，页面重载后 running=false）：agent_reply 先画气泡，
+  // 账本行随后落库、被投影拉到——只能有那一个气泡
+  reset();running=false;
+  replySetText(REPLY,"text",null);
+  const liveOnly=agentCount();
+  p=tickHist();reply([freshOut(21,REPLY)]);await p;
+  p=tickHist();reply([]);await p;
+  R.outLiveFirst={liveOnly,agents:agentCount(),text:OUT.agents[0].querySelector(".bub").textContent};
+  running=true;
+
+  // S8 投影先到：账本行先被投影画出，agent_reply 后到——认领，不新开
+  reset();running=false;
+  p=tickHist();reply([freshOut(22,REPLY)]);await p;
+  const projOnly=agentCount();
+  replySetText(REPLY,"text",null);
+  R.outProjFirst={projOnly,agents:agentCount(),curIsDrawn:curReply===OUT.agents[0]};
+  running=true;
+
+  // S9 旧历史行同文：回放出来的旧行不得被新回复认领（认了=新回复丢），新回复另起气泡
+  reset();running=false;
+  p=tickHist();reply([outRow(23,REPLY)]);await p;   // outRow 的 created_at 是 12-11 的旧行
+  replySetText(REPLY,"text",null);
+  R.outOldRow={agents:agentCount()};
+  running=true;
+
+  // S10 markdown 流式：流式段拼气泡（气泡里是渲染后的 HTML，正文≠源文），全文到达
+  // 比源文（_mdSrc）→ 原地收拢，不新开
+  reset();
+  ensureReply();_mdSrc=MD_SRC;
+  replySetText(MD_SRC,"markdown",null);
+  R.outMdStream={agents:agentCount(),rendered:!!OUT.agents[0].bodyRendered,full:replyFullSet};
 
   console.log(JSON.stringify(R));
 })().catch(e=>{console.error(e&&e.stack||e);process.exit(3);});
@@ -217,6 +319,21 @@ def _fn(html: str, sig: str) -> str:
     m = re.search(r"^" + re.escape(sig) + r".*?\n\}", html, re.S | re.M)
     assert m, f"页面缺函数：{sig}"
     return m.group(0)
+
+
+def _fn_block(html: str, sig: str) -> str:
+    """取以 sig 开头的整个函数：按花括号配对截到函数结束（收尾的 } 不独占一行也适用）。
+    整行注释不计括号。"""
+    m = re.search(r"^" + re.escape(sig), html, re.M)
+    assert m, f"页面缺函数：{sig}"
+    depth, end = 0, m.start()
+    for line in html[m.start():].split("\n"):
+        end += len(line) + 1
+        code = "" if line.lstrip().startswith("//") else line
+        depth += code.count("{") - code.count("}")
+        if depth == 0 and "{" in code:
+            return html[m.start():end].rstrip("\n")
+    raise AssertionError(f"函数括号不平：{sig}")
 
 
 def _decl(html: str, head: str, fallback: str = "") -> str:
@@ -241,9 +358,21 @@ def _replay(html: str) -> dict:
         _fn(html, "async function tickHist(){"),
         _fn(html, "function histKick(){") if "function histKick(){" in html else "function histKick(){}",
         _decl(html, "function int0(v){"),
+        # out 行单一事实（2026-12-17）：认领零件与实时路三个函数也抽真的
+        _decl(html, "let curReply=null,replyFullSet=false;"),
+        _decl(html, "let _mdSrc=null,_mdRaf=0;"),
+        _decl(html, "const _outLive=[],_outProj=[];"),
+        _decl(html, "const _OUT_MATCH_MS="),
+        _decl(html, "function _outLiveNote("),
+        _fn_block(html, "function _outTake(list,text,ts,hasAtt){"),
+        _decl(html, "function closeReply(){"),
+        _decl(html, "function ensureReply(){"),
+        _fn_block(html, "function replySetText(t,fmt,atts){"),
         "async function onEventSent(m){" + body[:-len("break;}")] + "}",
         "const SPOKEN=" + json.dumps(SPOKEN, ensure_ascii=False) + ";",
         "const FRAME=" + json.dumps(FRAME, ensure_ascii=False) + ";",
+        "const REPLY=" + json.dumps(REPLY, ensure_ascii=False) + ";",
+        "const MD_SRC=" + json.dumps(MD_SRC, ensure_ascii=False) + ";",
         _SCENARIOS,
     ])
     with tempfile.TemporaryDirectory() as td:
@@ -260,6 +389,7 @@ def test_poll_wins_the_race_renders_once():
     assert out["rowsBeforeFrame"] == 1, out
     assert out["rows"] == 1, f"帧后到又画了一遍（双渲染）：{out}"
     assert out["ann"] == 1 and out["annOnRow"], f"声纹标注应恰好挂一次、挂在那一行：{out}"
+    assert out["ulab"] == 1 and out["ulabOnRow"], f"话语标注（是我/混/不是我）应恰好挂一次、挂在那一行：{out}"
     assert out["fetchesAfterFrame"] == 2 and out["after"] == "7", f"帧应催一轮，游标已过这一行：{out}"
 
 
@@ -268,6 +398,7 @@ def test_frame_first_renders_once_and_out_rows_stay_with_ws():
     assert out["fetchesOnFrame"] == 1, f"帧一到就该发出投影请求：{out}"
     assert out["rowsAfterFrame"] == 1 and out["rowsAfterOut"] == 1 and out["rows"] == 1, out
     assert out["ann"] == 1 and out["annOnRow"], out
+    assert out["ulab"] == 1 and out["ulabOnRow"], out
     assert out["agent"] == 0, "会话中 out 行由 ws 回复流渲染，投影不应再画一份"
     assert out["after"] == "8", out
 
@@ -277,6 +408,7 @@ def test_kick_during_in_flight_tick_is_serialized():
     assert out["fetchesAtKick"] == 1, f"在途时被催不得并发第二轮：{out}"
     assert out["fetchesAfterRun"] == 2, "在途那一轮跑完必须立刻再来一轮（不等 3 秒）"
     assert out["rows"] == 1 and out["ann"] == 1 and out["annOnRow"], out
+    assert out["ulab"] == 1 and out["ulabOnRow"], out
 
 
 def test_poll_alone_still_renders_missed_rows_once():
@@ -290,8 +422,39 @@ def test_typed_rows_look_the_same_live_idle_and_replay():
     assert out["idle"]["kind"] == want["kind"] and out["idle"]["who"] == want["who"] \
         and out["idle"]["text"] == want["text"], out
     assert out["idle"]["rows"] == 1 and out["idle"]["agent"] == 1, "未连会话时 out 行才由投影上屏"
+    assert out["ulab"] == 0, f"打字行不该挂话语标注（会话中/未连会话/重开三处都是）：{out}"
 
 
 def test_silent_flush_row_folds_from_ledger_meta():
     out = _replay(_html())["silent"]
     assert out == {"flush": 1, "rows": 1, "text": "silent:说话人：小满", "who": "说话人 · 12:00"}, out
+
+
+# ── C. 行为：out 行两个来路互相认领（2026-12-17 双渲染）──────────────────
+
+def test_out_row_live_first_renders_once():
+    """18:13 实锤：页面没在会话中（running=false），agent_reply 先画、账本行后被投影
+    拉到——只能有那一个气泡。"""
+    out = _replay(_html())["outLiveFirst"]
+    assert out["liveOnly"] == 1, out
+    assert out["agents"] == 1, f"投影把同一条回复又画了一遍（双渲染）：{out}"
+    assert out["text"] == REPLY, out
+
+
+def test_out_row_projection_first_renders_once():
+    """账本行先被投影画出、agent_reply 后到：认领投影那个气泡（curReply 指向它）。"""
+    out = _replay(_html())["outProjFirst"]
+    assert out["projOnly"] == 1 and out["agents"] == 1, f"实时事件又开了一个气泡：{out}"
+    assert out["curIsDrawn"], out
+
+
+def test_out_old_history_row_is_not_claimed():
+    """回放出来的旧行与新回复同文：不能被认领——新回复另起气泡（否则新回复丢）。"""
+    out = _replay(_html())["outOldRow"]
+    assert out["agents"] == 2, out
+
+
+def test_markdown_stream_full_text_converges_in_place():
+    """流式段已拼出气泡（正文=渲染后的 HTML，≠源文），全文到达要比源文：原地收拢。"""
+    out = _replay(_html())["outMdStream"]
+    assert out == {"agents": 1, "rendered": True, "full": True}, out

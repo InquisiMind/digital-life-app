@@ -3,10 +3,10 @@
 voice/gates/deliver.decide 是投递的唯一决策点：全部分支在此，返回
 (是否投递, 触发原因)。
 
-**两出口模型（2026-12-10 zhp 拍板）**：
+**两出口模型（2026-12-10 zhp 拍板；2026-12-18 确定道云证据独立定档）**：
     确定了就提交；没确定但转不出字了，也提交。
-  出口①确定道：全定稿 → 停嘴 0.5s；
-  出口②不清楚道：有未确认内容 → 闭嘴 1.0s 或云字停 1.5s，先到先投。
+  出口①确定道：全定稿 → 停嘴 0.5s 或云停吐 CONFIRMED_STALL_S(0.5s)，先到先投；
+  出口②不清楚道：有未确认内容 → 云字停 1.5s 投草稿。
 章（definite）迟到不再是等待理由（投出即终局，队列对账兜底），旧 2.8s
 深静默档与 10s 长垫底退役。
 """
@@ -72,20 +72,33 @@ def test_force_fires_regardless_of_evidence():
 
 
 def test_asr_silent_alone_fires_despite_vad_noise():
-    """zhp 场景：VAD 被杂音钉死（刚有人声帧），但云字停 ≥1.5s
-    → 出口①照常投递（字停即收口）。"""
+    """zhp 场景（12-18 实证）：VAD 被环境人声钉死（刚有人声帧），云停吐
+    过确定道独立档 → 出口①照常投递（云停吐即收口）。"""
     s = _DecisionSession(confirmed=("帮我把这个投出去",))
     s._last_asr_activity_at = time.time() - 3.0
     ok, reason = decide(s, force=False)
     assert ok is True
-    assert "ASR停吐" in reason
+    assert "云停吐" in reason
 
 
-def test_cloud_stall_boundary_locks_1_5():
-    """云字停线钉在 1.5s（2026-12-10 zhp 拍板，原 1.75 只服务全定稿档）：
-    1.4 不投，1.6 投。"""
+def test_confirmed_cloud_stall_locks_0_5():
+    """确定道云停吐档钉在 0.5s（2026-12-18 zhp 拍板「时效性更重要」）：
+    0.4 不投，0.6 投。"""
     def _probe(idle: float) -> bool:
         s = _DecisionSession(confirmed=("字",))
+        s._last_asr_activity_at = time.time() - idle
+        ok, _ = decide(s, force=False)
+        return ok
+
+    assert _probe(0.4) is False
+    assert _probe(0.6) is True
+
+
+def test_unclear_cloud_stall_locks_1_5():
+    """不清楚道云字停线仍钉在 1.5s（CLOUD_STALL_S 未动）：草稿无章在手，
+    1.4 不投，1.6 投。"""
+    def _probe(idle: float) -> bool:
+        s = _DecisionSession(delta="还在转写中的草稿内容")
         s._last_asr_activity_at = time.time() - idle
         ok, _ = decide(s, force=False)
         return ok

@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -57,6 +58,8 @@ _GUIDE_PAGE_PATH = (
 # 007 切片A（T015）：app-shell 页面渲染库的本地副本目录（无构建单文件页面
 # 的 vendor 资产经白名单路由提供，副本随仓库、离线可用）
 _APP_VENDOR_DIR = Path(__file__).resolve().parents[2] / "interfaces" / "web" / "app-shell" / "vendor"
+# 实例 id 形状（UUID 或测试里的短名）：写盘的接口拿它拼路径，先卡一道，不让 ../ 混进来
+_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 
 
 def _default_web_voice_instance() -> str:
@@ -542,6 +545,11 @@ async def _handle_voice_push_tts(request: web.Request) -> web.Response:
         ok = await asyncio.to_thread(
             get_web_voice_hub().push_tts_audio, iid, audio, text, seq, t0, reply_ts,
         )
+        # ok is None = master 无该实例语音会话（页面没连）：音频注定无人听——
+        # 丢弃、只回文字，正文账本里本来就有。不告警（zhp 2026-12-22「这个又
+        # 不是异常」：控制台整体连的就是小满，别的实例没人听是正常拓扑——
+        # 上过半天告警，他看完撤掉；判定拒绝/扣队 ok=False 同样只是正常裁决，
+        # 都不动告警中心）。
         return web.json_response({"ok": bool(ok)})
     except Exception as exc:
         # 观测（2026-12-06）：此前 500 只回 body 不落日志——段被静默丢弃只能
@@ -1191,7 +1199,83 @@ async def _handle_voice_channel_history(request: web.Request) -> web.Response:
     # ① 前端顺序渲染=时间线正挂；② after 游标取 items 末条=最新 id，增量才不
     # 重复回放（2026-11-05 zhp 实测：倒序投影导致旧消息在下+每轮重复渲染"一直跳"）
     items.sort(key=lambda x: int(x["id"] or 0))
+    # 话语标注（2026-12-17）：标过的行带 label（me / mixed / other），前端据此画出
+    # 「是我 / 混 / 不是我」的选中态。一次批量查；没标的行不带这个键，投影形状不变。
+    if instance_id:
+        try:
+            from infrastructure.perception.utterance_archive import labels_for
+
+            _labels = labels_for(instance_id, row_ids=[x["id"] for x in items])
+        except Exception:
+            logger.warning("utterance labels lookup failed", exc_info=True)
+            _labels = {}
+        for item in items:
+            _lab = _labels.get(int(item["id"] or 0))
+            if _lab and _lab.get("label"):
+                item["label"] = _lab["label"]
     return web.json_response({"ok": True, "channel": channel, "items": items})
+
+
+async def _handle_voice_utterance_label(request: web.Request) -> web.Response:
+    """POST /internal/voice/utterance_label  body={"instance","row_id","label"[,"text"]}
+
+    话语标注（2026-12-17 zhp「说完话顺手标一下，后台自动加工」）：主窗口里我说的
+    话气泡下点「是我 / 混 / 不是我」→ 按账本行号存进该实例的
+    data/perception/utterance_archive/labels.json，永不自动删。label ∈ me / mixed /
+    other，空串 = 取消这一行的标注。写文件放进 to_thread，不卡事件循环。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "body 必须是 JSON"}, status=400)
+    instance_id = str(body.get("instance") or "").strip() or _default_web_voice_instance()
+    if not _INSTANCE_ID_RE.fullmatch(instance_id):
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    # 实例存在性前置校验（同 /internal/voice/message）：实例被删后前端还停在旧
+    # selId → 别往一个不存在的实例目录里写标注
+    from infrastructure.config import get_project_root
+
+    if not (get_project_root() / "apps" / instance_id / "config" / "app.yaml").is_file():
+        return web.json_response(
+            {"ok": False, "error": "实例不存在或已被删除，请刷新页面重新选择"}, status=400)
+    # 保留值归一小写交给 set_label；成员名字原样传（不能大小写归一，名字就是名字）
+    label = str(body.get("label") or "").strip()
+    text = str(body.get("text") or "").strip()[:500]
+    try:
+        row_id = int(body.get("row_id") or 0)
+    except (TypeError, ValueError):
+        row_id = 0
+    from infrastructure.perception.utterance_archive import set_label
+
+    try:
+        saved = await asyncio.to_thread(set_label, instance_id, row_id, label, text=text)
+    except Exception as exc:   # 存档模块自己不抛；真抛了也别把 500 藏成「成功」
+        logger.warning("utterance label failed row=%s", row_id, exc_info=True)
+        return web.json_response({"ok": False, "error": f"{type(exc).__name__}"}, status=500)
+    if not saved:
+        return web.json_response({"ok": False, "error": "行号或标签不对"}, status=400)
+    try:
+        from infrastructure.perception import speaker_tag
+
+        speaker_tag.on_label_changed(instance_id)   # 说话人标注开着：后台重算「我的声音」
+    except Exception:
+        logger.debug("speaker tag label kick failed", exc_info=True)
+    return web.json_response({"ok": True, "row_id": row_id, "label": label})
+
+
+async def _handle_voice_speaker_roster(request: web.Request) -> web.Response:
+    """GET /internal/voice/speaker_roster?instance=… —— 声纹注册表名册。
+
+    给主窗口的标注面板列成员：[{"name", "n"(已标句数), "line", "active"}]，
+    主人排最前；active=声纹档案已建起来（认得出他），没 active 的也能标、能显示。
+    """
+    instance_id = request.query.get("instance") or _default_web_voice_instance()
+    if not _INSTANCE_ID_RE.fullmatch(instance_id):
+        return web.json_response({"ok": False, "error": "missing instance"}, status=400)
+    from infrastructure.perception import speaker_tag
+
+    return web.json_response({"ok": True, "instance": instance_id,
+                              "members": speaker_tag.roster(instance_id)})
 
 
 async def _handle_local_models(request: web.Request) -> web.Response:
@@ -1286,6 +1370,8 @@ def add_voice_ws_routes(app: web.Application) -> None:
     app.router.add_get("/internal/voice/events", _handle_voice_events)
     app.router.add_get("/internal/voice/history", _handle_voice_history)
     app.router.add_get("/internal/voice/channel_history", _handle_voice_channel_history)
+    app.router.add_post("/internal/voice/utterance_label", _handle_voice_utterance_label)
+    app.router.add_get("/internal/voice/speaker_roster", _handle_voice_speaker_roster)
     app.router.add_post("/internal/voice/enroll", _handle_voice_enroll)
     app.router.add_get("/internal/voice/session_state", _handle_voice_session_state)
     app.router.add_post("/internal/voice/enroll-ctl", _handle_voice_enroll_ctl)

@@ -21,11 +21,17 @@
      （「缺省零改动」惯例，也是回退开关）。
   3. mode=keyword：唤醒词命中 → FAST；未命中/空转写/词表空 → NORMAL
      （宁可不抢：误抢=腰斩长任务+烧 token，漏抢只慢几秒）。
+  4. 主人声纹（2026-12-19 zhp 拍板）：说话人标注（speaker_tag）判本句
+     who=me → FAST。「我」是谁=speaker_tag 的 owner_name（系统设置配置
+     的名字），本模块不写死；判据以调用方传入的标注事实为前提（标注
+     关着/判不了/混播=不触发）；perception.voice_lane.owner_fast: off
+     可整体关掉（回退=现状）。
 
 配置（实例 app.yaml，词表单一来源=perception.wake_words 同一提取规则）：
   perception:
     voice_lane:
       mode: keyword      # keyword | off（缺省 off）
+      owner_fast: on     # 主人声纹句恒走快速道（缺省 on；off=关）
 """
 from __future__ import annotations
 
@@ -116,17 +122,45 @@ def _read_lane_mode(instance_id: str) -> str:
 
 
 def judge_lane(instance_id: str, transcript: str, *,
-               dialog_active: bool = False) -> Lane:
+               dialog_active: bool = False,
+               speaker_tag: dict | None = None) -> Lane:
     """判定一段语音转写走快速道还是普通道。
 
     ``dialog_active`` 是调用方（会话状态拥有方）提供的事实：agent 刚在
     对话中出过声（对话惯性窗内）。策略=惯性优先于判据——对话延续句
     不再点名，误降级会伤对话连续性（12-03 情景分析补漏）。
+    ``speaker_tag`` 是说话人标注（speaker_tag.judge）的事实结论：
+    本句声纹判成谁（who=me/other/mixed/空）。策略=主人声纹句恒走快速道
+    （2026-12-19 zhp 拍板「只要是我的声纹都走快车道」）：主人对 agent
+    说话多数不点名，惯性余温窗一过就掉普通道慢几秒；声纹已把「是不是
+    主人」判准（打断资格「只有我的话能打断」已是同一结论的消费者）。
+    判不了/不是主人 → 照旧走判据模式；「我」是谁由 speaker_tag 的
+    配置决定，本模块不写死。
     """
     if dialog_active:
         logger.info("voice_lane: FAST（对话惯性）instance=%s text=%s",
                     instance_id[:8], (transcript or "")[:40])
         return Lane.FAST
+    if _owner_fast_enabled(instance_id) and (speaker_tag or {}).get("who") == "me":
+        logger.info("voice_lane: FAST（主人声纹）instance=%s text=%s",
+                    instance_id[:8], (transcript or "")[:40])
+        return Lane.FAST
     mode = _read_lane_mode(instance_id)
     judge = _MODES.get(mode, _mode_off)
     return judge(instance_id, transcript)
+
+
+def _owner_fast_enabled(instance_id: str) -> bool:
+    """读实例 ``perception.voice_lane.owner_fast``，缺省 on（2026-12-19
+    zhp 拍板=新缺省行为）；off/0/false=关掉主人声纹判据。配置读不到照旧
+    on——判据本身以传入事实为前提，标注没开/没判出主人时天然不触发。"""
+    from infrastructure.perception.voice_router import read_instance_perception_config
+
+    try:
+        cfg = read_instance_perception_config(instance_id)
+    except Exception:
+        return True
+    lane_cfg = (cfg.get("perception") or {}).get("voice_lane") if isinstance(
+        cfg.get("perception"), dict) else None
+    return str((lane_cfg or {}).get("owner_fast") or "on").strip().lower() \
+        not in ("off", "0", "false")
