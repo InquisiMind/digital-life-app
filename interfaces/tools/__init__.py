@@ -79,8 +79,13 @@ _PRUNED_TOOLS = {
     "revise_memory", "supersede_memory", "set_entity_profile",
     # 实体查：机制层注入（entity_recall）已覆盖，主动查询工具全零
     "recall_entity", "sense_entity",
-    # 业务发送口：express 是唯一嘴（本地+生产双零）
-    "send_chat_message", "deliver_group_file", "deliver_to_shared",
+    # 业务发送口曾计划由 express 统一，但 express 未注册（12-21 老七件套
+    # 退役时随模块消失）——裁旧未装新曾把咨询全线 67 个 def 的嘴裁没
+    # （12-22 生产实案：PM 找不到 send_chat_message 判 unknown，客户得不到
+    # 任何回复）。send_chat_message/deliver_to_shared 由 def yaml 全线声明、
+    # collab_tools 注册、带发送前关卡，恢复注册；deliver_group_file 无 def
+    # 声明维持裁剪。
+    "deliver_group_file",
     # 灵感/教训写口零调用（沉淀走 add_cognition/record_thought；机制注入保留）
     "add_insight", "add_lesson",
     # ── 电脑操作族（2026-12-04 曾按名注销）——2026-12-21 实现随老七件套整体
