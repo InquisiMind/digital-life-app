@@ -32,6 +32,58 @@ logger = logging.getLogger("digital_life.infrastructure.scheduler.service_runner
 
 _DEFAULT_SCAN_INTERVAL = 10.0
 
+_ACTIVE: "ServiceWorkerLoop | None" = None   # master 内单例（写侧敲门用）
+
+
+def register_active(loop: "ServiceWorkerLoop") -> None:
+    global _ACTIVE
+    _ACTIVE = loop
+
+
+def kick_scheduler() -> None:
+    """敲门：有新事项（服务事件投递/闹钟登记）——调度线程立即醒来处理。
+
+    子进程上下文里的调用摸不到 master 内存 Event（无害）：登记簿的
+    next_due=now 会让 _sleep_timeout 返回 0，最迟下轮立即处理。
+    """
+    if _ACTIVE is not None:
+        _ACTIVE.kick()
+
+
+def peek_next_due(service_id: str) -> str | None:
+    """读服务私有库里下一次未触发的到期（timers + 事件取早者）。
+
+    目录簿自愈的事实源：probe 后调用，把簿行刷成服务库的真实下一响。
+    未消费的立即事件（fire_at NULL）按「现在」算——簿行保持到期态，
+    持续 probe 直到被消费/拉起。None = 已无任何未触发项（簿行应除名）。
+    """
+    db_path = service_state_db_path(service_id)
+    if not db_path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=3.0)
+        try:
+            t = conn.execute(
+                "SELECT MIN(fire_at) FROM timers WHERE fired_at IS NULL"
+            ).fetchone()[0]
+            e = conn.execute(
+                "SELECT MIN(fire_at) FROM events "
+                "WHERE consumed_at IS NULL AND fire_at IS NOT NULL"
+            ).fetchone()[0]
+            immediate = conn.execute(
+                "SELECT 1 FROM events WHERE consumed_at IS NULL AND fire_at IS NULL LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        from domain.lifecycle.clock import now_iso
+
+        cands = [x for x in (t, e) if x]
+        if immediate:
+            cands.append(now_iso())
+        return min(cands) if cands else None
+    except sqlite3.Error:
+        return None
+
 
 def service_state_db_path(service_id: str) -> Path:
     from infrastructure.config import resolve_runtime_dir
@@ -132,6 +184,7 @@ class ServiceWorkerLoop:
         self._procs: dict[str, subprocess.Popen] = {}
         self._holder = f"master:{os.getpid()}"
         self._stop = threading.Event()
+        self._wake = threading.Event()   # 敲门信号（写侧有新事项时 set）
         self._thread: threading.Thread | None = None
 
     # ── 生命周期 ──────────────────────────────────────────────────────
@@ -143,6 +196,7 @@ class ServiceWorkerLoop:
             target=self._run, name="service-worker-loop", daemon=True
         )
         self._thread.start()
+        register_active(self)
         logger.info(
             "Service worker loop started (interval=%.0fs holder=%s)",
             self._scan_interval, self._holder,
@@ -159,6 +213,28 @@ class ServiceWorkerLoop:
                     pass
             self._release(sid)
 
+    def kick(self) -> None:
+        """敲门：写侧有新事项（立即事件投递/闹钟登记），调度线程立即醒来。"""
+        self._wake.set()
+
+    def _sleep_timeout(self) -> float:
+        """睡到目录簿最近的闹钟点；上限 scan_interval 兜治理任务节拍与子进程写簿可见延迟。
+
+        簿空 = 纯 sleep（被敲门才醒）——休眠零消耗的实现本体。
+        """
+        from infrastructure.scheduler import due_index
+
+        nxt = due_index.next_due()
+        if not nxt:
+            return self._scan_interval
+        try:
+            from domain.lifecycle.clock import now_dt, parse_iso
+
+            secs = (parse_iso(nxt) - now_dt()).total_seconds()
+            return max(0.0, min(secs, self._scan_interval))
+        except Exception:
+            return self._scan_interval
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -169,21 +245,40 @@ class ServiceWorkerLoop:
             from infrastructure import extension
 
             extension.run_scheduler_jobs()
-            self._stop.wait(self._scan_interval)
+            # 12-22 zhp 定稿「休眠零消耗」：不再固定间隔轮询全量服务——
+            # 睡到目录簿最近的闹钟点，或被敲门打断。哪怕 kick 竞态丢失，
+            # 立即事件登记的 next_due=now 会让 timeout=0 自然兜底。
+            self._wake.wait(self._sleep_timeout())
+            self._wake.clear()
 
     # ── 单轮扫描 ──────────────────────────────────────────────────────
 
     def tick(self) -> list[str]:
-        """扫一轮：返回本轮 spawn 的服务 id 列表（测试断言用）。"""
+        """处理一轮到期项：只敲目录簿命中的门（休眠零消耗，12-22 zhp 定稿）。
+
+        返回本轮 spawn 的服务 id 列表（测试断言用）。簿里没有的服务不被
+        打开——扫描成本从 O(服务数) 降到 O(到期登记数，通常 0~几个)。
+        """
         self._reap()
+        from domain.lifecycle.clock import now_iso
         from domain.service.registry import SERVICE_WAKE_KINDS
         from infrastructure.persistence import services_registry
+        from infrastructure.scheduler import due_index
 
         spawned: list[str] = []
-        for svc in services_registry.list_services(
-            status=services_registry.SERVICE_STATUS_ACTIVE
-        ):
-            sid = svc["service_id"]
+        due = due_index.due_owners(now_iso())
+        if not due:
+            return spawned
+        active = {
+            svc["service_id"]: svc
+            for svc in services_registry.list_services(
+                status=services_registry.SERVICE_STATUS_ACTIVE
+            )
+        }
+        for sid, _registered_due in due:
+            svc = active.get(sid)
+            if svc is None:
+                continue   # 实例型登记（走实例 cron 链）或已归档：簿行留待自愈
             running = self._procs.get(sid)
             if running is not None and running.poll() is None:
                 continue
@@ -199,7 +294,15 @@ class ServiceWorkerLoop:
             kinds = None if subs == "all" else tuple(
                 SERVICE_WAKE_KINDS | set(subs or [])
             )
-            if not has_due_events(sid, kinds=kinds):
+            has_due = has_due_events(sid, kinds=kinds)
+            # 目录自愈：probe 的事实源是服务私有库，簿行刷成真实下一响
+            try:
+                due_index.refresh_after_probe(sid, peek_next_due(sid))
+            except Exception:
+                logger.warning(
+                    "due index refresh failed service_id=%s", sid, exc_info=True
+                )
+            if not has_due:
                 continue
             if not services_registry.try_acquire_lease(sid, self._holder, self._stale_seconds):
                 logger.info(

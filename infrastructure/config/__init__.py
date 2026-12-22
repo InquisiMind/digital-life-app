@@ -423,6 +423,9 @@ def get_current_session_id() -> str:
 # ── Project root ──────────────────────────────────────────────────────
 
 
+_project_root_cache: tuple[str, Path] | None = None
+
+
 def get_project_root() -> Path:
     """Return the repository root, or the DIGITAL_LIFE_ROOT data root when set.
 
@@ -436,10 +439,16 @@ def get_project_root() -> Path:
     （壳可能传字面 ~ 路径）；bundle 内模板类资产（首启拷贝源）走
     _code_root()，不受本重定向影响。
     """
-    env_root = os.environ.get("DIGITAL_LIFE_ROOT")
-    if env_root:
-        return Path(env_root).expanduser()
-    return Path(__file__).resolve().parents[2]
+    # 进程内按 env 签名缓存（2026-12-22 烧核根修第二刀）：本函数是全引擎最热
+    # 路径函数，service-runner 每 tick×每活跃服务(1289)经它 realpath——曾独烧
+    # 一个核（pathlib resolve 对 __file__ 逐级 stat/readlink）。env 变化即失效。
+    global _project_root_cache
+    env_root = os.environ.get("DIGITAL_LIFE_ROOT", "")
+    if _project_root_cache and _project_root_cache[0] == env_root:
+        return _project_root_cache[1]
+    root = Path(env_root).expanduser() if env_root else Path(__file__).resolve().parents[2]
+    _project_root_cache = (env_root, root)
+    return root
 
 
 def _code_root() -> Path:

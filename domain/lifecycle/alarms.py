@@ -81,6 +81,18 @@ def set_alarm(
         )
         alarm_id = cur.lastrowid
         logger.debug("Alarm set: id=%d kind=%s fire_at=%s", alarm_id, event_kind, fire_at)
+    # 12-22 zhp 定稿「轮询只属于启用了闹钟的服务」：服务型运行体的闹钟登记进
+    # 目录簿（实例闹钟走实例 cron 链，不进簿）；登记失败非致命——簿是加速器
+    try:
+        from infrastructure.config import get_app_instance_id
+        from infrastructure.persistence.services_registry import resolve_service_def
+        from infrastructure.scheduler import due_index
+
+        owner = get_app_instance_id()
+        if owner and resolve_service_def(owner):
+            due_index.register(owner, fire_at)
+    except Exception:
+        logger.debug("due_index register skipped", exc_info=True)
     return alarm_id
 
 
@@ -183,19 +195,31 @@ def fire_due_alarms() -> List[Dict[str, Any]]:
         触发的事件列表 [{event_kind, event_id, payload}]
     """
     from domain.lifecycle.events import emit_event
-    from domain.lifecycle.affairs.runtime import init_db
 
-    init_db()
+    # init_db 不再每 tick 跑（2026-12-22 烧核根修）：service_runner 每 tick×每活跃
+    # 服务都调到这里，DDL 重跑是 sqlite 连接+synchronous=FULL 的 fsync 风暴；
+    # 缺表（首次建库/schema 升级）时 OperationalError 兜底补建——自愈语义保留。
+    import sqlite3 as _sq3
     now = _now_iso()
     fired: list[dict] = []
 
     with _conn() as conn:
-        rows = conn.execute(
-            "SELECT id, event_kind, payload_json, fire_at FROM timers "
-            "WHERE fired_at IS NULL AND fire_at <= ? "
-            "ORDER BY fire_at ASC",
-            (now,),
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT id, event_kind, payload_json, fire_at FROM timers "
+                "WHERE fired_at IS NULL AND fire_at <= ? "
+                "ORDER BY fire_at ASC",
+                (now,),
+            ).fetchall()
+        except _sq3.OperationalError:
+            from domain.lifecycle.affairs.runtime import init_db
+            init_db()
+            rows = conn.execute(
+                "SELECT id, event_kind, payload_json, fire_at FROM timers "
+                "WHERE fired_at IS NULL AND fire_at <= ? "
+                "ORDER BY fire_at ASC",
+                (now,),
+            ).fetchall()
 
         for row in rows:
             try:

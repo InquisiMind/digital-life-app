@@ -1,0 +1,94 @@
+"""目录簿驱动的服务调度测试（2026-12-22 zhp「休眠零消耗」语义锁定）。
+
+语义：轮询只属于启用了闹钟/有到期登记的服务——簿里没有的服务不被打开。
+tick 的扫描成本从 O(服务数) 降到 O(到期登记数)。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import types
+
+import pytest
+
+from infrastructure.persistence import services_registry
+from infrastructure.scheduler import due_index
+from infrastructure.scheduler.service_runner import ServiceWorkerLoop
+
+
+@pytest.fixture()
+def isolated_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DIGITAL_LIFE_SERVICES_DB", str(tmp_path / "services.db"))
+    monkeypatch.setattr(
+        "infrastructure.config.get_project_root", lambda: tmp_path
+    )
+    services_registry.reset_for_test()
+    due_index.reset_for_test()
+    yield tmp_path
+    due_index.reset_for_test()
+    services_registry.reset_for_test()
+
+
+def _write_pending_event(root, sid: str, *, fire_at=None) -> None:
+    """往服务私有 state.db 落一条未消费事件（不经 emit，测试直写）。"""
+    from infrastructure.persistence.services_registry import resolve_service_def
+
+    def_id = resolve_service_def(sid) or sid
+    db_dir = root / "apps" / def_id / "services" / sid / "data"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_dir / "state.db"))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS events ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, payload TEXT,"
+        "created_at TEXT, fire_at TEXT, kind TEXT, consumed_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO events (channel, payload, created_at, fire_at, kind, consumed_at)"
+        " VALUES (?, '{}', '2026-01-01T00:00:00+00:00', ?, 'timer', NULL)",
+        (f"instance:{sid}", fire_at),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _fake_proc() -> types.SimpleNamespace:
+    return types.SimpleNamespace(poll=lambda: 0, pid=4242)
+
+
+def test_tick_only_probes_registered(isolated_env):
+    """核心语义：A/B 都有到期事件，但只有登记进簿的 A 被敲——B 不被扫。"""
+    sid_a = services_registry.create_service("echo-def", display_name="A")["service_id"]
+    sid_b = services_registry.create_service("echo-def", display_name="B")["service_id"]
+    _write_pending_event(isolated_env, sid_a)
+    _write_pending_event(isolated_env, sid_b)
+    due_index.register(sid_a, "2026-01-01T00:00:00+00:00")   # 已到期 → 进候选
+
+    spawned: list[str] = []
+    loop = ServiceWorkerLoop(spawn=lambda sid: (spawned.append(sid), _fake_proc())[1])
+    loop.tick()
+    assert spawned == [sid_a], "未登记的 B 有事件也不被扫描"
+
+    # A 处理完后簿行被刷新/除名（事件已消费语义由 probe 读库判断——这里
+    # 事件仍在库里，peek 应给出 now 级候选；核心断言是 B 永远不出现）
+    loop.tick()
+    assert sid_b not in spawned
+
+
+def test_due_index_register_and_settle(isolated_env):
+    """登记簿单元行为：register → 到期候选 → settle 除名。"""
+    due_index.register("svc-x", "2030-01-01T00:00:00+00:00")   # 未来
+    assert due_index.due_owners("2026-01-01T00:00:00+00:00") == []
+    assert due_index.due_owners("2031-01-01T00:00:00+00:00") == [("svc-x", "2030-01-01T00:00:00+00:00")]
+    due_index.unregister("svc-x")   # 除名（幂等）
+    assert due_index.registered_owners() == []
+    due_index.unregister("svc-x")
+
+
+def test_refresh_after_probe_rewrites(isolated_env):
+    """probe 后刷新：有下一响覆盖时间，无下一响除名。"""
+    due_index.register("svc-y", "2026-01-01T00:00:00+00:00")
+    due_index.refresh_after_probe("svc-y", "2027-06-01T00:00:00+00:00")
+    assert due_index.due_owners("2026-06-01T00:00:00+00:00") == []
+    assert due_index.next_due() == "2027-06-01T00:00:00+00:00"
+    due_index.refresh_after_probe("svc-y", None)
+    assert due_index.registered_owners() == []

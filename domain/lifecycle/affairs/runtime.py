@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3 as _real_sqlite3
 from contextlib import contextmanager
 from infrastructure.persistence import sqlite
@@ -36,11 +37,25 @@ from ..clock import now_iso as _default_now_iso
 from ..clock import parse_iso as _default_parse_iso
 from ..state_machine import AffairStatus, WaitType
 
+_state_db_resolved: Optional[tuple[str, str]] = None   # (env签名, 路径)
+
+
 def _resolve_default_state_db() -> str:
-    """解析默认 state.db 路径：优先走 infrastructure 配置兜底到 apps/zero/data/state.db。"""
+    """解析默认 state.db 路径：优先走 infrastructure 配置兜底到 apps/zero/data/state.db。
+
+    进程内按 env 签名缓存（2026-12-22 烧核根修）：解析链每层都 realpath+注册表
+    扫盘，而 service_runner 每 tick×每活跃服务都经 init_db/_conn 走到这里——
+    曾把 CPU 恒定烧满一个半核（实测 3 秒 24 万次 stat，84% 打在不存在的路径上）。
+    env 变化即失效（测试切实例环境靠它）。
+    """
+    global _state_db_resolved
+    sig = (os.environ.get("DIGITAL_LIFE_INSTANCE_ID", "") + "|"
+           + os.environ.get("DIGITAL_LIFE_RUNTIME_HOME", ""))
+    if _state_db_resolved and _state_db_resolved[0] == sig:
+        return _state_db_resolved[1]
     try:
         from infrastructure.config import get_runtime_state_db_path
-        return str(get_runtime_state_db_path())
+        resolved = str(get_runtime_state_db_path())
     except Exception:
         # 不再 fallback 到 apps/zero/data/state.db。
         # fresh clone 没有 zero 实例时这里写出来的是脏路径——抛错让根因可见。
@@ -48,6 +63,8 @@ def _resolve_default_state_db() -> str:
             "state.db 路径未配置：调 get_runtime_state_db_path 失败。"
             "确认 DIGITAL_LIFE_INSTANCE_ID 已设、对应实例已经 digital-life init 初始化。"
         )
+    _state_db_resolved = (sig, resolved)
+    return resolved
 
 
 _db_path_hook = lambda: Path(_resolve_default_state_db())

@@ -75,8 +75,20 @@ def emit_to_service(
     evt_token = set_instance_context(service_id)
     sup_token = set_wake_suppressed(True)
     try:
-        return emit_event(kind=kind, payload=payload, fire_at=fire_at, channel=channel)
+        event_id = emit_event(kind=kind, payload=payload, fire_at=fire_at, channel=channel)
     finally:
         reset_wake_suppressed(sup_token)
         reset_instance_context(evt_token)
         reset_current_instance_id(cfg_token)
+    # 12-22 zhp 定稿「敲门+登记簿」：写完信箱立刻敲门（不再等 10 秒轮询）。
+    # 立即事件按 now 登记——哪怕 kick 竞态丢失，簿里 next_due=now 会让调度
+    # 线程 timeout=0 自然兜底。
+    try:
+        from domain.lifecycle.clock import now_iso as _clk_now
+        from infrastructure.scheduler import due_index, service_runner
+
+        due_index.register(service_id, fire_at or _clk_now())
+        service_runner.kick_scheduler()
+    except Exception:
+        logger.warning("service kick failed service_id=%s", service_id, exc_info=True)
+    return event_id
