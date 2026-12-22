@@ -4,6 +4,9 @@
 - 没人叫 → 等工具自己返回，行为与改动前逐字一致（多慢都等）；
 - 有人叫 → 从第一条新事件起再给一段宽限，仍未返回才让路：工具转后台，
   对话记录里这次调用的答复是一张「执行中」回执；
+- 有人叫、工具没返回 → 直接转后台：缺省免宽限线是 0，刚起步也不例外
+  （zhp 2026-12-21「时效性最重要」；宽限机制保留为按实例配置的旋钮）；
+- 等待门铃化：工具完成与「有人叫」两个源都即醒，轮询超时只作丢铃兜底；
 - 宽限内返回 → 拿到真结果，不留任何痕迹；
 - 宽限只从第一条事件算起，后来的事件不延长；
 - 清单外的事件、本醒已注入过的事件、工具起跑前的旧抢占标记都不算「有人叫」；
@@ -34,7 +37,7 @@ from domain.lifecycle.events import reset_instance_context, set_instance_context
 from domain.lifecycle.response_policy import ToolYieldPolicy
 from domain.lifecycle.session_events import (
     consume_signalled_events,
-    fire_cancel_cross_process,
+    fire_arrival,
     signal_new_events,
 )
 from infrastructure.ai import tool_jobs
@@ -62,6 +65,21 @@ def _wait(cond, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.02)
     return cond()
+
+
+def _queue_unseen_event(kind: str = "message") -> int:
+    """跨进程模拟：别的进程只把事件落库（本进程的铃收不到 fire），再补一记
+    到达铃（真机上由 knock_executor 的敲门触发）。队列即事实的判定就吃这行。"""
+    try:
+        eid = ev._event_bus.emit_event(kind=kind, payload={"summary": "系统测试"},
+                                       channel=f"instance:{IID}")
+    except Exception as exc:
+        with open("/tmp/ty-flake.log", "a") as f:
+            f.write(f"helper EMIT-RAISED t={time.time():.3f}: {type(exc).__name__}: {exc}\n")
+        fire_arrival(instance_id=IID)
+        return -1
+    fire_arrival(instance_id=IID)
+    return eid
 
 
 def _msg_event(eid: int = 9001, kind: str = "message") -> dict:
@@ -168,7 +186,10 @@ def loop(tmp_path, monkeypatch):
     )
     ag.session_db = db
     ag.audit_ctx = None
-    ag.tool_yield_policy = ToolYieldPolicy(kinds=("message",), grace_s=GRACE, max_runtime_s=60.0)
+    # 免宽限线显式给 1 秒：下面的宽限时序测试钉的是「旋钮」的机制；缺省值
+    # （0 = 一叫就让）的钉子单独放在 TestNoGraceFloor。
+    ag.tool_yield_policy = ToolYieldPolicy(
+        kinds=("message",), grace_s=GRACE, no_grace_after_s=1.0, max_runtime_s=60.0)
     ag.max_iterations = 6
     ag._append_message = lambda sid, role, content, **k: appends.append(
         {"role": role, "content": content, "at": time.time(), **k})
@@ -389,39 +410,123 @@ class TestSomebodyCalls:
         assert _tool_rows(loop)[0]["content"] == REAL
         assert _rows(loop.db) == {}
 
-    def test_cross_process_preempt_mark_counts_as_a_call(self, loop):
-        """事件在别的进程产生（主进程落标记文件）：不等敲门往返，这里直接认。"""
+    def test_unconsumed_event_from_another_process_counts_as_a_call(self, loop):
+        """队列即事实（zhp 2026-12-21）：事件在别的进程只落库，本进程查队列
+        「未消费、从未展示」就算有人叫——不依赖标记文件。"""
         loop.state["gate"].clear()
-        loop.state["on_start"] = lambda name: fire_cancel_cross_process(instance_id=IID)
+        loop.state["on_start"] = lambda name: _queue_unseen_event()
         loop.run(_reply("terminal", "c1"))
         _receipt(_tool_rows(loop)[0]["content"])
         assert len(_rows(loop.db)) == 1
 
-    def test_stale_preempt_mark_from_before_the_tool_started_is_ignored(self, loop):
-        fire_cancel_cross_process(instance_id=IID)
+    def test_unconsumed_event_from_before_the_tool_start_still_yields(self, loop):
+        """2026-12-21 11:54 实弹回归：事件插在「上次扫队列」之后、「工具起点」
+        之前——旧规则拿标记 mtime 对工具起点比，判成旧账两头不认，事件在队列
+        里躺了 9 秒。队列语义下没消费就算数，工具起跑即让。"""
+        eid = _queue_unseen_event()
         time.sleep(0.05)
         loop.state["gate"].clear()
         loop.after(0.9, loop.state["gate"].set)
         loop.run(_reply("terminal", "c1"))
-        assert _tool_rows(loop)[0]["content"] == REAL
-        assert _rows(loop.db) == {}
+        _receipt(_tool_rows(loop)[0]["content"])       # 让路发生（回执上屏）
+        assert len(_rows(loop.db)) == 1
+        ev._event_bus.consume_event(eid)               # 收尾：别污染别的用例
 
-    def test_mark_written_in_the_same_clock_tick_as_the_tool_start_counts(self, loop):
-        """Windows 的系统时钟约 15.6 毫秒才走一格，time.time() 和文件修改时间同源
-        同粒度：工具起跑后一瞬间落的标记，修改时间与工具起点相等。严格「晚于」会把它
-        当成起跑前的旧账漏掉（2026-12-18 云端 Windows 上让路因此没发生）——同一格里
-        落的标记按新事件算；早出一格之前的仍是旧账。"""
-        # 取运行时目录要现取（夹具把它换成了临时目录；模块顶部导入的名字还是原函数）
-        from infrastructure.config import get_runtime_home
+    def test_consumed_event_does_not_count_even_if_recent(self, loop):
+        """防连环打断：事件被消费（投进对话）= 模型见过，哪怕一分钟内落的
+        也不再触发让路/断流——否则同一个事件会把重拼烧到永远。"""
+        eid = _queue_unseen_event()
+        try:
+            assert ev._event_bus.consume_event(eid) is True
+            started = time.time()
+            assert loop.ag._yield_signalled_since(
+                started, frozenset({"message"})) is None
+            assert loop.ag._oldest_unseen_preempt_event(
+                frozenset({"message"})) is None
+        finally:
+            pass
 
-        fire_cancel_cross_process(instance_id=IID)                # 先落一个标记
-        stamp = get_runtime_home() / "preempt" / f"{IID}.stamp"
+    def test_unseen_event_signal_time_is_its_created_at(self, loop):
+        """让路的宽限账拿事件的 created_at 当信号时刻（老规则拿标记 mtime，
+        语义相同）；工具起点之后的钳位在调用方做。"""
+        before = time.time()
+        eid = _queue_unseen_event()
+        try:
+            sig = loop.ag._oldest_unseen_preempt_event(frozenset({"message"}))
+            assert sig is not None and before - 1 <= sig <= time.time() + 1
+            assert loop.ag._yield_signalled_since(
+                time.time(), frozenset({"message"})) == sig
+        finally:
+            ev._event_bus.consume_event(eid)
+
+
+# ── 缺省一叫就让 + 门铃（zhp 2026-12-21：交互侧时效压倒一切）──────────
+
+
+class TestNoGraceFloor:
+    def test_default_policy_yields_even_for_a_fresh_tool(self, loop):
+        """缺省免宽限线 0：工具刚跑 0.25 秒就有人叫 → 立即转，不等 1 秒宽限。"""
+        loop.state["gate"].clear()
+        loop.ag.tool_yield_policy = ToolYieldPolicy(
+            kinds=("message",), max_runtime_s=60.0)   # 全缺省：grace 1.0 / floor 0
         started = time.time()
-        os.utime(stamp, (started, started))                       # 钉成与工具起点同一刻
-        assert loop.ag._yield_signalled_since(started, frozenset({"message"})) is not None
-        old = started - 0.05
-        os.utime(stamp, (old, old))                               # 起跑前 50 毫秒：旧账
-        assert loop.ag._yield_signalled_since(started, frozenset({"message"})) is None
+        loop.after(0.25, lambda: _queue_unseen_event())
+        loop.after(3.0, loop.state["gate"].set)   # 失败时别吊满 10 秒闸
+        loop.run(_reply("terminal", "c1"))
+        waited = _tool_rows(loop)[0]["at"] - started
+        _receipt(_tool_rows(loop)[0]["content"])
+        assert waited < 0.8                        # 等满宽限要 1.25 秒开外
+        assert len(_rows(loop.db)) == 1
+
+    def test_tool_already_well_running_yields_without_grace(self, loop):
+        """工具已磨着时事件到达 → 宽限跳过、立即转。宽限故意调到 5 秒：
+        等满它要 6 秒开外；事件 1.15 秒到，让路必须马上发生。"""
+        loop.state["gate"].clear()
+        loop.ag.tool_yield_policy = ToolYieldPolicy(
+            kinds=("message",), grace_s=5.0, max_runtime_s=60.0)
+        started = time.time()
+        loop.after(1.15, lambda: _queue_unseen_event())
+        loop.after(3.0, loop.state["gate"].set)   # 失败时别吊满 10 秒闸
+        loop.run(_reply("terminal", "c1"))
+        waited = _tool_rows(loop)[0]["at"] - started
+        _receipt(_tool_rows(loop)[0]["content"])
+        assert waited < 2.0
+        assert len(_rows(loop.db)) == 1
+
+    def test_explicit_floor_still_grants_grace_for_fresh_tools(self, loop):
+        """旋钮仍在：显式配 no_grace_after_s=0.5 → 刚起步的调用照旧拿宽限搭便车。"""
+        loop.state["gate"].clear()
+        loop.ag.tool_yield_policy = ToolYieldPolicy(
+            kinds=("message",), grace_s=5.0, no_grace_after_s=0.5, max_runtime_s=60.0)
+        loop.after(0.2, lambda: _queue_unseen_event())
+        loop.after(0.5, loop.state["gate"].set)   # 0.5 秒返回：在宽限内
+        out = loop.run(_reply("terminal", "c1"))
+        assert out["status"] == "blocked"
+        assert _tool_rows(loop)[0]["content"] == REAL
+        assert _rows(loop.db) == {} and loop.ag._tool_yield_streak == 0
+
+    def test_arrival_bell_wakes_the_yield_wait_without_polling(self, loop, monkeypatch):
+        """门铃化：标记落完 fire_arrival，等待循环即醒——轮询间隔调到 5 秒也秒让
+        （没有门铃的话要等满一拍才看得见标记）。标记落时工具已磨过免宽限线，
+        门铃一响立刻转，不等宽限。"""
+        monkeypatch.setattr(agent_mod, "TOOL_YIELD_POLL_S", 5.0)
+        # 本条测的是「铃即醒」不是宽限线——显式钉 floor=0，免得标记时刻和
+        # 工具起点恰差免宽限线整 1 秒、机器抖一下就滑进宽限侧（2026-12-21 实测抖）。
+        loop.ag.tool_yield_policy = ToolYieldPolicy(
+            kinds=("message",), grace_s=5.0, no_grace_after_s=0.0, max_runtime_s=60.0)
+        loop.state["gate"].clear()
+        started = time.time()
+
+        def _mark_and_ring():
+            _queue_unseen_event()
+            fire_arrival(IID)                     # 生产链：knock → worker 收铃 → fire_arrival
+
+        loop.after(1.15, _mark_and_ring)
+        loop.after(3.0, loop.state["gate"].set)
+        loop.run(_reply("terminal", "c1"))
+        waited = _tool_rows(loop)[0]["at"] - started
+        _receipt(_tool_rows(loop)[0]["content"])
+        assert waited < 2.0
 
 
 # ── 名额与上限 ────────────────────────────────────────────────────────

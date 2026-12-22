@@ -378,10 +378,19 @@ async def run_instance_gateway(instance_id: str) -> None:
     # "尽快查看队列"通知。这里只 set knock_event 打断巡队列的等待拍——
     # 不做任何业务，唤醒决策照旧归 run_l4_tick；信号风暴由 wait+clear
     # 天然合并（敲门期间到再多信号也只提前一拍）。
+    # 2026-12-21 zhp「门铃化」补一刀：同时广播到达门铃（fire_arrival），
+    # 让等在「工具让路 / LLM 插队」上的等待方也即时醒——它们自己重推事实
+    # （信号池 / stamp mtime），这里不掺和业务。
     knock_event = threading.Event()
 
     def _knock_handler():
         knock_event.set()
+        try:
+            from domain.lifecycle.session_events import fire_arrival
+
+            fire_arrival(instance_id)   # 实例号取外层作用域，不靠线程上的上下文变量
+        except Exception:
+            pass
 
     # POSIX：SIGUSR2 handler（原路径原样）。Windows：SIGUSR2/add_signal_handler
     # 均不存在 → platform_compat 换 stdin-KNOCK 通道（spawn 侧往管道写行）。
@@ -1032,6 +1041,27 @@ async def run_master_gateway() -> None:
         logger.info("Event GC daemon started")
     except Exception as exc:
         logger.warning("Event GC daemon failed to start: %s", exc)
+
+    # 日志按时间清理守护（2026-12-17 zhp「日志按时间清理即可」）：digital-life.log
+    # 的保留窗此前从未生效（extMatch 与 suffix 不配），只追加的捕获日志则从不清——
+    # 这里按天切、超保留窗（缺省 7 天，env LOG_RETENTION_DAYS）删。同族节奏。
+    try:
+        from infrastructure.scheduler.log_gc import start_log_gc_daemon
+
+        start_log_gc_daemon()
+        logger.info("Log GC daemon started")
+    except Exception as exc:
+        logger.warning("Log GC daemon failed to start: %s", exc)
+
+    # 话语存档成绩单守护（2026-12-17）：定时把各实例的人工标注算成一张「按声音
+    # 分不分得开」的成绩单——只给人看，不改线上任何判断。有新标注才算。同族节奏。
+    try:
+        from infrastructure.scheduler.utterance_report import start_utterance_report_daemon
+
+        start_utterance_report_daemon()
+        logger.info("Utterance report daemon started")
+    except Exception as exc:
+        logger.warning("Utterance report daemon failed to start: %s", exc)
 
     # 感知热键单守护已删（2026-11-10 zhp："不需要快捷键触发了"）：注册块、
     # config/perception.yaml 路由表、master→worker SIGUSR1 barge-in 全链

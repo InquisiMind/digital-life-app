@@ -835,14 +835,20 @@ def _preempt_fire_if_listed(instance_id: str, kind: str, eid: int) -> None:
 
     两处调用、单一来源（2026-12-07 抽公共）：①执行权进程的 RUNNING 注入路
     （进程内注册表收得到就 fire_cancel）；②master 的 knock-only 路（注册表
-    不可见 → 落跨进程标记文件，执行进程的 _preempt_watch 0.2s 轮询拾取断
-    流）。此前 fire 只活在①——master knock 分支提前 return，标记永不落，
-    14:06 实证人叫在例行 wake 里等满在飞调用+标准档思考。清单空（缺省）→
-    fire 无注册者，纯软注入行为不变。
+    不可见 → 落跨进程标记文件，执行进程的门铃/轮询拾取断流）。此前 fire 只
+    活在①——master knock 分支提前 return，标记永不落，14:06 实证人叫在例行
+    wake 里等满在飞调用+标准档思考。清单空（缺省）→ fire 无注册者，纯软注
+    入行为不变。
+
+    2026-12-21 zhp「门铃化」：跨进程落完标记补一记敲门（knock_executor），
+    执行进程即时醒着去 stat 标记，不再干等 0.2s 轮询（发不通时轮询兜底照
+    旧）；进程内等待方（工具让路的等待等）也经 fire_arrival 即时醒——与
+    是否有在飞 LLM 调用无关（有人叫 + 工具在跑就该让路）。
     """
     try:
         from domain.lifecycle.response_policy import load_preempt_kinds
         from domain.lifecycle.session_events import (
+            fire_arrival,
             fire_cancel,
             fire_cancel_cross_process,
         )
@@ -856,13 +862,22 @@ def _preempt_fire_if_listed(instance_id: str, kind: str, eid: int) -> None:
             else:
                 # 本进程无注册者=执行权在实例进程（004 执行权闸）：注册表
                 # 跨进程不可见，fire 在 master 永远 False（PREEMPT_FIRED
-                # 全历史 0 次的断点）——落标记文件，执行进程的
-                # _preempt_watch 0.2s 轮询顺带拾取。
+                # 全历史 0 次的断点）——落标记文件，再按一记门铃让执行进程
+                # 即时醒（knock_executor 自身容错，失败退回轮询兜底）。
                 if fire_cancel_cross_process(instance_id):
                     logger.info(
                         "PREEMPT_MARKED kind=%s event=%d instance=%s — 跨进程标记已落",
                         kind, eid, instance_id,
                     )
+                try:
+                    from domain.lifecycle.executor import knock_executor
+
+                    knock_executor(instance_id)
+                except Exception:
+                    logger.debug("preempt knock failed", exc_info=True)
+            # 进程内等待方（工具让路的等待等）即时醒——有人叫 + 工具在跑就该
+            # 让路，哪怕此刻没有在飞 LLM 调用（无注册者分支同样要响铃）。
+            fire_arrival(instance_id)
     except Exception:
         logger.debug("preempt fire failed", exc_info=True)
 

@@ -18,17 +18,25 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GRACE_S = 3.0
+# 宽限缺省 1 秒（2026-12-21 zhp：3 秒太久）；当日再定「时效性最重要」——
+# 免宽限线（no_grace_after_s）缺省拧到 0：有人叫、工具没返回，直接转后台，
+# 刚起步的也不例外。要给某实例恢复宽限，配 tool_yield.no_grace_after_s。
+DEFAULT_GRACE_S = 1.0
+# 事件到达时工具已跑过这个秒数 → 宽限跳过、立即转后台；缺省 0 = 一叫就让。
+DEFAULT_NO_GRACE_AFTER_S = 0.0
 DEFAULT_MAX_RUNTIME_S = 1800.0
-# 两个上限缺省对齐（zhp 2026-12-17：工具执行「几个都好，比如五六个」）：一轮行动里
-# 最多转 6 个到后台，后台同时最多 6 个。任一个占满后，再来的慢工具照常在前台等。
-DEFAULT_MAX_YIELDS = 6
-DEFAULT_MAX_BACKGROUND = 6
+# 上限只是刹车不是目标（zhp 2026-12-21「我觉得不会有这么多，事件是零散的」）：
+# 一叫就让之后，每轮让路上限 6→20（12-17 定 6 时宽限还在、转后台的是真慢工具）；
+# 后台同时 6→8——真机历史峰值才 2，但一叫就让后并发会涨，8 留足余量；再多的
+# 排队（先来先上，排队不占响应时间）。占满后：让路照常在前台等，后台排队等空位。
+DEFAULT_MAX_YIELDS = 20
+DEFAULT_MAX_BACKGROUND = 8
 
-# tool_yield 键 → (下界, 上界)。 grace_s / max_runtime_s 收数值，
+# tool_yield 键 → (下界, 上界)。 grace_s / no_grace_after_s / max_runtime_s 收数值，
 # max_yields / max_background 只收整数。
 _TOOL_YIELD_LIMITS: dict[str, tuple[float, float]] = {
     "grace_s": (0.5, 60.0),
+    "no_grace_after_s": (0.0, 60.0),
     "max_runtime_s": (30.0, 86400.0),
     "max_yields": (0, 20),
     "max_background": (1, 16),
@@ -46,6 +54,7 @@ class ToolYieldPolicy:
     kinds: tuple[str, ...] = ()
     enabled: bool = True
     grace_s: float = DEFAULT_GRACE_S
+    no_grace_after_s: float = DEFAULT_NO_GRACE_AFTER_S
     max_runtime_s: float = DEFAULT_MAX_RUNTIME_S
     max_yields: int = DEFAULT_MAX_YIELDS
     max_background: int = DEFAULT_MAX_BACKGROUND
@@ -151,6 +160,7 @@ def build_tool_yield_policy(kinds: tuple[str, ...], raw: dict[str, Any]) -> Tool
         kinds=kinds,
         enabled=enabled,
         grace_s=_number("grace_s", DEFAULT_GRACE_S),
+        no_grace_after_s=_number("no_grace_after_s", DEFAULT_NO_GRACE_AFTER_S),
         max_runtime_s=_number("max_runtime_s", DEFAULT_MAX_RUNTIME_S),
         max_yields=int(_number("max_yields", DEFAULT_MAX_YIELDS)),
         max_background=int(_number("max_background", DEFAULT_MAX_BACKGROUND)),

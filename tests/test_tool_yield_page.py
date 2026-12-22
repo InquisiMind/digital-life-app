@@ -178,11 +178,11 @@ _TIMELINE = r"""
   // P2 同一轮两个调用都没返回：前一个在执行，后一个等前一步
   const p2=await run([user(now-5),asst(now,[call("c1","terminal"),call("c2","file_read")])]);
   R.p2={first:has(p2,'>执行中<span class="tclk"'),second:has(p2,'>等前一步<span class="tclk"')};
-  // P3 转到后台、还在跑
+  // P3 转到后台、还在跑（标上的秒数从转后台那一刻起算——回执行的落账时刻，不是工具起跑）
   const p3=await run([user(now-5),asst(now,[call("c1","terminal")]),tool("c1","terminal",RECEIPT,now+2)],
                      [{job_id:"tj1",status:"running",status_label:"执行中"}]);
-  R.p3={chip:has(p3,'<i class="tstate bg" title="工具转到了后台继续跑，结局回来后更新到这里">已转后台<span class="tclk"'),
-        waiting:has(p3,"还在后台跑，结局回来后显示在这里"),raw:has(p3,esc(RECEIPT)),fetch:jobsFetches()};
+  R.p3={chip:has(p3,'>已转后台<span class="tclk" data-t0="'+(now+2)*1000+'"></span></i>'),
+        notStart:!has(p3,'data-t0="'+now*1000+'"'),waiting:has(p3,"还在后台跑，结局回来后显示在这里"),raw:has(p3,esc(RECEIPT)),fetch:jobsFetches()};
   // P4 转到后台、跑完了
   const p4=await run([user(now-5),asst(now,[call("c1","terminal")]),tool("c1","terminal",RECEIPT,now+2)],
                      [{job_id:"tj1",status:"ok",status_label:"成功",duration_s:40,queue_wait_s:3,
@@ -225,7 +225,7 @@ def test_timeline_rows_show_three_states():
     R = _run(_TIMELINE)
     assert R["p1"] == {"run": True, "noCheck": True, "body": True, "jobsFetch": 0}
     assert R["p2"] == {"first": True, "second": True}
-    assert R["p3"] == {"chip": True, "waiting": True, "raw": True, "fetch": 1}
+    assert R["p3"] == {"chip": True, "notStart": True, "waiting": True, "raw": True, "fetch": 1}
     assert R["p4"] == {"mark": True, "chip": True, "done": True, "result": True, "time": True,
                        "trunc": True, "noClock": True}
     assert R["p5"] == {"mark": True, "chip": True, "label": True, "none": True}
@@ -260,10 +260,10 @@ _LIVE = r"""
   flush();
   R.l1a={n:lines().length,run:has(lines()[0],'"tstate run"')&&has(lines()[0],"执行中")&&has(lines()[0],"sleep 40"),
          act:ACT.slice(-1)[0],kicked:LOADS.slice()};
-  onEvent({type:"tool_job",phase:"yield",job_id:"tj1",tool:"terminal",args:"sleep 40",queued:true,started_at:now});
+  onEvent({type:"tool_job",phase:"yield",job_id:"tj1",tool:"terminal",args:"sleep 40",queued:true,started_at:now,ts:now+3});
   flush();
   R.l1b={n:lines().length,bg:has(lines()[0],'"tstate bg"')&&has(lines()[0],"已转后台 · 排队中"),
-         clock:has(lines()[0],'data-t0="'+now*1000+'"'),kicked:LOADS.slice(-1)[0]};
+         clk:has(lines()[0],'data-t0="'+(now+3)*1000+'"'),kicked:LOADS.slice(-1)[0]};
   setActLine("思考中",true);ACT.length=0;
   onEvent({type:"agent_step",phase:"end",name:"terminal",result:"all done",job_id:"tj1"});   // 晚到的结束
   R.l1c={stillBg:has(lines()[0],'"tstate bg"'),noEnd:!has(lines()[0],'class="tstate done"'),actTouched:ACT.length};
@@ -333,7 +333,7 @@ _LIVE = r"""
 def test_live_step_follows_a_background_job_without_clearing_the_header():
     R = _run(_LIVE)
     assert R["l1a"] == {"n": 1, "run": True, "act": ["调用 terminal…", True], "kicked": [["s1", False]]}
-    assert R["l1b"] == {"n": 1, "bg": True, "clock": True, "kicked": ["s1", True]}
+    assert R["l1b"] == {"n": 1, "bg": True, "clk": True, "kicked": ["s1", True]}
     assert R["l1c"] == {"stillBg": True, "noEnd": True, "actTouched": 0}, "晚到的「结束」动了界面"
     assert R["l1d"] == {"done": True, "okIcon": True, "summary": True, "noClock": True, "n": 1}
     assert R["l1e"] == {"forced": 2}, "后台任务的两条通知（转后台 / 结束）应各催一次强制重画"

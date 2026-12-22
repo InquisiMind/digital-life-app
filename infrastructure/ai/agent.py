@@ -116,23 +116,18 @@ logger = logging.getLogger(__name__)
 # 工具一返回立刻醒（事件唤醒），这个间隔只决定「有人叫」被看到的粗细。
 TOOL_YIELD_POLL_S = 0.2
 
-# 判「跨进程标记是不是工具起跑之后落的」留的时钟余量（秒）。Windows 上系统时钟约
-# 15.6 毫秒才走一格，time.time() 和文件修改时间同源同粒度：工具起跑后一瞬间落的
-# 标记，修改时间与工具起点相等，严格「晚于」会把它当成起跑前的旧账漏掉（2026-12-18
-# 云端 Windows 上让路因此没发生）。同一格里落的按新事件算；早出一格之前的仍是旧账。
-PREEMPT_MARK_CLOCK_SLACK_S = 0.02
-
 
 class ChatCancelled(Exception):
     """LLM 节点抢占：preempt_kinds 内的新事件到达，在飞调用被放弃重拼。
 
     通用响应策略（response_policy.preempt_kinds，zhp 2026-11-16 定模型）：
-    会话循环两阶段按新事件到达施策——tool 节点=有人叫时宽限内没完就让路
-    （spec 008 工具节点抢占，见 AIAgent._run_tool；此前是拼接等待）；
-    LLM 节点=抛弃在飞调用、重拼事件、重新请求（业界 Realtime 的
-    cancel→re-request）。半成品不落库：循环 catch 后 continue，下一轮
-    _chat 的软注入自动拾取新事件。不暴力 kill HTTP——future 线程自然
-    跑完、结果弃用。
+    会话循环两阶段按新事件到达施策——tool 节点=有人叫时宽限内没完就让路，
+    事件到时工具已跑过 no_grace_after_s 的不再宽限（spec 008 工具节点抢占，
+    见 AIAgent._run_tool；此前是拼接等待）；LLM 节点=抛弃在飞调用、重拼事件、
+    重新请求（业界 Realtime 的 cancel→re-request）。等待与看护都挂到达门铃
+    （2026-12-21 zhp「门铃化」：到达即醒，轮询只作丢铃兜底）。半成品不落库：
+    循环 catch 后 continue，下一轮 _chat 的软注入自动拾取新事件。不暴力
+    kill HTTP——future 线程自然跑完、结果弃用。
     """
 
 
@@ -1860,8 +1855,9 @@ class AIAgent:
                     # 定模型）与墙钟看门狗共用同一条「强制断流」出口：清单内新
                     # 事件到达时同样 _force_close_client 掐断在飞读，网络异常
                     # 分支据 _preempt_abort 抛 ChatCancelled，外层工具循环
-                    # catch 后 continue 重拼重请求。看护线程 0.2s 分片等待，
-                    # 正常完成（_call_done）或预算到点自然退出，不杀线程。
+                    # catch 后 continue 重拼重请求。看护线程等到达门铃（到达
+                    # 即醒，0.2s 只作丢铃兜底），正常完成（_call_done）或预算
+                    # 到点自然退出，不杀线程。
                     _pc = None
                     if (self._cancel_event is not None
                             and not getattr(self, "_preempt_disabled", False)):
@@ -1871,25 +1867,40 @@ class AIAgent:
                             # 调用（否则已 set 的事件把后续每轮空烧到自禁）。
                             self._cancel_event.clear()
                         else:
-                            def _preempt_watch() -> None:
-                                while not self._cancel_event.wait(0.2):
-                                    if _call_done.is_set():
-                                        return
-                                    # 跨进程抢占标记（事件层在 master 落文件，
-                                    # 注册表在本进程收不到 fire）：0.2s 轮询顺带
-                                    # stat，mtime 晚于本调用起点=新抢占 → 断流。
-                                    try:
-                                        from domain.lifecycle.session_events import (
-                                            peek_preempt_mark,
-                                        )
+                            # 门铃（2026-12-21 zhp「门铃化」）：knock / 进程内
+                            # fire_cancel 都广播到到达门铃表——到达即醒，超时
+                            # 只作丢铃兜底。醒后看什么由队列定（队列即事实）。
+                            from domain.lifecycle.session_events import (
+                                register_arrival_event as _reg_arrival,
+                                unregister_arrival_event as _unreg_arrival,
+                            )
 
-                                        if peek_preempt_mark(
-                                            self.instance_id, _call_start
-                                        ):
-                                            break
-                                    except Exception:
-                                        pass
+                            _bell: threading.Event = threading.Event()
+                            _reg_arrival(self.instance_id, _bell)
+                            _watch_kinds = frozenset(
+                                str(k) for k in (self.preempt_kinds or []) if str(k).strip()
+                            )
+
+                            def _preempt_watch() -> None:
                                 nonlocal _preempt_abort
+                                try:
+                                    while True:
+                                        _bell.clear()
+                                        if self._cancel_event is not None and self._cancel_event.is_set():
+                                            break   # 进程内 fire：立即断流
+                                        if _call_done.is_set():
+                                            return
+                                        # 队列即事实（zhp 2026-12-21）：查「未消费、
+                                        # 从未展示过的清单内事件」——有 = 模型没见过
+                                        # = 断流重拼。不再拿标记 mtime 对调用起点猜：
+                                        # 拼上下文的零点几秒缝会把事件夹漏（2026-12-21
+                                        # 11:54 实弹：事件插在扫描后、起点前，扫描没
+                                        # 带上、打断判定又当旧账，两头不认躺了 9 秒）。
+                                        if self._oldest_unseen_preempt_event(_watch_kinds) is not None:
+                                            break
+                                        _bell.wait(0.2)
+                                finally:
+                                    _unreg_arrival(self.instance_id, _bell)
                                 _preempt_abort = True
                                 _force_close_client(client)
                             _pc = threading.Thread(target=_preempt_watch, daemon=True)
@@ -3582,22 +3593,29 @@ class AIAgent:
 
     # ── 工具节点抢占（spec 008 慢工具让路）──────────────────────────────
     # 响应策略的另一半：LLM 节点早已「有人叫就掐断重想」，工具节点此前是
-    # 拼接等待——工具不返回，主人说什么都得等着。现在等结果时盯同一份
-    # 「有人叫」清单：有新事件 → 宽限内没完就让路（转后台 + 回执），结局
-    # 稍后走 tool_result 事件回来。没人叫则一切照旧。
+    # 等结果时盯同一份「有人叫」清单：有新事件 → 宽限内没完就让路（转后台 +
+    # 回执），结局稍后走 tool_result 事件回来。没人叫则一切照旧。等待本身
+    # 门铃化（2026-12-21 zhp）：工具完成与「有人叫」两个源都即醒，轮询超时
+    # 只作丢铃兜底。
 
     def _run_tool(self, name: str, arguments: dict[str, Any], session_id: str,
                   tool_call_id: str | None = None) -> tuple[str, bool]:
         """派发一次工具调用，等结果期间盯「有人叫」；返回 (结果文本, 是否已让路)。
 
         没人叫 → 等到工具自己返回，行为与直接 registry.dispatch 逐字一致。
-        看到清单内新事件 → 从那一刻起再给 grace_s 宽限，仍未返回才让路：工具
-        转后台继续跑，这里回一张「执行中」回执。
+        看到清单内新事件 → 让路：工具转后台继续跑，这里回一张「执行中」回执。
+        宽限（grace_s）只对事件到达时还没跑过 no_grace_after_s 的调用生效，
+        缺省免宽限线是 0——一叫就让，时效优先（zhp 2026-12-21）；要给快调用
+        留便车，按实例配 tool_yield.no_grace_after_s。
 
         永不重复派发：后台线程没起来 = 工具还没执行，这里直接派发（与改动前
         一致）；此后巡视出任何问题都退回「照常等结果」。
         """
         import time as _time
+        from domain.lifecycle.session_events import (
+            register_arrival_event as _reg_arrival,
+            unregister_arrival_event as _unreg_arrival,
+        )
 
         policy = getattr(self, "tool_yield_policy", None)
         instance_id = self.instance_id or ""
@@ -3619,50 +3637,106 @@ class AIAgent:
             return registry.dispatch(name, arguments, session_id=session_id), False
         kinds = frozenset(policy.kinds)
         grace_from: float | None = None
-        while True:
-            job.done.wait(TOOL_YIELD_POLL_S)
-            with job.lock:
-                if job.result is not None:
-                    return job.result, False   # 无人叫或宽限内返回：不留任何痕迹
-            if job.no_yield:
-                continue
-            now = _time.time()
-            try:
-                if grace_from is None:
-                    signalled = self._yield_signalled_since(job.started_at, kinds)
-                    if signalled is None:
-                        continue
-                    # 宽限从第一条新事件到达时算起（早于工具起点的按起点算）；
-                    # 后续事件不延长宽限——grace_from 只赋一次。
-                    grace_from = max(signalled, job.started_at)
-                if now - grace_from < policy.grace_s:
+        no_grace = False
+        # 双源一颗铃：工具完成由微线程转投到 wake，与「有人叫」共用——两种到
+        # 来都即醒。门铃只是延迟优化：事实判定（结果 / 信号池 / stamp）每拍
+        # 重推，丢了铃最多退回一个轮询周期。
+        wake = threading.Event()
+        _reg_arrival(instance_id, wake)
+        threading.Thread(
+            target=lambda: (job.done.wait(), wake.set()),
+            daemon=True, name=f"tool-yield-wake-{name}",
+        ).start()
+        try:
+            while True:
+                wake.wait(TOOL_YIELD_POLL_S)
+                wake.clear()
+                with job.lock:
+                    if job.result is not None:
+                        return job.result, False   # 无人叫或宽限内返回：不留任何痕迹
+                if job.no_yield:
                     continue
-                if not _tool_jobs.claim_yield(job, policy=policy):
-                    continue   # 工具恰在此刻返回，或落账失败（已置 no_yield）
-            except Exception:
-                logger.warning(
-                    "TOOL_YIELD_WAIT_FAILED job=%s tool=%s — 退回照常等结果",
-                    job.job_id, name, exc_info=True,
+                now = _time.time()
+                try:
+                    if grace_from is None:
+                        signalled = self._yield_signalled_since(job.started_at, kinds)
+                        if signalled is None:
+                            continue
+                        # 宽限从第一条新事件到达时算起（早于工具起点的按起点算）；
+                        # 后续事件不延长宽限——grace_from 只赋一次。已跑过
+                        # no_grace_after_s 的把宽限视作已耗尽；缺省线是 0 =
+                        # 一叫就让、不等宽限（zhp 2026-12-21：时效性最重要）。
+                        grace_from = max(signalled, job.started_at)
+                        if grace_from - job.started_at >= policy.no_grace_after_s:
+                            grace_from -= policy.grace_s
+                            no_grace = True
+                    if now - grace_from < policy.grace_s:
+                        continue
+                    if not _tool_jobs.claim_yield(job, policy=policy):
+                        continue   # 工具恰在此刻返回，或落账失败（已置 no_yield）
+                except Exception:
+                    logger.warning(
+                        "TOOL_YIELD_WAIT_FAILED job=%s tool=%s — 退回照常等结果",
+                        job.job_id, name, exc_info=True,
+                    )
+                    _tool_jobs.abandon(job)
+                    continue
+                self._tool_yield_streak += 1
+                queued = _tool_jobs.is_waiting(job)
+                logger.info(
+                    "TOOL_YIELD job=%s tool=%s waited=%.1fs grace=%.1fs%s streak=%d queued=%s "
+                    "— 转后台%s，先回应新事件",
+                    job.job_id, name, now - job.started_at, policy.grace_s,
+                    " no-grace" if no_grace else "", self._tool_yield_streak,
+                    queued, "排队" if queued else "",
                 )
-                _tool_jobs.abandon(job)
-                continue
-            self._tool_yield_streak += 1
-            queued = _tool_jobs.is_waiting(job)
-            logger.info(
-                "TOOL_YIELD job=%s tool=%s waited=%.1fs grace=%.1fs streak=%d queued=%s "
-                "— 转后台%s，先回应新事件",
-                job.job_id, name, now - job.started_at, policy.grace_s,
-                self._tool_yield_streak, queued, "排队" if queued else "",
+                return _tool_jobs.receipt_text(job), True
+        finally:
+            _unreg_arrival(instance_id, wake)
+
+    def _oldest_unseen_preempt_event(self, kinds: frozenset[str]) -> float | None:
+        """队列即事实（zhp 2026-12-21「没消费=算数，消费了=不算数」）：本实例
+        未消费、从未展示过的清单内事件里最早一条的生成时刻；没有则 None。
+
+        跨进程路径的「见过没有」以此为准——事件被消费（投进对话）才算见过，
+        不再拿标记 mtime 对调用/工具起点猜：拼上下文的零点几秒缝会把事件夹漏
+        （2026-12-21 11:54 实弹：事件插在扫描后、起点前，扫描没带上、打断判
+        定又当旧账，两头不认在队列里躺了 9 秒）。pop_due_events 只读不消费、
+        走 idx_events_unconsumed 索引，按铃叫醒时查一次代价可忽略。
+        """
+        if not self.instance_id or not kinds:
+            return None
+        try:
+            from datetime import datetime as _dt
+
+            from domain.lifecycle.events import _event_bus
+
+            due = _event_bus.pop_due_events(
+                limit=50, fresh_only=True,
+                channel_prefix=f"instance:{self.instance_id}",
             )
-            return _tool_jobs.receipt_text(job), True
+        except Exception:
+            logger.debug("unseen preempt scan failed", exc_info=True)
+            return None
+        oldest: float | None = None
+        for ev in due:
+            if ev.get("kind") not in kinds:
+                continue
+            try:
+                ts = _dt.fromisoformat(str(ev.get("created_at") or "")).timestamp()
+            except Exception:
+                continue
+            if oldest is None or ts < oldest:
+                oldest = ts
+        return oldest
 
     def _yield_signalled_since(self, started: float, kinds: frozenset[str]) -> float | None:
         """「有人叫」的信号时刻（epoch 秒）；没有则 None。
 
         两处并集：内存信号池里有清单内、本 wake 未注入的事件（进程内路径，
-        就是事件队列本身——入池时刻未知，按工具起点算）；跨进程抢占标记的
-        mtime 不早于工具起点（事件在别的进程产生时，比等敲门往返快；留一格
-        时钟余量，见 ``PREEMPT_MARK_CLOCK_SLACK_S``）。
+        入池时刻未知，按工具起点算）；队列里未消费、从未展示过的清单内事件
+        （跨进程路径——事件被消费（投进对话）才算见过，见
+        ``_oldest_unseen_preempt_event``）。
         """
         try:
             for ev in self._peek_signalled():
@@ -3671,14 +3745,7 @@ class AIAgent:
                     return started
         except Exception:
             pass
-        try:
-            from domain.lifecycle.session_events import peek_preempt_mark
-
-            mark = float(peek_preempt_mark(
-                self.instance_id, started - PREEMPT_MARK_CLOCK_SLACK_S) or 0.0)
-        except Exception:
-            mark = 0.0
-        return mark or None
+        return self._oldest_unseen_preempt_event(kinds)
 
     def _reconcile_tool_jobs(self, messages: list[dict[str, Any]]) -> int:
         """唤醒装好历史后对一次后台任务的账（spec 008 故事 4），返回补送的结局条数。
@@ -5033,6 +5100,5 @@ def _render_signal_message(ev: dict[str, Any],
         f"{_now_line}"
         f"{_spoken_line}"
         f"{rendered_body}\n"
-        f"> 注：消息已自动标记为已读，不强制即时回复。"
     )
 

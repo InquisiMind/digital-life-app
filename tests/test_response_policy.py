@@ -14,6 +14,7 @@ from domain.lifecycle.response_policy import (
     DEFAULT_MAX_BACKGROUND,
     DEFAULT_MAX_RUNTIME_S,
     DEFAULT_MAX_YIELDS,
+    DEFAULT_NO_GRACE_AFTER_S,
     ToolYieldPolicy,
     build_tool_yield_policy,
     load_preempt_kinds,
@@ -50,13 +51,22 @@ class TestBuildPolicy:
         assert (policy.grace_s, policy.max_runtime_s) == (DEFAULT_GRACE_S, DEFAULT_MAX_RUNTIME_S)
         assert (policy.max_yields, policy.max_background) == (DEFAULT_MAX_YIELDS, DEFAULT_MAX_BACKGROUND)
 
+    def test_grace_defaults_pinned(self):
+        """zhp 2026-12-21：宽限 3→1 秒；同日再定「时效性最重要」——免宽限线缺省
+        0，一叫就让，刚起步的也不例外。"""
+        assert DEFAULT_GRACE_S == 1.0
+        assert DEFAULT_NO_GRACE_AFTER_S == 0.0
+        policy = build_tool_yield_policy(("message",), {})
+        assert (policy.grace_s, policy.no_grace_after_s) == (1.0, 0.0)
+
     def test_valid_values_applied(self):
         policy = build_tool_yield_policy(("message",), {
-            "enabled": True, "grace_s": 2, "max_runtime_s": 600,
+            "enabled": True, "grace_s": 2, "no_grace_after_s": 3,
+            "max_runtime_s": 600,
             "max_yields": 5, "max_background": 2,
         })
         assert policy == ToolYieldPolicy(
-            kinds=("message",), enabled=True, grace_s=2.0,
+            kinds=("message",), enabled=True, grace_s=2.0, no_grace_after_s=3.0,
             max_runtime_s=600.0, max_yields=5, max_background=2,
         )
 
@@ -68,6 +78,7 @@ class TestBuildPolicy:
 
     @pytest.mark.parametrize("key,bad", [
         ("grace_s", 0.1), ("grace_s", 999), ("grace_s", "3"),
+        ("no_grace_after_s", -1), ("no_grace_after_s", "soon"),
         ("max_runtime_s", 5), ("max_runtime_s", True),
         ("max_yields", 2.5), ("max_yields", 99),
         ("max_background", 0), ("max_background", 17), ("max_background", 1.5),
@@ -87,16 +98,19 @@ class TestBuildPolicy:
 
     def test_boundaries_are_inclusive(self):
         policy = build_tool_yield_policy(("message",), {
-            "grace_s": 0.5, "max_runtime_s": 30, "max_yields": 0, "max_background": 16,
+            "grace_s": 0.5, "no_grace_after_s": 0, "max_runtime_s": 30,
+            "max_yields": 0, "max_background": 16,
         })
-        assert (policy.grace_s, policy.max_runtime_s, policy.max_yields, policy.max_background) == (
-            0.5, 30.0, 0, 16)
+        assert (policy.grace_s, policy.no_grace_after_s, policy.max_runtime_s,
+                policy.max_yields, policy.max_background) == (
+            0.5, 0.0, 30.0, 0, 16)
 
     def test_defaults_allow_several_background_tools(self):
-        """zhp 2026-12-17：工具执行「几个都好，比如五六个」——两个上限缺省都是 6。"""
+        """zhp 2026-12-21：让路上限 20（一叫就让之后的刹车余量）、后台同时 8
+        （真机历史峰值才 2，一叫就让后并发会涨）。"""
         policy = ToolYieldPolicy(kinds=("message",))
-        assert (policy.max_yields, policy.max_background) == (6, 6)
-        assert build_tool_yield_policy(("message",), {"max_background": 6}).max_background == 6
+        assert (policy.max_yields, policy.max_background) == (20, 8)
+        assert build_tool_yield_policy(("message",), {"max_background": 8}).max_background == 8
 
 
 # ── 读文件 ────────────────────────────────────────────────────────────

@@ -108,6 +108,8 @@ def fire_cancel(instance_id: str | None = None) -> bool:
     """通知运行中会话：preempt_kinds 内的新事件已到达，LLM 节点应取消重拼。
 
     返回是否有活跃注册（无注册=该实例未启用抢占或无在飞 wake，调用方照旧走软注入）。
+    通知同时打到达门铃（fire_arrival）——工具让路的等待、插队看护的合并铃
+    都挂在那张表上，进程内路径同样即时醒。
     """
     _id = _resolve_instance_id(instance_id)
     with _cancel_lock:
@@ -115,15 +117,57 @@ def fire_cancel(instance_id: str | None = None) -> bool:
     if evt is None:
         return False
     evt.set()
+    fire_arrival(_id)
     return True
+
+
+# ── 到达门铃（2026-12-21 zhp「门铃化」：跨进程标记从 0.2s 轮询升格为即时）──
+# worker 侧的等待方（工具让路的等待、LLM 插队的看护）各自登记一个 Event；
+# 门铃一响（knock / 进程内 fire_cancel）广播 set。门铃只是「尽快看一眼」的
+# 延迟优化：事实判定（信号池、stamp mtime、cancel_event）由等待方每拍重推，
+# 丢了铃最多退回一个轮询周期，正确性不依赖门铃。
+
+_arrival_events: dict[str, set] = {}
+_arrival_lock = threading.Lock()
+
+
+def register_arrival_event(instance_id: str | None, evt: "threading.Event") -> None:
+    """等待方登记自己的唤醒事件（幂等：同一事件重复登记无害，set 本就幂等）。"""
+    _id = _resolve_instance_id(instance_id)
+    with _arrival_lock:
+        _arrival_events.setdefault(_id, set()).add(evt)
+
+
+def unregister_arrival_event(instance_id: str | None, evt: "threading.Event") -> None:
+    """只注销本人登记的那个；桶空了顺手清掉。"""
+    _id = _resolve_instance_id(instance_id)
+    with _arrival_lock:
+        bucket = _arrival_events.get(_id)
+        if bucket is not None:
+            bucket.discard(evt)
+            if not bucket:
+                _arrival_events.pop(_id, None)
+
+
+def fire_arrival(instance_id: str | None = None) -> int:
+    """广播「有新东西到了」：set 该实例登记的全部唤醒事件，返回响到的个数。"""
+    _id = _resolve_instance_id(instance_id)
+    with _arrival_lock:
+        targets = list(_arrival_events.get(_id, ()))
+    for evt in targets:
+        try:
+            evt.set()
+        except Exception:
+            pass
+    return len(targets)
 
 
 # ── 跨进程抢占标记（23:00 实案：注册表在实例执行进程，事件武装在 master——
 # master 查自家空注册表永远 False，PREEMPT_FIRED 全历史 0 次的断点）────────
 
 def fire_cancel_cross_process(instance_id: str | None = None) -> bool:
-    """本进程无注册者时落每实例标记文件；执行进程的 _preempt_watch 0.2s
-    轮询顺带 stat 拾取（不新增线程、不动 knock 协议）。"""
+    """本进程无注册者时落每实例标记文件；执行进程由门铃（knock → fire_arrival）
+    即时唤醒去 stat 拾取，门铃发不通时退回 0.2s 轮询兜底。"""
     try:
         import time as _time
 
@@ -141,8 +185,11 @@ def fire_cancel_cross_process(instance_id: str | None = None) -> bool:
 
 def peek_preempt_mark(instance_id: str | None, since_ts: float) -> float:
     """返回本实例抢占标记的 mtime；无标记或早于 since_ts 视为旧账返回 0.0。
-    since_ts 传当前 LLM 调用起点——调用开始前落的旧标记不切断新调用
-    （那批事件已由新调用的软注入携带，重切只会空烧一轮）。"""
+
+    2026-12-21 起抢占判定不再读标记（改查事件队列「未消费、从未展示」，
+    见 agent._oldest_unseen_preempt_event——拼上下文的零点几秒缝会把事件
+    夹漏，mtime 对起点的猜测两头不认）。标记保留为跨进程按铃的落点与
+    现场取证（PREEMPT_MARKED 日志的物证），本函数仅供诊断。"""
     import os as _os
 
     try:

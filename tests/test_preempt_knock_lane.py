@@ -106,6 +106,69 @@ def test_knock_branch_marks_preempt(monkeypatch):
         ev_mod.reset_instance_context(token)
 
 
+# ── 门铃化（2026-12-21 zhp：跨进程标记落完按铃，不再干等 0.2s 轮询）────────
+
+
+def test_cross_process_mark_rings_the_doorbell(monkeypatch):
+    """跨进程分支落完标记补一记敲门——执行进程即时醒，轮询降级成兜底。"""
+    import domain.lifecycle.session_events as se
+
+    knocked: list[str] = []
+    monkeypatch.setattr(
+        "domain.lifecycle.response_policy.load_preempt_kinds",
+        lambda iid: ["perception_signal"])
+    monkeypatch.setattr(se, "fire_cancel", lambda iid: False)
+    monkeypatch.setattr(se, "fire_cancel_cross_process", lambda iid: True)
+    monkeypatch.setattr("domain.lifecycle.executor.knock_executor",
+                        lambda iid: knocked.append(iid) or True)
+    ev_mod._preempt_fire_if_listed("iid-bell", "perception_signal", 42)
+    assert knocked == ["iid-bell"]
+
+
+def test_listed_kind_rings_in_process_arrival_listeners(monkeypatch):
+    """进程内等待方（工具让路的等待）经到达门铃即醒——与是否有在飞 LLM 无关。"""
+    import threading
+
+    import domain.lifecycle.session_events as se
+
+    monkeypatch.setattr(
+        "domain.lifecycle.response_policy.load_preempt_kinds",
+        lambda iid: ["perception_signal"])
+    monkeypatch.setattr(se, "fire_cancel", lambda iid: False)
+    monkeypatch.setattr(se, "fire_cancel_cross_process", lambda iid: True)
+    bell = threading.Event()
+    se.register_arrival_event("iid-ring", bell)
+    try:
+        ev_mod._preempt_fire_if_listed("iid-ring", "perception_signal", 42)
+        assert bell.is_set()
+    finally:
+        se.unregister_arrival_event("iid-ring", bell)
+
+    fresh = threading.Event()
+    se.register_arrival_event("iid-ring", fresh)
+    try:
+        ev_mod._preempt_fire_if_listed("iid-ring", "timer", 43)   # 清单外：不响铃
+        assert not fresh.is_set()
+    finally:
+        se.unregister_arrival_event("iid-ring", fresh)
+
+
+def test_unlisted_kind_does_not_ring_the_doorbell(monkeypatch):
+    import domain.lifecycle.session_events as se
+
+    monkeypatch.setattr("domain.lifecycle.response_policy.load_preempt_kinds",
+                        lambda iid: [])
+
+    def _no_bell(*a, **k):
+        raise AssertionError("清单外 kind 不应按铃")
+
+    monkeypatch.setattr(se, "fire_cancel", _no_bell)
+    monkeypatch.setattr(se, "fire_cancel_cross_process", _no_bell)
+    monkeypatch.setattr("domain.lifecycle.executor.knock_executor", _no_bell)
+    monkeypatch.setattr(se, "fire_arrival", _no_bell)
+    ev_mod._preempt_fire_if_listed("iid", "message", 42)
+
+
 # ── 刀 2：人叫拾取回速答档 ─────────────────────────────────────────────────
 
 
