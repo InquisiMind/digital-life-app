@@ -110,3 +110,42 @@ def test_orphan_sweep_semantics(isolated_env):
     assert services_registry.lookup_service(sid_old)["status"] == "archived"
     assert services_registry.lookup_service(sid_booked)["status"] == "active"
     due_index.unregister(sid_booked)
+
+
+def test_emit_event_fire_at_registers(isolated_env, monkeypatch, tmp_path):
+    """第三写口：服务型运行体直调 emit_event 带 fire_at → 目录簿登记。
+
+    实例事件（resolve_service_def 不认）不进簿——簿只属于服务。
+    """
+    import os
+    import tempfile
+    from pathlib import Path
+
+    sid = services_registry.create_service("echo-def", display_name="直调")["service_id"]
+
+    tmp = tempfile.mkdtemp(dir=tmp_path)
+    os.environ["DIGITAL_LIFE_INSTANCE_ID"] = sid
+    os.environ["DIGITAL_LIFE_RUNTIME_HOME"] = tmp
+    from domain.lifecycle.affairs.runtime import configure_runtime_hooks, init_db
+    configure_runtime_hooks(db_path=Path(tmp) / "state.db")
+    init_db()
+
+    # 服务型上下文：emit_event 的簿登记判据 get_app_instance_id + resolve_service_def
+    monkeypatch.setattr("infrastructure.config.get_app_instance_id", lambda: sid)
+    monkeypatch.setattr(
+        "infrastructure.persistence.services_registry.resolve_service_def",
+        lambda _sid: "echo-def",
+    )
+
+    from domain.lifecycle.events import emit_event
+    emit_event(kind="timer", payload={"reason": "third-write"}, fire_at="2031-03-01T00:00:00+00:00")
+    assert ("svc??" if False else sid) in due_index.registered_owners(), "服务型 fire_at 应进簿"
+
+    # 非服务上下文：不登记
+    due_index.unregister(sid)
+    monkeypatch.setattr(
+        "infrastructure.persistence.services_registry.resolve_service_def",
+        lambda _sid: None,
+    )
+    emit_event(kind="timer", payload={"reason": "instance"}, fire_at="2031-04-01T00:00:00+00:00")
+    assert sid not in due_index.registered_owners(), "实例事件不进簿"
