@@ -298,6 +298,40 @@ _neg_cache: dict[str, float] = {}
 _NEG_TTL_S = 5.0
 
 
+def update_service_fields(service_id: str, *, project_id: str | None = None,
+                          display_name: str | None = None,
+                          capabilities: dict | None = None,
+                          subscriptions: list | None = None,
+                          tools: list | None = None) -> bool:
+    """部分更新服务配置（建线绑定 project_id 的落点；12-22 自框架线回补——
+    business/consulting/projects.py 建线时服务先建、项目后建，必须二次绑定，
+    产品线曾删致建线 500：services_registry has no attribute update_service_fields）。"""
+    _ensure_schema()
+    sets: list[str] = ["updated_at = ?"]
+    params: list[Any] = [_now_iso()]
+    if project_id is not None:
+        sets.append("project_id = ?")
+        params.append(project_id)
+    if display_name is not None:
+        sets.append("display_name = ?")
+        params.append(display_name)
+    if capabilities is not None:
+        sets.append("capabilities_json = ?")
+        params.append(json.dumps(capabilities, ensure_ascii=False))
+    if subscriptions is not None:
+        sets.append("subscriptions_json = ?")
+        params.append(json.dumps(subscriptions, ensure_ascii=False))
+    if tools is not None:
+        sets.append("tools_json = ?")
+        params.append(json.dumps(tools, ensure_ascii=False))
+    params.append(service_id)
+    with closing(_connect()) as conn, conn:
+        cur = conn.execute(
+            f"UPDATE services SET {', '.join(sets)} WHERE service_id = ?", params
+        )
+    return cur.rowcount > 0
+
+
 def resolve_service_def(service_id: str) -> Optional[str]:
     """service_id → agent_def_id；非服务（含表不存在）返回 None。
 
