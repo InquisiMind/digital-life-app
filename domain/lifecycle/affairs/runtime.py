@@ -46,11 +46,22 @@ def _resolve_default_state_db() -> str:
     进程内按 env 签名缓存（2026-12-22 烧核根修）：解析链每层都 realpath+注册表
     扫盘，而 service_runner 每 tick×每活跃服务都经 init_db/_conn 走到这里——
     曾把 CPU 恒定烧满一个半核（实测 3 秒 24 万次 stat，84% 打在不存在的路径上）。
-    env 变化即失效（测试切实例环境靠它）。
+    env 变化即失效（测试切实例环境靠它）；contextvar 实例同为键的一部分。
     """
     global _state_db_resolved
-    sig = (os.environ.get("DIGITAL_LIFE_INSTANCE_ID", "") + "|"
-           + os.environ.get("DIGITAL_LIFE_RUNTIME_HOME", ""))
+    # 缓存键必须含 contextvar 的实例真身：master 进程里 HTTP/runner 用
+    # set_current_instance_id 切换实例而 env 不变——只按 env 签名缓存会把
+    # 第一个实例的路径吐给后续所有实例（12-22 实案：成员执行明细读错库、
+    # runner 逐服务 probe 串库）。解析对该键是纯函数，进程内共享安全。
+    try:
+        from infrastructure.config import current_instance_id as _ciid
+        ctx_inst = _ciid() or ""
+    except Exception:
+        ctx_inst = ""
+    sig = (ctx_inst
+           + "|" + os.environ.get("DIGITAL_LIFE_INSTANCE_ID", "")
+           + "|" + os.environ.get("DIGITAL_LIFE_RUNTIME_HOME", "")
+           + "|" + os.environ.get("DIGITAL_LIFE_ROOT", ""))
     if _state_db_resolved and _state_db_resolved[0] == sig:
         return _state_db_resolved[1]
     try:

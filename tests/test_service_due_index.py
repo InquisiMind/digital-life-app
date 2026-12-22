@@ -149,3 +149,35 @@ def test_emit_event_fire_at_registers(isolated_env, monkeypatch, tmp_path):
     )
     emit_event(kind="timer", payload={"reason": "instance"}, fire_at="2031-04-01T00:00:00+00:00")
     assert sid not in due_index.registered_owners(), "实例事件不进簿"
+
+
+def test_state_db_cache_respects_contextvar(monkeypatch, tmp_path):
+    """回归（12-22 成员执行明细事故）：master 进程内 set_current_instance_id
+    换实例后，_resolve_default_state_db 必须给出新实例的库——env 签名缓存
+    不得吞掉 contextvar 变化。"""
+    import os
+    import domain.lifecycle.affairs.runtime as rt
+
+    root = tmp_path
+    monkeypatch.setenv("DIGITAL_LIFE_ROOT", str(root))
+    monkeypatch.delenv("DIGITAL_LIFE_INSTANCE_ID", raising=False)
+    monkeypatch.delenv("DIGITAL_LIFE_RUNTIME_HOME", raising=False)
+
+    import infrastructure.config as cfg
+    # 桩在 resolve_runtime_dir（真按实例 id 解析的那层）；resolve_instance_id
+    # 测试 id 不进注册表，归一化桩成恒等
+    monkeypatch.setattr(cfg, "resolve_runtime_dir",
+                        lambda inst: root / "apps" / (inst or "none"))   # 运行体目录
+    monkeypatch.setattr(cfg, "resolve_instance_id", lambda x: x)
+
+    tok = cfg.set_current_instance_id("svc-aaa")
+    rt._state_db_resolved = None
+    pa = str(rt._resolve_default_state_db())
+    cfg.reset_current_instance_id(tok)
+
+    tok = cfg.set_current_instance_id("svc-bbb")
+    pb = str(rt._resolve_default_state_db())
+    cfg.reset_current_instance_id(tok)
+
+    assert pa != pb, "换实例必须换路径——env 缓存不得跨 contextvar"
+    assert pa.endswith("svc-aaa/data/state.db") and pb.endswith("svc-bbb/data/state.db")
