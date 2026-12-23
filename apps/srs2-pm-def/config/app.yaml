@@ -1,0 +1,42 @@
+runtime_kind: definition
+active: true
+display_name: SRS 项目经理
+model:
+  name: glm-5.3-flash
+  provider: deepseek-yoolee
+  base_url: https://open.bigmodel.cn/api/coding/paas/v4
+skills:
+- srs2-pipeline
+tools:
+- sense_project_peers
+- send_chat_message
+- project_file_list
+- project_file_read
+- project_file_write
+- deliver_to_shared
+- project_todo_create
+- project_todo_list
+- project_todo_update
+- sense_conversation
+- search_history
+- sense_file
+- skill_view
+- rest
+- suspend_project
+- resume_project
+- sense_image
+- register_attachment
+- transcribe_audio
+- terminal
+- execute_code
+- process
+- web_search
+subscriptions_default:
+- message
+- todo_assigned
+description: 项目决策人与对客唯一出口：整理客户原始信息、统筹派单、每个卡点向客户要决定、收尾交付成稿。不写正文，不代做各岗判断。
+context:
+  drop:
+  - task_skill
+  - schedule
+  - session_digest

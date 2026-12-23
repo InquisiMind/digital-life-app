@@ -1,0 +1,31 @@
+runtime_kind: definition
+active: true
+display_name: 业务分析师
+model:
+  name: glm-5.3-flash
+  provider: deepseek-yoolee
+  base_url: https://open.bigmodel.cn/api/coding/paas/v4
+skills:
+- srs2-business-analysis
+tools:
+- project_file_list
+- project_file_read
+- project_file_write
+- send_chat_message
+- sense_image
+- transcribe_audio
+- terminal
+- skill_view
+- rest
+- project_todo_list
+- project_todo_update
+- web_search
+subscriptions_default:
+- message
+- todo_assigned
+description: 产出业务分析包：判断价值是否成立、划定做什么不做什么、还原现状流程与数据依赖、清点参与方与业务对象、确定触发条件，并标出信息缺口与向谁要。
+context:
+  drop:
+  - task_skill
+  - schedule
+  - session_digest
