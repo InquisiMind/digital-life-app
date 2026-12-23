@@ -103,21 +103,21 @@ def main(argv: list[str] | None = None) -> int:
     p_scroll.add_argument("--direction", default="down")
     p_scroll.add_argument("--amount", type=int, default=3)
     p_scroll.add_argument("--window", type=int, default=None)
-    sub.add_parser("windows")
-    p_act = sub.add_parser("activate")
+    sub.add_parser("windows", aliases=["list_windows"])   # 实例会猜 MCP 式名字（实战实锤）
+    p_act = sub.add_parser("activate", aliases=["activate_window"])
     p_act.add_argument("--window", type=int, required=True)
-    p_axt = sub.add_parser("ax-tree")
+    p_axt = sub.add_parser("ax-tree", aliases=["ax_tree"])
     p_axt.add_argument("--window", type=int, required=True)
     p_axt.add_argument("--depth", type=int, default=4)
-    p_axc = sub.add_parser("ax-click")
+    p_axc = sub.add_parser("ax-click", aliases=["ax_click"])
     p_axc.add_argument("--target", required=True)
     p_axc.add_argument("--window", type=int, required=True)
     p_axc.add_argument("--exact", action="store_true")
-    p_axr = sub.add_parser("ax-read")
+    p_axr = sub.add_parser("ax-read", aliases=["ax_read"])
     p_axr.add_argument("--target", required=True)
     p_axr.add_argument("--window", type=int, required=True)
     p_axr.add_argument("--exact", action="store_true")
-    p_close = sub.add_parser("close-window")
+    p_close = sub.add_parser("close-window", aliases=["close_window"])
     p_close.add_argument("--window", type=int, required=True)
     p_send = sub.add_parser("send")
     p_send.add_argument("--text", default=None)
@@ -136,6 +136,10 @@ def main(argv: list[str] | None = None) -> int:
     p_follow.add_argument("--instance", default=None)
 
     args = parser.parse_args(argv)
+    # 别名归一：argparse 的 aliases 打进来时 args.cmd 停在别名原样，分发按正名比对
+    args.cmd = {"list_windows": "windows", "activate_window": "activate",
+                "close_window": "close-window", "ax_tree": "ax-tree",
+                "ax_click": "ax-click", "ax_read": "ax-read"}.get(args.cmd, args.cmd)
     from .actions import Desktopctl
     from .config import Config
 
