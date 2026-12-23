@@ -339,14 +339,18 @@ static STREAM_TX: Mutex<Option<std::sync::mpsc::Sender<StreamItem>>> = Mutex::ne
 /// 3~5s/段，下一段的 start 赶在上一段开播前到达时，旧全局单通道被顶掉——
 /// 上一段音频孤儿化、播放线程的上一段槽位反而取到顶上来的下一段通道，
 /// ①→③出声、②整句无声）。通道跟段配对后，start 何时到都偷不走已装通道。
-static STREAM_PENDING: Mutex<std::collections::VecDeque<(i64, std::sync::mpsc::Receiver<StreamItem>)>> =
-    Mutex::new(std::collections::VecDeque::new());
+type StreamQueue = std::collections::VecDeque<(i64, std::sync::mpsc::Receiver<StreamItem>)>;
+static STREAM_PENDING: Mutex<StreamQueue> = Mutex::new(std::collections::VecDeque::new());
 
-/// 按段号取本段的分片接收端。先剪掉 seq 更小的陈年残留（打断/丢段时随主
+/// 按段号从队列里取本段的分片接收端。先剪掉 seq 更小的陈年残留（打断/丢段时随主
 /// 队列一起被弃的段，其通道会滞留在这里），再严格配对：队首段号不符（>
 /// 目标=本段通道已不在）→ 原样放回并按无通道处理。
-fn take_stream_channel(seq: i64) -> Option<std::sync::mpsc::Receiver<StreamItem>> {
-    let mut q = STREAM_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+///
+/// 配对逻辑只认传进来的队列、不碰全局（2026-12-23 zhp「测试偶尔红看一下为啥」：
+/// 此前它直接锁全局 STREAM_PENDING，单测也只能往这个全局里塞——同组两条测试并行跑，
+/// 一条的清空 / 入队插进另一条的中间就红，凑一对并行跑 40 遍红 30 遍。逻辑和全局
+/// 拆开后，测试各用各的队列，怎么并行都互不相干）。
+fn take_channel_from(q: &mut StreamQueue, seq: i64) -> Option<std::sync::mpsc::Receiver<StreamItem>> {
     while let Some((s, _)) = q.front() {
         if *s < seq {
             q.pop_front();
@@ -363,6 +367,12 @@ fn take_stream_channel(seq: i64) -> Option<std::sync::mpsc::Receiver<StreamItem>
         }
         None => None,
     }
+}
+
+/// 按段号取本段的分片接收端（全局待播队列）。
+fn take_stream_channel(seq: i64) -> Option<std::sync::mpsc::Receiver<StreamItem>> {
+    let mut q = STREAM_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    take_channel_from(&mut q, seq)
 }
 
 /// 按段号摘除本段通道（段被丢弃/张不起嘴时调用）：顺手剪掉更小的陈年残留。
@@ -3350,38 +3360,42 @@ mod stream_channel_tests {
     //! 21:22 实锤——合成 1s/段、播放 3~5s/段，下一段的 tts_stream_start 赶在
     //! 上一段开播前到达时，旧全局单通道被顶掉：上一段音频孤儿化（②整句无声）、
     //! 播放线程的上一段槽位反而取到顶上来的下一段通道（①→③出声）。
+    //!
+    //! 2026-12-23 zhp「测试偶尔红看一下为啥」：这两条原先各自往全局 STREAM_PENDING
+    //! 里塞再取，测试并行跑，另一条的清空 / 入队插进来就红（凑一对并行 40 遍红 30 遍）。
+    //! 根修不是给测试加锁串行，是把配对逻辑从全局上拆下来（take_channel_from），
+    //! 每条测试用自己的队列——顺带把「取完队列里剩什么」也锁住了。
     use super::*;
 
-    fn push(seq: i64) {
-        let (_tx, rx) = std::sync::mpsc::channel::<StreamItem>();
-        STREAM_PENDING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((seq, rx));
+    fn queue(seqs: &[i64]) -> StreamQueue {
+        seqs.iter()
+            .map(|&s| {
+                let (_tx, rx) = std::sync::mpsc::channel::<StreamItem>();
+                (s, rx)
+            })
+            .collect()
     }
 
     #[test]
     fn channels_pair_by_seq_and_never_steal() {
-        clear_stream_channels();
-        push(21);
-        push(22);
-        push(23);
         // 下一通道已装上（22/23 在队），21 照样取到自己的那份——顶不掉
-        assert!(take_stream_channel(21).is_some());
-        assert!(take_stream_channel(22).is_some());
-        assert!(take_stream_channel(23).is_some());
-        assert!(take_stream_channel(24).is_none());   // 无通道=丢弃路径
+        let mut q = queue(&[21, 22, 23]);
+        assert!(take_channel_from(&mut q, 21).is_some());
+        assert!(take_channel_from(&mut q, 22).is_some());
+        assert!(take_channel_from(&mut q, 23).is_some());
+        assert!(take_channel_from(&mut q, 24).is_none());   // 无通道=丢弃路径
+        assert!(q.is_empty());
     }
 
     #[test]
     fn stale_low_seq_pruned_and_future_seq_preserved() {
-        clear_stream_channels();
-        push(21);   // 打断残留的陈旧低段号
-        push(25);   // 未来段的通道
+        let mut q = queue(&[21, 25]);   // 打断残留的陈旧低段号 / 未来段的通道
         // 取 22：21 被剪，25≠22 → 本段无通道（25 必须原样留队）
-        assert!(take_stream_channel(22).is_none());
-        assert!(take_stream_channel(25).is_some());
-        clear_stream_channels();
+        assert!(take_channel_from(&mut q, 22).is_none());
+        assert!(matches!(q.front(), Some((25, _))), "未来段的通道被弄丢了");
+        assert!(q.len() == 1);
+        assert!(take_channel_from(&mut q, 25).is_some());
+        assert!(q.is_empty());
     }
 }
 
