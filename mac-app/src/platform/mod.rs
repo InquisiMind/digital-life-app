@@ -14,8 +14,8 @@
 //!             stop_engine_tree · kill_engine_tree_now · term_engine_tree ·
 //!             install_signal_handlers · exit_now
 //!   壳自身：  default_root · redirect_stderr_to_log · resource_dir_fallback
-//!   窗口页面：prepare_window · page_capabilities（实现）+ page_init_script（本文件）·
-//!             system_settings_url
+//!   窗口页面：prepare_window · finish_window · on_panel_window_event ·
+//!             page_capabilities（实现）+ page_init_script（本文件）· system_settings_url
 //!   菜单托盘：app_menu · tray_menu · on_tray_menu_event · prime_builder
 //!
 //! 页面侧的同款约定：壳不猜页面要什么、页面也不猜自己在哪个系统——壳把能力

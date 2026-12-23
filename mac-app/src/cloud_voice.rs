@@ -31,6 +31,37 @@ static WS_CONNECTED_TICK: AtomicUsize = AtomicUsize::new(0);
 pub static MIC_MUTED: AtomicBool = AtomicBool::new(false);
 pub static MIC_SENT: AtomicUsize = AtomicUsize::new(0); // 本窗口累计发送字节（诊断用）
 pub static MIC_PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0); // 本窗口峰值*1000（诊断用）
+/// 给页面的实时音量（2026-12-23 zhp：声带在值守时「一直在简单地动、跟我的声音没关系」）。
+/// 采集线程每帧（10ms，消回声之后、没静音时）把这一帧的峰值×10000 记进来——只增不减，
+/// 由推送线程取走清零。只是读一个数：不碰音频通路；三条采集路径（AEC3 / VPIO / 裸采）都记。
+pub static MIC_LVL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 记一帧的峰值（0~1 → 0~10000；超界夹住）。
+fn note_level(peak: f32) {
+    let v = (peak.clamp(0.0, 1.0) * 10000.0) as u32;
+    MIC_LVL.fetch_max(v, Ordering::Relaxed);
+}
+
+/// 取走上一个窗口的峰值（0~1），顺带清零。
+fn take_level() -> f32 {
+    MIC_LVL.swap(0, Ordering::Relaxed) as f32 / 10000.0
+}
+
+/// 音量推送线程：收音期间每 50ms 把这 50ms 内的峰值发给页面（事件 v-lvl，{v:0~1}）。
+/// 页面此前只能靠「转写文字到了」顶一下声带——值守不转写，声带就只剩一条跟声音无关的
+/// 底噪动画。跟「聆听」走（与 mic_thread 同一个起落），断线重连不打断。
+fn level_push_thread(app: AppHandle) {
+    set_audio_thread_qos();   // 页面每帧在等这个数：别被 App Nap 拖成一阵一阵的
+    log_voice("音量推送线程已启动（50ms 一送）");
+    while RUNNING.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+        let v = take_level();
+        let _ = app.emit("v-lvl", json!({"v": (v * 1000.0).round() / 1000.0}));
+    }
+    MIC_LVL.store(0, Ordering::Relaxed);
+    let _ = app.emit("v-lvl", json!({"v": 0}));   // 收尾归零：页面不留最后一声
+    log_voice("音量推送线程退出：聆听结束");
+}
 
 // ── 麦流采集自检（2026-12-04：旧流卡死在共享队列锁上被实时回调饿死→麦克风 13 路
 // 叠加。实时回调与消费线程全改 try_lock 永不阻塞；2026-12-07 定案后线程不再随连接
@@ -1368,6 +1399,7 @@ where
         if !muted {
             let peak = frame.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+            note_level(peak);   // 给页面的实时音量（三条采集路径都记）
         }
         out16.clear();
         out16.reserve(frame.len());
@@ -1593,6 +1625,7 @@ fn mic_thread_vpio() -> Result<(), sys_voice::AecError> {
                     }
                     let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                     MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+                    note_level(peak);   // 给页面的实时音量（三条采集路径都记）
                     for blk in samples.chunks(640) {
                         let mut bytes = Vec::with_capacity(blk.len() * 2);
                         for v in blk {
@@ -1738,6 +1771,7 @@ fn mic_thread(app: AppHandle) {
             // 峰值电平统计（诊断麦克风是否收到声音）
             let peak = data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             MIC_PEAK.fetch_max((peak * 1000.0) as i64, Ordering::Relaxed);
+            note_level(peak);   // 给页面的实时音量（三条采集路径都记）
             let mut pend = p2.lock().unwrap();
             pend.extend_from_slice(data);
             let need = (in_rate as f64 * 0.1) as usize;
@@ -1962,6 +1996,11 @@ pub fn start_session(app: AppHandle, instance: String, mode: &str) -> Result<(),
         {
             let app2 = app.clone();
             std::thread::spawn(move || mic_thread(app2));
+        }
+        // 音量推送跟麦克风同起落（v-lvl → 页面声带；只是读数，不在音频通路上）
+        {
+            let app2 = app.clone();
+            std::thread::spawn(move || level_push_thread(app2));
         }
         // 断线自动重连（2026-11-09 zhp"每次部署都断壳语音"）：退避 2s 起步
         // 封顶 30s，连接成功过则重置。用户主动停（RUNNING=false）与 evicted
@@ -3374,5 +3413,28 @@ mod device_leak_tests {
     fn unknown_names_stay_unclassified_conservative_default_leaks() {
         assert_eq!(leak_name_hint("USB PnP Audio Device"), None);
         assert_eq!(leak_name_hint("竟未知设备"), None);
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    //! 给页面的实时音量（2026-12-23）：只是读数——窗口内取最大、取走即清零、超界夹住。
+    //! 两个用例共用一张静态表，并成一条、串着跑（不并行抢表）。
+    use std::sync::atomic::Ordering;
+
+    use super::{note_level, take_level, MIC_LVL};
+
+    #[test]
+    fn level_keeps_the_loudest_frame_of_the_window_and_resets_on_take() {
+        MIC_LVL.store(0, Ordering::Relaxed);
+        note_level(0.050);
+        note_level(0.012);   // 后一帧更轻：窗口里留最大
+        note_level(0.170);
+        assert!((take_level() - 0.170).abs() < 1e-4);
+        assert_eq!(take_level(), 0.0, "取走即清零：下一窗从零起算");
+        note_level(-0.3);
+        assert_eq!(take_level(), 0.0, "负数=静音");
+        note_level(1.9);
+        assert!((take_level() - 1.0).abs() < 1e-4, "超界夹到满幅");
     }
 }

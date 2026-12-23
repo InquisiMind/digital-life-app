@@ -427,11 +427,13 @@ fn open_panel(app: &tauri::AppHandle, port: u16) {
     if let Some(w) = app.get_webview_window("panel") {
         let w2 = w.clone();
         w.on_window_event(move |event| {
+            platform::on_panel_window_event(&w2, event);
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = w2.hide();
             }
         });
+        platform::finish_window(&w);
     }
 }
 

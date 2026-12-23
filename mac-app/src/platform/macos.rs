@@ -164,6 +164,37 @@ pub fn prepare_window<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
     b.title(WINDOW_TITLE).title_bar_style(tauri::TitleBarStyle::Overlay)
 }
 
+// 本文件是 mod.rs 用 `#[path]` 挂进来的，子模块默认也去 platform/ 根下找——路径照样写明，
+// 文件才能归在 macos/ 目录里（本文件只在 macOS 上编译，这个模块也就只进 macOS）。
+#[path = "macos/traffic_lights.rs"]
+mod traffic_lights;
+
+/// 面板窗口建成后的平台收尾：把左上角系统的三颗窗口按钮换成自绘的 11pt 小点、收回图标栏
+/// （为什么不在系统那三颗上改，见 ``traffic_lights``）。
+///
+/// 窗口尺寸变化、进出全屏、焦点变化之后还要再调一次（``on_panel_window_event``）：位置按窗口
+/// 高度重算，顺带按主窗/非主窗重画颜色；全屏时反过来——系统那三颗归位、小点藏起来（见 ``traffic_lights``）。
+/// AppKit 的窗口视图只能在主线程上动，而建窗的调用方不一定在主线程——丢回主线程做。
+pub fn finish_window(window: &tauri::WebviewWindow) {
+    let Ok(raw) = window.ns_window() else { return };
+    // 闭包要能跨线程（Send）：裸指针带着走不了，按整数带过去。
+    let raw = raw as usize;
+    let _ = window.run_on_main_thread(move || {
+        // 面板窗口只建一次、关窗=隐藏（main.rs open_panel），主线程上借用期间它不会消失。
+        let ns_window = unsafe { &*(raw as *const objc2_app_kit::NSWindow) };
+        traffic_lights::apply(ns_window);
+    });
+}
+
+/// 面板窗口事件的平台侧处理：尺寸变化（含进出全屏——窗口库在进/出全屏走完之后各发一次，
+/// 趁这一下把系统三颗和自绘小点对调）和焦点变化（主窗/非主窗颜色不同）之后重摆一次 ``finish_window``。
+pub fn on_panel_window_event(window: &tauri::WebviewWindow, event: &tauri::WindowEvent) {
+    match event {
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_) => finish_window(window),
+        _ => {}
+    }
+}
+
 /// 页面能力声明（壳→页面的握手内容，页面照它选路径，不自己猜系统）。
 pub fn page_capabilities() -> serde_json::Value {
     serde_json::json!({
@@ -201,4 +232,51 @@ pub fn on_tray_menu_event(_app: &tauri::AppHandle, _event: &tauri::menu::MenuEve
 /// 启动期平台插件。macOS 无需（单实例由 LaunchServices 保证）——原样返回。
 pub fn prime_builder(b: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     b
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod traffic_light_tests {
+    use super::traffic_lights::{circle_frames, slot_frame, LIGHT_DIAMETER, LIGHT_PITCH, LIGHT_TOP};
+
+    /// 页面图标栏的宽度（index.html 的 `--rail-min`）：量「第三颗有没有伸出图标栏」用的真值。
+    const RAIL_WIDTH: f64 = 60.0;
+
+    /// 三颗圆整体落在页面的图标栏里（第三颗右缘 ≤ 栏宽）、等距不重叠，离窗顶正好 LIGHT_TOP；
+    /// 鼠标那块「位」正好包住三颗圆、也不出栏——栏宽跟着 index.html 的 `--rail-min` 走，两边一起改。
+    #[test]
+    fn lights_stay_inside_the_rail() {
+        let window_height = 680.0;
+        let frames = circle_frames(window_height);
+        for (i, f) in frames.iter().enumerate() {
+            assert!((f.size.width - LIGHT_DIAMETER).abs() < 1e-9);
+            assert!((f.size.height - LIGHT_DIAMETER).abs() < 1e-9);
+            assert!(f.origin.x >= 0.0 && f.origin.x + f.size.width <= RAIL_WIDTH,
+                    "第 {i} 颗伸出图标栏: {f:?}");
+            let top = window_height - (f.origin.y + f.size.height);
+            assert!((top - LIGHT_TOP).abs() < 1e-9, "第 {i} 颗离窗顶 {top}，应为 {LIGHT_TOP}");
+        }
+        let pitch = frames[1].origin.x - frames[0].origin.x;
+        assert!((pitch - LIGHT_PITCH).abs() < 1e-9 && pitch >= LIGHT_DIAMETER, "间距 {pitch} 让两颗叠上了");
+        let slot = slot_frame(window_height);
+        assert!(slot.origin.x >= 0.0 && slot.origin.x + slot.size.width <= RAIL_WIDTH,
+                "悬停的那块位伸出图标栏: {slot:?}");
+        for f in &frames {
+            let inside = f.origin.x >= slot.origin.x
+                && f.origin.x + f.size.width <= slot.origin.x + slot.size.width
+                && f.origin.y >= slot.origin.y
+                && f.origin.y + f.size.height <= slot.origin.y + slot.size.height;
+            assert!(inside, "圆 {f:?} 没有落进位 {slot:?} 里");
+        }
+    }
+
+    /// 窗口变高变矮：三颗贴着顶边走，横向不动。
+    #[test]
+    fn lights_follow_the_top_edge() {
+        let tall = circle_frames(680.0);
+        let short = circle_frames(500.0);
+        for (a, b) in tall.iter().zip(short.iter()) {
+            assert_eq!(a.origin.x, b.origin.x);
+            assert!((a.origin.y - b.origin.y - 180.0).abs() < 1e-9);
+        }
+    }
 }

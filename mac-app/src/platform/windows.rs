@@ -391,6 +391,13 @@ pub fn prepare_window<'a, R: Runtime, M: Manager<R>>(
     })
 }
 
+/// 面板窗口建成后的平台收尾。Windows 是系统标准标题栏，窗口按钮不归页面管——无事可做
+/// （mac=把系统的红绿灯换成自绘小点、收回图标栏，见 macos.rs 同名函数）。
+pub fn finish_window(_window: &tauri::WebviewWindow) {}
+
+/// 面板窗口事件的平台侧处理（mac=尺寸变化、焦点变化后把自绘的红绿灯重摆）；Windows 没有这一步。
+pub fn on_panel_window_event(_window: &tauri::WebviewWindow, _event: &tauri::WindowEvent) {}
+
 /// 页面能力声明（壳→页面的握手内容，页面照它选路径，不自己猜系统）。
 pub fn page_capabilities() -> serde_json::Value {
     serde_json::json!({

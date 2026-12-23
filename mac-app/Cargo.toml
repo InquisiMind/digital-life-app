@@ -49,6 +49,12 @@ hound = "3"
 webrtc-audio-processing = { version = "~2.1", features = ["bundled"] }
 # 壳退出联动：SIGTERM 优雅停引擎（kill(pid, 0) 存活探测同用）
 libc = "0.2"
+# 左上角红绿灯（2026-12-23）：系统的三颗藏起来、换成自绘的 11pt 小点
+# （platform/macos/traffic_lights.rs）。tauri 自己就依赖这套 objc2、版本同在 Cargo.lock，
+# 这里只是把画图、鼠标跟踪、窗口动作用到的几个类开出来
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", features = ["NSBezierPath", "NSColor", "NSEvent", "NSTrackingArea", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSGeometry"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
