@@ -161,5 +161,57 @@ document.getElementById("copyFs").addEventListener("click",async()=>{
   setTimeout(()=>{b.textContent=t;},1600);
 });
 </script>
+<style id="dl-paper-guide">
+/* ═══ 配置指南 · 跟主窗口同一张纸面（2026-12-23）═══
+   这页原来自己带一套冷灰底和蓝色，也不跟主窗口的深浅色（它等父壳发 dl-theme，父壳从来没发过，
+   深色窗口里它是一张亮白的卡）。现在颜色由父壳打开时随 dl-skin 送进来——主窗口是什么纸面
+   （含用户选的强调色）它就是什么纸面；单独打开这页时用默认纸面 / 跟随系统。 */
+:root{--bg:#f8f6f0;--surface:#fdfaf4;--surface2:#eeece5;--text:#252622;--muted:#65655d;
+  --hairline:#dddad2;--acc:#3c6658;--acc2:#5d8a7a;--ok:#3c6658;--warn:#A97B14}
+html[data-theme="dark"]{--bg:#242423;--surface:#2d2c2a;--surface2:#333330;--text:#eeede8;--muted:#aaa89e;
+  --hairline:#444440;--acc:#a2c7b4;--acc2:#86b09c;--ok:#a2c7b4;--warn:#e0b34d}
+@media (prefers-color-scheme: dark){
+  html:not([data-theme="light"]):not([data-theme="dark"]){--bg:#242423;--surface:#2d2c2a;--surface2:#333330;
+    --text:#eeede8;--muted:#aaa89e;--hairline:#444440;--acc:#a2c7b4;--acc2:#86b09c;--ok:#a2c7b4;--warn:#e0b34d}
+}
+/* 页头（同设置浮层）：标题 + 右上关闭；正文原来的大标题收进页头 */
+.ghead{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:9px;min-height:54px;box-sizing:border-box;
+  padding:9px 17px 9px 22px;font-size:15px;font-weight:600;color:var(--text);background:var(--bg);
+  border-bottom:1px solid var(--hairline)}
+.ghead .dclose{margin-left:auto;width:34px;height:34px;border:0;border-radius:9px;background:transparent;
+  color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}
+.ghead .dclose:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+.ghead .dclose svg{width:16px;height:16px}
+.wrap{padding-top:22px;padding-bottom:44px}
+.wrap h1{display:none}
+.wrap .sub{margin-bottom:16px}
+h2{font-size:14.5px;font-weight:600}
+.note{border-radius:9px}
+.quick a,.copy{border-radius:9px}
+</style>
+<script>
+/* 配置指南在主窗口的浮层里（2026-12-23）：
+   · 页头 + 关闭键。关闭走父桥 dl-settings-close，并把父壳送来的深浅色/强调色原样带回去
+     （父壳收到关闭会按带回去的值采用；不带会被当成「跟随系统」再重拉，闪一下）。
+   · 纸面颜色：收 dl-skin{vars,theme,accent}，把主窗口当前的纸面变量写到自己根上。 */
+(function(){
+  const head=document.createElement('div');head.className='ghead';
+  head.innerHTML='<span>配置指南</span><button type="button" class="dclose" aria-label="关闭配置指南" title="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>';
+  const skin={theme:'',accent:'blue'};
+  head.querySelector('.dclose').addEventListener('click',()=>{
+    try{parent.postMessage({type:'dl-settings-close',theme:skin.theme,accent:skin.accent},'*');}catch(_){}
+  });
+  document.body.prepend(head);
+  window.addEventListener('message',e=>{
+    const d=e.data||{};
+    if(d.type==='dl-skin'&&d.vars){
+      for(const k of ['bg','surface','surface2','text','muted','hairline','acc','acc2']){
+        const v=String(d.vars[k]||'').trim();if(v)document.documentElement.style.setProperty('--'+k,v);
+      }
+      skin.theme=d.theme||'';skin.accent=d.accent||'blue';
+    }
+  });
+})();
+</script>
 </body>
 </html>

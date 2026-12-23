@@ -1027,11 +1027,13 @@ def label_gate(page, base: str, root: Path) -> None:
         page.wait_for_timeout(700)
 
     def row_of(text: str) -> dict | None:
+        # on = 这一行「标过」：认 .ulab-wrap 自己的 .on（小签常在靠它）。12-23 起没标的行也带着一枚
+        # 写着「标注」的小签（悬停才现），不能再拿「有没有 .ulab-chip」当标过。
         return page.evaluate(
             "t=>{const b=[...document.querySelectorAll('.msg.me .bub')].find(x=>x.textContent===t);"
             "if(!b)return null;const m=b.closest('.msg');m.dispatchEvent(new MouseEvent('mouseenter'));"
             "const s=m.querySelector('.ulab-pop .ulab-b.sel');"
-            "return {tx:m.classList.contains('tx'),on:!!m.querySelector('.ulab-chip'),"
+            "return {tx:m.classList.contains('tx'),on:!!m.querySelector('.ulab-wrap.on'),"
             "chips:[...m.querySelectorAll('.ulab-pop .ulab-b')].map(x=>x.textContent),sel:s?s.dataset.l:''};}",
             text)
 

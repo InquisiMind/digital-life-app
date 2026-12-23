@@ -16,7 +16,7 @@ html,body{margin:0;height:100%;background:var(--surface)}
 :root{
   --bg:#EDEFF4; --surface:#F7F8FB; --surface2:#E4E7EE;
   --text:#17181C; --muted:#6E727C; --hairline:rgba(20,28,55,.12);
-  --acc:#3A7CE8; --acc2:#5A9AF0; --u1:#3A7CE8; --u2:#8E5CF0;
+  --acc:#3c6658; --acc2:#5d8a7a; --u1:#3c6658; --u2:#5d8a7a;
   --pri:var(--acc); /* --pri 别名（2026-11-10：此前默认蓝主题从未定义 --pri，focus/开关等引用处白底；别名后随配色全跟随） */
   --t1:#0A84C1; --t2:#0A9F8E; /* 文字输入渐变（青绿系，与语音蓝紫区分 zhp 三态方案） */
   --ok:#2FA152; --warn:#A97B14; --danger:#E03535;
@@ -33,7 +33,7 @@ html[data-theme="dark"]{
   --bubA:#34343A;
   --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
   --shadow:0 1px 3px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.25);
-  --acc:#4A8CF0; --acc2:#6AAAF5; --pri:#4A8CF0; --u1:#4A8CF0;
+  --acc:#a2c7b4; --acc2:#86b09c; --pri:#a2c7b4; --u1:#a2c7b4;
 }
 html[data-theme="dark"][data-accent="violet"]{--acc:#5856D6;--acc2:#AF52DE;--pri:#5856D6;--u1:#5E5CE6}
 html[data-theme="dark"][data-accent="green"]{--acc:#3FAE6A;--acc2:#5BCF8E;--pri:#3FAE6A;--u1:#3FAE6A}
@@ -44,7 +44,7 @@ html[data-theme="dark"][data-accent="graph"]{--acc:#9AA3AD;--acc2:#B6BEC7;--pri:
     --bg:#1B1B1D; --surface:#2A2A2C; --surface2:#38383D; --text:#F5F5F7;
     --muted:#98989D; --hairline:rgba(255,255,255,.09); --ok:#30D158; --warn:#E0B34D;
     --bubA:#34343A;
-    --acc:#4A8CF0; --acc2:#6AAAF5; --pri:#4A8CF0; --u1:#4A8CF0;
+    --acc:#a2c7b4; --acc2:#86b09c; --pri:#a2c7b4; --u1:#a2c7b4;
     --shadow:0 1px 3px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.25);
   }
   html:not([data-theme="light"])[data-accent="violet"]{--acc:#5856D6;--acc2:#AF52DE;--pri:#5856D6;--u1:#5E5CE6}
@@ -876,18 +876,18 @@ svg.ic{width:14px;height:14px}
 </head>
 <body>
   <div class="syscard">
-      <div class="syshead">设置
-        <button class="dclose" id="sysClose"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      <div class="syshead"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/><circle cx="12" cy="12" r="7"/></svg><span class="pref-title">系统设置</span>
+        <button class="dclose" id="sysClose" aria-label="关闭设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="sysbody">
       <div class="sysnav">
-        <button class="sysnavitem on" data-sp="general">通用</button>
-        <button class="sysnavitem" data-sp="models">模型与凭据</button>
-        <button class="sysnavitem" data-sp="voice">语音</button>
-        <button class="sysnavitem" data-sp="computer">电脑控制</button>
-        <button class="sysnavitem" data-sp="security">安全</button>
-        <button class="sysnavitem" data-sp="modules">事件与模块</button>
-        <button class="sysnavitem" data-sp="registry">能力注册</button>
+        <button class="sysnavitem on" data-sp="general"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/><circle cx="12" cy="12" r="7"/></svg>通用</button>
+        <button class="sysnavitem" data-sp="models"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>模型与凭据</button>
+        <button class="sysnavitem" data-sp="voice"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h2l2-4 3 9 3-12 3 14 2-7h3"/></svg>语音</button>
+        <button class="sysnavitem" data-sp="computer"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>电脑控制</button>
+        <button class="sysnavitem" data-sp="security"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 3v5c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg>安全</button>
+        <button class="sysnavitem" data-sp="modules"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/><path d="M8 5.5h7a3.5 3.5 0 0 1 3.5 3.5v7M5.5 8v7A3.5 3.5 0 0 0 9 18.5h2"/></svg>事件与模块</button>
+        <button class="sysnavitem" data-sp="registry"><svg class="pref-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h4"/></svg>能力注册</button>
       </div>
       <div class="syscontent">
       <div class="syspage" data-sp="general">
@@ -905,10 +905,9 @@ svg.ic{width:14px;height:14px}
           <div class="trow"><span class="ti">慢工具让路<small style="display:block;color:var(--muted);font-weight:400">TA 在等一个慢工具时你开口，先回应你，工具转到后台接着跑</small></span><label class="dl-sw"><input type="checkbox" id="tySw"><i></i></label></div>
           <div class="pnote">关 = 等工具跑完再回应。改完下一次醒来生效，不用重启。</div>
         </div>
-<div class="secname">用量</div>
+<div class="secname">用量与运行状态</div>
         <div class="sysStats" id="tokStats"><span class="mutedNote">加载中…</span></div>
         <div class="card" id="tokDetail" style="padding:8px 12px"><span class="mutedNote" style="padding:2px 0">—</span></div>
-<div class="secname">运行状态</div>
         <div class="sysStats" id="sysStats"><span class="mutedNote">加载中…</span></div>
       </div>   <!-- /syspage general -->
       <div class="syspage" data-sp="models" style="display:none">
@@ -917,31 +916,49 @@ svg.ic{width:14px;height:14px}
         <div class="card">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
             <div class="cardtitle" style="margin-bottom:0;flex:1">供应商档案（系统级）</div>
-            <button class="saveBtn" id="provNew" style="padding:6px 14px;font-size:12px">＋ 新增供应商</button>
+            <button class="saveBtn" id="provNew" style="padding:6px 14px;font-size:12px" aria-label="新增供应商" title="新增供应商" data-add-control><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button>
           </div>
           <div id="provList" class="sklist"><div class="pnote">加载中…</div></div>
-          <div id="provForm" hidden style="border:1px solid var(--hairline);border-radius:10px;padding:10px;margin-top:8px">
-            <div class="pnote" id="provFormTitle" style="margin:0 0 8px">新增供应商（全局一份，保存后各实例可在配置抽屉选用）</div>
-            <div id="provPick" style="display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px"></div>
-            <div class="fvrow"><label>显示名 <span style="color:var(--danger)">*</span></label><input id="provLabel" placeholder="起个好认的名字，中文即可（如：DeepSeek 官方）" style="flex:1"></div>
-            <div class="fvrow"><label>名称 (id)</label><input id="provId" placeholder="留空自动生成；仅限字母数字-_" style="flex:1"></div>
-            <div class="fvrow"><label>接口地址 <span style="color:var(--danger)">*</span></label><input id="provBase" placeholder="https://open.bigmodel.cn/api/paas/v4" style="flex:1"></div>
-            <div class="fvrow"><label>API Key</label><input id="provKey" type="password" placeholder="留空 = 保留已存" autocomplete="off" style="flex:1"></div>
-            <div class="fvrow"><label>默认模型 <span class="pnote" style="margin:0">可选——留空先建档，卡内再加</span></label><input id="provModel" placeholder="glm-5.3-flash" style="flex:1"></div>
-            
-            <div class="fvrow"><label>协议</label><select id="provMode" style="flex:1"><option value="chat_completions">chat_completions · OpenAI 兼容</option><option value="anthropic_messages">messages · Anthropic</option></select></div>
-            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;align-items:center">
-              <span class="pnote" id="provOut" style="flex:1;margin:0;align-self:center"></span>
-              <button class="saveBtn" id="provTest" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">测试</button>
-              <button class="saveBtn" id="provCancel" style="padding:6px 14px;font-size:12px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">取消</button>
-              <button class="saveBtn" id="provSave" style="padding:6px 14px;font-size:12px">保存</button>
+          <section id="provForm" hidden aria-labelledby="provFormTitle">
+            <header class="provider-editor-head">
+              <button type="button" id="providerBack" aria-label="返回供应商列表"><svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M13 8H3m0 0 4-4M3 8l4 4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <div><h3 id="provFormTitle">新增供应商</h3><p id="providerEditorName" hidden></p></div>
+            </header>
+            <div id="providerPresetBlock" class="provider-edit-section">
+              <h4>接入方式</h4>
+              <div id="provPick" role="group" aria-label="选择供应商预设"></div>
             </div>
-          </div>
+            <div class="provider-edit-section">
+              <h4>基本信息</h4>
+              <div class="fvrow"><label for="provLabel">显示名称 <span aria-hidden="true">*</span></label><input id="provLabel" aria-required="true" placeholder="例如：我的 DeepSeek"></div>
+            </div>
+            <div class="provider-edit-section">
+              <h4>连接设置</h4>
+              <div class="fvrow"><label for="provBase">接口地址 <span aria-hidden="true">*</span></label><input id="provBase" aria-required="true" placeholder="https://example.com/v1" spellcheck="false"></div>
+              <div class="fvrow"><label for="provKey">API Key <span id="providerKeyStatus" class="provider-field-meta"></span></label><input id="provKey" type="password" placeholder="输入服务商提供的 Key" autocomplete="off" aria-describedby="providerKeyNote"><small class="editor-help" id="providerKeyNote" hidden></small></div>
+            </div>
+            <details id="providerAdvanced" class="provider-advanced" open>
+              <summary>更多设置</summary>
+              <div class="provider-grid">
+                <div class="fvrow"><label for="provMode">接口协议</label><select id="provMode"><option value="chat_completions">OpenAI 兼容</option><option value="anthropic_messages">Anthropic Messages</option></select></div>
+                <div class="fvrow"><label for="provId">供应商 ID</label><input id="provId" spellcheck="false" placeholder="留空自动生成"></div>
+              </div>
+              <div class="fvrow"><label for="provModel">供应商默认模型 ID <span class="provider-field-meta">可选</span></label><input id="provModel" placeholder="例如：deepseek-chat" spellcheck="false" aria-describedby="providerModelHelp"><small class="editor-help" id="providerModelHelp">连接测试使用这个型号。系统默认模型在模型列表里单独设置。</small></div>
+            </details>
+            <footer class="config-form-footer provider-edit-footer">
+              <p class="pnote" id="provOut" role="status" aria-live="polite"></p>
+              <div class="config-form-actions">
+                <button type="button" class="saveBtn config-secondary" id="provTest">测试连接</button>
+                <button type="button" class="saveBtn config-secondary" id="provCancel">取消</button>
+                <button type="button" class="saveBtn" id="provSave">保存</button>
+              </div>
+            </footer>
+          </section>
           <div class="pnote">展开卡片 · 点型号前的 <span style="color:var(--acc)">☆</span> 设为系统默认</div>
         </div>
         <div class="card">
           <div class="cardtitle">视觉模型配置<span class="ckey" style="margin-left:6px">系统级</span></div>
-          <div class="trow"><span class="ti">沿用主力模型<small style="display:block;color:var(--muted);font-weight:400">主力模型自带视觉时开启，图片直传最省事</small></span>
+          <div class="trow"><span class="ti">沿用主力模型<small style="display:block;color:var(--muted);font-weight:400">主模型支持视觉时，直接用它处理图片。</small></span>
             <label style="display:flex;gap:6px;align-items:center;cursor:pointer;flex:none"><input type="checkbox" id="visFollow" checked><span style="font-size:12px">沿用</span></label></div>
           <div id="visOffFields" hidden style="border-top:1px dashed var(--hairline);margin-top:8px;padding-top:8px">
             <div class="fvrow"><label>接口地址</label><input id="visBase" placeholder="留空 = 跟随主力端点"></div>
@@ -949,7 +966,7 @@ svg.ic{width:14px;height:14px}
             <div class="fvrow"><label>API Key</label><input id="visKey" type="password" placeholder="留空 = 保留已存 / 跟随主力 Key" autocomplete="off"></div>
             <div class="fvrow"><label>状态</label><span id="visKeyState" class="mutedNote">…</span></div>
           </div>
-          <div class="pnote">开启：用户发的图直接注入对话，主力模型自己看。关闭：图片不再注入，以 URL 形式随消息存在，模型自主调用 image_view 工具查看——关闭后展开的三项就是 image_view 的视觉后端。</div>
+          <details class="preference-disclosure aux-help"><summary>图片处理方式</summary><p>开启：用户发的图直接注入对话，主力模型自己看。关闭：图片不再注入，以 URL 形式随消息存在，模型自主调用 image_view 工具查看——关闭后展开的三项就是 image_view 的视觉后端。</p></details>
           <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px"><span class="pnote" id="visOut" style="flex:1;margin:0;text-align:right"></span><button class="saveBtn" id="visSave" style="padding:6px 14px;font-size:12px">保存</button></div>
         </div>
         <div class="card">
@@ -958,7 +975,7 @@ svg.ic{width:14px;height:14px}
           <div class="fvrow"><label>向量型号</label><input id="emb2Model" placeholder="embedding-3（智谱型号）"></div>
           <div class="fvrow"><label>API Key</label><input id="emb2Key" type="password" placeholder="留空 = 保留已存" autocomplete="off"></div>
           <div class="fvrow"><label>状态</label><span id="emb2KeyState" class="mutedNote">…</span></div>
-          <div class="pnote">Key 从哪来：打开 <b>open.bigmodel.cn</b>（智谱开放平台）→ 注册/登录 → 控制台「API Keys」页 → 新建并复制，粘到上方 Key 框。接口地址和型号保持默认（智谱 embedding-3）即可——检索端点默认走智谱，也可换成任何兼容 /embeddings 的服务。不配也不影响使用，记忆召回自动降级为关键词全文检索。注意：换向量型号后语义空间会变，需删除对应实例 memories/memory_vectors.db 重建索引。</div>
+          <details class="preference-disclosure aux-help"><summary>配置与索引说明</summary><p>Key 从哪来：打开 <b>open.bigmodel.cn</b>（智谱开放平台）→ 注册/登录 → 控制台「API Keys」页 → 新建并复制，粘到上方 Key 框。接口地址和型号保持默认（智谱 embedding-3）即可——检索端点默认走智谱，也可换成任何兼容 /embeddings 的服务。不配也不影响使用，记忆召回自动降级为关键词全文检索。注意：换向量型号后语义空间会变，需删除对应实例 memories/memory_vectors.db 重建索引。</p></details>
           <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px"><span class="pnote" id="emb2Out" style="flex:1;margin:0;text-align:right"></span><button class="saveBtn" id="emb2Save" style="padding:6px 14px;font-size:12px">保存</button></div>
         </div>
       </div>   <!-- /syspage models -->
@@ -986,7 +1003,7 @@ svg.ic{width:14px;height:14px}
             <span class="dl-seg"><label><input type="radio" name="ttsSeg" value="doubao" checked><span>API · 豆包<small class="segsub">推荐</small></span></label><label><input type="radio" name="ttsSeg" value="vits"><span>本地 vits<small class="segsub">115MB</small></span></label><label><input type="radio" name="ttsSeg" value="say"><span>系统合成<small class="segsub">0 下载</small></span></label></span></div>
           <div data-tts="doubao">
             <div class="fvrow"><label>TTS 音色</label><input id="vcTtsVoice" placeholder="doubao:zh_female_vv_uranus_bigtts"></div>
-            <div class="pnote">与 ASR 同一份豆包授权；音色 ID 在火山控制台「语音合成 · 音色管理」试听后填入。</div>
+            <div class="pnote">音色 ID 在火山控制台的「音色管理」中查看。</div>
           </div>
           <div data-tts="vits" style="display:none">
             <div class="trow"><span class="ti">模型 115MB · CPU 即时</span>
@@ -1033,9 +1050,9 @@ svg.ic{width:14px;height:14px}
         <div class="card">
           <div class="trow"><span class="ti">多声纹门禁<small style="display:block;color:var(--muted);font-weight:400">只有「主要用户」的声音会叫醒 TA · TA 自己的播报声由回声防护拦截</small></span><label class="dl-sw"><input type="checkbox" id="vpSw"><i></i></label></div>
           <div id="vpList"><div class="pnote">加载中…</div></div>
-          <div style="display:flex;gap:6px;margin-top:8px;align-items:center">
-            <button class="saveBtn" id="vpNew" style="padding:6px 14px;font-size:12px;flex:none">＋ 新增声纹</button>
-            <input id="vpNewName" placeholder="这个声音是谁（如：张三）">
+          <div class="aligned-entry voiceprint-entry">
+            <input id="vpNewName" aria-label="声纹名称" placeholder="输入姓名，如张三">
+            <button class="saveBtn" id="vpNew" aria-label="新增声纹" title="新增声纹" data-add-control><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button>
           </div>
           <div id="vpRecPanel" class="vp-rec" hidden>
             <div style="display:flex;align-items:center;gap:8px">
@@ -1062,7 +1079,7 @@ svg.ic{width:14px;height:14px}
           <div class="cardtitle">系统权限（macOS）</div>
           <div class="fvrow"><label>屏幕录制</label><span id="cpTccScreen" class="mutedNote">…</span></div>
           <div class="fvrow"><label>辅助功能</label><span id="cpTccAx" class="mutedNote">…</span></div>
-          <div class="pnote">授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。<b>屏幕录制（macOS 15+）：</b>系统设置里已没有可用开关——点「弹出选屏面板」，在屏幕上出现的系统面板里选「整个屏幕」即完成授权（面板本身就是授权，系统把画面流直接给 TA）。</div>
+          <details class="preference-disclosure"><summary>权限怎么给</summary><p>授权三步（类 ZCode 引导）：点右侧「打开系统设置」→ 在对应面板勾选 Digital Life → 回到这里等状态自动变绿。缺辅助功能权限时 macOS 会静默丢弃鼠标键盘事件（点击看似成功实则无效）；改完权限后 TA 的新会话才拿到能力，进行中的会话不受影响。<b>屏幕录制（macOS 15+）：</b>系统设置里已没有可用开关——点「弹出选屏面板」，在屏幕上出现的系统面板里选「整个屏幕」即完成授权（面板本身就是授权，系统把画面流直接给 TA）。</p></details>
         </div>
         <div class="card">
           <div class="cardtitle">工具清单</div>
@@ -1072,20 +1089,26 @@ svg.ic{width:14px;height:14px}
       <div class="syspage" data-sp="security" style="display:none">
 <div class="secname">安全</div>
         <div class="card">
-          <div class="fvrow"><label>授权档位</label><select id="secPolicy">
+          <div class="security-form"><label for="secPolicy">授权档位</label><select id="secPolicy">
             <option value="loose">自主 · 工作区内全自动（推荐）</option>
             <option value="ask">询问 · 执行/外发/元能力每次弹卡</option>
             <option value="strict">锁紧 · 所有写入都确认</option>
           </select></div>
-          <div style="display:flex;align-items:baseline;gap:8px;margin:8px 2px 10px;flex-wrap:wrap">
-            <span style="font-size:11px;font-weight:650;color:var(--text);flex:none">家目录 · 读写全自动</span>
-            <span id="secWsPath" style="font-size:10px;color:var(--muted);word-break:break-all"></span>
+          <p class="clean-hint">保存设置后生效。</p>
+          <div class="security-rule"></div>
+          <div class="security-form"><span class="security-label">家目录</span>
+            <span id="secWsPath"></span>
+            <p class="clean-hint">实例的数据文件夹，读写全自动。</p>
           </div>
-          <div style="font-size:11px;font-weight:650;margin:0 2px 4px;color:var(--text)">家之外写入需授权 <span style="font-weight:400;color:var(--muted)">· TA 要写外面的文件夹时会弹卡问你</span></div>
-          <div id="secPaths" class="sklist"><div class="pnote">暂无</div></div>
-          <div style="display:flex;gap:6px;margin-top:6px">
-            <input id="secPathInput" placeholder="~/Documents/项目资料">
-            <button id="secPathAdd" style="border:1px solid var(--hairline);background:var(--surface);color:var(--text);border-radius:8px;padding:4px 12px;font-size:12px;cursor:pointer">添加</button>
+          <div class="security-rule"></div>
+          <div class="security-form">
+            <label for="secPathInput">额外授权目录</label>
+            <p class="clean-hint">家目录之外要写哪里，在这里加。添加或撤销立即生效；没加的目录 TA 要写时会弹卡问你。</p>
+            <div id="secPaths" class="sklist"><div class="pnote">暂无额外授权目录</div></div>
+            <div class="aligned-entry">
+              <input id="secPathInput" placeholder="~/Documents/项目资料" spellcheck="false">
+              <button type="button" id="secPathAdd" aria-label="添加授权目录" title="添加授权目录" data-add-control><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button>
+            </div>
           </div>
         </div>
       </div>   <!-- /syspage security -->
@@ -1213,7 +1236,7 @@ svg.ic{width:14px;height:14px}
             <div style="font-size:13px;font-weight:650;color:var(--text)">事件与模块</div>
             <div class="pnote">事件叫醒 TA · 模板怎么叫 TA 说了算 · 装了什么决定 TA 会什么</div>
           </div>
-          <button class="modbtn primary" id="modAddBtn" style="display:none">＋ 添加模块</button>
+          <button class="modbtn primary" id="modAddBtn" style="display:none" aria-label="添加模块" title="添加模块" data-add-control><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button>
         </div>
         <div class="cfgtabs" style="margin:0 0 10px">
           <button class="ctab sel" data-mt="evtpl">内置事件</button>
@@ -1327,7 +1350,7 @@ document.querySelectorAll('input[name="asrSeg"],input[name="ttsSeg"]').forEach(r
    secPop 元素不存在=化石；档位切换走安全页 #secPolicy 下拉+保存） */
 let _secPaths=[];   // 当前已授权目录（编辑态，保存时整表 PATCH）
 /* 界面主题色板（2026-11-07 zhp 拍板：五套预设+跟随系统，默认星野蓝） */
-const _ACCENTS=[["blue","星野蓝","#3A7CE8"],["violet","暮紫","#8B6CF0"],["green","苔青","#3FAE6A"],
+const _ACCENTS=[["blue","墨青","#3c6658"],["violet","暮紫","#8B6CF0"],["green","苔青","#3FAE6A"],
   ["amber","暖橙","#E0924A"],["graph","石墨","#98A3AD"],["sys","跟随系统","conic-gradient(#4a8cf0,#3fae6a,#e0924a,#8b6cf0,#4a8cf0)"]];
 function renderAccentSw(cur){
   const el=$("accentSw");if(!el)return;
@@ -1350,18 +1373,29 @@ function renderAccentSw(cur){
     el.appendChild(b);
   }
 }
+let savingSecurityPaths=false;
+async function updateSecurityPaths(paths,onSuccess){
+  if(savingSecurityPaths)return;
+  savingSecurityPaths=true;
+  const add=$("secPathAdd");add.disabled=true;
+  try{
+    const response=await fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({"security.allowed_paths":paths})});
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok||result.error){toast(result.error||"未能更新授权目录");return;}
+    renderSecPaths(paths);onSuccess();
+  }catch(_){toast("未能更新授权目录");}
+  finally{savingSecurityPaths=false;add.disabled=false;}
+}
 function renderSecPaths(paths){
   _secPaths=paths.slice();const el=$("secPaths");if(!el)return;
-  if(!paths.length){el.innerHTML='<div class="pnote">暂无</div>';return;}
+  if(!paths.length){el.innerHTML='<div class="pnote">暂无额外授权目录</div>';return;}
   el.innerHTML="";
   paths.forEach((p,i)=>{
     const row=document.createElement("div");row.style.cssText="display:flex;align-items:center;gap:8px;padding:4px 6px";
     row.innerHTML=`<span style="flex:1;font-size:12px;color:var(--text);word-break:break-all">${esc(p)}</span>
       <button data-i="${i}" title="撤销该目录授权" style="border:1px solid var(--hairline);background:var(--surface);color:var(--muted);border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">撤销</button>`;
     row.querySelector("button").addEventListener("click",()=>{
-      _secPaths.splice(i,1);renderSecPaths(_secPaths);
-      fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({"security.allowed_paths":_secPaths})}).then(()=>toast("已撤销"));
+      updateSecurityPaths(_secPaths.filter((_,idx)=>idx!==i),()=>toast("已撤销"));
     });
     el.appendChild(row);
   });
@@ -1393,9 +1427,7 @@ $("secPathAdd").addEventListener("click",()=>{
   const v=($("secPathInput").value||"").trim();
   if(!v){return;}
   if(_secPaths.includes(v)){toast("该目录已在授权列表");return;}
-  _secPaths.push(v);renderSecPaths(_secPaths);$("secPathInput").value="";
-  fetch("/api/employee/config",{method:"PATCH",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({"security.allowed_paths":_secPaths})}).then(()=>toast("已授权（立即生效）"));
+  updateSecurityPaths([..._secPaths,v],()=>{$("secPathInput").value="";toast("已授权（立即生效）");});
 });
 /* 配色/主题启动链（2026-11-10 修"侧边栏黑/配置白"——同族坑：localStorage 残留
    +config 补拉失败静默保留旧值）：
@@ -1445,7 +1477,7 @@ async function initSettingsPanel(){
     document.querySelector('.sysnavitem[data-sp="general"]').classList.add("on");
     document.querySelectorAll(".syspage").forEach(pg=>pg.style.display=pg.dataset.sp==="general"?"":"none");
   }
-  $("sysFoot").style.display="";
+  syncSysFoot((document.querySelector(".sysnavitem.on")||{}).dataset?document.querySelector(".sysnavitem.on").dataset.sp:"general");
   try{
     const vp=await refreshSysPanel();
     if(vp){$("vpSw").checked=!!vp.enabled;renderVpList(vp.speakers||[]);}
@@ -1511,6 +1543,10 @@ async function initSettingsPanel(){
 if(!window.parent||window.parent===window)setTimeout(initSettingsPanel,500);   // 独立打开兜底
 
 $("sysClose").addEventListener("click",()=>parent.postMessage({type:"dl-settings-close",theme:(document.documentElement.dataset.theme||""),accent:(document.documentElement.dataset.accent||"blue")},"*"));   // 关闭走父桥（携带面板终值，父页免竞态重拉 2026-11-09 R2）
+function syncSysFoot(sp){
+  $("sysFoot").style.display=(sp==="voice"||sp==="security")?"":"none";
+  $("sysSave").textContent=sp==="voice"?"保存语音设置":sp==="security"?"保存授权档位":"保存设置";
+}
 $("sysSave").addEventListener("click",async()=>{
   const msg=$("sysMsg");msg.textContent="保存中…";
   const iid=selId||(instances[0]||{}).id;
@@ -1787,43 +1823,60 @@ function renderProvList(){
     const refs=_provRefs[p.id]||[];const open=!!_provOpen[p.id];
     const rows=(p.models||[]).map(m=>{
       const isSysRow=(p.id===sysPid&&m.id===sysMid);
-      const nm=esc(m.name||m.id);
-      const idTag=m.name?` <span class="skscope">${esc(m.id)}</span>`:"";
-      const star=isSysRow?'<span style="color:var(--acc);font-size:13px" title="系统默认（这家+这个型号）">★</span>'
-        :`<button data-m-def="${esc(p.id)}" data-mid="${esc(m.id)}" title="设为系统默认（这家+这个型号）" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:0 2px">☆</button>`;
-      return `<div class="trow" style="padding:5px 8px">
-        <span class="ti" style="min-width:0">${star} <span data-mname="${esc(p.id)}" data-mid="${esc(m.id)}">${nm}</span>${idTag}</span>
-        <span style="display:flex;gap:8px;align-items:center;flex:none">
-          <label style="display:flex;gap:3px;align-items:center;font-size:10.5px;color:var(--muted);flex:none;cursor:pointer" title="标识为存在视觉"><input type="checkbox" data-m-vis="${esc(p.id)}" data-mid="${esc(m.id)}"${m.vision?" checked":""}>视觉</label>
+      const nm=esc(m.name||m.id), mid=esc(m.id), pid=esc(p.id);
+      const idLine=m.name&&m.name!==m.id? `<code class="model-id">${mid}</code>` : "";
+      const setDefault=isSysRow?"":mrowBtn("data-m-def",p.id,m.id,"设为系统默认");
+      return `<div class="model-line">
+        <div class="model-main"><div class="model-title"><span data-mname="${pid}" data-mid="${mid}">${nm}</span>${isSysRow?'<span class="model-default">系统默认</span>':''}</div>${idLine}</div>
+        <label class="model-vision"><input type="checkbox" data-m-vis="${pid}" data-mid="${mid}"${m.vision?" checked":""}>视觉</label>
+        <span class="model-actions">${setDefault}
           ${mrowBtn("data-m-ren",p.id,m.id,"改名")}
           ${mrowBtn("data-m-test",p.id,m.id,"测试")}
-          ${isSysRow?"":`<button class="dangerBtn" data-m-del="${esc(p.id)}" data-mid="${esc(m.id)}" style="padding:2px 8px;font-size:10.5px">删</button>`}
-        </span></div>`;}).join("");
-    return `<div style="border:1px solid var(--hairline);border-radius:10px;padding:8px 10px;margin-bottom:8px${p.id===sysPid?";border-color:color-mix(in srgb,var(--acc) 45%,var(--hairline))":""}">
-      <div style="display:flex;align-items:center;gap:8px">
-        <span class="ti" style="flex:1;min-width:0;cursor:pointer" data-prov-open="${esc(p.id)}">
-          <b style="font-size:12.5px">${esc(p.label||p.id)}</b> <span class="skscope">${esc(p.id)}${p.kind==="custom"?" · 自定义":""}</span>
-          <small style="display:block;color:var(--muted);font-weight:400">${esc(host)} · ${p.has_key?'<span style="color:color-mix(in srgb,var(--ok) 72%,var(--text))">Key 已存</span>':'<span style="color:var(--warn)">Key 未存</span>'}${refs.length?" · 在用："+esc(refs.join("、")):""} · ${open?"收起":"展开 "+((p.models||[]).length)+" 个模型"}</small>
+          ${isSysRow?"":`<button class="dangerBtn" data-m-del="${pid}" data-mid="${mid}">删除模型</button>`}
         </span>
-        <span style="display:flex;gap:6px;flex:none">
-          ${p.id===sysPid?`<span class="skscope" style="color:color-mix(in srgb,var(--acc) 80%,var(--text))" title="新实例与「跟随系统默认」的实例用这家+这个型号">★ 系统默认${sysMid?" · "+esc(sysMid):""}</span>`:""}
-          <button class="saveBtn" data-prov-edit="${esc(p.id)}" style="padding:3px 10px;font-size:11px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">编辑</button>
-          <button class="dangerBtn" data-prov-del="${esc(p.id)}" style="padding:3px 10px;font-size:11px">删除</button>
-        </span></div>
-      ${open?`<div style="border-top:1px solid var(--hairline);margin-top:6px;padding-top:6px">
-        ${rows||'<div class="pnote">还没有模型 · 在下面添加</div>'}
-        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;padding:5px 8px;background:color-mix(in srgb,var(--surface2) 55%,transparent);border-radius:8px">
-          <input id="addm-${esc(p.id)}" placeholder="模型 ID，如 glm-5.3-flash" style="flex:1;min-width:0">
-          <label style="display:flex;gap:4px;align-items:center;font-size:11px;color:var(--muted);flex:none"><input type="checkbox" id="addv-${esc(p.id)}">视觉</label>
-          <button class="saveBtn" data-m-add="${esc(p.id)}" style="padding:4px 12px;font-size:11px;flex:none">＋ 添加</button>
-        </div></div>`:""}
-    </div>`;}).join("");
+      </div>`;}).join("");
+    const pid=esc(p.id), name=esc(p.label||p.id);
+    return `<section class="provider-group">
+      <div class="provider-line">
+        <button class="provider-disclosure" type="button" data-prov-open="${pid}" aria-expanded="${open}">
+          <svg class="provider-chevron" aria-hidden="true" width="13" height="13" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="provider-name">${name}</span>
+          ${p.is_preview?'<span class="provider-example">示例</span>':''}
+          <span class="model-count">${(p.models||[]).length} 个模型</span>
+        </button>
+        <span class="provider-actions">
+          <button type="button" data-prov-info>查看连接信息</button>
+          <button class="saveBtn" data-prov-edit="${pid}">编辑供应商</button>
+          <button class="dangerBtn" data-prov-del="${pid}">删除供应商</button>
+        </span>
+      </div>
+      <dl class="provider-connection" hidden>
+        <dt>供应商 ID</dt><dd>${pid}</dd>
+        <dt>接口地址</dt><dd>${esc(p.base_url||host)||"未填写"}</dd>
+        <dt>API Key</dt><dd>${p.has_key?"已配置":"未配置"}</dd>
+        ${refs.length?`<dt>使用中的实例</dt><dd>${esc(refs.join("、"))}</dd>`:""}
+      </dl>
+      ${open?`<div class="provider-model-list">
+        ${rows||'<p class="pnote provider-no-models">还没有模型</p>'}
+        <div class="aligned-entry model-entry">
+          <input id="addm-${pid}" aria-label="模型 ID" placeholder="输入模型 ID，例如 chat-model">
+          <label class="model-vision"><input type="checkbox" id="addv-${pid}">视觉</label>
+          <button class="saveBtn" data-m-add="${pid}" data-add-control aria-label="添加模型" title="添加模型"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button>
+        </div>
+      </div>`:""}
+    </section>`;}).join("");
   bindProvList();
 }
 function bindProvList(){
   const el=$("provList");if(!el)return;
   el.querySelectorAll("[data-prov-open]").forEach(x=>x.addEventListener("click",()=>{
-    const pid=x.dataset.provOpen;_provOpen[pid]=!_provOpen[pid];renderProvList();}));
+    const pid=x.dataset.provOpen;_provOpen[pid]=!_provOpen[pid];renderProvList();
+    el.querySelector(`[data-prov-open="${CSS.escape(pid)}"]`)?.focus({preventScroll:true});}));
+  el.querySelectorAll('[data-prov-info]').forEach(b=>b.addEventListener('click',()=>{
+    const info=b.closest('.provider-group').querySelector('.provider-connection');
+    info.hidden=!info.hidden;b.textContent=info.hidden?'查看连接信息':'收起连接信息';
+    if(!info.hidden){info.tabIndex=-1;info.focus({preventScroll:true});}
+  }));
   el.querySelectorAll("[data-m-def]").forEach(b=>b.addEventListener("click",async()=>{
     /* ☆=把系统默认改成（这家+这个型号）：一张★，全局唯一（2026-11-11 zhp）*/
     const pid=b.dataset.mDef,mid=b.dataset.mid;b.disabled=true;
@@ -1868,7 +1921,13 @@ function bindProvList(){
   el.querySelectorAll("[data-prov-edit]").forEach(b=>b.addEventListener("click",()=>{
     const p=_provProfiles.find(x=>x.id===b.dataset.provEdit);if(!p)return;
     $("provPick").style.display="none";
-    $("provFormTitle").textContent="编辑供应商："+p.id+"（API Key 留空 = 保留已存；模型在卡内管理）";
+    $("provFormTitle").textContent="编辑供应商";
+    $("providerEditorName").textContent=p.label||p.id;$("providerEditorName").hidden=false;
+    $("providerPresetBlock").hidden=true;
+    $("providerKeyStatus").textContent=p.has_key?"已配置":"";
+    $("providerKeyNote").textContent="留空保留原有 Key。";$("providerKeyNote").hidden=!p.has_key;
+    $("provBase").placeholder="https://example.com/v1";
+    prepareProviderEditor(b.closest('.provider-actions')?.querySelector('summary')||b);
     $("provId").value=p.id;$("provId").disabled=true;
     $("provLabel").value=p.label||"";$("provBase").value=p.base_url||"";
     $("provKey").value="";$("provModel").value=p.name||"";
@@ -1888,10 +1947,16 @@ function bindProvList(){
   }));
 }
 $("provNew").addEventListener("click",()=>{
-  $("provFormTitle").textContent="新增供应商（全局一份，保存后各实例在配置抽屉选用）";
+  $("provFormTitle").textContent="新增供应商";
+  $("providerEditorName").hidden=true;
+  $("providerPresetBlock").hidden=false;
+  $("providerKeyNote").hidden=true;$("providerKeyStatus").textContent="";
+  prepareProviderEditor($("provNew"));
+  for(const id of ["provId","provLabel","provBase","provKey","provModel"])$(id).value="";
+  $("provId").disabled=false;$("provBase").placeholder="https://example.com/v1";$("provMode").value="chat_completions";
   $("provForm").dataset.editing="";$("provForm").dataset.kind="";$("provForm").dataset.preset="";
   const pick=$("provPick");pick.style.display="flex";
-  pick.innerHTML=PROV_PRESETS.map(x=>`<button class="saveBtn" data-pick="${x.pid}" style="padding:5px 12px;font-size:11.5px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">${x.label}</button>`).join("");
+  pick.innerHTML=PROV_PRESETS.map(x=>`<button class="saveBtn" data-pick="${x.pid}" aria-pressed="false" style="padding:5px 12px;font-size:11.5px;background:var(--surface);color:var(--text);border:1px solid var(--hairline)">${x.label}</button>`).join("");
   pick.querySelectorAll("[data-pick]").forEach(btn=>btn.addEventListener("click",()=>{
     const x=PROV_PRESETS.find(v=>v.pid===btn.dataset.pick);if(!x)return;
     const custom=x.pid==="custom";
@@ -1900,27 +1965,46 @@ $("provNew").addEventListener("click",()=>{
     $("provBase").value=custom?"":x.base;
     $("provBase").placeholder=custom?"https://your-endpoint/v1":"预填官方地址，可改";
     $("provMode").value=x.mode;$("provKey").value="";$("provModel").value="";
-    pick.querySelectorAll("[data-pick]").forEach(c=>c.style.outline="");
-    btn.style.outline="2px solid var(--acc)";
+    pick.querySelectorAll("[data-pick]").forEach(c=>c.setAttribute("aria-pressed",String(c===btn)));
     $("provForm").dataset.kind=custom?"custom":"preset";$("provForm").dataset.preset=x.pid;
-    $("provOut").textContent="已选「"+x.label+"」——填 Key 和默认模型后保存；模型也可以保存后在卡内加。";
+    $("provOut").textContent="";
     $("provForm").hidden=false;
     $("provForm").scrollIntoView({behavior:"smooth",block:"nearest"});
-    $("provId").focus();
+    $("provLabel").focus({preventScroll:true});
   }));
-  $("provOut").textContent="先选一家（或自定义），再填下面的信息";
+  $("provOut").textContent="";
   $("provForm").hidden=false;
   $("provForm").scrollIntoView({behavior:"smooth",block:"nearest"});
 });
-$("provCancel").addEventListener("click",()=>{$("provForm").hidden=true;});
+let providerReturnFocus=null;
+function prepareProviderEditor(origin){
+  providerReturnFocus=origin;
+  $("providerAdvanced").open=false;
+  $("provForm").querySelectorAll(".fv-err").forEach(el=>el.classList.remove("fv-err"));
+  $("provOut").classList.remove("is-err");
+  requestAnimationFrame(()=>{
+    if($("provForm").hidden)return;
+    document.querySelector(".syscontent").scrollTop=0;
+    if($("provForm").dataset.editing==="1")$("provLabel").focus({preventScroll:true});
+    else $("provPick").querySelector("button")?.focus({preventScroll:true});
+  });
+}
+function closeProviderEditor(){
+  $("provForm").hidden=true;
+  const back=providerReturnFocus?.isConnected?providerReturnFocus:$("provNew");
+  back.focus({preventScroll:true});
+}
+$("provCancel").addEventListener("click",closeProviderEditor);
+$("providerBack").addEventListener("click",closeProviderEditor);
 ["provLabel","provId","provBase","provModel"].forEach(x=>{
   const el=$(x);if(el)el.addEventListener("input",()=>el.classList.remove("fv-err"));
 });
 $("provSave").addEventListener("click",async()=>{
   const iid=_provIid();if(!iid){$("provOut").textContent="暂无可用实例，无法保存";return;}
   const _fvErr=(el,msg)=>{   // 字段级错误反馈（2026-11-11 zhp"必填至少有所表示"）：标红+聚焦+滚动+红字
+    el.closest("details")?.setAttribute("open","");
     el.classList.add("fv-err");
-    $("provOut").textContent="✗ "+msg;$("provOut").classList.add("is-err");
+    $("provOut").textContent=msg;$("provOut").classList.add("is-err");
     $("provForm").scrollIntoView({behavior:"smooth",block:"center"});
     try{el.focus({preventScroll:true});}catch(e){}
   };
@@ -1929,8 +2013,8 @@ $("provSave").addEventListener("click",async()=>{
   const labelIn=($("provLabel").value||"").trim();
   const base=($("provBase").value||"").trim();
   const model=($("provModel").value||"").trim();
-  if(!labelIn){_fvErr($("provLabel"),"显示名必填——起个好认的名字，中文即可");return;}
-  if(!base){_fvErr($("provBase"),"接口地址必填——如 https://api.deepseek.com/v1");return;}
+  if(!labelIn){_fvErr($("provLabel"),"请输入显示名称。");return;}
+  if(!base){_fvErr($("provBase"),"请输入接口地址。");return;}
   // id 自动派生（2026-11-11 zhp"新增供应商失败"：中文名卡 ASCII 正则=装不了脑子）：
   // 用户没填就由显示名/预设生成 ASCII id；填了才校验
   let id=($("provId").value||"").trim();
@@ -1939,7 +2023,7 @@ $("provSave").addEventListener("click",async()=>{
       .replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,24)||"provider";
     id=stem+"-"+Math.random().toString(36).slice(2,6);
   }
-  if(!/^[A-Za-z0-9_-]{2,32}$/.test(id)){_fvErr($("provId"),"名称仅支持字母数字-_——留空就自动生成，不用自己想");return;}
+  if(!/^[A-Za-z0-9_-]{2,32}$/.test(id)){_fvErr($("provId"),"供应商 ID 须为 2–32 位字母、数字、下划线或连字符。");return;}
   const editing=$("provForm").dataset.editing==="1";
   const kind=$("provForm").dataset.kind||"preset";
   const preset=PROV_PRESETS.find(x=>x.pid===($("provForm").dataset.preset||""));
@@ -1954,15 +2038,18 @@ $("provSave").addEventListener("click",async()=>{
   try{
     const r=await fetch("/api/app/instances/"+iid+"/model/profiles",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const d=await r.json().catch(()=>({}));
-    if(d.ok){toast("已保存（全局一份，未启用）");$("provForm").hidden=true;_provOpen[id]=true;loadProviderProfiles();}
-    else $("provOut").textContent="✗ "+(d.reason||d.error||"保存失败");
+    if(d.ok){toast("已保存供应商");closeProviderEditor();_provOpen[id]=true;loadProviderProfiles();}
+    else {$("provOut").textContent=d.reason||d.error||"保存失败。";$("provOut").classList.add("is-err");}
   }catch(e){$("provOut").textContent="✗ 请求失败";}
   $("provSave").disabled=false;
 });
 $("provTest").addEventListener("click",async()=>{
   const iid=_provIid();if(!iid){$("provOut").textContent="暂无可用实例，无法测试";return;}
   const base=($("provBase").value||"").trim(),model=($("provModel").value||"").trim();
-  if(!base||!model){$("provOut").textContent="先填接口地址与默认模型再测试";return;}
+  $("provOut").classList.remove("is-err");
+  if(!base||!model){$("provOut").textContent=!base?"请输入接口地址。":"请输入用于测试的供应商默认模型 ID。";$("provOut").classList.add("is-err");
+    if(base)$("providerAdvanced").open=true;
+    $(base?"provModel":"provBase").focus();return;}
   $("provOut").textContent="测试中…";
   try{
     const body={base_url:base,name:model,api_mode:$("provMode").value};
@@ -1970,7 +2057,7 @@ $("provTest").addEventListener("click",async()=>{
     if(key)body.api_key=key;
     const r=await fetch("/api/app/instances/"+iid+"/model/test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const d=await r.json().catch(()=>({}));
-    $("provOut").textContent=d.ok?("✓ 连通正常 · "+(d.latency_ms||0)+"ms"+(d.sample?" · "+d.sample:"")):("✗ "+(d.reason||d.error||"连接失败"));
+    $("provOut").textContent=d.ok?("连接成功 · "+(d.latency_ms||0)+" ms"+(d.sample?" · "+d.sample:"")):(d.reason||d.error||"连接失败。");$("provOut").classList.toggle("is-err",!d.ok);
   }catch(e){$("provOut").textContent="✗ 请求失败";}
 });
 /* ── 辅助模型两卡（视觉/向量，2026-11-10 zhp 层级稿）：系统级
@@ -2271,7 +2358,7 @@ document.querySelectorAll(".sysnavitem").forEach(t=>t.addEventListener("click",(
   document.querySelectorAll(".sysnavitem").forEach(x=>x.classList.remove("on"));t.classList.add("on");
   const sp=t.dataset.sp;
   document.querySelectorAll(".syspage").forEach(pg=>pg.style.display=pg.dataset.sp===sp?"":"none");
-  $("sysFoot").style.display=(sp==="modules"||sp==="registry")?"none":"";
+  syncSysFoot(sp);
   if(sp==="modules"){loadEvTplPane();loadModulesPane();}
   if(sp==="computer")loadComputerPane();
   if(sp==="registry")loadRegistryPane();
@@ -2885,7 +2972,7 @@ function openModDetail(mid){
       <pre id="modLog" style="margin:0;max-height:240px;overflow:auto;font:11px/1.5 ui-monospace,Menlo,monospace;color:var(--text);background:var(--surface2);padding:8px 10px;border-radius:7px;white-space:pre-wrap;word-break:break-all">加载中…</pre></div></div>`;
   }
   h+=`<div class="modsec"><div class="modsec-h">工具与技能</div><div class="modsec-b" id="modTools"><div class="pnote">加载中…</div></div></div>`;
-  h+=`<div class="modsec"><div class="modsec-h">事件（授权书内的类型）<button class="modbtn modact" id="modAddEv">＋ 新增事件类型</button></div><div class="modsec-b">`;
+  h+=`<div class="modsec"><div class="modsec-h">事件（授权书内的类型）<button class="modbtn modact" id="modAddEv" aria-label="新增事件类型" title="新增事件类型" data-add-control><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></button></div><div class="modsec-b">`;
   if(myTypes.length){myTypes.forEach(t=>{h+=`<div class="modkv"><b style="width:auto;flex:none"><code>${escHtml(t.type_id)}</code></b><span style="margin-left:auto;color:var(--muted)">${escHtml(t.display_name||"")}</span></div>`;});}
   else{h+=`<div class="pnote">尚未在注册表中找到归属事件——添加模块时会自动注册</div>`;}
   h+=`<div class="pnote" style="margin-top:6px">网关按 payload schema 校验：越权类型 403、字段不符 422。</div></div></div>`;
@@ -3481,12 +3568,12 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
   const COPY=[
     ["主题色驱动气泡/选中态/氛围动效；在线、异常等状态色保持语义恒定。「跟随系统」读取 macOS 强调色（壳侧接线前回退星野蓝）。","主题色用在气泡、选中和背景氛围上；在线、异常这类状态色不跟着变。「跟随系统」读的是这台 Mac 的强调色（壳还没接上时先显示蓝色）。"],
     ["火山控制台拿单串 API Key（X-Api-Key 一把通吃 TTS/听写，2026-12-12 单钥匙收口）；TTS 同选 API 档共用这一把。","在火山引擎控制台拿一把 API Key，听写和语音合成都用它。下面语音输出选「API · 豆包」时，共用的就是这一把。"],
-    ["与 ASR 同一份豆包授权；音色 ID 在火山控制台「语音合成 · 音色管理」试听后填入。","和上面听写用的是同一把 Key。音色去火山引擎控制台「语音合成 › 音色管理」试听，挑好了把音色 ID 填进来。"],
+    ["音色 ID 在火山控制台的「音色管理」中查看。","和上面听写用的是同一把 Key。音色去火山引擎控制台「语音合成 › 音色管理」试听，挑好了把音色 ID 填进来。"],
     ["只有「主要用户」的声音会叫醒 TA · TA 自己的播报声由回声防护拦截","只有标成「主要用户」的声音才能叫醒 TA；TA 自己说话不会把自己叫醒"],
     ["每个声音最多记 8 份高置信样本（不同环境、语气各占一份），录得越多认得越稳。点「新增/重录」后照着屏幕上那段话自然读完即可（够 12 秒自动完成，也可随时点「读完了，完成」），注册期间 TA 不会被对话打断。","每个声音最多录 8 段样本，环境、语气各不相同才认得稳。点「新增声纹」或「重录」后，照着屏幕上那段话自然读完就行（读满 12 秒自动完成，也可以随时点「读完了，完成」）。录的时候 TA 不会被对话打断。"],
     ["关 = 所有实例的电脑控制工具集整体下线（订了也不跑）。配置全局一份，与本实例无关。","关掉后，所有实例都用不了电脑控制（订阅了也不算数）。这一项是全局的，不分实例。"],
     ["TA 可以截屏看屏幕、读窗口、移动/点击鼠标、敲键盘——执行类动作（点击/输入/按键/滚动）始终过安全档位闸（询问/锁紧档每次弹授权卡）。实例侧在实例配置里按场景工具集授予后才会拿到这些工具。","TA 可以截屏看屏幕、读窗口、移动和点击鼠标、敲键盘。点击、输入、按键、滚动这类动作都会先过「安全」页的档位：选了「询问」或「锁紧」，每次都先弹卡问你。实例还要在各自的「实例配置 › 工具」里打开这些工具，TA 才拿得到。"],
-    ["主力模型自带视觉时开启，图片直传最省事","主力模型自己能看图时就打开，图片直接发给它最省事"],
+    ["主模型支持视觉时，直接用它处理图片。","主力模型自己能看图时就打开，图片直接发给它最省事"],
     ["开启：用户发的图直接注入对话，主力模型自己看。关闭：图片不再注入，以 URL 形式随消息存在，模型自主调用 image_view 工具查看——关闭后展开的三项就是 image_view 的视觉后端。","开着：你发的图直接进对话，主力模型自己看。关掉：图不直接进去，TA 需要时自己调用看图工具（image_view）去看；下面三项就是这个工具用的接口、型号和 Key。"],
     ["装完各实例可在配置抽屉订阅 · 外来内容未经审查，skill_view 阅读时留意可疑指令","装好以后，各实例在「实例配置 › 技能」里订阅。第三方的技能没经过审查，看里面内容时留意可疑的指令"],
     ["上方列表=全量技能目录（内置 + 已注册）。zip 内需含 SKILL.md（frontmatter name 定名），≤2MB。删除需点两次确认。内置技能启停在实例配置抽屉。","上面是全部技能：内置的，加上你自己注册的。上传的 zip 里要有 SKILL.md（名字以文件开头的 name 为准），不超过 2MB。删除要点两次。内置技能的开和关在「实例配置 › 技能」里。"],
@@ -3645,9 +3732,9 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
   const page=document.querySelector('.syspage[data-sp="registry"]'),title=page&&page.querySelector(':scope > div[style*="margin-bottom:10px"] > div:first-child');
   if(page&&title&&$id("regToolNew")){
     const btn=document.createElement("button");btn.id="v2RegNew";btn.type="button";
-    btn.innerHTML='＋ <span></span> <svg class="v2-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+    btn.setAttribute('data-add-control','');
+    btn.innerHTML='<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9m-4.5-4.5h9" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>';
     title.appendChild(btn);
-    const lbl=btn.querySelector("span"),caret=btn.querySelector("svg");
     const menu=document.createElement("div");menu.id="v2Menu";document.body.appendChild(menu);
     const place=()=>{
       const r=btn.getBoundingClientRect(),mw=menu.offsetWidth,mh=menu.offsetHeight;
@@ -3655,23 +3742,32 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
       let T=r.bottom+6;if(T+mh>innerHeight-8)T=Math.max(8,r.top-mh-6);
       menu.style.left=L+"px";menu.style.top=T+"px";
     };
-    const shut=()=>{menu.classList.remove("on");btn.classList.remove("v2-open");};
+    const shut=(focus=false)=>{menu.classList.remove("on");btn.classList.remove("v2-open");if(btn.hasAttribute("aria-expanded"))btn.setAttribute("aria-expanded","false");if(focus)btn.focus();};
     const sync=()=>{
       const t=page.querySelector(".ctab[data-rt].sel"),k=t?t.dataset.rt:"skills",cfg=REG[k]||REG.skills;
-      if(lbl.textContent!==cfg.label)lbl.textContent=cfg.label;
-      caret.style.display=cfg.more?"":"none";
+      btn.title=cfg.label;btn.setAttribute("aria-label",cfg.label);
+      for(const [attr,v] of [["aria-controls","v2Menu"],["aria-expanded","false"]])cfg.more?btn.setAttribute(attr,v):btn.removeAttribute(attr);
+      if(cfg.more)menu.setAttribute("aria-label",cfg.label);
     };
     btn.addEventListener("click",e=>{
       e.stopPropagation();
       const t=page.querySelector(".ctab[data-rt].sel"),k=t?t.dataset.rt:"skills",cfg=REG[k]||REG.skills;
       if(!cfg.more){GO[k]();return;}
       if(menu.classList.contains("on")){shut();return;}
-      menu.innerHTML=cfg.more.map(([a,b,v])=>`<div data-v="${v}">${a}<small>${b}</small></div>`).join("");
+      menu.innerHTML=cfg.more.map(([a,b,v])=>`<button type="button" data-v="${v}">${a}<small>${b}</small></button>`).join("");
       menu.querySelectorAll("[data-v]").forEach(d=>d.addEventListener("click",()=>{shut();GO[k](d.dataset.v);}));
-      menu.classList.add("on");btn.classList.add("v2-open");place();
+      menu.classList.add("on");btn.classList.add("v2-open");btn.setAttribute("aria-expanded","true");place();menu.querySelector("button")?.focus();
     });
     document.addEventListener("click",e=>{if(menu.classList.contains("on")&&!menu.contains(e.target))shut();});
-    document.addEventListener("keydown",e=>{if(e.key==="Escape"&&menu.classList.contains("on")){e.stopImmediatePropagation();shut();}},true);
+    document.addEventListener("keydown",e=>{if(e.key==="Escape"&&menu.classList.contains("on")){e.preventDefault();e.stopImmediatePropagation();shut(true);}},true);
+    menu.addEventListener("keydown",e=>{
+      if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key))return;
+      const options=[...menu.querySelectorAll("button")];if(!options.length)return;
+      const pos=options.indexOf(e.target), n=options.length;
+      const i=e.key==="Home"?0:e.key==="End"?n-1:(pos+(e.key==="ArrowDown"?1:-1)+n)%n;
+      e.preventDefault();options[i].focus();
+    });
+    menu.addEventListener("focusout",e=>{if(e.relatedTarget&&!menu.contains(e.relatedTarget)&&e.relatedTarget!==btn)shut()});
     window.addEventListener("resize",()=>{if(menu.classList.contains("on"))place();});
     document.querySelectorAll(".ctab[data-rt]").forEach(t=>{
       t.addEventListener("click",()=>{shut();sync();});
@@ -3942,6 +4038,687 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
   }
 })();
 
+</script>
+
+<style id="dl-paper-settings">
+/* ═══ 系统设置 · 纸面皮肤层（2026-12-23）═══
+   取自 GPT 原型对系统设置页的改稿：左侧导航带图标、内容一栏 680 居中、分区用发丝线、
+   「标签在上、输入在下」的竖排字段、33×19 开关；底栏只在该保存的两页出现。
+   色板不用原型预览自己的米色，改成和主窗口「一张纸面」同一套（见 index.html 皮肤层）。 */
+:root{
+ --bg:#f8f6f0;--surface:#f8f6f0;--surface2:#eeece5;
+ --text:#252622;--muted:#65655d;--hairline:#dddad2;
+ --pref-card:#fdfaf4;--pref-field:#fffdf9;--pref-stroke:#2a282022;
+ --pref-hover:#2a282010;--pref-active:#2a28201a;--pref-glint:#fffefabc;
+ --pref-ring:color-mix(in srgb,var(--acc) 32%,transparent);--panel:var(--pref-card);
+}
+:root[data-theme="dark"]{
+ --bg:#242423;--surface:#242423;--surface2:#333330;
+ --text:#eeede8;--muted:#aaa89e;--hairline:#444440;
+ --pref-card:#2d2c2a;--pref-field:#282726;--pref-stroke:#f4efe429;
+ --pref-hover:#f4efe414;--pref-active:#f4efe41f;--pref-glint:#ffffff0a;
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){
+ --bg:#242423;--surface:#242423;--surface2:#333330;--text:#eeede8;--muted:#aaa89e;--hairline:#444440;
+ --pref-card:#2d2c2a;--pref-field:#282726;--pref-stroke:#f4efe429;
+ --pref-hover:#f4efe414;--pref-active:#f4efe41f;--pref-glint:#ffffff0a;
+}}
+.syscard{background:linear-gradient(150deg,var(--pref-glint),transparent 42%),var(--surface)}
+.syshead{gap:9px;min-height:54px;box-sizing:border-box;padding:9px 17px 9px 22px;background:transparent}
+.pref-title{font-size:14px;font-weight:650;letter-spacing:.02em}
+.pref-icon{width:17px;height:17px;flex:0 0 17px;opacity:.82}
+.syshead>.pref-icon{color:var(--muted)}
+.syshead .dclose{margin:0;width:34px;height:34px;border-radius:9px}
+.syshead .dclose:hover{background:var(--pref-hover);color:var(--text)}
+.sysnav{position:relative;isolation:isolate;width:178px;box-sizing:border-box;padding:20px 12px;border:0;background:transparent;gap:4px}
+.sysnav::after{content:"";position:absolute;inset:12px 0 12px auto;width:1px;background:linear-gradient(transparent,var(--hairline) 12%,var(--hairline) 88%,transparent);pointer-events:none}
+.sysnavitem{position:relative;display:flex;align-items:center;gap:10px;min-height:37px;padding:7px 10px;border-radius:8px;white-space:nowrap;margin:0}
+.sysnavitem:hover{color:var(--text);background:var(--pref-hover)}
+.sysnavitem.on{color:var(--text);background:var(--pref-active);font-weight:650}
+.sysnavitem.on::before{content:"";position:absolute;inset:11px auto 11px 0;width:2px;border-radius:3px;background:color-mix(in srgb,var(--acc) 72%,var(--muted))}
+.syscontent{background:transparent;padding:23px clamp(18px,4vw,40px) 34px;scrollbar-width:thin;scroll-padding:12px}
+.syspage{width:100%;max-width:680px;margin-inline:auto;box-sizing:border-box}
+.syspage>.v2-ptitle,.syspage>.secname.v2-ptitle,#sysModules>div:first-child>div:first-child{
+ font-size:clamp(20px,3vw,25px) !important;font-weight:650 !important;line-height:1.22;letter-spacing:-.025em;
+}
+.syspage>.v2-ptitle,.syspage>.secname.v2-ptitle{margin:0 0 20px}
+#sysModules>div:first-child{flex-wrap:wrap;row-gap:9px}
+.syspage .secname:not(.v2-ptitle),.syspage .v2-cap{margin-top:22px;color:var(--text);font-weight:650}
+.syspage>.v2-ptitle+.secname,.syspage>.v2-ptitle+.v2-cap{margin-top:0}
+.syspage .card,.syspage .card+.card,.syspage .secname+.card,.syspage>div:first-child+.card,
+#evTplList,#modEvWrap>#modEvTable,#modWrap>#modList,.syspage .modsec-b{
+ background:var(--pref-card);border-color:var(--pref-stroke);border-radius:11px;
+ box-shadow:0 1px 1px #1d160a06,inset 0 1px 0 var(--pref-glint);
+}
+.syspage .card:not(details){padding:3px 15px 6px}
+.syspage .card .trow{min-height:34px;align-items:center;box-sizing:border-box}
+.syspage .card .trow .ti{font-size:13px;line-height:1.5}
+.syspage .pnote{line-height:1.55;text-wrap:pretty}
+.syspage .v2-sub{letter-spacing:.02em}
+.syspage input:not([type=radio]):not([type=checkbox]):not([type=range]):not([type=file]),.syspage select,.syspage textarea{
+ background:var(--pref-field);border-color:var(--pref-stroke);border-radius:7px
+}
+.syspage input:not([type=radio]):not([type=checkbox]):not([type=range]):not([type=file]):focus,.syspage select:focus,.syspage textarea:focus{
+ border-color:color-mix(in srgb,var(--acc) 53%,var(--pref-stroke));box-shadow:0 0 0 2px var(--pref-ring)
+}
+.syspage input:not([type=radio]):not([type=checkbox]):not([type=range]):not([type=file]),.syspage select{min-height:32px}
+.syspage input[type=checkbox]{accent-color:var(--acc)}
+.syspage .dl-seg,#sysModules .v2-seg{background:var(--surface2);border-color:var(--pref-stroke);padding:3px;gap:2px}
+.syspage .dl-seg span{padding:5px 10px}
+#sysModules .v2-seg .ctab.sel{background:var(--pref-card);color:var(--text);box-shadow:0 1px 3px #1d160a20}
+.syspage .saveBtn{min-height:28px;border-radius:7px}
+#provNew{min-height:32px}
+#provForm{background:color-mix(in srgb,var(--surface) 60%,var(--pref-card));padding:14px !important}
+:where(button,summary):focus-visible, .syspage label:has(input:focus-visible){outline:2px solid var(--pref-ring);outline-offset:2px}
+@media(max-width:650px){
+ .sysnav{width:132px;padding-inline:7px}.sysnavitem{gap:6px;padding-inline:7px}.syscontent{padding-inline:17px}
+ .syspage .fvrow:has(label .pnote){flex-wrap:wrap}
+ .syspage .fvrow:has(label .pnote) label{white-space:normal;min-width:0}
+}
+@media(max-width:490px){
+ .sysbody{flex-direction:column}.sysnav{flex-direction:row;width:100%;overflow-x:auto;overflow-y:hidden;align-items:center;padding:7px 10px;border-bottom:1px solid var(--hairline);scrollbar-width:thin}.sysnav::after{display:none}
+ .sysnavitem{flex:none;min-height:33px;padding:5px 8px}.sysnavitem.on::before{inset:auto 9px 0;width:auto;height:2px}
+ .syshead{padding-inline:13px}.syscontent{padding:16px 12px 24px}.syspage .card:not(details){padding-inline:9px}
+ .syspage .trow{flex-wrap:wrap}.syspage .fvrow{align-items:start}
+ .syspage .fvrow label{width:80px}.syspage .dl-seg span{padding-inline:6px}
+ #provList>div>div:first-child{flex-wrap:wrap}
+}
+ .syscontent,.sysnav{scrollbar-color:color-mix(in srgb,var(--muted) 55%,transparent) transparent;scrollbar-width:thin}
+/* 引擎选择：标题一行、分段按钮一行靠左；分段按钮=灰轨+浮起的白片（同主题三态那排） */
+.engine-grid .engine-field{flex-wrap:wrap;row-gap:7px}
+.engine-grid .engine-field>.engine-label{flex:1 0 100%}
+/* 原规则 .syspage .trow>.dl-seg{margin-left:auto} 把它推到最右、而且写在后面；这里用高一级的选择器压回去 */
+.syspage .engine-grid .engine-field>.dl-seg{margin:0;justify-self:start}
+.syspage .dl-seg input:checked+span{background:var(--pref-card);color:var(--text);box-shadow:0 1px 3px #1d160a26}
+.syspage .dl-seg .segsub{background:var(--pref-hover);color:var(--muted);font-size:10.5px;line-height:15px}
+.syspage .dl-seg input:checked+span .segsub{color:var(--ui-accent-label);background:var(--ui-accent-tint)}
+/* 页头：原型里是它自己的预览角标把关闭键顶到最右的；角标不拿，关闭键得自己靠右 */
+.syshead>#sysClose{margin-left:auto}
+</style>
+<style id="settings-page-polish">
+/* Page-specific reading order and component states. */
+.syspage[data-sp="registry"] .rghead{display:none}
+.syspage[data-sp="registry"]>div:first-child>div:first-child{font-size:24px !important;line-height:1.25}
+.syspage[data-sp="registry"]>div:first-child{margin-bottom:13px !important}
+.syspage[data-sp="registry"]>.cfgtabs,#sysModules .v2-seg{
+ width:fit-content;max-width:100%;flex-wrap:wrap;align-items:center;gap:3px;
+ background:var(--surface2);border:1px solid var(--pref-stroke);padding:3px;border-radius:9px
+}
+.syspage[data-sp="registry"]>.cfgtabs>.ctab,#sysModules .v2-seg>.ctab{min-height:34px}
+.syspage[data-sp="registry"]>.cfgtabs>.ctab.sel{background:var(--pref-card);color:var(--text)}
+.syspage[data-sp="registry"]>.cfgtabs>.ctab::after{opacity:.5}
+.syspage[data-sp="registry"] .sklist>.pnote:only-child,#modList>.pnote:only-child,#evTplList>.pnote:only-child{
+ display:block;padding:17px 15px;margin:3px 0 0;border:1px solid var(--pref-stroke);
+ border-radius:9px;color:var(--muted);background:var(--pref-card);font-size:12px;line-height:1.55
+}
+#modList:has(>.pnote:only-child),#evTplList:has(>.pnote:only-child){background:none;box-shadow:none;padding:0;border:0}
+#tokDetail:has(>.mutedNote:only-child){border:0;box-shadow:none;background:none;padding:0 2px !important;margin-top:6px}
+#provForm:not([hidden]){
+ border:0 !important;border-top:1px solid var(--pref-stroke) !important;
+ border-radius:0 !important;margin:8px 0 0 !important;padding:15px 0 6px !important;
+ background:none;
+}
+#provFormTitle{font-size:14px;font-weight:650;color:var(--text)}
+#provPick{gap:5px !important;padding-bottom:9px}
+#provPick .saveBtn{background:var(--pref-field) !important;border-color:var(--pref-stroke) !important}
+#provPick .saveBtn:hover{background:var(--pref-hover) !important}
+#provList>div{border-left:0 !important;padding-left:9px !important}
+#provList>div>div:first-child{row-gap:7px}
+#sysModules .v2-fold{padding:12px 2px}
+#sysModules .v2-fold:hover{color:var(--acc)}
+.syspage[data-sp="computer"] .trow span:has(>[data-cp-tcc]),.syspage[data-sp="computer"] .trow span:has(>[data-cp-sc]){flex-wrap:wrap;justify-content:flex-end;gap:5px}
+.syspage[data-sp="security"] #secPathAdd{white-space:nowrap;min-height:32px}
+.syspage[data-sp="security"] #secPathInput{min-width:0}
+.sysfoot{background:var(--surface);padding-inline:19px}
+#sysMsg:not(:empty){font-size:12px;line-height:1.45}
+.rgmodal,#modModalBox,#v2Menu{background:var(--pref-card);border-color:var(--pref-stroke)}
+.rgmodal-head{padding:13px 17px;border-bottom:1px solid var(--hairline)}
+.rgmodal-title{font-size:16px}
+.rgmodal-body{padding:15px 17px}
+.rgmodal-x{border:0;border-radius:8px;width:34px;height:34px}
+.rgmodal-x:hover{background:var(--pref-hover)}
+.rgmodal input,.rgmodal select,.rgmodal textarea{background:var(--pref-field);border-color:var(--pref-stroke)}
+@media(max-width:520px){
+ #provList>div>div:first-child{flex-wrap:wrap}
+ .syspage .review-intro{margin-bottom:13px}
+ .syspage[data-sp="registry"]>div:first-child>div:first-child{font-size:21px !important}
+ .rgmodal-wrap{padding:12px}
+}
+</style>
+<style id="settings-reflow-style">
+/* Reflow: same section title, aligned left labels, and one primary action per block. */
+.syspage[data-sp="voice"],.model-folio,#sysModules{--folio-gap:18px}
+.engine-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--folio-gap);margin:0 0 6px}
+.engine-grid .folio-section{display:flex;flex-direction:column;min-width:0}
+.engine-grid .folio-section>.v2-cap{margin:0 0 8px;align-items:baseline;min-height:22px}
+.engine-grid .folio-section>.card{margin:0;flex:1;padding:13px !important}
+.engine-grid .engine-field{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;align-items:stretch;min-height:0;padding:0 0 12px!important}
+.engine-grid .engine-radio-source{display:none!important}
+.engine-grid .engine-field>.engine-label,.engine-grid .fvrow>label,.voice-direct .fvrow>label,.provider-editor .fvrow>label{font-size:12px;font-weight:600;color:var(--muted);margin:0!important;width:auto!important}
+.engine-grid .engine-field select,.engine-grid .fvrow>input,.voice-direct .fvrow select,.provider-editor .fvrow>input,.provider-editor .fvrow>select{width:100%;max-width:none;min-height:36px;box-sizing:border-box}
+.engine-grid .fvrow,.voice-direct .fvrow,.provider-editor .fvrow{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;margin:0 0 8px}
+.engine-grid [data-asr],.engine-grid [data-tts]{padding:0;border:0!important}
+.engine-grid [data-asr]>.trow,.engine-grid [data-tts]>.trow{align-items:flex-start;flex-wrap:wrap;padding:4px 0}
+.engine-grid [data-asr] .trow>.ti,.engine-grid [data-tts] .trow>.ti{flex:1 0 100%;width:100%;font-size:12px;font-weight:500}
+.engine-grid [data-asr] .trow>span:last-child,.engine-grid [data-tts] .trow>span:last-child{margin:0;flex-wrap:wrap}
+.engine-grid .pnote{margin:6px 0 0!important}
+.voice-direct .fvrow{max-width:300px;margin-block:8px!important}
+.syspage[data-sp="voice"]>.v2-cap{margin-top:20px}
+.syspage[data-sp="voice"] .ckey{font-size:10.5px!important;font-weight:500;padding:1px 6px;border-radius:5px;background:var(--pref-hover);color:var(--muted);margin-left:5px!important}
+.model-folio .provider-legend{min-height:34px;margin-block:0 8px}
+.model-folio .provider-legend .cardtitle,.model-folio .v2-cap>.cardtitle{font-size:14px;}
+#provList>.folio-provider-row{padding:0!important;box-shadow:none!important}
+#provList>.folio-provider-row>div.folio-provider-header{display:grid!important;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:10px;padding:9px 0}
+.folio-provider-header .folio-provider{position:relative;display:block;border-radius:7px;padding:7px 18px 7px 27px;overflow-wrap:anywhere;cursor:pointer}
+.folio-provider-header .folio-provider:hover{background:var(--pref-hover)}
+.folio-provider b{display:inline-block;font-size:15px!important;line-height:1.4}
+.folio-provider>small{margin-top:5px!important;line-height:1.55!important}
+.folio-provider .provider-arrow{position:absolute;top:13px;left:8px;width:6px;height:6px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);pointer-events:none}
+.folio-provider[aria-expanded="true"] .provider-arrow{transform:rotate(45deg)}
+.folio-provider .provider-status{margin-top:6px;display:flex;flex-wrap:wrap}
+.folio-provider .provider-status span{background:var(--pref-hover);border:0}
+#provList .provider-actions{align-items:center;gap:3px!important;padding-top:4px}
+#provList .provider-actions .saveBtn,#provList .provider-actions .dangerBtn{border:0!important;background:transparent!important}
+#provList .provider-actions button:hover{background:var(--pref-hover)!important}
+#provList .provider-actions .dangerBtn{color:var(--muted)}
+#provList .provider-actions .dangerBtn:hover{color:var(--danger)}
+#provList .provider-models{margin:0 0 10px!important;padding:4px 10px 10px!important;background:var(--pref-hover);border:0!important;border-radius:8px}
+#provList .provider-models .trow{flex-wrap:wrap}
+#provList .provider-models .trow .ti{overflow-wrap:anywhere}
+.provider-hint{padding-inline:8px}
+#provForm.provider-editor:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px 14px;padding:16px 8px 8px!important}
+.provider-editor>:not(.fvrow),.provider-editor .fvrow:has(#provBase){grid-column:1/-1}
+.provider-editor .fvrow{margin:0!important}
+.provider-editor #provPick{padding-bottom:4px}
+#sysModules .events-head{margin-bottom:17px!important}
+#sysModules .events-head>div:first-child>.pnote{display:none}
+#sysModules .events-tabs.v2-seg{display:flex;width:100%;background:none;border:0;border-bottom:1px solid var(--pref-stroke);border-radius:0;padding:0;gap:18px;margin-bottom:19px!important}
+#sysModules .events-tabs.v2-seg .ctab{position:relative;border-radius:0;padding:5px 1px 9px;min-width:74px;background:none;box-shadow:none}
+#sysModules .events-tabs.v2-seg .ctab.sel{color:var(--text);background:none}
+#sysModules .events-tabs.v2-seg .ctab.sel::after{content:"";position:absolute;inset:auto 0 -1px;height:2px;background:var(--acc);border-radius:2px}
+#sysModules .events-summary{margin:5px 0 11px;font-size:12px;color:var(--muted);line-height:1.5}
+#sysModules #evTplWrap>.pnote:first-child{display:none}
+#sysModules #v2EvOwner{margin-top:14px;border:1px solid var(--pref-stroke);border-radius:9px;padding:0 12px;background:var(--pref-card)}
+#sysModules #v2EvOwner>button{font-weight:550}
+.engine-grid .card>div[data-tts]>.fvrow,.engine-grid .card>div[data-asr]>.fvrow{margin:0 0 8px}
+.engine-grid .card>div[data-tts]>.fvrow+.pnote,.engine-grid .card>div[data-asr]>.fvrow+.pnote{margin-top:4px!important}
+.model-folio .card:not(.provider-directory) .fvrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.7fr);align-items:center;gap:9px}
+.model-folio .card:not(.provider-directory) .fvrow label{width:auto!important;color:var(--muted)}
+.model-folio .card:not(.provider-directory) .fvrow input{max-width:none;width:100%;box-sizing:border-box}
+#provList .folio-provider .skscope:not(.provider-status .skscope){background:none;border:0;padding:0}
+#provList .provider-models .saveBtn,#provList .provider-models .dangerBtn{box-shadow:none}
+#sysModules .events-head .events-page-title{font-size:clamp(20px,3vw,25px)!important;font-weight:650!important;line-height:1.22;letter-spacing:-.025em}
+#sysModules #modList>.pnote:only-child,#sysModules #evTplList>.pnote:only-child{text-align:left!important}
+
+@media(max-width:685px){.engine-grid{grid-template-columns:minmax(0,1fr);gap:16px}}
+@media(max-width:530px){#provForm.provider-editor:not([hidden]){grid-template-columns:minmax(0,1fr)}#provList>.folio-provider-row>div.folio-provider-header{grid-template-columns:minmax(0,1fr)}#provList .provider-actions{padding-left:24px}}
+</style>
+<script id="dl-settings-reflow">
+(() => {
+ const go=id=>document.getElementById(id);
+ const vo=document.querySelector('.syspage[data-sp="voice"]');
+ const models=document.querySelector('.syspage[data-sp="models"]');
+ const modules=go('sysModules');
+ const section=(card,key,legend)=>{
+   const cap=card.previousElementSibling;
+   const wrap=document.createElement('section');wrap.className='folio-section '+key;wrap.setAttribute('aria-label',legend);
+   cap.before(wrap);wrap.append(cap,card);return wrap;
+ };
+ const a=go('vcAsrApiKey').closest('.card'),t=go('vcTtsVoice').closest('.card');
+ const asr=section(a,'engine-one','声音转写'),tts=section(t,'engine-two','声音输出');
+ const engines=document.createElement('div');engines.className='engine-grid';asr.before(engines);engines.append(asr,tts);
+ for(const name of ["asrSeg","ttsSeg"]){
+   const inputs=Array.from(vo.querySelectorAll('input[name="'+name+'"]'));
+   const row=inputs[0].closest('.trow');
+   row.classList.add('engine-field');
+   const title=row.querySelector('.ti');const label=document.createElement('span');
+   label.className='engine-label';label.textContent=name==='asrSeg'?'转写引擎':'输出引擎';
+   title.replaceWith(label);
+ }
+ go('vcBargeScope').closest('.card').classList.add('voice-direct');
+ vo.querySelectorAll('.fvrow').forEach(row=>{const l=row.querySelector(':scope > label');const c=row.querySelector(':scope > input,:scope > select');if(l&&c?.id)l.htmlFor=c.id;});
+ models.classList.add('model-folio');
+ const plist=go('provList'), form=go('provForm'), pc=plist.closest('.card'), cap=pc.previousElementSibling;
+ pc.classList.add('provider-directory');cap.classList.add('provider-legend');
+ form.classList.add('provider-editor');
+ form.querySelectorAll('.fvrow').forEach(row=>{const l=row.querySelector(':scope > label'),c=row.querySelector(':scope > input,:scope > select');if(l&&c?.id)l.htmlFor=c.id;});
+ const providerHint=pc.querySelector(':scope > .pnote:last-child');if(providerHint)providerHint.classList.add('provider-hint');
+ const mh=modules.firstElementChild;mh.classList.add('events-head');
+ mh.querySelector('div > div:first-child')?.classList.add('events-page-title');
+ const tabs=mh.querySelector('.v2-seg');if(tabs){mh.after(tabs);tabs.classList.add('events-tabs');}
+})();
+</script>
+<style id="ux-system-polish">
+/* Shared settings layout: title / optional tabs / section / control. */
+.syscontent{--section-line:var(--pref-stroke);--field-span:min(100%,410px)}
+.syspage .folio-tabs{display:flex;align-items:center;gap:20px;width:100%;padding:0!important;margin:0 0 18px!important;border:0!important;border-bottom:1px solid var(--section-line)!important;background:none!important;border-radius:0!important}
+.syspage .folio-tabs .ctab{position:relative;flex:none;background:none!important;box-shadow:none!important;border:0!important;border-radius:0;min-height:36px;padding:4px 2px 9px!important;color:var(--muted)}
+.syspage .folio-tabs .ctab.sel{color:var(--text)!important;font-weight:650}
+.syspage .folio-tabs .ctab.sel::before{content:"";position:absolute;inset:auto 0 -1px;height:2px;border-radius:2px;background:var(--acc)}
+.syspage .folio-tabs .ctab::after{display:none}
+.syspage .folio-context{font-size:12px;color:var(--muted);line-height:1.55;margin:0 0 12px}
+.syspage .folio-heading{display:flex;align-items:center;gap:7px;font-size:14px;font-weight:640;margin:0 0 6px}
+.syspage .folio-heading .ckey{font-size:11px;margin-left:4px!important}
+.syspage[data-sp=voice] .engine-grid{display:block;margin:0}
+.syspage[data-sp=voice] .engine-grid .folio-section>.card,.syspage[data-sp=voice]>.card{
+ border:0;border-radius:0;background:none;box-shadow:none;margin:0;padding:0 0 14px!important;
+}
+.syspage[data-sp=voice] .engine-grid .folio-section,.syspage[data-sp=voice]>.v2-cap,.syspage[data-sp=voice]>.secname:not(.v2-ptitle){
+ border-top:1px solid var(--section-line);padding-top:15px;margin-top:12px;
+}
+.syspage[data-sp=voice] .engine-grid .folio-section>.v2-cap{margin:0 0 9px}
+.engine-grid .engine-field,.engine-grid .fvrow,.voice-direct .fvrow{width:var(--field-span);max-width:none}
+.engine-grid .engine-field{padding-bottom:9px!important}
+.engine-grid [data-asr],.engine-grid [data-tts]{width:var(--field-span)}
+.syspage[data-sp=voice]>.card>.trow{padding-inline:0}
+.syspage[data-sp=voice]>.card>.trow+.trow{border-top-color:var(--hairline)}
+.syspage .scope-note{font-size:12px;color:var(--muted);margin:1px 0 12px;line-height:1.55}
+.model-folio .model-panel{min-width:0}
+.model-folio .model-panel[hidden]{display:none!important}
+.model-folio .model-panel>.v2-cap{margin-top:0}
+.model-folio .provider-directory{border:0!important;box-shadow:none!important;background:none!important;padding:0!important}
+#provList .folio-provider-row+.folio-provider-row{border-top:1px solid var(--section-line)!important}
+#provList .folio-provider-row{border-bottom:1px solid var(--section-line)!important}
+#provList .folio-provider-header .folio-provider{padding-right:9px}
+.folio-provider>.provider-detail{display:none}
+.folio-provider[aria-expanded=true]>.provider-detail{display:block}
+.provider-key-state{font-size:11px;color:var(--muted);margin-left:8px}
+.provider-menu{position:relative;flex:none}
+.provider-menu>summary,.model-submenu>summary{list-style:none;cursor:pointer;min-width:33px;min-height:30px;display:grid;place-items:center;border-radius:6px;color:var(--muted)}
+.provider-menu>summary::-webkit-details-marker,.model-submenu>summary::-webkit-details-marker{display:none}
+.provider-menu[open]>summary,.provider-menu>summary:hover,.model-submenu[open]>summary,.model-submenu>summary:hover{background:var(--pref-hover);color:var(--text)}
+.provider-menu .row-menu,.model-submenu .row-menu{position:absolute;z-index:5;inset:100% 0 auto auto;background:var(--pref-card);border:1px solid var(--pref-stroke);border-radius:8px;padding:4px;min-width:94px;box-shadow:0 7px 19px #17120b26}
+#provList .row-menu button{display:block;width:100%;text-align:left;border:0!important;background:none!important;white-space:nowrap}
+#provList .row-menu button:hover{background:var(--pref-hover)!important}
+.model-submenu{position:relative}
+#provList .provider-models{background:none;border-radius:0;padding:3px 3px 8px 22px!important}
+#provList .provider-models .trow{border-top:1px solid var(--hairline)}
+#sysModules .folio-events-title,#sysModules .folio-events-title>.v2-info{font-size:clamp(21px,3vw,25px)!important;line-height:1.22!important;font-weight:650!important;color:var(--text);margin:0}
+#sysModules .events-head{margin-bottom:12px!important}
+#sysModules #modList>.pnote:only-child,#sysModules #evTplList>.pnote:only-child,.syspage[data-sp=registry] .sklist>.pnote:only-child{border:0;box-shadow:none;background:var(--pref-hover);padding:12px 14px}
+#sysModules #v2EvOwner{background:transparent}
+@media(max-width:490px){.syspage .folio-tabs{gap:12px;padding-inline:3px!important;flex-wrap:wrap}.model-folio .provider-legend{gap:5px}}
+.syspage button.secondary-permission{background:transparent!important;color:var(--text)!important;border:1px solid var(--pref-stroke)!important}
+.provider-menu:not([open]) .row-menu,.model-submenu:not([open]) .row-menu{display:none}
+</style>
+<script id="ux-system-polish-script">
+(() => {
+ const g=id=>document.getElementById(id);
+ const p=k=>document.querySelector('.syspage[data-sp="'+k+'"]');
+ const make=(tag,cls,text)=>{const e=document.createElement(tag);e.className=cls;if(text)e.textContent=text;return e};
+ const voice=p('voice');
+ const engineOut=voice.querySelector('.engine-two');
+ const cap=engineOut.querySelector('.v2-cap');
+ const ct=cap.querySelector('.cardtitle');
+ const title=ct&&[...ct.querySelectorAll('span'),ct].find(el=>[...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim()==='声音输出'));
+ if(title)[...title.childNodes].find(n=>n.nodeType===3&&n.textContent.trim()==='声音输出').textContent='默认声音输出';
+ const scope=cap.querySelector('.ckey');if(scope)scope.textContent='系统默认';
+ const note=make('p','scope-note','实例选择「跟随系统」时，使用这里的默认声音。');
+ engineOut.querySelector('.card').prepend(note);
+ const model=p('models'), reg=p('registry'), ev=g('sysModules');
+ for(const tabs of [ev.querySelector('.events-tabs'),reg.querySelector('.cfgtabs')])tabs?.classList.add('folio-tabs');
+ const evtitle=ev.querySelector('.events-head > div > div:first-child');
+ evtitle?.classList.add('folio-events-title');
+ if(evtitle)evtitle.setAttribute('role','heading'),evtitle.setAttribute('aria-level','2');
+ const eventSub=g('modWrap').querySelector('.v2-cap');
+ if(eventSub){
+  const title=[...eventSub.childNodes].find(n=>n.nodeType===3&&n.textContent.trim()==='模块');
+  if(title)title.textContent='已接入的模块';
+ }
+ const shortenModules=()=>{const msg=g('modList').querySelector(':scope > .pnote:only-child');if(msg?.textContent.startsWith('还没有模块。')) msg.textContent='还没有接入模块。可添加本机模块目录，或手工登记。';};
+ new MutationObserver(shortenModules).observe(g('modList'),{childList:true});shortenModules();
+ const directory=model.querySelector('.provider-directory');
+ const header=model.querySelector('.provider-legend');
+ const vert=g('v2AuxSave')?.closest('.card');
+ if(directory&&header&&vert){
+  const above=vert.previousElementSibling, bar=make('nav','cfgtabs folio-tabs');bar.setAttribute('aria-label','模型与凭据分类');
+  const list=make('section','model-panel'),aux=make('section','model-panel');
+  header.before(bar,list,aux);list.append(header,directory);aux.append(above,vert);
+  for(const [target,name] of [[list,'供应商'],[aux,'辅助模型']]){
+   const b=make('button','ctab',name);b.type='button';bar.append(b);
+   b.addEventListener('click',()=>{for(const t of [list,aux])t.hidden=t!==target;for(const t of bar.children){t.classList.toggle('sel',t===b);t.setAttribute('aria-pressed',String(t===b))}p('models').closest('.syscontent').scrollTop=0;});
+  }
+  bar.firstChild.click();
+ }
+ function menu(host,cls,label,buttons){
+  const d=make('details',cls),sum=make('summary','','⋯'),items=make('div','row-menu');
+  sum.setAttribute('aria-label',label);d.append(sum,items);host.append(d);
+  items.append(...buttons);
+  items.addEventListener('click',e=>{
+    const control=e.target.closest('button');if(!control)return;
+    if(control.matches('[data-prov-del],[data-m-del]')&&control.classList.contains('arm'))return;
+    d.open=false;
+  });
+  d.addEventListener('keydown',e=>{if(e.key==='Escape'&&d.open){e.preventDefault();e.stopPropagation();d.open=false;sum.focus()}});
+ }
+ function conciseProviders(){
+  for(const row of g('provList').querySelectorAll('.provider-group:not(.provider-menu-ready)')){
+   row.classList.add('provider-menu-ready');
+   for(const [selector,style,label] of [['.provider-actions','provider-menu','供应商操作'],['.model-actions','model-submenu','模型操作']]){
+    for(const ops of row.querySelectorAll(selector))menu(ops,style,label,[...ops.querySelectorAll('button')]);
+   }
+  }
+ }
+ new MutationObserver(conciseProviders).observe(g('provList'),{childList:true});conciseProviders();
+ const notes={
+  security:'目录添加或撤销会立即生效；授权档位点「保存设置」后生效。',
+  computer:'打开系统设置后，需要在桌面应用中确认权限。',
+  voice:'录音与识别开关即时生效；引擎、音色和打断范围点「保存设置」后生效。'
+ };
+ for(const [key,text] of Object.entries(notes)){
+  const page=p(key);
+  if(key==='computer')for(const id of ['cpTccAx','cpTccScreen']){
+   const el=g(id);
+   const sync=()=>el.querySelector('button')?.classList.add('secondary-permission');
+   new MutationObserver(sync).observe(el,{childList:true});sync();
+  }
+ }
+})();
+</script>
+<style id="common-settings-tabs">
+.syscontent{scrollbar-gutter:stable}
+.syscontent .model-folio>.v2-ptitle{margin-bottom:12px}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg){
+ display:flex!important;align-items:stretch;flex-wrap:nowrap!important;gap:22px!important;box-sizing:border-box;
+ width:100%!important;max-width:none!important;min-width:0;margin:0 0 18px!important;padding:0!important;
+ border:0!important;border-radius:0!important;box-shadow:inset 0 -1px var(--pref-stroke)!important;
+ background:transparent!important;overflow-x:auto;overflow-y:hidden;scrollbar-width:none
+}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab{
+ position:relative;display:inline-flex;justify-content:center;align-items:center;flex:0 0 auto;
+ min-height:38px!important;min-width:0!important;padding:0 2px!important;margin:0;border:0!important;border-radius:0!important;
+ box-shadow:none!important;background:none!important;color:var(--muted)!important;white-space:nowrap;
+ font-size:13px!important;font-weight:500!important;line-height:1.4;
+}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab:hover{color:var(--text)!important}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab.sel{
+ color:var(--text)!important;font-weight:650!important;background:transparent!important
+}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab::after{display:none!important}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab::before{content:none!important}
+.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg)>.ctab.sel::before{
+ content:""!important;position:absolute;inset:auto 0 0;height:2px;background:var(--acc);border-radius:1px
+}
+.syscontent .syspage .unified-settings-tabs>.ctab:focus-visible{outline-offset:-2px;border-radius:5px!important}
+.syspage[data-sp="registry"] .registry-active-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:0 0 9px}
+.syspage[data-sp="registry"] .registry-active-head h3{font-size:14px;font-weight:650;margin:0;color:var(--text)}
+.syspage[data-sp="registry"] .registry-active-head #v2RegNew{height:32px}
+.syscontent .syspage[data-sp="registry"]>div:first-child>.registry-title,
+.syscontent .syspage[data-sp="registry"] .registry-title>.v2-info{font-size:clamp(21px,3vw,25px)!important;font-weight:650!important;line-height:1.22}
+.syscontent .syspage[data-sp="registry"]>div:first-child{margin-bottom:12px!important}
+@media(max-width:490px){.syscontent .syspage :is(.unified-settings-tabs,.unified-settings-tabs.folio-tabs,.unified-settings-tabs.v2-seg){gap:14px!important}}
+</style>
+<script id="common-settings-tabs-runtime">(() => {
+ const root=document.querySelector('.syscontent');
+ const reg=root.querySelector('.syspage[data-sp="registry"]');
+ const evt=root.querySelector('#sysModules .events-tabs');
+ const mod=root.querySelector('.model-folio .folio-tabs');
+ const rbar=reg.querySelector('.cfgtabs');
+ const groups=[[reg,rbar,'能力注册'],[evt.closest('.syspage'),evt,'事件与模块'],[mod.closest('.syspage'),mod,'模型与凭据']];
+ const regHead=reg.querySelector(':scope > div:first-child > div:first-child');
+ regHead.classList.add('registry-title');
+ const section=document.createElement('div'); section.className='registry-active-head';
+ const label=document.createElement('h3');
+ const action=document.getElementById('v2RegNew');
+ if(action){section.append(label,action);rbar.after(section)}
+ const labels={skills:'技能目录',tools:'自定义工具',mcp:'MCP 服务',clis:'CLI 目录'};
+ for(const [page,bar,name] of groups){
+   bar.classList.add('unified-settings-tabs');bar.setAttribute('role','tablist');bar.setAttribute('aria-label',name);
+   const tabs=[...bar.querySelectorAll(':scope > .ctab')];
+   const sync=()=>{
+     const active=tabs.find(b=>b.classList.contains('sel'))||tabs[0];
+     for(const b of tabs){b.setAttribute('role','tab');b.tabIndex=b===active?0:-1;b.setAttribute('aria-selected',String(b===active));}
+     if(page===reg) label.textContent=labels[active.dataset.rt]||'能力目录';
+   };
+   bar.addEventListener('click',e=>{ if(tabs.includes(e.target.closest('button'))){sync();root.scrollTop=0;} });
+   bar.addEventListener('keydown',e=>{
+     const at=tabs.indexOf(e.target);if(at<0)return;
+     const offset={ArrowLeft:-1,ArrowRight:1};
+     let idx=e.key==='Home'?0:e.key==='End'?tabs.length-1:e.key in offset?(at+offset[e.key]+tabs.length)%tabs.length:-1;
+     if(idx<0)return;
+     e.preventDefault();tabs[idx].click();tabs[idx].focus();
+   });
+   new MutationObserver(sync).observe(bar,{subtree:true,attributes:true,attributeFilter:['class']});
+   sync();
+ }
+})();
+</script>
+<style id="settings-form-audit">
+.syscontent :is(#tokStats,#tokDetail)[hidden]{display:none!important}
+.syscontent .model-folio .model-entry{grid-template-columns:minmax(0,1fr) auto auto;margin:8px 0 0}
+.syscontent .model-folio .model-entry>label{white-space:nowrap}
+.syscontent .model-folio #provList .model-entry>button[data-m-add]{height:36px!important;min-height:36px!important;padding:0 12px!important}
+.syscontent .model-folio .aligned-entry>input,.syscontent .syspage .aligned-entry>input{max-width:none}
+.rgmodal-wrap .fvrow{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:5px;margin:0 0 12px}
+.rgmodal-wrap .fvrow>label{width:auto;font-size:12px}
+.rgmodal-wrap .fvrow :is(input:not([type=checkbox]),textarea,select){width:100%;min-width:0;max-width:none;box-sizing:border-box}
+
+.syscontent .security-form{display:grid;gap:7px}
+.syscontent .security-form :is(label,.security-label){color:var(--text);font-size:13px;font-weight:620;line-height:1.4}
+.syscontent .security-form #secPolicy{width:100%;max-width:none;height:36px;box-sizing:border-box;padding-inline:9px}
+.syscontent .security-form #secWsPath{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.syscontent .clean-hint{color:var(--muted);font-size:12px;line-height:1.55;margin:0}
+.syscontent #secPolicy+.clean-hint,.syscontent .security-form+.clean-hint{margin-top:7px}
+.syscontent .security-rule{height:1px;background:var(--hairline);margin-block:17px}
+.syscontent .syspage[data-sp="security"]>.card{padding-block:12px 16px}
+.syscontent .security-form #secPaths{margin:0;padding:0;min-height:0;border:0;background:transparent}
+.syscontent .security-form #secPaths>.pnote{padding:3px 0 2px;margin:0}
+.syscontent .security-form #secPaths>div[style]{padding-inline:0!important}
+.syscontent .aligned-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}
+.syscontent .syspage .aligned-entry>input{width:100%;min-width:0;height:36px;padding-inline:10px;box-sizing:border-box}
+.syscontent .syspage .aligned-entry>button{height:36px;min-width:56px;box-sizing:border-box;margin:0;padding:0 12px;border-radius:8px;white-space:nowrap;border:1px solid var(--pref-stroke);background:var(--surface);color:var(--text);font-size:12px;font-weight:570;cursor:pointer}
+.syscontent .syspage .aligned-entry>#secPathAdd{height:36px;font-size:12px!important}
+.syscontent .syspage .aligned-entry>button:hover{background:var(--pref-hover)}
+.syscontent .voiceprint-entry{margin-block:9px;width:var(--field-span)}
+.syscontent .syspage[data-sp="computer"] .card>.fvrow{display:grid;grid-template-columns:minmax(72px,1fr) auto;gap:8px;min-height:34px;margin-block:0;padding:3px 0}
+.syscontent .syspage[data-sp="computer"] .card>.fvrow+.fvrow{border-top:1px solid var(--hairline)}
+.syscontent .syspage[data-sp="computer"] .card>.fvrow>label{width:auto}
+.syscontent .syspage[data-sp="computer"] .fvrow>.mutedNote{display:grid;grid-template-columns:auto minmax(94px,auto);align-items:center;gap:8px;color:var(--muted)}
+.syscontent .syspage[data-sp="computer"] .fvrow>.mutedNote>button{margin:0!important;min-height:29px}
+.syscontent .syspage[data-sp="computer"] .fvrow>.mutedNote>span{color:var(--muted)!important;font-weight:500!important}
+.syscontent .preference-disclosure{border-top:1px solid var(--hairline);margin-top:5px;padding:8px 0 5px;color:var(--muted);font-size:12px;line-height:1.55}
+.syscontent .preference-disclosure>summary{cursor:pointer;width:fit-content}
+.syscontent .preference-disclosure>p{margin:6px 0 0}
+#modModalBox .modform{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:5px;margin:0 0 12px}
+#modModalBox .modform label{width:auto;line-height:1.45}
+#modModalBox .modform :is(input,textarea,select){box-sizing:border-box;width:100%;min-width:0}
+</style>
+<script id="settings-form-audit-runtime">
+(() => {
+ for(const [id,txt] of [['cpTccScreen','屏幕录制'],['cpTccAx','辅助功能']]){
+   const el=document.getElementById(id);
+   el.setAttribute('aria-label',txt+'权限状态');
+ }
+ for(const row of document.querySelectorAll('#regMcpBox .fvrow,#regToolBox .fvrow')){
+   const control=row.querySelector('input,select,textarea'),lab=row.querySelector('label');
+   if(control?.id&&lab)lab.htmlFor=control.id;
+ }
+ document.addEventListener('keydown',e=>{
+   if(e.key!=='Escape'||e.defaultPrevented)return;
+   const menus=[...document.querySelectorAll(':is(.provider-menu,.model-submenu)[open]')].filter(n=>n.getClientRects().length);
+   if(!menus.length)return;
+   const menu=menus.find(n=>n.contains(e.target))||menus.at(-1);
+   e.preventDefault();e.stopImmediatePropagation();menu.open=false;menu.querySelector('summary').focus();
+ },true);
+ const field=document.getElementById('secPathInput');
+ field.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();document.getElementById('secPathAdd').click();}});
+})();
+</script>
+<style id="provider-hierarchy-style">
+.model-folio .provider-legend{margin-bottom:7px!important}
+.model-folio .provider-legend .ckey{display:none}
+.model-folio .provider-hint{display:none!important}
+#provList{padding:0;margin-top:0}
+#provList>.provider-group{--indent:22px;--action:42px;border:0!important;box-shadow:none!important;border-bottom:1px solid var(--pref-stroke)!important;padding:0!important;margin:0!important}
+#provList .provider-line,#provList .model-line{display:grid;align-items:center;min-height:48px;gap:10px}
+#provList .provider-line{grid-template-columns:minmax(0,1fr) var(--action)}
+#provList .provider-disclosure{display:grid;grid-template-columns:var(--indent) minmax(0,max-content) auto minmax(0,1fr);align-items:center;gap:0;width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:0;cursor:pointer;font:inherit}
+#provList .provider-disclosure .provider-name{font-size:14px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
+#provList .provider-disclosure .model-count{font-size:12px;color:var(--muted);margin-inline-start:10px;white-space:nowrap}
+#provList .provider-disclosure:not(:has(.provider-example)) .model-count{grid-column:3 / -1}
+#provList .provider-example{font-size:10px;color:var(--muted);padding:1px 5px;border:1px solid var(--hairline);border-radius:4px;margin-inline-start:7px;white-space:nowrap}
+#provList .provider-chevron{color:var(--muted);transition:transform .16s ease}
+#provList .provider-disclosure[aria-expanded=true] .provider-chevron{transform:rotate(90deg)}
+#provList .provider-disclosure:hover .provider-name{color:var(--acc)}
+#provList .provider-actions,#provList .model-actions{min-width:0;padding:0!important} #provList .provider-menu>summary,#provList .model-submenu>summary{width:100%}
+#provList .model-line{grid-template-columns:minmax(0,1fr) 60px var(--action);min-height:52px;border-top:1px solid var(--hairline)}
+#provList .provider-model-list,#provList .provider-connection{margin:0 0 0 var(--indent);min-width:0}
+#provList .model-main,#provList .model-title{min-width:0;overflow-wrap:anywhere}
+#provList .model-title{font-size:13px;font-weight:580;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
+#provList .model-id{font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.45;color:var(--muted);display:block;margin-top:2px}
+#provList .model-default{font-size:10.5px;line-height:1.4;font-weight:500;color:var(--acc);white-space:nowrap}
+#provList .model-vision{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);white-space:nowrap}
+#provList .model-vision input{margin:0}
+.syscontent .model-folio #provList .model-entry{grid-template-columns:minmax(0,1fr) 60px var(--action);gap:10px;margin:4px 0 12px}
+.syscontent .model-folio #provList .model-entry>button[data-m-add]{min-width:0;min-height:36px;padding:0 3px!important;font-size:11px}
+#provList .provider-connection{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 12px;border-top:1px solid var(--hairline);padding:9px 0;font-size:12px}
+#provList .provider-connection[hidden]{display:none}
+#provList .provider-connection dt{color:var(--muted)}
+#provList .provider-connection dd{margin:0;overflow-wrap:anywhere}
+</style>
+<style id="settings-edit-forms">
+.syscontent .model-folio .model-panel:has(#provForm:not([hidden]))>.provider-legend,
+#provList:has(+ #provForm:not([hidden])){display:none!important}
+.syscontent #provForm.provider-editor:not([hidden]){display:block;width:min(100%,520px);margin:0;border:0!important;background:none!important;padding:0 0 8px!important;box-shadow:none}
+#provForm :is(h3,h4,p){margin:0}
+#provForm .provider-editor-head{display:flex;align-items:start;gap:11px;margin-bottom:15px}
+#provForm .provider-editor-head h3{font-size:19px;font-weight:660;line-height:1.45}
+#providerEditorName{color:var(--muted);font-size:12px;line-height:1.55}
+#providerBack{display:grid;place-items:center;width:31px;height:31px;flex:none;cursor:pointer;border:1px solid var(--pref-stroke);border-radius:7px;background:transparent;color:var(--text)}
+#providerBack:hover{background:var(--pref-hover)}
+#provForm .provider-edit-section,#provForm .provider-advanced{border-top:1px solid var(--hairline);padding:10px 0 12px}
+#provForm .provider-edit-section[hidden]{display:none}
+#provForm .provider-edit-section h4,#provForm summary{font-size:12px;line-height:1.5;font-weight:650;margin-bottom:10px;color:var(--text)}
+#provForm summary{cursor:pointer;width:fit-content}
+#provForm .provider-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#provForm .fvrow{margin:0!important}
+#provForm .fvrow+.fvrow,.provider-grid+.fvrow{margin-top:11px!important}
+#provForm .provider-grid>.fvrow{margin:0!important}
+#provForm .fvrow>label{color:var(--text);font-size:12px;font-weight:550}
+#provForm .fvrow :is(input,select){box-sizing:border-box;width:100%;max-width:none;height:37px;min-height:37px;padding-inline:10px}
+#provForm .fvrow input:disabled{opacity:.72}
+#provForm:has(.fvrow #provId:disabled) #provId::placeholder{color:transparent}
+#provForm .editor-help{display:block;color:var(--muted);font-size:11.5px;line-height:1.5}
+#provForm .editor-help[hidden]{display:none}
+#provForm .provider-field-meta:not(:empty){margin-inline-start:5px;font-size:11px;color:var(--muted);font-weight:450}
+#provForm #provPick{display:flex;flex-wrap:wrap;gap:6px;padding:0}
+#provForm #provPick button{min-height:31px;box-shadow:none}
+#provForm #provPick button[aria-pressed=true]{border-color:var(--acc)!important;color:var(--acc)!important;background:color-mix(in srgb,var(--acc) 7%,var(--pref-card))!important}
+.config-form-footer{display:grid!important;grid-template-columns:minmax(0,1fr);gap:9px!important;border-top:1px solid var(--hairline);padding-top:12px;margin-top:10px!important}
+.config-form-actions{display:flex;justify-content:flex-end;align-items:center;gap:7px;flex-wrap:wrap}
+.config-form-footer :is(p,.pnote){margin:0!important;text-align:left!important;overflow-wrap:anywhere;font-size:12px;line-height:1.5}
+.config-form-footer :is(p,.pnote):empty{display:none}
+.config-form-actions button{min-height:33px!important;white-space:nowrap}
+.config-form-actions .config-secondary{background:transparent!important;color:var(--text)!important;border:1px solid var(--pref-stroke)!important}
+.config-form-actions .config-secondary:hover{background:var(--pref-hover)!important}
+#provForm .is-err{color:var(--danger)}
+.model-panel #visOffFields:not([hidden]){border-top:1px solid var(--hairline)!important}
+.model-panel :is(#visOffFields,.card:has(#emb2Base))>.fvrow{display:grid;grid-template-columns:minmax(0,1fr)!important;align-items:start;gap:5px;margin-block:9px!important}
+.model-panel :is(#visOffFields,.card:has(#emb2Base))>.fvrow>input{height:36px;min-width:0}
+.model-panel .aux-help{margin-top:8px}
+.model-panel .v2-auxfoot{align-items:center}
+.model-panel .v2-auxfoot .pnote{text-align:left!important;overflow-wrap:anywhere}
+@media(max-width:480px){#provForm .provider-grid{grid-template-columns:minmax(0,1fr);gap:11px}}
+</style>
+<script id="settings-edit-forms-runtime">
+(() => {
+ const g=id=>document.getElementById(id);
+ const format=(b,feedback)=>{const parent=b?.parentElement;if(!parent||parent.classList.contains('config-form-footer'))return;
+   parent.classList.add('config-form-footer');
+   const actions=document.createElement('div');actions.className='config-form-actions';
+   for(const btn of parent.querySelectorAll(':scope > button'))actions.append(btn);
+   if(feedback){feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');}
+   parent.append(actions);
+ };
+ for(const [id,output] of [['visSave','visOut'],['emb2Save','emb2Out'],['regMcpSave','regMcpTestOut'],['regMcpJsonGo','regMcpJsonOut'],['regToolSave','regToolOut'],['regCliSave','regCliOut']])format(g(id),g(output));
+ for(const row of document.querySelectorAll('.model-panel .fvrow')){const lab=row.querySelector('label'),field=row.querySelector('input,select');if(lab&&field?.id)lab.htmlFor=field.id}
+ const vis=g('visFollow');if(vis)vis.setAttribute('aria-label','跟随主力模型');
+ const mod=g('modModalBody');
+ new MutationObserver(()=>{
+    for(const field of mod.querySelectorAll('.modform :is(input,textarea,select)')){const label=field.closest('.modform').querySelector('label');if(label&&field.id)label.htmlFor=field.id}
+    for(const [id,out] of [['maGo','maErr'],['maGo2','maErr2']]){
+      const btn=g(id),feedback=g(out);
+      format(btn,feedback);
+      if(btn&&feedback&&btn.parentElement?.parentElement?.matches('.config-form-footer'))btn.parentElement.before(feedback);
+    }
+ }).observe(mod,{childList:true});
+ document.addEventListener('keydown',e=>{
+   if(e.key!=='Escape'||e.defaultPrevented||g('provForm').hidden||!g('provForm').getClientRects().length||document.querySelector('details[open]>.row-menu'))return;
+   e.preventDefault();e.stopImmediatePropagation();closeProviderEditor();
+ },true);
+})();
+</script>
+<style id="compact-controls">
+:root{
+ --ui-action:color-mix(in srgb,var(--acc) 78%,#1e1c18);
+ --ui-action-ink:#fff;
+ --ui-action-hover:color-mix(in srgb,var(--ui-action) 92%,#1e1c18);
+ --ui-accent-tint:color-mix(in srgb,var(--acc) 11%,var(--pref-card));
+ --ui-accent-label:color-mix(in srgb,var(--acc) 70%,var(--text));
+}
+:root[data-theme="dark"]{
+ --ui-action:color-mix(in srgb,var(--acc) 47%,#e2ddd4);
+ --ui-action-ink:#221e1a;
+ --ui-action-hover:color-mix(in srgb,var(--ui-action) 90%,#f1eae0);
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){
+ --ui-action:color-mix(in srgb,var(--acc) 47%,#e2ddd4);
+ --ui-action-ink:#221e1a;
+ --ui-action-hover:color-mix(in srgb,var(--ui-action) 90%,#f1eae0);
+}}
+body button[data-add-control]{
+ display:inline-grid!important;place-items:center;flex:none;box-sizing:border-box;width:36px!important;min-width:36px!important;height:36px!important;min-height:36px!important;
+ padding:0!important;border:1px solid var(--pref-stroke)!important;border-radius:8px!important;background:transparent!important;color:var(--text)!important;
+ box-shadow:none!important;filter:none!important;cursor:pointer;line-height:1;
+}
+body button[data-add-control][style*="display:none"],body button[data-add-control][style*="display: none"]{display:none!important}
+body button[data-add-control]:hover,body button[data-add-control][aria-expanded=true]{background:var(--pref-hover)!important}
+body button[data-add-control]>svg{width:16px!important;height:16px!important;transform:none!important;opacity:1!important}
+body button[data-add-control]:focus-visible,#v2Menu>button:focus-visible{outline:2px solid var(--ui-accent-label);outline-offset:2px}
+#provList>.provider-group{--action:36px}
+.syscontent .model-folio #provList .model-entry>button[data-m-add]{min-width:36px}
+#v2Menu>button{
+ width:100%;display:block;color:var(--text);text-align:left;line-height:1.35;border:0;background:transparent;
+ border-radius:6px;padding:8px 10px;font-family:inherit;font-weight:500;font-size:13px;cursor:pointer;
+}
+#v2Menu>button:hover,#v2Menu>button:focus-visible{background:var(--pref-hover);outline-offset:-2px}
+#v2Menu>button small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+body :is(.syscard,.rgmodal,#modModalBox) :is(#sysSave,#provSave,#v2AuxSave,#regMcpSave,#regMcpJsonGo,#regToolSave,#regCliSave,#regSkillSave,#regSkillUrlGo,#maGo,#maGo2):not(:disabled){
+ background:var(--ui-action)!important;color:var(--ui-action-ink)!important;border:1px solid transparent!important;box-shadow:none!important;
+}
+body :is(.syscard,.rgmodal,#modModalBox) :is(#sysSave,#provSave,#v2AuxSave,#regMcpSave,#regMcpJsonGo,#regToolSave,#regCliSave,#regSkillSave,#regSkillUrlGo,#maGo,#maGo2):not(:disabled):hover{background:var(--ui-action-hover)!important}
+#provList .model-default{color:var(--ui-accent-label)}
+#provForm #provPick button[aria-pressed=true]{color:var(--ui-accent-label)!important;background:var(--ui-accent-tint)!important;border-color:color-mix(in srgb,var(--ui-accent-label) 62%,var(--pref-stroke))!important}
+:is(.syscard,.rgmodal,#modModalBox) button:disabled{cursor:default}
+@media(prefers-reduced-motion:reduce){body button[data-add-control]{transition:none!important}}
+</style>
+<style id="settings-route-polish">
+.syspage[data-sp="voice"] .voice-shared-key{width:var(--field-span);box-sizing:border-box;margin:5px 0 16px;padding:11px 0;border-top:1px solid var(--hairline)}
+.syspage[data-sp="voice"] .voice-shared-key[hidden]{display:none!important}
+.syspage[data-sp="voice"] .voice-shared-key .fvrow{margin:0}
+.syspage[data-sp="voice"] .voice-shared-key .pnote{margin:5px 0 0}
+#sysSave:disabled{opacity:.62;cursor:default}
+#sysMsg{line-height:1.4;margin:0;font-size:11.5px}
+</style>
+<script id="settings-route-polish-script">
+(() => {
+ const page=document.querySelector('.syspage[data-sp="voice"]'), grid=page.querySelector('.engine-grid');
+ const key=document.getElementById('vcAsrApiKey'), row=key.closest('.fvrow');
+ const oldInfo=row.parentElement.querySelector('.pnote');
+ if(grid&&row){
+   const shared=document.createElement('div');
+   shared.className='voice-shared-key';
+   const title=row.querySelector('label');title.textContent='豆包 API Key';title.htmlFor=key.id;
+   key.placeholder='粘贴火山控制台的 API Key';key.autocomplete='new-password';
+   const note=document.createElement('p');note.className='pnote';note.id='sharedVoiceKeyHelp';note.textContent='转写和合成共用一个 Key。留空保留现有凭据。';
+   key.setAttribute('aria-describedby',note.id);shared.append(row,note);
+   oldInfo?.remove();grid.before(shared);
+   const sync=()=>{shared.hidden=!(document.querySelector('input[name="asrSeg"][value="volc_sauc"]').checked||document.querySelector('input[name="ttsSeg"][value="doubao"]').checked);};
+   for(const el of page.querySelectorAll('input[name="asrSeg"],input[name="ttsSeg"]'))el.addEventListener('change',sync);
+   for(const el of page.querySelectorAll('[data-asr],[data-tts]'))new MutationObserver(sync).observe(el,{attributes:true,attributeFilter:['style']});
+   sync();
+ }
+})();
 </script>
 </body>
 </html>

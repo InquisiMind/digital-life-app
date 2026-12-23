@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import sys
+import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -365,6 +366,19 @@ async def _handle_voice_settings(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "settings": applied})
 
 
+def _silent_state_now(session: object, now: float | None = None) -> tuple[bool, bool]:
+    """此刻的收音态（只读）：(在不在静默期, 是不是值守)。
+
+    会话的 `_silent_until`：inf=无限期，>0=到期时刻，0=不在静默期。这里按时间算、
+    不走会话自己的 `_in_silent()`——那个会把到期的静默期顺手关掉并推一条
+    silent_exit，GET 不该有副作用。直接读私有字段是为了不动 web_voice.py（别的
+    线在改）；字段不在（旧会话对象）就当不在静默期。"""
+    until = getattr(session, "_silent_until", 0.0) or 0.0
+    now = time.time() if now is None else now
+    silent = until == float("inf") or (until > 0 and now < until)
+    return silent, bool(silent and getattr(session, "_silent_persist", False))
+
+
 async def _handle_voice_session_state(request: web.Request) -> web.Response:
     """GET /internal/voice/session_state?instance=<iid> —— 语音会话实况。
 
@@ -372,13 +386,19 @@ async def _handle_voice_session_state(request: web.Request) -> web.Response:
     前端内存标记（voiceBoundInst/wantSession）会与实况漂移——录制前语音
     开着被误判未开→代开新会话→录完还原=把本来开着的语音关掉。判定
     一律以引擎 hub 会话为准：active=true 不代开、录完不动语音。
+
+    收音态（2026-12-23 zhp「重启后显示对话、但说不了话——假的对话状态」）：
+    页面刷新/重开窗口后重新接上一个没断的会话，壳对「已在会话中」直接回成功、
+    引擎也不再发 silent_enter/hello，页面只能到这里问「此刻在不在值守」。
+    silent=在静默期（值守或聆听），persist=值守；不在会话里两个都是 false。
     """
     from infrastructure.perception.web_voice import get_web_voice_hub
 
     instance = str(request.query.get("instance") or "").strip() or _default_web_voice_instance()
     session = get_web_voice_hub()._session
     active = session is not None and (not instance or session.instance_id == instance)
-    return web.json_response({"ok": True, "active": active})
+    silent, persist = _silent_state_now(session) if active else (False, False)
+    return web.json_response({"ok": True, "active": active, "silent": silent, "persist": persist})
 
 
 async def _handle_voice_enroll_ctl(request: web.Request) -> web.Response:

@@ -99,20 +99,56 @@ def test_projection_is_single_flight():
     assert "kickProjection" not in html, "打字路的本地催函数应并入 histKick"
 
 
-def test_utter_label_is_a_hover_toolbar_with_zero_rest_footprint():
-    """话语标注（2026-12-21 悬浮工具条版，zhp「常驻一行丑、竖着的没见过」）：平时零占地
-    ——工具条默认不显示、悬停消息行/钉住才现；横排一条绝不竖叠（max-content + nowrap +
-    子项 flex:none；真机教训：列布局里 wrappable 行会被算成窄宽挤成竖条）；绝对定位
-    贴气泡侧面、不动版面。"""
+def rule(html: str, head: str) -> str:
+    """从 head 起到下一个 } 为止的那条规则正文（含选择器）。"""
+    a = html.index(head)
+    return html[a:html.index("}", a) + 1]
+
+
+def test_utter_label_is_a_hover_chip_with_click_menu_and_zero_rest_footprint():
+    """话语标注（2026-12-23 小签+菜单版，照 GPT 原型；zhp「不要常驻即可，而是鼠标悬浮」
+    「标注按照新的来」——接替 12-21 的悬浮工具条）：
+    ① 平时零占地——没标的行整块（小签+菜单）不显示；标过的行只留一枚写着名字的小签；
+    ② 悬停这一行浮出「标注」小签；菜单只在点小签后开（.pin），悬停不开菜单；
+    ③ 行本体绝对定位贴气泡侧面、padding 桥住空隙，出现/消失不动版面；
+    ④ 菜单竖排一条、width:max-content + nowrap + 键 flex:none（12-21 真机教训照旧防着：
+       列布局里 wrappable 会被算成窄宽挤成条）；
+    ⑤ 悬停/菜单开着的行抬一级，不被后到的消息行盖住（12-21 zhp「会被新消息盖住」）。"""
     html = _html()
-    assert ".ulab-pop{display:none;" in html, "工具条必须默认藏着（平时零占地）"
-    assert ".msg:hover .ulab-pop,.ulab-pop.pin{display:flex}" in html, "悬停/钉住才现"
-    assert "position:absolute;right:calc(100% + 8px)" in html, "贴侧面绝对定位，不动版面"
-    assert "flex-wrap:nowrap" in html and "width:max-content" in html, "横排一条：不许换行竖叠"
-    assert html.count("font-family:inherit;flex:none}") == 2, "键和输入框不许被压扁（flex:none）"
+    # ① 零占地 + 标过的留签
+    assert "#msgs .ulab:not(.on){display:none}" in html, "没标的行：整块默认藏着"
+    assert ".ulab-wrap.on .ulab-chip{" in html, "标过的行：小签换强调色常在"
+    # ② 悬停出小签、点才开菜单
+    assert "#msgs .msg:hover>.col .ulab:not(.on),#msgs .ulab[data-busy]{display:flex}" in html, "悬停这一行 / 存着的当口：小签要现"
+    assert ".ulab-pop{display:none;" in html, "菜单默认藏着"
+    assert ".ulab-pop.pin{display:flex}" in html, "点小签（.pin）菜单才开"
+    assert ".msg:hover .ulab-pop" not in html, "悬停不许直接开菜单（12-23 定：悬停只出小签）"
+    assert "#msgs .msg:has(.ulab-pop.pin)>.col .ulab{display:flex}" in html, "菜单开着：鼠标离开这一行也不收"
+    # ③ 贴侧面绝对定位，不动版面
+    r = rule(html, "#msgs .ulab{position:absolute;")
+    assert "right:100%" in r and "padding-right:10px" in r, "我的泡在右→小签悬左，padding 桥住空隙（鼠标挪过去不闪断）"
+    assert "#msgs .msg:not(.me)>.col .ulab{right:auto;left:100%;" in html, "TA 的泡在左→小签悬右"
+    assert "#msgs .msg:not(.me)>.col .ulab .ulab-pop{right:auto;left:0}" in html, "TA 侧的菜单从小签往右弹"
+    # ④ 菜单竖排、不被挤成条
+    pop = rule(html, ".ulab-pop{display:none;")
+    assert "flex-direction:column;flex-wrap:nowrap" in pop and "width:max-content" in pop and "white-space:nowrap" in pop, \
+        "竖排一条：不许换行、不被算成窄宽"
+    assert "flex:none" in rule(html, ".ulab-b{font-size:12px;"), "键不许被压扁（flex:none）"
+    # ⑤ 悬停/开着的行抬一级
+    assert "#msgs>.msg:hover,#msgs>.msg:has(.ulab-pop.pin){z-index:2}" in html, \
+        "悬停/开着的行抬一级：不被后到的消息行盖住（#msgs>* 各自 z1、后行盖前行）"
+    # 交互骨架：挂点带 .ulab（续批层的钩子认它）；同时只开一个；点外面 / Esc 收；菜单 DOM 悬停才长
     assert 'wrap.className="ulab ulab-wrap"' in html, "挂点带 .ulab：续批层的钩子（data-saved→「不是我」灰底、非常驻收放、贴气泡左）不哑"
-    assert "#msgs>.msg:hover,#msgs>.msg:has(.ulab-pop.pin){z-index:2}" in html, "悬停/钉住的行抬一级：工具条不被后到的消息行盖住（#msgs>* 各自 z1、后行盖前行）"
-    assert "#msgs .ulab.on>.ulab-b:not(.sel){display:none}" in html, "层旧规则限定直接子键（>），别藏工具条里的键"
+    assert 'chip.addEventListener("click",e=>{e.stopPropagation();_ulabToggle(wrap);})' in html, "点小签开/收菜单"
+    toggle = re.search(r"^function _ulabToggle\(wrap\)\{.*?\n\}", html, re.S | re.M)
+    assert toggle, "缺 _ulabToggle"
+    body = toggle.group(0)
+    assert body.index("_ulabUnpin();") < body.index('pop.classList.add("pin")'), "先收掉别处开着的再开这处（同时只开一个）"
+    assert "pop.classList.toggle(\"down\"," in body, "贴着消息区顶部的行往下弹，免得被裁"
+    assert 'if(!e.target.closest(".ulab-wrap"))_ulabUnpin();' in html, "点小签/菜单外面要收起"
+    assert 'e.key==="Escape"&&pop.classList.contains("pin")' in html, "Esc 收菜单"
+    assert 'el.addEventListener("mouseenter",()=>_ulabPanel(wrap),{once:true})' in html, "菜单的 DOM 悬停这一行才长（历史几百行不白养）"
+    assert "#msgs .ulab.on>.ulab-b:not(.sel){display:none}" in html, "层旧规则限定直接子键（>），别藏菜单里的键"
 
 
 def test_two_path_parts_retired():
@@ -167,8 +203,47 @@ def test_rehandshake_after_page_reload():
     assert "running=true;" in alive, "onSessionAlive 必须置 running"
     assert html.count("running=true;") == 1, "running=true 应只在 onSessionAlive 一处"
     assert 'case "hello":onSessionAlive();break;' in html, "hello 必须走 onSessionAlive"
-    assert "if(!running&&await voiceSessionAlive())onSessionAlive();" in html, \
+    assert "if(!running&&st&&st.active)reattachSession(st);" in html, \
         "voice_start 回成功后未向引擎对账补握手"
+    assert "voiceSessionState();" in _fn_block(html, "async function voiceSessionAlive(){"), \
+        "对账要先拿到引擎实况（active 之外还有收音态），不能只问活没活"
+
+
+def test_reattach_restores_listening_mode():
+    """页面重新接上一个已在跑的会话（壳对「已在会话中」直接回成功，引擎不再发
+    silent_enter/hello）：收音态必须跟着会话走——引擎实况给了 silent/persist 以它为准，
+    没给（旧引擎）就把这次开会的意图补上。2026-12-23 zhp「显示对话但说不了话——假的
+    对话状态」：页面刷新后引擎在值守、页面显示对话，说的话不转写。"""
+    html = _html()
+    fn = _fn_block(html, "function reattachSession(st){")
+    assert "onSessionAlive();" in fn, "重新接上必须走 onSessionAlive（running 只在这里置真）"
+    # 意图要在 onSessionAlive 清 _pending 之前记下
+    assert fn.index("_pendingSilent") < fn.index("onSessionAlive();"), "先记意图再握手"
+    assert 'if(st.silent===undefined){if(wantSilent)setSilentUI(true,_silentKw,wantPersist);}' in fn, \
+        "旧引擎（实况不带 silent）：必须把这次开会的意图补上"
+    assert "else setSilentUI(wantSilent,_silentKw,wantPersist);" in fn, "引擎实况带了 silent：以它为准"
+    st = _fn_block(html, "async function voiceSessionState(){")
+    assert 'typeof st.active==="boolean"' in st, "实况没带 ok 也要认（active 是布尔即可）"
+
+
+
+def test_band_follows_real_mic_level_and_stays_flat_in_silence():
+    """声带跟壳推来的真实音量走（2026-12-23 zhp：值守时波纹「一直在简单地动、跟我的声音
+    没关系，效果不好看」）。此前壳模式只能靠转写文字到了顶一下——值守不转写，只剩一条
+    跟声音无关的底噪式摆动。① 收 v-lvl → setLiveLevel；② veLoop 里真实音量排在最前，
+    300ms 没收到退回老路（旧壳）；③ 没人说话=平线：幅度只来自音量，不许有常数项；
+    ④ 值守更小更淡。"""
+    html = _html()
+    assert 'window.__TAURI__.event.listen("v-lvl"' in html, "没接壳的 v-lvl（真实音量进不来）"
+    assert "function setLiveLevel(v){" in html
+    ve = _fn_block(html, "function veLoop(){")
+    live = "if(_veLiveAt&&now-_veLiveAt<300){"
+    assert live in ve, "veLoop 里没有「真实音量优先」这一支"
+    assert ve.index(live) < ve.index("_anaNode&&now-_veLastS>100"), "真实音量要排在浏览器 RMS / 转写顶一下之前"
+    assert "const amp=power*7.7*calm;" in html, \
+        "没人说话=平线：幅度里不许有常数项（此前 1.3+power*6.4 的 1.3 就是那条假摆动）"
+    assert 'const calm=band.dataset.mode==="值守"?.34:listen?.57:1;' in html, "值守/聆听的弱幅系数"
+    assert '(band.dataset.mode==="值守"?.5:1)' in html, "值守线更淡"
 
 
 # ── B. 行为：真实页面函数回放实锤时序 ───────────────────────────────────
@@ -179,6 +254,7 @@ _STUBS = r"""
 const OUT={rows:[],ann:[],ulab:[],fetches:[],agents:[]};
 let selGroup=null,running=true,selId="i1",ws={readyState:1};const TAURI_MODE=false,NATIVE_VOICE=false,WebSocket={OPEN:1};   // NATIVE_VOICE：壳未声明原生语音（tickHist 读它判断 in 行是否只由投影上屏）
 const msgsEl={scrollTop:0,scrollHeight:1};
+function msgsFollow(){OUT.follow=(OUT.follow||0)+1;}   // 对话区滚动规矩（2026-12-23 r12）：上屏后「贴底 / 亮新消息」不归这组回放管，只记一笔
 function tickGrp(){}
 function esc(s){return String(s==null?"":s);}
 function when(){return "12:00";}
@@ -217,7 +293,7 @@ function reset(){
   histChAfter=0;_wsLiveAt=Date.now();_histBusy=false;_histAgain=false;
   _voiceRowEl.clear();_vpAnnot.clear();_outLive.length=0;_outProj.length=0;
   closeReply();
-  OUT.rows.length=0;OUT.ann.length=0;OUT.ulab.length=0;OUT.fetches.length=0;OUT.agents.length=0;delete OUT.agent;delete OUT.flush;pending.length=0;
+  OUT.rows.length=0;OUT.ann.length=0;OUT.ulab.length=0;OUT.fetches.length=0;OUT.agents.length=0;delete OUT.agent;delete OUT.flush;delete OUT.follow;pending.length=0;
 }
 const R={};
 const annOnFirstRow=()=>OUT.ann.length===1&&OUT.ann[0].el===OUT.rows[0]&&OUT.ann[0].aid===31;
