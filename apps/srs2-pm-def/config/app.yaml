@@ -6,7 +6,7 @@ model:
   provider: deepseek-yoolee
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 skills:
-- srs2-pipeline
+- srs2-report
 tools:
 - sense_project_peers
 - send_chat_message
