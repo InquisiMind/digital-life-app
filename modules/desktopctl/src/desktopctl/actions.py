@@ -168,12 +168,13 @@ class Desktopctl:
 
     # ── 落点回证（2026-12-23 zhp：定位单不许裸像素定稿）──────────────────────
     def _point_evidence(self, pt: tuple[float, float], window_id: int | None,
-                        monitor: int, delay_s: float = 0.4) -> dict[str, Any] | None:
+                        monitor: int, delay_s: float = 0.4) -> tuple[dict[str, Any] | None, str]:
         """动作后截「落点周围小图」随结果送达，让模型看到真实落点。
 
         动作后画面会变（开会话/弹菜单），等 delay_s 再拍——回证拍的是动作
-        **生效后**的状态，不是按下瞬间。失败静默（图仅是证据，不是动作本身，
-        拍不成不该让 ok 的点击报错）。"""
+        **生效后**的状态，不是按下瞬间。返回 (证据, 失败原因)——图仅是证据
+        不是动作本身，拍不成不让 ok 的点击报错，但原因要带出来（回证 0 条
+        这种哑故障不能再哑着，2026-12-23 验收夜实锤）。"""
         try:
             time.sleep(delay_s)
             out = self._dir("shots") / f"evi_{int(time.time() * 1000)}.jpg"
@@ -192,10 +193,10 @@ class Desktopctl:
                        min(img.width, cx + half_w), min(img.height, cy + half_h))
                 img.crop(box).save(out, format="JPEG", quality=75)
             self._prune(self._dir("shots"), "evi_*.jpg", 12)
-            return {"path": str(out)}
-        except Exception:
+            return {"path": str(out)}, ""
+        except Exception as exc:
             logger.debug("point evidence failed", exc_info=True)
-            return None
+            return None, f"{type(exc).__name__}: {exc}"
 
     # ── 工具一：screenshot（给主脑看的图）───────────────────────────────────
     def screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -273,8 +274,8 @@ class Desktopctl:
                         elapsed_ms=int((time.monotonic() - t0) * 1000))
         # 落点回证：点击后截落点周围小图随结果送达——定位是否命中原目标，
         # 模型看图就知道（裸像素定稿无凭据，2026-12-23 验收翻车根子）
-        evi = self._point_evidence(pt, window_id=args.get("window_id"),
-                                   monitor=int(args.get("monitor") or 1))
+        evi, evi_err = self._point_evidence(pt, window_id=args.get("window_id"),
+                                            monitor=int(args.get("monitor") or 1))
         note = occl or ""
         if evi:
             note = (note + "；" if note else "") + (
@@ -288,6 +289,7 @@ class Desktopctl:
             "button": button, "click_count": click_count,
             "hold_ms": int(args.get("hold_ms") or 0),
             **({"image_path": evi["path"]} if evi else {}),
+            **({"evidence_error": evi_err} if evi_err else {}),
             **({"note": note} if note else {}),
             "grounding": {"model": self.cfg.grounding.model,
                           "domain": self.domain,

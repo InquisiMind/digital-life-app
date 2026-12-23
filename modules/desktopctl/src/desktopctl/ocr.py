@@ -21,9 +21,16 @@ def read_text(image_path: str | Path, box: tuple[int, int, int, int] | None = No
     src = path
     tmp = None
     try:
-        if box is not None:
-            from PIL import Image
+        # 尺寸闸：窗口几何失效/文件损坏时 PIL 会读到天文数字像素并炸
+        # DecompressionBomb（2026-12-23 验收夜实锤，10838160000 px）——先量
+        # 尺寸再解码，超限报人话按对不上处理。
+        from PIL import Image
 
+        with Image.open(path) as _probe:
+            _w, _h = _probe.size
+        if _w * _h > 50_000_000:
+            raise OcrError(f"截图尺寸异常（{_w}x{_h}，疑似窗口几何失效或文件损坏）")
+        if box is not None:
             x1, y1, x2, y2 = box
             im = Image.open(path).crop((max(0, x1), max(0, y1),
                                         max(x1 + 1, x2), max(y1 + 1, y2)))

@@ -914,6 +914,8 @@ class WeChatDriver:
                 if self.tracer is not None:
                     self.tracer.log("wechat.search-probe", ok=activated, frames=probe_frames, failed=probe_failed,
                                     seconds=round(self._clock() - probe_started, 2))
+                if activated:
+                    self._trace_frame(f"step1-overlay-a{attempt}", probe_cv, name)
                 if not activated:
                     # 两类失败要分开说（12-09 实证：点击其实成功、是读回瞎了——截屏撞车/弹窗挡着），
                     # 一律说「浮层没出现」会把眼睛的病当成手的病
@@ -960,6 +962,8 @@ class WeChatDriver:
                 box_ready = False
                 self._sleep(1.0)
                 continue
+            self._trace_frame(f"step2-refreshed-a{attempt}", cv_ov, name,
+                              extra={"poll_lines": len(lines_now)})
             region_frame = cv_ov.screen.frame
             all_lines = list(cv_ov.screen.ocr(results_region))
             # 「搜索网络结果」分界以下是网页搜索建议（点了开搜一搜不是开会话）
@@ -972,6 +976,8 @@ class WeChatDriver:
                                                        # 40 会把短名全杀掉（20:57 李四轮实证）
                      and (web_top is None or x.box[1] < web_top)]
             lines.sort(key=lambda x: ("".join((x.text or "").split()) != compact, x.box[1]))
+            self._trace_frame(f"step3-candidates-a{attempt}", cv_ov, name,
+                              extra={"candidates": len(lines), "all_lines": len(all_lines)})
             if not lines:
                 # 一个候选都没有：查字粘歪没有（点击没落时会进聊天输入条），并落盘现场
                 cv_main = self._cv(force=True)
@@ -999,6 +1005,8 @@ class WeChatDriver:
                     self._search_alt = (line.text or "").strip()
                     opened = True
                     break
+                self._trace_frame(f"step4-rowmissed-a{attempt}", self._cv(force=True), name,
+                                  extra={"picked_line_len": len(line.text or "")})
                 # 没开成目标会话就试下一条；全程不按 Esc（同上，Esc 会把点开的会话一起撤掉）
             if opened:
                 return True, "cv-search"
@@ -1032,6 +1040,19 @@ class WeChatDriver:
         if shown:
             return hint + f"当前可见的会话：{'、'.join(shown[:8])}。"
         return hint + "会话列表此刻读不出来，请稍后重试。"
+
+    def _trace_frame(self, how: str, cv: "WechatCvBackend | None",
+                     name: str = "", extra: dict | None = None) -> None:
+        """搜索流程逐步截图（2026-12-23 zhp「每步截图，就知道卡在哪」）。
+
+        DESKOP_TRACE_FRAMES=0 关；缺省开（当前排障期）。失败现场本就有
+        _dump_search_scene 兜底，这里补的是成功路上的每一步——浮层什么时候
+        没的、读到的行长什么样，看图说话不再靠猜。"""
+        if os.environ.get("DESKOP_TRACE_FRAMES", "1").lower() in ("0", "false", "off"):
+            return
+        if cv is None:
+            return
+        self._dump_search_scene(name, cv, how=how, extra=extra)
 
     def _dump_search_scene(self, name: str, cv: WechatCvBackend, how: str = "miss",
                            extra: dict | None = None) -> None:
