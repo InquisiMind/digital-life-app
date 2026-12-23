@@ -1,0 +1,32 @@
+group: consulting
+name: 单测 · 项目经理
+watchdog: false
+description: 单 agent 测试：仅项目经理一人，客户直聊，无 PM 调度（SA 逐角色能力评测用）
+roles:
+- def: consulting-coordinator-def
+  name: 项目经理
+  pm: true
+  tools:
+  - sense_project_peers
+  - send_chat_message
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - deliver_to_shared
+  - project_todo_create
+  - project_todo_list
+  - project_todo_update
+  - sense_conversation
+  - search_history
+  - sense_file
+  - skill_view
+  - rest
+  - suspend_project
+  - project_complete
+  - resume_project
+  - sense_image
+  - register_attachment
+  - terminal
+  - execute_code
+  - process
+  - web_search

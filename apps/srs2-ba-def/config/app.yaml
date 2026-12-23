@@ -15,6 +15,7 @@ tools:
 - terminal
 - skill_view
 - rest
+- project_todo_create
 - project_todo_list
 - project_todo_update
 - web_search

@@ -1,0 +1,117 @@
+name: SRS编制demo
+group: p1a29ce2fe7d
+watchdog: true
+description: srs-pilot 流水线 demo｜四岗编译：证据抽取→骨架卡点①→整稿→47码质检卡点②，确定性引擎判定。
+roles:
+- def: srs-pm-def
+  name: SRS 项目经理
+  pm: true
+  tools:
+  - sense_project_peers
+  - send_chat_message
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - deliver_to_shared
+  - project_todo_create
+  - project_todo_list
+  - project_todo_update
+  - sense_conversation
+  - search_history
+  - sense_file
+  - skill_view
+  - rest
+  - suspend_project
+  - resume_project
+  - sense_image
+  - register_attachment
+  - transcribe_audio
+  - terminal
+  - execute_code
+  - process
+  - web_search
+- def: srs-extractor-def
+  name: 证据抽取员
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - sense_image
+  - transcribe_audio
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+- def: srs-architect-def
+  name: 骨架架构师
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+- def: srs-drafter-def
+  name: 整稿撰稿人
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+- def: srs-auditor-def
+  name: 红队审计员
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+initial_todos:
+- title: T0 收材定范围
+  assign_role: SRS 项目经理
+  detail: 客户开场材料原样存 shared/srs/材料/，复述范围与排除项请客户确认。
+- title: T1 证据抽取包
+  assign_role: 证据抽取员
+  after:
+  - T0 收材定范围
+  detail: 输入 shared/srs/材料/ 全部，输出 shared/srs/01-evidence-pack.json，按 srs-extract-spec 技能执行。
+- title: T2 骨架与分歧题
+  assign_role: 骨架架构师
+  after:
+  - T1 证据抽取包
+  detail: 输入 01-evidence-pack.json，输出 shared/srs/02-gate1.json（范围骨架+0~5 道分歧题+R0 确认卡），按 srs-gate1-spec 技能执行。
+- title: T3 卡点①·客户拍板
+  assign_role: SRS 项目经理
+  after:
+  - T2 骨架与分歧题
+  detail: 骨架主面板+分歧题发客户窗，逐题答复落 03-gate1-decision.json；confirm=false 退 T2（skeleton_rev+1）。
+- title: T4 整稿单元格
+  assign_role: 整稿撰稿人
+  after:
+  - T3 卡点①·客户拍板
+  detail: 输入 02-gate1.json+03-gate1-decision.json+01-evidence-pack.json，输出 shared/srs/04-cells.json，按 srs-gate2-spec 技能执行。
+- title: T5 质检·红队审计
+  assign_role: 红队审计员
+  after:
+  - T4 整稿单元格
+  detail: 输入 04-cells.json+01-evidence-pack.json，terminal 跑引擎 lint，输出 shared/srs/05-audit-report.json（47 码）。
+- title: T6 编译组装
+  assign_role: SRS 项目经理
+  after:
+  - T5 质检·红队审计
+  detail: 审计 pass 后跑引擎 compile 出 shared/srs/SRS-0.4.md；P0/P1 打回退 T4。
+- title: T7 卡点②·客户验收
+  assign_role: SRS 项目经理
+  after:
+  - T6 编译组装
+  detail: SRS-0.4.md 发客户验收，批注=改稿单。

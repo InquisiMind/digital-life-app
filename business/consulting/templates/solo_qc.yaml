@@ -1,0 +1,26 @@
+group: consulting
+name: 单测 · 质控审查员
+watchdog: false
+description: 单 agent 测试：仅质控审查员一人，客户直聊，无 PM 调度（SA 逐角色能力评测用）
+roles:
+- def: consulting-qc-def
+  name: 质控审查员
+  pm: true
+  tools:
+  - sense_project_peers
+  - send_chat_message
+  - project_file_list
+  - project_file_read
+  - write_file
+  - project_todo_list
+  - project_todo_update
+  - skill_view
+  - rest
+  - project_file_write
+  - deliver_to_shared
+  - execute_code
+  - sense_conversation
+  - search_history
+  - terminal
+  - process
+  - web_search
