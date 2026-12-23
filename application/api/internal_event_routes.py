@@ -25,8 +25,17 @@ async def _handle_internal_emit(request: web.Request) -> web.Response:
     from domain.lifecycle.events import emit_event, set_instance_context
 
     set_instance_context(iid)
+    # 落库与叫醒读的是 config 层自己的 ContextVar（get_app_instance_id，
+    # registry-first 兜底）——events 的 channel var 管不到它。两层都得设，
+    # 否则非兜底实例的事件写进别人库（2026-12-24 实锤：给小满发的消息落进
+    # 操作员的 state.db，channel 还被拼成双份）。
+    from infrastructure.config import reset_current_instance_id, set_current_instance_id
+
+    tok = set_current_instance_id(iid)
     try:
-        event_id = emit_event(kind, payload, channel=f"instance:{iid}")
+        # channel 不传——emit_event 从上下文推 instance:{iid}（与 cron 同款形状）；
+        # 显式传会被拼成 instance:X/instance:X
+        event_id = emit_event(kind, payload)
     except ValueError as exc:   # 未注册 kind 等——CLI 侧照原样转告
         return web.json_response({"ok": False, "reason": str(exc)}, status=400)
     except Exception as exc:
@@ -35,6 +44,8 @@ async def _handle_internal_emit(request: web.Request) -> web.Response:
         _log.getLogger(__name__).warning("internal emit failed iid=%s kind=%s: %s",
                                          iid, kind, exc)
         return web.json_response({"ok": False, "reason": str(exc)}, status=500)
+    finally:
+        reset_current_instance_id(tok)
     return web.json_response({"ok": True, "event_id": event_id})
 
 
