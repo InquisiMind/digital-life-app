@@ -251,7 +251,9 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     对话模式，也是立起来的状态……能不能更好」→「好 做」）。锁住这几条规矩：
     ① 平时只有小人、没有线：线只在它起着的时候有，而且只有「有人在说话」才长（你 = 字幕有字；她 = 播放器正出声）；
     ② 起不起不看麦克风音量——真机上屋里的底噪（0.02~0.07）一直压在旧门槛（0.019）上，看音量 = 它永远站着。
-       只认三件事：你的话来了（字幕）、她在忙 / 在念、你点进了输入框；你的话投出去了就坐着等她；
+       只认四件事：你的话来了（字幕）、她在忙 / 在念、你在输入框里打着字、你的话（或字）投出去了就坐着等她；
+       ** 只点进输入框、没打字不算输入（dl-r16，2026-12-24 zhp：「默认就是站起来的样子，当前是值守模式」——
+       真机窗口的输入框处在点进去的状态，r14 把它也算输入，它就坐着等、站一天）；
     ③ 读的是页面自己的状态（body 上的 agent-busy、播放器的 currentSource、抽屉时间线、顶部状态行），不再盯对话区；
     ④ 坐着等：她在忙时往上看、慢慢眨眼；状态行 15 秒没换步就打盹（--lid 眼皮搭下来、头沉一点），她换一步 / 一开口就醒；
     ⑤ 她说话时线跟她的声音走：播放器旁边接的是一条静音支路（增益 0），出声的通路一个字节不动，读不到也不碍事；
@@ -261,8 +263,10 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     rig = html[html.index("/* ① 声带（dl-r13 / dl-r14）"):html.index("/* ② 字幕 / 显隐 / 模式字 */")]
     assert "if(rev<=0||span<40||!wantUp){" in band, "没输入 = 没有线，只有小人：线只在它起着的时候有"
     # ② 起不起不看音量
-    assert "const wantUp=focus||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;" in band, \
-        "只认三件事：你的话（字幕）/ 她在忙、在念 / 输入框；投出去了坐着等她，停一会儿才趴"
+    assert "const wantUp=typed||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;" in band, \
+        "只认四件事：你的话（字幕）/ 她在忙、在念 / 你在打字（框里有字）；投出去了坐着等她，停一会儿才趴"
+    assert 'typed=!!(document.getElementById("textIn")||{}).value;' in band, "你在打字 = 输入框里有没发出去的字（每帧现读，不用焦点事件）"
+    assert "focus" not in band and 'addEventListener("focus"' not in rig, "只点进输入框不算输入：不许再有焦点当信号的写法"
     assert "const voiced=level>.055;" not in html and "const sound=voiced" not in html, \
         "起不起不许再看麦克风音量（r13 那道 0.055 = 原始 0.019，正好压在真机屋里的底噪上：它永远站着）"
     assert "const power=Math.pow(clamp01(capText?Math.max(level,ampH):ampH),.7);" in band, \
@@ -273,13 +277,13 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     # ③ 读页面自己的状态，不盯对话区
     assert 'busy=document.body.classList.contains("agent-busy");' in band, "她在忙 = 页面自己的一轮活动标记"
     assert 'typeof currentSource!=="undefined"&&currentSource' in band, "她在念 = 播放器正出着声"
-    assert 'const actEl=q("#cSt"),turnsEl=q("#turns"),tin=q("#textIn");' in rig, "状态行 / 抽屉时间线 / 输入框的选择器带 #"
+    assert 'const actEl=q("#cSt"),turnsEl=q("#turns");' in rig, "状态行 / 抽屉时间线的选择器带 #"
     assert 'n.classList.contains("turn"))sentAt=performance.now();' in rig, "抽屉时间线追加一块 = 一轮开始了：坐着等她"
     assert "if(key!==actKey){actKey=key;actAt=n;if(n-stirAt>1500)stirAt=n;}" in rig, \
         "她换了一步才算（状态行「 · 」前面那段变了；想着想着字在长不算），至少隔 1.5 秒才抬一下头"
     assert '"#msgs"' not in rig and "MutationObserver" in rig, "不再盯对话区"
     # ④ 坐着等 / 打盹 / 醒
-    assert "const waiting=settled&&!capText&&!herVoice&&(busy||now-sentAt<SENT_WAIT||focus);" in band, "坐着等：她在忙 / 你的话投出去了 / 你在输入框"
+    assert "const waiting=settled&&!capText&&!herVoice&&(busy||now-sentAt<SENT_WAIT||typed);" in band, "坐着等：她在忙 / 你的话投出去了 / 你在打字"
     assert "const dozing=waiting&&busy&&now-actAt>dozeNext;" in band, "她在忙、状态行这么久没换步 → 打盹"
     assert "dozeT=reduced?(dozing?1:0):clamp01(dozeT+(dozing?dt/900:-dt/220));" in band, "打盹 900ms、醒 220ms；减弱动效直接切"
     assert 'kid.style.setProperty("--lid",dozeT.toFixed(3));' in band, "眼皮（--lid）跟着打盹的程度走"
@@ -300,10 +304,33 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     assert ".dl-band{position:absolute;left:0;right:0;bottom:100%;height:48px;" in html, "铺在输入框上沿外那一条、不占排版"
     assert "width:100%;height:34px;display:block;overflow:visible}" in html, "线的宽度要写死 100%（只写 left/right 按 300px 算）"
     assert "body:has(.dl-band.show) #msgs{padding-bottom:62px}" in html, "会话里消息流底部垫高不变"
-    assert 'tin.addEventListener("focus",()=>{focus=true;});' in rig, "点进输入框：坐起来等着"
+    # ⑦ 它为什么立着：全写在声带的 data-why 上，立起 / 趴下各记一笔（真机上没处开检查器——2026-12-24 查「值守里站着」时加的）
+    assert "if(why!==lastWhy){lastWhy=why;band.dataset.why=why.trim();}" in band, "为什么立着挂在声带上"
+    assert 'const why=(typed?" typed":"")+(capText?" cap":"")+(busy?" busy":"")+(herVoice?" voice":"")' in band, \
+        "原因逐个列：typed / cap / busy / voice / sent / word / her"
+    assert 'vlog(upTarget?"kid up":"kid down","why="+(why.trim()||"-")+" mode="+(band.dataset.mode||"-"));' in band, "立起 / 趴下各记一笔"
     assert 'cap.classList.toggle("on",!!capText);' in rig, "字幕有字就在"
     assert 'band.dataset.mode=mode;rig.setCaption(' in html and ".dl-band.say" not in html, "有字幕时小人不躲"
     assert "revT=reduced?(growing?1:0)" in band and "if(reduced){hy=wantUp?-LIFT:0;}" in band, "减弱动效：直接切"
+
+
+def test_agent_copy_bar_sits_at_the_bubble_bottom_right():
+    """agent 行的「复制」钉在气泡右下角（dl-r16，2026-12-24 zhp：「为啥 agent 消息的复制，不是右下角，而是在水平的右侧。
+    这个在输出内容很多的时候，不好找到复制按钮」）。量出来的改前：它钉在整条消息 50% 的侧面，两屏高的回复
+    只看上半截或翻到底，按钮都在窗口外。锁住：右下角那条不上下居中；气泡比可视区还长时钉在看得见那一截的右下角，
+    跟着滚动 / 长高走，收条时把监听拆掉；用户行那条（声纹标注）照旧居中。"""
+    html = _html()
+    assert ".vp-pop.vp-right{left:calc(100% + 8px);top:auto;transform:none}" in html, "右下角那条不上下居中（位置由跟位函数定）"
+    assert ".vp-pop{position:absolute;top:50%;transform:translateY(-50%);z-index:30;display:flex;" in html \
+        and ".vp-pop.vp-left{right:calc(100% + 8px)}" in html, "用户行那条（气泡左侧）照旧垂直居中"
+    assert "function _vpCopyAt(el,pop){" in html, "有跟位函数"
+    assert "let y=b.offsetTop+b.offsetHeight-pop.offsetHeight;" in html, "落在气泡自己的右下角"
+    assert "if(cut>0)y-=cut;" in html and 'pop.style.top=Math.round(Math.max(y,b.offsetTop))+"px";' in html, \
+        "下沿还在窗口外：抬到可视区的底边上，再怎么抬也不出气泡的顶"
+    assert 'msgsEl.addEventListener("scroll",fn,{passive:true});vpPlace={fn,ro};fn();' in html \
+        and "try{ro.observe(el.querySelector(\".bub\")||el);}catch(_){}" in html, "消息区滚动 / 气泡长高都要重摆"
+    assert "function hideVpPop(){cancelHideVpPop();vpPlaceOff();const p=document.getElementById(\"vpPop\");if(p)p.remove();}" in html, \
+        "收条时把跟位的监听一起拆掉"
 
 
 # ── B. 行为：真实页面函数回放实锤时序 ───────────────────────────────────

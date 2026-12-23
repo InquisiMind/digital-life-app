@@ -305,7 +305,8 @@ body.tauri-macos .sideTop{padding-left:78px}
   align-items:center;padding:2px;background:var(--surface);border:1px solid var(--hairline);
   border-radius:10px;box-shadow:0 3px 12px rgba(0,0,0,.10);white-space:nowrap}
 .vp-pop.vp-left{right:calc(100% + 8px)}
-.vp-pop.vp-right{left:calc(100% + 8px)}
+/* 右下角那条「复制」：不上下居中，钉在气泡的右下角（位置由 _vpCopyAt 定，见下） */
+.vp-pop.vp-right{left:calc(100% + 8px);top:auto;transform:none}
 .vp-q{font-size:11px;color:var(--muted);padding:0 6px;cursor:help}
 .vp-div{width:1px;height:16px;background:var(--hairline);margin:0 2px;flex:none}
 .vp-sel{font-size:12px;border:none;background:transparent;color:var(--text);
@@ -4477,7 +4478,9 @@ function toggleRecDetail(){
 let vpSpeakersCache=null,vpSpeakersCacheAt=0,vpHideTimer=null;
 function scheduleHideVpPop(){clearTimeout(vpHideTimer);vpHideTimer=setTimeout(hideVpPop,260);}
 function cancelHideVpPop(){clearTimeout(vpHideTimer);}
-function hideVpPop(){cancelHideVpPop();const p=document.getElementById("vpPop");if(p)p.remove();}
+let vpPlace=null;                                                    /* 右下角那条「复制」的跟位：气泡长高 / 消息区滚动 / 窗口变尺寸都要重摆，收条时拆掉 */
+function vpPlaceOff(){if(!vpPlace)return;msgsEl.removeEventListener("scroll",vpPlace.fn);vpPlace.ro.disconnect();vpPlace=null;}
+function hideVpPop(){cancelHideVpPop();vpPlaceOff();const p=document.getElementById("vpPop");if(p)p.remove();}
 function _vpBindHover(el,show){
   el.addEventListener("mouseenter",()=>{cancelHideVpPop();show(el);});
   el.addEventListener("mouseleave",scheduleHideVpPop);
@@ -4489,7 +4492,10 @@ function attachVpAnnotate(el,aid,quality){
   _vpBindHover(el,showVpPop);
 }
 /* agent 行对称操作条（zhp"agent 输出结果在右侧也有对应的"）：委托绑定；
-   仅复制（标注是语音输入专属，agent 行无意义）。mouseover 先于 mouseenter
+   仅复制（标注是语音输入专属，agent 行无意义）。
+   位置（2026-12-24 zhp：「输出内容很多的时候，不好找到复制按钮」）：钉在气泡右下角——读到底眼睛落在这儿；
+   气泡比可视区还长时钉在「看得见的那一截」的右下角，跟着滚动走（此前钉在整条消息正中间的侧面，量过：
+   两屏高的回复只看上半截或翻到底，按钮都在窗口外）。mouseover 先于 mouseenter
    到达——绑定当拍直接出条，否则首次 hover 死（2026-11-09 实测） */
 msgsEl.addEventListener("mouseover",e=>{
   const m=e.target.closest(".msg.agent");
@@ -4554,10 +4560,23 @@ function showVpPop(el){
   const sel=pop.querySelector("#vpSel");
   sel.addEventListener("change",()=>vpAnnotate(el,pop,sel.value));
 }
+function _vpCopyAt(el,pop){
+  const b=el.querySelector(".bub");if(!b)return;
+  const v=msgsEl.getBoundingClientRect();
+  const floor=v.bottom-parseFloat(getComputedStyle(msgsEl).paddingBottom);        /* 可视区的底边（扣掉给声带垫的那一截）：贴底时正好是气泡自己的角 */
+  let y=b.offsetTop+b.offsetHeight-pop.offsetHeight;                          /* 气泡自己的右下角 */
+  const cut=b.getBoundingClientRect().bottom-floor;
+  if(cut>0)y-=cut;                                                            /* 下沿还在窗口外：抬到可视区的底边上 */
+  pop.style.top=Math.round(Math.max(y,b.offsetTop))+"px";                     /* 再怎么抬也不出气泡的顶 */
+}
 function showVpCopyPop(el){
   const pop=document.createElement("div");pop.className="vp-pop vp-right";pop.id="vpPop";
   pop.innerHTML='<button class="vp-b" id="vpCopy">复制</button>';
   _vpMount(el,pop);
+  vpPlaceOff();
+  const fn=()=>_vpCopyAt(el,pop),ro=new ResizeObserver(fn);
+  try{ro.observe(el.querySelector(".bub")||el);}catch(_){}
+  msgsEl.addEventListener("scroll",fn,{passive:true});vpPlace={fn,ro};fn();
   pop.querySelector("#vpCopy").addEventListener("click",()=>{
     const t=(el.querySelector(".bub")||{}).textContent||"";
     navigator.clipboard.writeText(t).then(()=>toast("已复制"));
@@ -8730,8 +8749,9 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
   /* HOLD：你的话停这么久才趴下（句间的停顿不来回折腾）；HER_HOLD：她念完之后再多等这一会儿；SENT_WAIT：你的话投出去了，
      最多坐这么久等她接；DOZE / DOZE_AGAIN：她在忙、状态行这么久没换字就打盹（醒过一次之后再打盹等得短些） */
   let last=0,raf=0,level=0,herLv=0,herPulse=0,ttsBuf=null;
+  let lastWhy=null;                                                   /* 它此刻为什么立着（见下），换了的才重写 */
   let lastWord=-1e9,lastHer=-1e9,sentAt=-1e9,actAt=-1e9,stirAt=-1e9,lastPlay=-1e9;   // 你的话 / 她在念最后一次是什么时候；sentAt=一句投出去了、一轮开始了；actAt=顶部状态行上一次换字
-  let focus=false,capText="",hadCap=false,busy=false,wasBusy=false,dozeT=0,dozeNext=DOZE,wasDozing=false,actKey=null;                                 // actKey：顶部状态行「 · 」前面那一段 = 她现在这一步叫什么
+  let typed=false,capText="",hadCap=false,busy=false,wasBusy=false,dozeT=0,dozeNext=DOZE,wasDozing=false,actKey=null;                                 // actKey：顶部状态行「 · 」前面那一段 = 她现在这一步叫什么
   let upTarget=false,upAt=-1e9,revT=0;                                   // 该起着还是趴着（过渡从 upAt 起）、线长了几成
   let blinkAt=performance.now()+2400,blinkOff=0,twitchAt=performance.now()+5200,twitchOff=0;
   const clamp01=x=>x<0?0:x>1?1:x,eo=t=>1-Math.pow(1-t,3),eio=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
@@ -8741,7 +8761,9 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     raf=requestAnimationFrame(draw);
     if(!band.classList.contains("show")){                               // 没在会话里：整条不出现，小人回到趴着
       if(lines[0].getAttribute("d"))lines.forEach(p=>p.setAttribute("d",""));
-      if(upTarget){upTarget=false;revT=0;dozeT=0;rest();}return;
+      if(upTarget){upTarget=false;revT=0;dozeT=0;rest();}
+      if(lastWhy!==null){lastWhy=null;band.dataset.why="";}
+      return;
     }
     const dt=last?Math.min(now-last,64):16;last=now;
     const duty=band.dataset.mode==="值守";
@@ -8756,7 +8778,12 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     if(capText)lastWord=now;
     if(hadCap&&!capText)sentAt=now;                                     // 字幕刚清 = 这句投出去了：坐着等她接
     hadCap=!!capText;
-    const wantUp=focus||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;
+    typed=!!(document.getElementById("textIn")||{}).value;                                   /* 你在输入框里打着字（有没发出去的字）；只是点进去、没打字不算 */
+    const wantUp=typed||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;
+    /* 它为什么立着——全写出来。真机上没处开检查器：看声带上的 data-why，或者看下面那笔日志 */
+    const why=(typed?" typed":"")+(capText?" cap":"")+(busy?" busy":"")+(herVoice?" voice":"")
+      +(now-sentAt<SENT_WAIT?" sent":"")+(now-lastWord<HOLD?" word":"")+(now-lastHer<HER_HOLD?" her":"");
+    if(why!==lastWhy){lastWhy=why;band.dataset.why=why.trim();}
     const v=parseFloat((mic&&mic.style.getPropertyValue("--ve"))||"0")||0;      /* 你的音量：壳 v-lvl → veLoop → 麦克风上的 --ve。只管线的幅度，不叫醒它 */
     level+=(v-level)*(1-Math.exp(-dt/(v>level?38:89)));                         /* 上快下慢：线有惯性 */
     /* 她的声音有多大：播放器旁边那条静音支路读出来的是真的；读不到就跟她吐字的节拍（herPulse）走 */
@@ -8770,7 +8797,8 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     herPulse*=Math.exp(-dt/260);
     /* 起还是趴。起来 = 预备（先蹲）→ 腾空（拉长）→ 落回沿上（压扁再回弹），460ms；
        趴下 = 慢慢落回去、下巴磕在沿上压一下，620ms。高低胖瘦看 --hy/--sx/--sy，脖子随着头抬起来从框后面露出来 */
-    if(wantUp!==upTarget){upTarget=wantUp;upAt=now;}
+    if(wantUp!==upTarget){upTarget=wantUp;upAt=now;
+      if(typeof vlog==="function")vlog(upTarget?"kid up":"kid down","why="+(why.trim()||"-")+" mode="+(band.dataset.mode||"-"));}   /* 立起 / 趴下各记一笔，只在换状态时记 */
     let hy,sx=1,sy=1,tw=0;                                               // tw：头发甩的角度（跟着跳的惯性走）
     if(reduced){hy=wantUp?-LIFT:0;}
     else if(upTarget){
@@ -8787,7 +8815,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
        等着等着打盹：她在忙、顶部状态行这么久没换字（卡在一步长的活上）→ 眼皮搭下来（--lid）、头沉一点、呼吸变慢（.doze）；
        她一开口、或换了一步 → 醒：头弹回来、眼睛睁大一下（.stir），之后打盹等得短一些 */
     const settled=upTarget&&now-upAt>=460;
-    const waiting=settled&&!capText&&!herVoice&&(busy||now-sentAt<SENT_WAIT||focus);
+    const waiting=settled&&!capText&&!herVoice&&(busy||now-sentAt<SENT_WAIT||typed);
     const dozing=waiting&&busy&&now-actAt>dozeNext;
     if(wasDozing&&!dozing)dozeNext=DOZE_AGAIN;
     wasDozing=dozing;
@@ -8850,8 +8878,8 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
      ② 一轮开始了：抽屉时间线追加了新的一块（你打字发出去 / 她自己起了一轮）——坐着等她，最多等 SENT_WAIT；
      ③ 她在忙：body 上的 agent-busy（一轮里第一次转圈就亮，休息 / 打断才落）；她在念：播放器正出着声（currentSource）；
      ④ 她换了一步：顶部状态行（#cSt）「 · 」前面那段换了（思考中 → 调用 xx → 说话中 → 休息了）——等着的小人抬一下头，打盹的醒过去；
-     ⑤ 你点进了输入框（只让它坐起来等着，有人说话才有线） */
-  const actEl=q("#cSt"),turnsEl=q("#turns"),tin=q("#textIn");
+     ⑤ 你在输入框里打着字（框里有没发出去的字）——只点进去、没打字不算：值守里点一下输入框，它能站一天 */
+  const actEl=q("#cSt"),turnsEl=q("#turns");
   if(turnsEl)new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&n.classList.contains("turn"))sentAt=performance.now();}).observe(turnsEl,{childList:true});
   if(actEl){
     actKey=(actEl.textContent||"").split(" \u00b7 ")[0];
@@ -8861,7 +8889,6 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
       herPulse=Math.min(1,herPulse+.4);                                    // 每次写都顶一下线的备用节拍（读不到她的音量时用）
     }).observe(actEl,{childList:true,characterData:true,subtree:true});
   }
-  if(tin){tin.addEventListener("focus",()=>{focus=true;});tin.addEventListener("blur",()=>{focus=false;});}
 
   /* ② 字幕 / 显隐 / 模式字 */
   const modeEl=document.createElement("span");modeEl.className="dl-mode";
