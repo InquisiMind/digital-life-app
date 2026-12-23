@@ -1,0 +1,119 @@
+name: SRS编制v2·五岗
+group: consulting
+watchdog: true
+description: SRS v2 流水线｜业务分析+方案细化双岗设计、随行质检、三道卡点；核心=信息缺口追问循环（缺口不清零不过卡点）。
+roles:
+- def: srs2-pm-def
+  name: SRS 项目经理
+  pm: true
+  tools:
+  - sense_project_peers
+  - send_chat_message
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - deliver_to_shared
+  - project_todo_create
+  - project_todo_list
+  - project_todo_update
+  - sense_conversation
+  - search_history
+  - sense_file
+  - skill_view
+  - rest
+  - suspend_project
+  - resume_project
+  - sense_image
+  - register_attachment
+  - transcribe_audio
+  - terminal
+  - execute_code
+  - process
+  - web_search
+- def: srs2-ba-def
+  name: 业务分析师
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - sense_image
+  - transcribe_audio
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+  - web_search
+- def: srs2-sa-def
+  name: 方案细化分析师
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+- def: srs2-writer-def
+  name: SRS 撰稿人
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+- def: srs2-inspector-def
+  name: 质量检查者
+  tools:
+  - project_file_list
+  - project_file_read
+  - project_file_write
+  - send_chat_message
+  - terminal
+  - skill_view
+  - rest
+  - project_todo_list
+  - project_todo_update
+initial_todos:
+- title: T1 业务分析
+  assign_role: 业务分析师
+  detail: 读材料/ 全部，输出 shared/srs2/a1-business-analysis.json + a1-business-process.md（七要素+实体+gaps），按 srs2-business-analysis 技能执行；质量检查者同步查。
+- title: T2 卡点A·业务确认
+  assign_role: SRS 项目经理
+  after:
+  - T1 业务分析
+  detail: 挑 blocking 缺口问客户，答复回灌 a2-answers.json；价值+范围+流程图+实体清单发客户窗确认逻辑讲得通。缺口清零才放行。
+- title: T3 方案设计
+  assign_role: 方案细化分析师
+  after:
+  - T2 卡点A·业务确认
+  detail: 输入 a1 两件+a2-answers，输出 shared/srs2/a2-agent-design.json（能力链路/agent定义/实体对照/capability_gaps），按 srs2-agent-design 技能执行；新缺口同样问客户。
+- title: T4 卡点B·方案确认
+  assign_role: SRS 项目经理
+  after:
+  - T3 方案设计
+  detail: agent 个数/分工/实体对照/能力缺口发客户窗拍板，逐项落 a2-answers.json 增补。
+- title: T5 撰稿
+  assign_role: SRS 撰稿人
+  after:
+  - T4 卡点B·方案确认
+  detail: 输入 a1+a2+a2-answers，输出 shared/srs2/04-cells.json（能力缺口如实写），按 srs2-srs-writing 技能执行。
+- title: T6 质检
+  assign_role: 质量检查者
+  after:
+  - T5 撰稿
+  detail: 跑引擎 lint + 三张检查表，输出 shared/srs2/05-audit/；P0/P1 报项目经理打回 T5。
+- title: T7 编译组装
+  assign_role: SRS 项目经理
+  after:
+  - T6 质检
+  detail: 审计 pass 后跑引擎 compile 出 shared/srs2/SRS-0.4.md。
+- title: T8 卡点C·客户验收
+  assign_role: SRS 项目经理
+  after:
+  - T7 编译组装
+  detail: SRS-0.4.md 发客户验收，批注=改稿单。
