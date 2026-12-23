@@ -175,10 +175,30 @@ def load_image_parts(att_images: list[dict[str, Any]]) -> tuple[list[dict[str, s
 # 不落库）——每轮都是注入时刻抓的当下帧（即时性），历史零积累（成本恒定
 # 每轮一图）。源经注册表取（desktop=录屏截帧是第一实现，摄像头等新源只需
 # register_follow_source 注册一个取帧函数，模式/判定/注入链零改动）。
-# 依赖方向：注册表在 infrastructure 消费侧；interfaces/tools 提供 desktop
-# 源并在导入时注册（infrastructure 不 import interfaces）。
+# 依赖方向：注册表在 infrastructure 消费侧；源函数也住 infrastructure
+# （infrastructure/ai/vision_sources.py，2026-12-24 自 interfaces/tools 迁入——
+# 原先靠 TOOL_MODULES 导入时注册，只有 worker 装载，网关进程表永远空，
+# PUT 端点带 source 写必报「无已注册源」，小满实测破的案）。惰性自举：任何
+# 消费口第一次用到时把 vision_sources 拉进来（届时本模块已定义完整，无环）。
 
 _FOLLOW_SOURCES: dict[str, Any] = {}
+_FOLLOW_SOURCES_BOOTED = False
+
+
+def _ensure_follow_sources() -> None:
+    """惰性装载内置取帧源（desktop/deskop）；失败降级为空表（外层各自兜底）。"""
+    global _FOLLOW_SOURCES_BOOTED
+    if _FOLLOW_SOURCES_BOOTED:
+        return
+    _FOLLOW_SOURCES_BOOTED = True
+    try:
+        # 必须走 import_module：`from pkg import mod` 会撞父包属性缓存，
+        # sys.modules 摘掉也返回旧对象（注册落不进本模块的表）
+        import importlib
+
+        importlib.import_module("infrastructure.ai.vision_sources")
+    except Exception:
+        logger.debug("follow sources bootstrap failed", exc_info=True)
 
 
 def register_follow_source(name: str, fn: Any) -> None:
@@ -187,10 +207,12 @@ def register_follow_source(name: str, fn: Any) -> None:
 
 
 def follow_source_names() -> list[str]:
+    _ensure_follow_sources()
     return sorted(_FOLLOW_SOURCES)
 
 
 def get_follow_frame(source: str, instance_id: str) -> dict[str, Any] | None:
+    _ensure_follow_sources()
     fn = _FOLLOW_SOURCES.get((source or "").strip().lower())
     if fn is None:
         return None
@@ -288,6 +310,7 @@ def set_follow_mode(instance_id: str, enabled: bool,
 
     Returns:
         (ok, 提示文案)。"""
+    _ensure_follow_sources()   # 网关进程也满表（2026-12-24 小满破案：原来只有 worker 装载）
     path, cfg, v = _load_follow_cfg(instance_id)
     if path is None:
         return False, "找不到实例配置"

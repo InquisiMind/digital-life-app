@@ -1,13 +1,16 @@
-"""视觉跟随源（2026-11-14 zhp 源与模式解耦；2026-12-21 老七件套退役后搬家）。
+"""视觉跟随取帧源（2026-12-24 自 interfaces/tools/vision_follow_sources.py 迁入）。
 
-老 computer_tools.py 里的两个跟随源整体迁来，注册表缝不变（vision_inline
-register_follow_source，模式/判定/注入链零改动）。infrastructure 不 import
-本层——依赖方向=这里向消费侧注册表供给取帧函数。
+为什么搬家（小满 2026-12-24 实测破的案）：源函数原先住在工具面、靠 TOOL_MODULES
+导入时注册——**只有 agent worker 装载工具模块，网关进程从没装载**，网关侧的
+PUT 端点/任何 infrastructure 消费者看到的注册表永远是空的，带 source 写必报
+「没有 desktop 这个视觉源（可用：（无已注册源）」。取帧源是感知能力不是工具
+面壳，住 infrastructure 才对：vision_inline 首次消费时惰性自举本模块，任何
+进程（网关/worker/探针）都自动满表。
 
-  - desktop 源：改走 desktopctl 模块 CLI 截屏（subprocess，引擎不 import 模块
-    代码；模块路径以 local.yaml mcp.servers.desktopctl.command 为准，仓库路径
-    兜底）。老路是进程内 Quartz 驱动，随 driver.py 一并退役。
-  - deskop 源：原样搬自 computer_tools（desktop-operator 打标场景包）。
+  - desktop 源：desktopctl 模块 CLI 截屏（subprocess，引擎不 import 模块代码；
+    模块路径以 local.yaml mcp.servers.desktopctl.command 为准，仓库路径兜底）。
+  - deskop 源：desktop-operator 打标场景包（帧必须当场重拍，2026-12-10 实弹
+    教训；服务不在就退回上一张，过期不供帧）。
 
 跟随帧压缩（2026-11-18 token 暴量实案）：跟随是"看一眼屏幕"不是取证，
 1024 宽 JPEG 55 ≈ 45KB，屏幕语义仍可辨。
@@ -126,9 +129,6 @@ def _desktop_follow_frame(instance_id: str) -> dict[str, Any] | None:
     return {"path": str(final), "name": final.name, "kind": "image"}
 
 
-register_follow_source("desktop", _desktop_follow_frame)
-
-
 # ── deskop 源（2026-12-10 zhp「看图操作模式」）────────────────────────────
 # Mac 电脑操作模块（deskop）打过标的场景包：0–200 坐标标尺画在图边缘，
 # 模型按图报坐标 → screen_click 等原子工具执行。模块每次 scene 落包并更新
@@ -180,4 +180,5 @@ def _deskop_follow_frame(instance_id: str) -> dict[str, Any] | None:
     return {"path": str(final), "name": name, "kind": "image", "note": note}
 
 
+register_follow_source("desktop", _desktop_follow_frame)
 register_follow_source("deskop", _deskop_follow_frame)

@@ -32,7 +32,9 @@ TOOL_MODULES = [
     # computer_tools：2026-12-21 随老七件套整体退役（Quartz 驱动 + computer_*
     # 工具面）——电脑操作移交 modules/desktopctl 模块（MCP 工具面 + 专职定位
     # 模型）。恢复 = git 历史找回 computer_tools.py / driver.py 并恢复本行。
-    "interfaces.tools.vision_follow_sources",   # 视觉跟随源（自 computer_tools 迁出；desktop 源改走 desktopctl）
+    # vision_follow_sources：2026-12-24 迁 infrastructure/ai/vision_sources.py
+    # （源是感知能力不是工具面壳——原址靠 TOOL_MODULES 导入注册，只有 worker
+    # 装载、网关表永远空，小满实测破案；现由 vision_inline 消费口惰性自举）
     "interfaces.tools.vision_follow_tool",      # 视觉跟随开关（2026-12-23 zhp：常驻状态做成注册工具）
     "interfaces.tools.voice_tools",
     # material_tools：2026-12-23 材料能力包（zhp 定调）——agent 可见的批式

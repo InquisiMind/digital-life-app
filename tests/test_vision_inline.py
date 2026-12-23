@@ -307,9 +307,9 @@ def test_build_event_images_user_message_no_images_returns_none():
 
 
 # ── 视觉跟随模式（2026-11-14 zhp：源与模式解耦）──────────────────────────
-import interfaces.tools.vision_follow_sources  # noqa: F401,E402
-# desktop 源随导入注册（2026-12-21 起自 vision_follow_sources，老 computer_tools
-# 退役）——生产由 TOOL_MODULES 启动导入，测试镜像该现实
+# 源 2026-12-24 迁 infrastructure/ai/vision_sources.py（网关进程也要满表，
+# 小满实测破案）；生产由消费口惰性自举，测试直接拉起同款现实
+import infrastructure.ai.vision_sources  # noqa: F401,E402
 
 def _patch_cfg(monkeypatch, tmp_path):
     """打源头模块的 get_instance_config_path（vision_inline 函数内懒 import）。"""
@@ -371,11 +371,25 @@ def test_follow_source_registry():
 
 
 def test_desktop_source_registered_by_import():
-    """vision_follow_sources 导入即注册 desktop 源（interfaces→infrastructure 单向供给）。"""
-    import interfaces.tools.vision_follow_sources  # noqa: F401
+    """vision_sources 导入即注册 desktop 源（infrastructure 层内聚，网关也满表）。"""
+    import infrastructure.ai.vision_sources  # noqa: F401
     from infrastructure.ai.vision_inline import follow_source_names
 
     assert "desktop" in follow_source_names()
+
+
+def test_sources_bootstrap_without_import():
+    """消费口惰性自举：不预导入源模块，follow_source_names 也该满表
+    （2026-12-24 小满破案的网关空表回归）。模拟新进程=摘掉源模块缓存再 reload。"""
+    import importlib
+    import sys
+
+    from infrastructure.ai import vision_inline as vi
+
+    sys.modules.pop("infrastructure.ai.vision_sources", None)
+    importlib.reload(vi)
+    assert "desktop" in vi.follow_source_names()
+    assert "deskop" in vi.follow_source_names()
 
 
 def test_build_follow_frame_message_states(monkeypatch, tmp_path):
