@@ -242,36 +242,64 @@ def test_band_follows_real_mic_level_and_stays_flat_in_silence():
     assert ve.index(live) < ve.index("_anaNode&&now-_veLastS>100"), "真实音量要排在浏览器 RMS / 转写顶一下之前"
     assert "const amp=power*7.6*calm,t=reduced?0:now;" in html, \
         "没人说话=平线：幅度里不许有常数项（此前 1.3+power*6.4 的 1.3 就是那条假摆动）"
-    assert 'const calm=band.dataset.mode==="值守"?.34:listen?.57:1;' in html, "值守/聆听的弱幅系数"
-    assert '(band.dataset.mode==="值守"?.6:1)' in html, "值守线更淡"
+    assert "const calm=duty?.34:listen?.57:1;" in html and 'const duty=band.dataset.mode==="值守";' in html, "值守/聆听的弱幅系数"
+    assert "(duty?.6:1)" in html, "值守线更淡"
 
 
 def test_kid_rests_on_composer_and_rises_only_on_input():
-    """声带重做成趴在输入框边的小人（dl-r13，2026-12-23 深夜 zhp：「两条线一直在，不如趴在这」
-    「挂在下面的输入框这边休息，有消息过来的时候就跳起来」）。锁住这几条规矩：
-    ① 平时只有小人、没有线：线只在它起着的时候有（出线和叫醒用同一道音量门槛）；
-    ② 它只有一张脸：跳起来时脖子从输入框后面长出来——不许回到「两张姿势淡入淡出」（切换那几帧会重影），
-       裁头的那一刀钉在输入框上沿、不跟头动（跟头动 = 跳起来后脖子没了）；
-    ③ 「有输入」= 你在说 / 对话区末尾来了新的一行或她在那一行里吐字 / 点进输入框；往前翻页补上来的旧记录不算。
-       选择器带 #（漏了就是挂不上：她在回话时小人不动，2026-12-23 实测）；
-    ④ 字幕在的时候小人不躲；整条绝对定位不占排版；系统设了「减弱动效」就直接切。"""
+    """声带 = 趴在输入框边的小人（dl-r13 让它只在有输入时起来；dl-r14，2026-12-24 zhp：「没声音输入的时候，
+    对话模式，也是立起来的状态……能不能更好」→「好 做」）。锁住这几条规矩：
+    ① 平时只有小人、没有线：线只在它起着的时候有，而且只有「有人在说话」才长（你 = 字幕有字；她 = 播放器正出声）；
+    ② 起不起不看麦克风音量——真机上屋里的底噪（0.02~0.07）一直压在旧门槛（0.019）上，看音量 = 它永远站着。
+       只认三件事：你的话来了（字幕）、她在忙 / 在念、你点进了输入框；你的话投出去了就坐着等她；
+    ③ 读的是页面自己的状态（body 上的 agent-busy、播放器的 currentSource、抽屉时间线、顶部状态行），不再盯对话区；
+    ④ 坐着等：她在忙时往上看、慢慢眨眼；状态行 15 秒没换步就打盹（--lid 眼皮搭下来、头沉一点），她换一步 / 一开口就醒；
+    ⑤ 她说话时线跟她的声音走：播放器旁边接的是一条静音支路（增益 0），出声的通路一个字节不动，读不到也不碍事；
+    ⑥ r13 的规矩不变：只有一张脸、裁头的那一刀钉在输入框上沿、整条绝对定位不占排版、减弱动效直接切。"""
     html = _html()
     band = html[html.index("function draw(now){"):html.index("  /* 「有输入」的来源")]   # 小人的逐帧画法：在 IIFE 里（有缩进），_fn_block 认不了
-    rig = html[html.index("/* ① 声带（dl-r13）"):html.index("/* ② 字幕 / 显隐 / 模式字 */")]
+    rig = html[html.index("/* ① 声带（dl-r13 / dl-r14）"):html.index("/* ② 字幕 / 显隐 / 模式字 */")]
     assert "if(rev<=0||span<40||!wantUp){" in band, "没输入 = 没有线，只有小人：线只在它起着的时候有"
-    assert "const voiced=level>.055;" in band and "const sound=voiced||her>.05;" in band, \
-        "出线和叫醒小人必须是同一道音量门槛（此前线 .03、人 .055：底噪一大就线出来了人还趴着）"
-    assert "const HOLD=2600,LIFT=12;" in rig, "输入停 2.6 秒才趴下、起来抬 12px"
+    # ② 起不起不看音量
+    assert "const wantUp=focus||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;" in band, \
+        "只认三件事：你的话（字幕）/ 她在忙、在念 / 输入框；投出去了坐着等她，停一会儿才趴"
+    assert "const voiced=level>.055;" not in html and "const sound=voiced" not in html, \
+        "起不起不许再看麦克风音量（r13 那道 0.055 = 原始 0.019，正好压在真机屋里的底噪上：它永远站着）"
+    assert "const power=Math.pow(clamp01(capText?Math.max(level,ampH):ampH),.7);" in band, \
+        "你的音量只在字幕有字时才进线的幅度；屋里的动静不算"
+    assert "const growing=!!capText||herVoice||now-lastWord<320;" in band, "线只在有人在说话时长：你 = 字幕有字，她 = 正出着声"
+    assert "const HOLD=2600,LIFT=12,HER_HOLD=1400,SENT_WAIT=8000,DOZE=15000,DOZE_AGAIN=6000;" in rig, \
+        "你的话停 2.6 秒才趴、起来抬 12px、她念完再等 1.4 秒、投出去最多等她 8 秒、忙 15 秒没换步打盹（醒过一次后 6 秒）"
+    # ③ 读页面自己的状态，不盯对话区
+    assert 'busy=document.body.classList.contains("agent-busy");' in band, "她在忙 = 页面自己的一轮活动标记"
+    assert 'typeof currentSource!=="undefined"&&currentSource' in band, "她在念 = 播放器正出着声"
+    assert 'const actEl=q("#cSt"),turnsEl=q("#turns"),tin=q("#textIn");' in rig, "状态行 / 抽屉时间线 / 输入框的选择器带 #"
+    assert 'n.classList.contains("turn"))sentAt=performance.now();' in rig, "抽屉时间线追加一块 = 一轮开始了：坐着等她"
+    assert "if(key!==actKey){actKey=key;actAt=n;if(n-stirAt>1500)stirAt=n;}" in rig, \
+        "她换了一步才算（状态行「 · 」前面那段变了；想着想着字在长不算），至少隔 1.5 秒才抬一下头"
+    assert '"#msgs"' not in rig and "MutationObserver" in rig, "不再盯对话区"
+    # ④ 坐着等 / 打盹 / 醒
+    assert "const waiting=settled&&!capText&&!herVoice&&(busy||now-sentAt<SENT_WAIT||focus);" in band, "坐着等：她在忙 / 你的话投出去了 / 你在输入框"
+    assert "const dozing=waiting&&busy&&now-actAt>dozeNext;" in band, "她在忙、状态行这么久没换步 → 打盹"
+    assert "dozeT=reduced?(dozing?1:0):clamp01(dozeT+(dozing?dt/900:-dt/220));" in band, "打盹 900ms、醒 220ms；减弱动效直接切"
+    assert 'kid.style.setProperty("--lid",dozeT.toFixed(3));' in band, "眼皮（--lid）跟着打盹的程度走"
+    assert ".dl-kid .eye.open circle{clip-path:inset(calc(var(--lid,0)*62%) 0 0 0)}" in html, "眼皮从上面搭下来"
+    assert ".dl-kid.doze .facegrp{animation-duration:6.4s}" in html and ".dl-kid.wait .eye.open circle{transform:translateY(-.5px)}" in html, \
+        "打盹呼吸变慢；坐着等时眼睛往上看"
+    # ⑤ 她说话时线跟她的声音走：静音支路，不动出声的通路
+    tap = "try{src.connect(ttsTap(ctx));}catch(_){"
+    assert tap in html and "function ttsTap(ctx){" in html, "播放器旁边接一条旁路给线读她的音量"
+    assert "m.gain.value=0;a.connect(m);m.connect(ctx.destination);_ttsTapAna=a;" in html, "旁路必须是静音的（增益 0）"
+    assert html.index("src.connect(ctx.destination);") < html.index(tap), "出声的那条通路原样在前，旁路只是多接的一条"
+    assert "const ampH=tap?herLv:herPulse*.6;" in band, "读得到她的音量就用它，读不到才拿状态行的节拍顶"
+    # ⑥ r13 的规矩
     assert "(now-upAt)/460)" in band and "(now-upAt)/620)" in band, "起来 460ms（蹲 → 弹 → 落回弹）、趴下 620ms"
-    assert 'class="pose' not in html and "var(--up" not in html, "不许两张姿势淡入淡出（重影）"
+    assert 'class="pose' not in html and "var(--up" not in html, "只有一张脸：不许两张姿势淡入淡出（重影）"
     assert ".dl-kid .dl-clip{position:absolute;inset:0;overflow:hidden}" in html, "裁头的那一刀要钉在输入框上沿"
     assert html.count('viewBox="0 -12 24 36"') == 2, "头和手两层用同一张坐标纸"
     assert ".dl-band{position:absolute;left:0;right:0;bottom:100%;height:48px;" in html, "铺在输入框上沿外那一条、不占排版"
     assert "width:100%;height:34px;display:block;overflow:visible}" in html, "线的宽度要写死 100%（只写 left/right 按 300px 算）"
     assert "body:has(.dl-band.show) #msgs{padding-bottom:62px}" in html, "会话里消息流底部垫高不变"
-    assert 'const msgsEl=q("#msgs"),tin=q("#textIn");' in rig, "「听对话区新内容」的选择器带 #"
-    assert "if(k===1&&n===msgsEl.lastElementChild){live.add(n);hear();}" in rig, "一次追加好几行的旧记录不算输入"
-    assert "live.has(top)&&(t===top||top.contains(t)))hear();" in rig, "只有新追加的那一行里吐字才算她在回话"
     assert 'tin.addEventListener("focus",()=>{focus=true;});' in rig, "点进输入框：坐起来等着"
     assert 'cap.classList.toggle("on",!!capText);' in rig, "字幕有字就在"
     assert 'band.dataset.mode=mode;rig.setCaption(' in html and ".dl-band.say" not in html, "有字幕时小人不躲"
