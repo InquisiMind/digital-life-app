@@ -240,10 +240,42 @@ def test_band_follows_real_mic_level_and_stays_flat_in_silence():
     live = "if(_veLiveAt&&now-_veLiveAt<300){"
     assert live in ve, "veLoop 里没有「真实音量优先」这一支"
     assert ve.index(live) < ve.index("_anaNode&&now-_veLastS>100"), "真实音量要排在浏览器 RMS / 转写顶一下之前"
-    assert "const amp=power*7.7*calm;" in html, \
+    assert "const amp=power*7.6*calm,t=reduced?0:now;" in html, \
         "没人说话=平线：幅度里不许有常数项（此前 1.3+power*6.4 的 1.3 就是那条假摆动）"
     assert 'const calm=band.dataset.mode==="值守"?.34:listen?.57:1;' in html, "值守/聆听的弱幅系数"
-    assert '(band.dataset.mode==="值守"?.5:1)' in html, "值守线更淡"
+    assert '(band.dataset.mode==="值守"?.6:1)' in html, "值守线更淡"
+
+
+def test_kid_rests_on_composer_and_rises_only_on_input():
+    """声带重做成趴在输入框边的小人（dl-r13，2026-12-23 深夜 zhp：「两条线一直在，不如趴在这」
+    「挂在下面的输入框这边休息，有消息过来的时候就跳起来」）。锁住这几条规矩：
+    ① 平时只有小人、没有线：线只在它起着的时候有（出线和叫醒用同一道音量门槛）；
+    ② 它只有一张脸：跳起来时脖子从输入框后面长出来——不许回到「两张姿势淡入淡出」（切换那几帧会重影），
+       裁头的那一刀钉在输入框上沿、不跟头动（跟头动 = 跳起来后脖子没了）；
+    ③ 「有输入」= 你在说 / 对话区末尾来了新的一行或她在那一行里吐字 / 点进输入框；往前翻页补上来的旧记录不算。
+       选择器带 #（漏了就是挂不上：她在回话时小人不动，2026-12-23 实测）；
+    ④ 字幕在的时候小人不躲；整条绝对定位不占排版；系统设了「减弱动效」就直接切。"""
+    html = _html()
+    band = html[html.index("function draw(now){"):html.index("  /* 「有输入」的来源")]   # 小人的逐帧画法：在 IIFE 里（有缩进），_fn_block 认不了
+    rig = html[html.index("/* ① 声带（dl-r13）"):html.index("/* ② 字幕 / 显隐 / 模式字 */")]
+    assert "if(rev<=0||span<40||!wantUp){" in band, "没输入 = 没有线，只有小人：线只在它起着的时候有"
+    assert "const voiced=level>.055;" in band and "const sound=voiced||her>.05;" in band, \
+        "出线和叫醒小人必须是同一道音量门槛（此前线 .03、人 .055：底噪一大就线出来了人还趴着）"
+    assert "const HOLD=2600,LIFT=12;" in rig, "输入停 2.6 秒才趴下、起来抬 12px"
+    assert "(now-upAt)/460)" in band and "(now-upAt)/620)" in band, "起来 460ms（蹲 → 弹 → 落回弹）、趴下 620ms"
+    assert 'class="pose' not in html and "var(--up" not in html, "不许两张姿势淡入淡出（重影）"
+    assert ".dl-kid .dl-clip{position:absolute;inset:0;overflow:hidden}" in html, "裁头的那一刀要钉在输入框上沿"
+    assert html.count('viewBox="0 -12 24 36"') == 2, "头和手两层用同一张坐标纸"
+    assert ".dl-band{position:absolute;left:0;right:0;bottom:100%;height:48px;" in html, "铺在输入框上沿外那一条、不占排版"
+    assert "width:100%;height:34px;display:block;overflow:visible}" in html, "线的宽度要写死 100%（只写 left/right 按 300px 算）"
+    assert "body:has(.dl-band.show) #msgs{padding-bottom:62px}" in html, "会话里消息流底部垫高不变"
+    assert 'const msgsEl=q("#msgs"),tin=q("#textIn");' in rig, "「听对话区新内容」的选择器带 #"
+    assert "if(k===1&&n===msgsEl.lastElementChild){live.add(n);hear();}" in rig, "一次追加好几行的旧记录不算输入"
+    assert "live.has(top)&&(t===top||top.contains(t)))hear();" in rig, "只有新追加的那一行里吐字才算她在回话"
+    assert 'tin.addEventListener("focus",()=>{focus=true;});' in rig, "点进输入框：坐起来等着"
+    assert 'cap.classList.toggle("on",!!capText);' in rig, "字幕有字就在"
+    assert 'band.dataset.mode=mode;rig.setCaption(' in html and ".dl-band.say" not in html, "有字幕时小人不躲"
+    assert "revT=reduced?(growing?1:0)" in band and "if(reduced){hy=wantUp?-LIFT:0;}" in band, "减弱动效：直接切"
 
 
 # ── B. 行为：真实页面函数回放实锤时序 ───────────────────────────────────
