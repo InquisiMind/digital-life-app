@@ -7,7 +7,7 @@
 章节组织方式；哪些挂暂定、哪些写定论。
 
 ## 交付物
-`shared/srs2/04-cells.json`，根字段按引擎 `gate2_drafter`（`/opt/digital-life/shared_tools/srs-pilot/gpt_framework/spec/schemas.json`）。成稿由引擎 compile 组装，不手写 Markdown。
+`shared/srs2/SRS规格.md`（章节按客户做决定的需要组织，含待拍板清单一节）。
 
 标准：**客户读完能拍板**。看不懂、不知道要干什么、或者发现承诺了我们做不到的事——都算没写好。
 

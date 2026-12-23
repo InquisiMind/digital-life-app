@@ -82,39 +82,39 @@ roles:
 initial_todos:
 - title: T1 业务分析
   assign_role: 业务分析师
-  detail: 读材料/ 全部，输出 shared/srs2/a1-business-analysis.json + a1-business-process.md（七要素+实体+gaps），按 srs2-business-analysis 技能执行；质量检查者同步查。
+  detail: 读材料全部，输出 shared/srs2/业务分析报告.md（价值判断/场景闭环/现状流程/干系人/业务对象/触发/缺口清单）；质量检查者同步判。
 - title: T2 卡点A·业务确认
   assign_role: SRS 项目经理
   after:
   - T1 业务分析
-  detail: 挑 blocking 缺口问客户，答复回灌 a2-answers.json；价值+范围+流程图+实体清单发客户窗确认逻辑讲得通。缺口清零才放行。
+  detail: 挑影响客户拍板的缺口问客户，答复原话存档；价值判断+范围+现状流程+业务对象发客户窗确认。
 - title: T3 方案设计
   assign_role: 方案细化分析师
   after:
   - T2 卡点A·业务确认
-  detail: 输入 a1 两件+a2-answers，输出 shared/srs2/a2-agent-design.json（能力链路/agent定义/实体对照/capability_gaps），按 srs2-agent-design 技能执行；新缺口同样问客户。
+  detail: 输入业务分析报告+客户答复，输出 shared/srs2/方案设计.md（业务步骤映射/业务链/agent 划分与边界/对象落地验证）。
 - title: T4 卡点B·方案确认
   assign_role: SRS 项目经理
   after:
   - T3 方案设计
-  detail: agent 个数/分工/实体对照/能力缺口发客户窗拍板，逐项落 a2-answers.json 增补。
+  detail: agent 个数/分工/对象落地/能力缺口发客户窗拍板，答复存档。
 - title: T5 撰稿
   assign_role: SRS 撰稿人
   after:
   - T4 卡点B·方案确认
-  detail: 输入 a1+a2+a2-answers，输出 shared/srs2/04-cells.json（能力缺口如实写），按 srs2-srs-writing 技能执行。
+  detail: 输入业务分析报告+方案设计+客户答复，输出 shared/srs2/SRS规格.md（能力缺口如实写，待拍板项配问题）。
 - title: T6 质检
   assign_role: 质量检查者
   after:
   - T5 撰稿
-  detail: 跑引擎 lint + 三张检查表，输出 shared/srs2/05-audit/；P0/P1 报项目经理打回 T5。
+  detail: 逐环节判定交付物成不成立，输出 shared/srs2/检查意见/；不成立的报项目经理打回。
 - title: T7 编译组装
   assign_role: SRS 项目经理
   after:
   - T6 质检
-  detail: 审计 pass 后跑引擎 compile 出 shared/srs2/SRS-0.4.md。
+  detail: 规格定稿后整理成客户可读的最终稿 shared/srs2/SRS.md。
 - title: T8 卡点C·客户验收
   assign_role: SRS 项目经理
   after:
   - T7 编译组装
-  detail: SRS-0.4.md 发客户验收，批注=改稿单。
+  detail: 最终稿发客户验收，批注=改稿单。
