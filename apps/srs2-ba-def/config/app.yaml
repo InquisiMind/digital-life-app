@@ -21,7 +21,7 @@ tools:
 subscriptions_default:
 - message
 - todo_assigned
-description: 产出业务分析包：判断价值是否成立、划定做什么不做什么、还原现状流程与数据依赖、清点参与方与业务对象、确定触发条件，并标出信息缺口与向谁要。
+description: 产出三件交付物：业务流转图（mermaid，含 AS-IS/TO-BE 三层标注）+ 业务分析报告（价值/干系人/流程/对象/触发/缺口）+ 情景清单（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例，证明走法穷举干净）。
 context:
   drop:
   - task_skill
@@ -31,6 +31,7 @@ skills:
 - ba-value
 - ba-stakeholder
 - ba-process
+- ba-scenario
 - ba-entity
 - ba-trigger
 - ba-closure
