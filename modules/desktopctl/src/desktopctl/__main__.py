@@ -10,6 +10,59 @@ def _mask(key: str) -> str:
     return (key[:6] + "***" + key[-4:]) if len(key) > 12 else ("***" if key else "（空）")
 
 
+def _reflow_frame(info: dict, source: str = "cli:desktopctl:screenshot") -> None:
+    """CLI 截图自报 screen_frame（MCP 桥层图片回流的 CLI 等价物）。
+
+    zhp 2026-12-23 定向：desktopctl 转 CLI 后送图不改道——帧照旧经 screen_frame
+    事件进下一轮上下文（POST master 内部口子 /internal/events/emit，master 进程
+    内 emit_event，防抖/叫醒走队列既有逻辑）。worker 环境带实例 ID；人工/探针
+    跑（无 ID）只截图不上报。上报失败不破截图本身——图已落盘，路径在结果里。
+
+    payload 必须带 attachments=[{path,name,kind:"image"}]——vision_inline 只认
+    这个字段装图 parts（2026-12-23 发错群事故复盘：首版漏了它，CLI 帧全程只注
+    文字不注图，实例整场验收盲操作）。
+    source 随调用区分（screenshot / click 落点回证），下游按来源注账。"""
+    import os as _os
+
+    iid = (_os.getenv("L4_INSTANCE_ID") or _os.getenv("DIGITAL_LIFE_INSTANCE_ID")
+           or "").strip()
+    img = str(info.get("image_path") or "")
+    if not iid or not img:
+        return
+    import json as _json
+    import urllib.request as _u
+
+    port = _os.getenv("API_SERVER_PORT") or "8765"
+    body = _json.dumps({
+        "instance": iid, "kind": "screen_frame",
+        "payload": {"source": source, "summary": "",
+                    "media_path": img,
+                    "attachments": [{"path": img, "name": _os.path.basename(img),
+                                     "kind": "image"}]},
+    }).encode("utf-8")
+    req = _u.Request(f"http://127.0.0.1:{port}/internal/events/emit", data=body,
+                     headers={"Content-Type": "application/json"})
+    try:
+        with _u.urlopen(req, timeout=3) as resp:
+            _json.loads(resp.read() or b"{}")
+    except Exception:
+        pass
+
+
+def _follow_flag_path(instance: str | None = None) -> "object":
+    """视觉跟随旗标文件：{引擎根}/apps/{iid}/config/visual_follow。"""
+    import os as _os
+    from pathlib import Path as _Path
+
+    iid = (instance or _os.getenv("L4_INSTANCE_ID")
+           or _os.getenv("DIGITAL_LIFE_INSTANCE_ID") or "").strip()
+    if not iid:
+        raise SystemExit("follow 需要实例 ID（--instance 或 worker 环境）")
+    root = (_os.getenv("DIGITAL_LIFE_ROOT") or _os.getenv("L4_HOME")
+            or _os.getcwd())
+    return _Path(root) / "apps" / iid / "config" / "visual_follow"
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("serve", "mcp"):
@@ -66,6 +119,21 @@ def main(argv: list[str] | None = None) -> int:
     p_axr.add_argument("--exact", action="store_true")
     p_close = sub.add_parser("close-window")
     p_close.add_argument("--window", type=int, required=True)
+    p_send = sub.add_parser("send")
+    p_send.add_argument("--text", default=None)
+    p_send.add_argument("--file", default=None)
+    p_send.add_argument("--target", default=None, help="输入框的描述（聚焦用）")
+    p_send.add_argument("--window", type=int, default=None)
+    p_send.add_argument("--enter", action="store_true", help="粘完按 Return 发送")
+    p_rt = sub.add_parser("read-title")
+    p_rt.add_argument("--window", type=int, default=None)
+    p_rt.add_argument("--expect", default=None, help="期望的会话名（给了就顺便对账）")
+    p_rt.add_argument("--region", default=None)
+    p_follow = sub.add_parser("follow")
+    g = p_follow.add_mutually_exclusive_group(required=True)
+    g.add_argument("--on", action="store_true", help="开视觉跟随（截图帧会叫醒我）")
+    g.add_argument("--off", action="store_true", help="关视觉跟随（截图只落账不叫醒）")
+    p_follow.add_argument("--instance", default=None)
 
     args = parser.parse_args(argv)
     from .actions import Desktopctl
@@ -90,8 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=1))
         return 0
     if args.cmd == "screenshot":
-        print(json.dumps(ctl.screenshot({"window_id": args.window, "monitor": args.monitor}),
-                         ensure_ascii=False))
+        info = ctl.screenshot({"window_id": args.window, "monitor": args.monitor})
+        _reflow_frame(info)   # CLI 送图：帧照旧经 screen_frame 进下一轮上下文
+        print(json.dumps(info, ensure_ascii=False))
         return 0
     if args.cmd == "locate":
         loc = ctl._locate_fresh(args.target, window_id=args.window)
@@ -102,10 +171,14 @@ def main(argv: list[str] | None = None) -> int:
             loc = ctl._locate_fresh(args.target, window_id=args.window)
             print(json.dumps(loc, ensure_ascii=False, default=str))
             return 0
-        print(json.dumps(ctl.click({"target": args.target, "button": args.button,
-                                    "click_count": args.count,
-                                    "window_id": args.window,
-                                    "hold_ms": args.hold_ms}), ensure_ascii=False))
+        out = ctl.click({"target": args.target, "button": args.button,
+                         "click_count": args.count,
+                         "window_id": args.window,
+                         "hold_ms": args.hold_ms})
+        if out.get("ok") and out.get("image_path"):
+            # 落点回证送图：点击是否命中，模型下一调用看图核对（2026-12-23）
+            _reflow_frame(out, source="cli:desktopctl:click")
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     if args.cmd == "type":
         print(json.dumps(ctl.type_text({"text": args.text, "target": args.target,
@@ -148,6 +221,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "close-window":
         print(json.dumps(ctl.close_window({"window_id": args.window}),
                          ensure_ascii=False, default=str))
+        return 0
+    if args.cmd == "send":
+        print(json.dumps(ctl.send({"text": args.text, "file": args.file,
+                                   "target": args.target,
+                                   "window_id": args.window,
+                                   "enter": args.enter}),
+                         ensure_ascii=False, default=str))
+        return 0
+    if args.cmd == "read-title":
+        print(json.dumps(ctl.read_title({"window_id": args.window,
+                                         "expect": args.expect,
+                                         "region": args.region}),
+                         ensure_ascii=False, default=str))
+        return 0
+    if args.cmd == "follow":
+        flag = _follow_flag_path(args.instance)
+        if args.off:
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.write_text("off\n", encoding="utf-8")
+            print(json.dumps({"ok": True, "follow": "off", "flag": str(flag)},
+                             ensure_ascii=False))
+        else:
+            flag.unlink(missing_ok=True)   # 缺省=跟随开（删旗标即可，免状态漂移）
+            print(json.dumps({"ok": True, "follow": "on", "flag": str(flag)},
+                             ensure_ascii=False))
         return 0
     return 2
 

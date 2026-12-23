@@ -163,9 +163,50 @@ def _load_event_subscriptions(instance_id: str):
     return parsed
 
 
-def _subscription_allows(kind: str, instance_channel: str) -> bool:
-    """非消息事件是否允许入队。channel 形如 instance:{uuid}(/子通道)。"""
+def _visual_follow_on(instance_id: str) -> bool:
+    """视觉跟随开关（2026-12-23 zhp：跟随要有专门的工具启动/停止，不是截图
+    的默认副作用）。旗标文件 apps/{iid}/config/visual_follow：
+    内容 off → 截图帧不再主动叫醒（图仍落盘在账，下次醒来可见）；缺省/其他
+    → 开（=2026-11-14 以来的现状）。mtime 缓存同款约定。"""
+    global _follow_cache
+    from pathlib import Path as _Path
+
+    cfg = (_Path.cwd() / "apps" / instance_id / "config" / "visual_follow")
+    try:
+        mtime = cfg.stat().st_mtime
+    except OSError:
+        _follow_cache = None
+        return True
+    cached = _follow_cache
+    if cached is not None and cached[0] == cfg and cached[1] == mtime:
+        return cached[2]
+    on = cfg.read_text(encoding="utf-8").strip().lower() != "off"
+    _follow_cache = (cfg, mtime, on)
+    return on
+
+
+_follow_cache: tuple | None = None
+
+
+def _subscription_allows(kind: str, instance_channel: str,
+                         source: str | None = None) -> bool:
+    """非消息事件是否允许入队。channel 形如 instance:{uuid}(/子通道)。
+
+    source：screen_frame 的 payload.source——desktopctl click 的落点回证
+    （cli:desktopctl:click）按「动作收据」直通，不受视觉跟随门管（2026-12-23
+    zhp：定位单不许裸像素定稿，回证是点击结果的一部分；跟随 off 只该管
+    跟随馈源，不该把动作凭据一起拦掉）。"""
     if kind in _ALWAYS_PASSTHROUGH_KINDS:
+        if kind == "screen_frame":
+            if source == "cli:desktopctl:click":
+                return True
+            # 唯一受开关管的自面孔事件：视觉跟随 off 时不叫醒（图照发——
+            # 工具结果里的路径仍在，下一轮醒来可见；"画面已送达"的承诺变成
+            # "图已落账"，跟随开时才是"已到眼前"）。
+            inst = instance_channel.split("/", 1)[0]
+            if inst.startswith("instance:") and not _visual_follow_on(
+                    inst[len("instance:"):]):
+                return False
         return True
     inst = instance_channel.split("/", 1)[0]
     if not inst.startswith("instance:"):
@@ -455,7 +496,8 @@ def emit_event(
         return 0
 
     # 实例级订阅闸:未订阅的非消息事件不入队不叫醒(2026-09-28 zhp 指令)。
-    if not _subscription_allows(kind, instance_channel):
+    if not _subscription_allows(kind, instance_channel,
+                                source=str((payload or {}).get("source") or "")):
         logger.info(
             "EMIT_BLOCKED kind=%s instance_channel=%r → 未订阅,不入队",
             kind, instance_channel,

@@ -897,6 +897,10 @@ async def run_master_gateway() -> None:
     from application.api.broadcast_routes import add_broadcast_routes
     add_broadcast_routes(app)
 
+    # CLI/子进程事件口子（2026-12-23 desktopctl 纯 CLI 化：截图回流等走这里）
+    from application.api.internal_event_routes import add_internal_event_routes
+    add_internal_event_routes(app)
+
     # 业务应用（服务台/配置台页面/客户 API 等）经扩展点挂载——基座只认注册
     from infrastructure import extension
     extension.mount_api(app)
@@ -1253,6 +1257,10 @@ async def run_gateway() -> None:
     # 广播 endpoint:接收 peer 实例的 HTTP 广播(去中心化消息总线 Phase 3)
     from application.api.broadcast_routes import add_broadcast_routes
     add_broadcast_routes(app)
+
+    # CLI/子进程事件口子（2026-12-23 desktopctl 纯 CLI 化：截图回流等走这里）
+    from application.api.internal_event_routes import add_internal_event_routes
+    add_internal_event_routes(app)
 
 
     # 启动时同步各实例的 subscriptions.yaml(其他实例在哪群 → 各自写好 peers 列表)

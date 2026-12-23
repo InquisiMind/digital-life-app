@@ -15,9 +15,13 @@ runtime:
                              # 服务；desktopctl 的动作全在按连接起的 stdio 进程里）
 auth: {}                     # 无事件产出；无对外发送
 config_schema: []            # 业务参数在模块自己的状态目录（config.json）
-tools:
-  - mcp: desktopctl
-    transport: stdio
-    command: ./ctl           # 相对模块目录；宿主每次调用起一个进程
-    args: ["mcp"]
-cli: ./ctl                  # 模块自带的命令行（smoke 冒烟用）
+# MCP 工具面已卸（2026-12-23 zhp 拍板清理过渡期重复）：12 个工具
+# （screenshot/click/type/key/drag/scroll/list_windows/activate_window/ax_tree/
+#  ax_click/ax_read/close_window）全部转进 desktopctl CLI（terminal 可用，
+#  cli_index 已登记）。
+# 回滚 = 恢复本段 tools 块 + POST /api/modules/install 重装。
+tools: []
+cli: ./ctl                  # 模块自带的命令行（实例面：terminal 的 desktopctl）
+# CLI 发现走引擎 cli_index 正门（config/local.yaml clis: 段，zhp 12-02 定的
+# 「接 CLI 走配置不写码」）——数据根 local.yaml 已登记 desktopctl。子命令
+# 清单不预注入：语法面按需 `desktopctl --help` 现场发现（cli_index 的元理）。

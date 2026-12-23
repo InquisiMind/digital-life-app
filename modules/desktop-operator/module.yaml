@@ -15,11 +15,9 @@ auth:
   emit: [deskop.wechat_message, deskop.send_finished]
   rate_limit: 240            # 每分钟最多 240 条（消息多时合并进同一轮唤醒，不会刷屏）
 config_schema: []            # 业务参数在模块自己的状态目录里（deskop config），这里不代存
-tools:
-  - mcp: deskop
-    transport: stdio
-    command: ./deskop        # 相对模块目录；宿主每次调用起一个进程，转给常驻服务
-    args: ["mcp"]
-    # 不设 open_via（开门工具）：9 个工具默认全部可见。2026-12-04 壳上实测——设了之后，
-    # 模型只能按名字点查工具，门后的工具它找不到。
-cli: ./deskop                # 模块自带的命令行
+# MCP 工具面已卸（2026-12-23 zhp 拍板清理过渡期重复）：9 个 wechat_* 工具
+# （status/sessions/read_chat/send_message/send_file/events/release/send_result/audit）
+# 全部 1:1 转进 desktop-wechat CLI（terminal 可用，cli_index 已登记）。
+# 回滚 = 恢复本段 tools 块 + POST /api/modules/install 重装。
+tools: []
+cli: ./deskop                # 模块自带的命令行（实例面：terminal 的 desktop-wechat）

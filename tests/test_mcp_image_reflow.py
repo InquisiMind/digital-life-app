@@ -121,13 +121,13 @@ def test_reflow_register_failure_degrades_to_passthrough(_fake_env, _inst, monke
     assert captured == []
 
 
-def test_guard_risk_table_covers_desktopctl():
-    from infrastructure.security.guard import RISK_EXECUTE, RISK_READONLY, risk_of
+def test_guard_risk_table_desktopctl_retired():
+    """desktopctl 两面 MCP 工具已卸（2026-12-23 zhp 拍板清理过渡期重复）——
+    风险表同步摘名，退役名按未登记 fail-closed（L4）；CLI 动作经 terminal
+    自身的 L2 分级管。"""
+    from infrastructure.security.guard import RISK_META, risk_of
 
-    assert risk_of("mcp_desktopctl_click") == RISK_EXECUTE
-    assert risk_of("mcp_desktopctl_type") == RISK_EXECUTE
-    assert risk_of("mcp_desktopctl_key") == RISK_EXECUTE
-    assert risk_of("mcp_desktopctl_scroll") == RISK_EXECUTE
-    assert risk_of("mcp_desktopctl_activate_window") == RISK_EXECUTE
-    assert risk_of("mcp_desktopctl_screenshot") == RISK_READONLY
-    assert risk_of("mcp_desktopctl_list_windows") == RISK_READONLY
+    for name in ("mcp_desktopctl_click", "mcp_desktopctl_type", "mcp_desktopctl_key",
+                 "mcp_desktopctl_scroll", "mcp_desktopctl_activate_window",
+                 "mcp_desktopctl_screenshot", "mcp_desktopctl_list_windows"):
+        assert risk_of(name) == RISK_META, f"{name} 应随 MCP 面退役按未登记 fail-closed"

@@ -34,7 +34,74 @@ class Desktopctl:
         self._executor = executor
         self._grounder = grounder
         self._ax = ax
+        self._title_reader = None   # 会话标题 OCR（惰性换 Vision；测试可注替身）
         self.domain = domain_for(self.cfg.grounding.model, self.cfg.grounding.domain)
+
+    # ── 会话标题读眼（2026-12-23 发错群事故后的原子感知件）────────────────────
+    # 事故根子=CLI 截图的图腿断了（payload 漏 attachments，帧全程只注文字），
+    # 模型盲操作；按 zhp 分层裁决不在 send 面加限制——原子工具保持哑，修眼不修手。
+    # read_title 是原子读取工具（OCR 会话标题条），给模型的智商自己拿去核对。
+    _TITLE_REGION = (0.26, 0.01, 0.74, 0.14)  # 会话标题条（相对窗口截图的分数）
+
+    def _title_ocr(self, image_path: str, box: tuple[int, int, int, int]) -> str:
+        if self._title_reader is None:
+            from .ocr import read_text
+
+            self._title_reader = read_text
+        return self._title_reader(image_path, box)
+
+    def _verify_conversation_title(self, wid: int | None, expected: str,
+                                   region: tuple[float, float, float, float] | None
+                                   ) -> dict[str, Any]:
+        """读当前会话标题，跟 expected 对账。返回 {"ok", "code", "title_ocr"}。"""
+        shot = self.screenshot({"window_id": wid} if wid else {"monitor": 1})
+        if not shot.get("ok"):
+            return {"ok": False, "code": "verify_failed",
+                    "title_ocr": "",
+                    "message": f"核对会话标题要先截图，截图失败：{shot.get('error')}"}
+        w, h = int(shot.get("width") or 1), int(shot.get("height") or 1)
+        fx1, fy1, fx2, fy2 = region or self._TITLE_REGION
+        box = (int(fx1 * w), int(fy1 * h), int(fx2 * w), int(fy2 * h))
+        text = self._title_ocr(str(shot["image_path"]), box)
+        squash = "".join(text.split())
+        if "".join(expected.split()) in squash:
+            return {"ok": True, "code": "", "title_ocr": text}
+        code = "no_conversation" if not squash else "target_mismatch"
+        hint = ("窗口里没有打开的会话——先导航到目标会话再发"
+                if code == "no_conversation" else
+                f"当前会话不是「{expected}」，先切对会话再发")
+        return {"ok": False, "code": code, "title_ocr": text, "message": hint}
+
+    def read_title(self, args: dict[str, Any]) -> dict[str, Any]:
+        """独立子命令：只读当前会话标题不发送——模型发送前的廉价自查。"""
+        t0 = time.monotonic()
+        region = None
+        raw = str(args.get("region") or "").strip()
+        if raw:
+            try:
+                parts = [float(x) for x in raw.split(",")]
+                if len(parts) != 4:
+                    raise ValueError
+                region = tuple(parts)  # type: ignore[assignment]
+            except ValueError:
+                return _err("bad_args", "region 要是 x1,y1,x2,y2 四个 0~1 小数")
+        try:
+            verdict = self._verify_conversation_title(
+                args.get("window_id"), str(args.get("expect") or ""), region)
+        except Exception as exc:
+            return _err("verify_failed", f"标题读不出来，按对不上处理：{exc}",
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+        out: dict[str, Any] = {"ok": True, "window_id": args.get("window_id"),
+                               "title_ocr": verdict["title_ocr"],
+                               "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+        if args.get("expect"):
+            out["match"] = verdict["ok"]
+            if not verdict["ok"]:
+                out.update({"ok": False, "error": verdict["code"],
+                            "message": verdict.get("message", "")})
+        out["note"] = ("OCR 读出的标题条原文在 title_ocr——发消息前用它核对会话身份。"
+                       "区域不对可用 --region x1,y1,x2,y2 调。")
+        return out
 
     # ── 部件（惰性：CLI status 不碰 Quartz/网络）────────────────────────────
     @property
@@ -99,6 +166,37 @@ class Desktopctl:
         return {"path": str(path), "width": w, "height": h,
                 "origin": info.get("origin"), "bounds_size": info.get("bounds_size")}
 
+    # ── 落点回证（2026-12-23 zhp：定位单不许裸像素定稿）──────────────────────
+    def _point_evidence(self, pt: tuple[float, float], window_id: int | None,
+                        monitor: int, delay_s: float = 0.4) -> dict[str, Any] | None:
+        """动作后截「落点周围小图」随结果送达，让模型看到真实落点。
+
+        动作后画面会变（开会话/弹菜单），等 delay_s 再拍——回证拍的是动作
+        **生效后**的状态，不是按下瞬间。失败静默（图仅是证据，不是动作本身，
+        拍不成不该让 ok 的点击报错）。"""
+        try:
+            time.sleep(delay_s)
+            out = self._dir("shots") / f"evi_{int(time.time() * 1000)}.jpg"
+            info = self.executor.screenshot(
+                out, window_id=int(window_id) if window_id else None, monitor=monitor)
+            from PIL import Image
+
+            origin = info.get("origin") or {"x": 0, "y": 0}
+            fx = pt[0] - float(origin.get("x", 0))
+            fy = pt[1] - float(origin.get("y", 0))
+            with Image.open(info["path"]) as im:
+                img = im.convert("RGB")
+                cx, cy = round(fx), round(fy)
+                half_w, half_h = 240, 150
+                box = (max(0, cx - half_w), max(0, cy - half_h),
+                       min(img.width, cx + half_w), min(img.height, cy + half_h))
+                img.crop(box).save(out, format="JPEG", quality=75)
+            self._prune(self._dir("shots"), "evi_*.jpg", 12)
+            return {"path": str(out)}
+        except Exception:
+            logger.debug("point evidence failed", exc_info=True)
+            return None
+
     # ── 工具一：screenshot（给主脑看的图）───────────────────────────────────
     def screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -120,7 +218,7 @@ class Desktopctl:
             "window_id": info.get("window_id"),
             "monitor": monitor,
             "note": f"截图已归一到逻辑分辨率（{w}x{h}）。画面已随本结果送达；"
-                    "看完用 mcp_desktopctl_click(target=「…的一句话描述」) 动手。",
+                    "看完用 desktopctl click --target 「…的一句话描述」 动手。",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -173,6 +271,15 @@ class Desktopctl:
         except Exception as exc:   # ActionError 带授权指引，原样回传
             return _err("action_failed", str(exc),
                         elapsed_ms=int((time.monotonic() - t0) * 1000))
+        # 落点回证：点击后截落点周围小图随结果送达——定位是否命中原目标，
+        # 模型看图就知道（裸像素定稿无凭据，2026-12-23 验收翻车根子）
+        evi = self._point_evidence(pt, window_id=args.get("window_id"),
+                                   monitor=int(args.get("monitor") or 1))
+        note = occl or ""
+        if evi:
+            note = (note + "；" if note else "") + (
+                "落点回证已随本结果送达（点击后 0.4s 拍摄）——看图核对点中的"
+                "是不是目标；不是就 screenshot 看现状再换说法重定位。")
         return {
             "ok": True,
             "target": target,
@@ -180,7 +287,8 @@ class Desktopctl:
             "box": list(box_scr),
             "button": button, "click_count": click_count,
             "hold_ms": int(args.get("hold_ms") or 0),
-            **({"note": occl} if occl else {}),
+            **({"image_path": evi["path"]} if evi else {}),
+            **({"note": note} if note else {}),
             "grounding": {"model": self.cfg.grounding.model,
                           "domain": self.domain,
                           "domain_label": DOMAIN_LABEL.get(self.domain, self.domain),
@@ -552,6 +660,73 @@ class Desktopctl:
         return {"ok": True, "window_id": int(wid), "owner": w["owner"],
                 "note": "已按标准关闭按钮（一次一扇）。若弹出保存/确认框，看清内容再答。",
                 "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+
+    # ── 发送面（高层意图：把文字/文件交给一个应用——zhp 2026-12-22 例举）──────
+    def send(self, args: dict[str, Any]) -> dict[str, Any]:
+        """文字=聚焦输入框打字；文件=剪贴板+粘贴。
+
+        固化实战结论：跨应用拖拽不带载荷（2026-12-22 微信三战的平台结论），
+        文件走剪贴板这条实例自救验证过的可靠路。"""
+        t0 = time.monotonic()
+        text = args.get("text")
+        file = args.get("file")
+        if not text and not file:
+            return _err("bad_args", "text 和 file 至少给一个——要发什么？")
+        if text and file:
+            return _err("bad_args", "一次只发一样：文字或文件")
+        wid = args.get("window_id")
+        target = str(args.get("target") or "").strip()
+        if not wid and not target:
+            return _err("bad_args", "要给 window_id（来自 list_windows）或 "
+                        "target（输入框的描述）至少一个——send 需要知道交给谁")
+        try:
+            if text:
+                if target:
+                    pre = self.click({"target": target, "window_id": wid})
+                    if not pre.get("ok"):
+                        return {**pre, "stage": "locate_focus"}
+                result = self.executor.type_text(str(text))
+                return {"ok": True, "mode": "text",
+                        "chars": result.get("chars", len(str(text))),
+                        "focused_by_click": bool(target),
+                        "note": "字已打进焦点；要直接发送可再按 Return。",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+            fpath = Path(str(file)).expanduser()
+            if not fpath.is_file():
+                return _err("bad_args", f"文件不存在：{fpath}")
+            self._clipboard_put_file(fpath)
+            if target:
+                pre = self.click({"target": target, "window_id": wid})
+                if not pre.get("ok"):
+                    return {**pre, "stage": "locate_focus"}
+            time.sleep(0.2)   # 聚焦落稳再粘
+            self.executor.press_key("cmd+v")
+            out: dict[str, Any] = {"ok": True, "mode": "file", "file": str(fpath),
+                                   "via": "clipboard+paste",
+                                   "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+            if args.get("enter"):
+                time.sleep(0.5)   # 粘贴上屏再回车（大文件要等上屏）
+                self.executor.press_key("Return")
+                out["sent"] = True
+            else:
+                out["note"] = ("文件已粘贴到焦点处；要发送加 enter=true 或自己按 "
+                               "Return。粘贴后建议截图核对。")
+            return out
+        except Exception as exc:
+            return _err("action_failed", str(exc)[:200],
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+
+    def _clipboard_put_file(self, fpath: Path) -> None:
+        """把文件引用放上剪贴板（osascript 读成 file URL 类）。"""
+        import subprocess as _sp
+
+        script = (f'set the clipboard to (read (POSIX file "{fpath}")'
+                  ' as «class furl»)')
+        proc = _sp.run(["osascript", "-e", script], capture_output=True,
+                       text=True, timeout=5)
+        if proc.returncode != 0:
+            raise RuntimeError("文件放剪贴板失败："
+                               f"{(proc.stderr or '').strip()[:120]}")
 
 
 # ── 内部小件 ─────────────────────────────────────────────────────────────────
