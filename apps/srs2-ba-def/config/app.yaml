@@ -27,3 +27,10 @@ context:
   - task_skill
   - schedule
   - session_digest
+skills:
+- ba-value
+- ba-stakeholder
+- ba-process
+- ba-entity
+- ba-trigger
+- ba-closure
