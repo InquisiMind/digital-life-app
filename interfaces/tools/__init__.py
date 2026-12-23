@@ -31,6 +31,9 @@ TOOL_MODULES = [
     # 模型）。恢复 = git 历史找回 computer_tools.py / driver.py 并恢复本行。
     "interfaces.tools.vision_follow_sources",   # 视觉跟随源（自 computer_tools 迁出；desktop 源改走 desktopctl）
     "interfaces.tools.voice_tools",
+    # material_tools：2026-12-23 材料能力包（zhp 定调）——agent 可见的批式
+    # ASR 转录工具（一次性提交非实时）；语音会话链工具不动、不进业务面。
+    "interfaces.tools.material_tools",
     # "interfaces.tools.onboarding_tools",  # 2026-11-11 zhp 拍板退役：对话式
     # 出生引导下线（新手引导=壳两页提示卡），show_form_card 工具随模块删除
     # （回滚看 git）。

@@ -120,6 +120,91 @@ def transcribe_segment(
     return _transcribe_segment(audio_bytes, filename=filename, config=config, prompt=prompt)
 
 
+def _transcribe_segment_doubao(
+    audio_bytes: bytes, *, filename: str, config: PerceptionConfig,
+    instance_id: str | None = None,
+) -> str:
+    """火山豆包·录音文件识别（**非实时流**，2026-12-23 zhp 定调：工具化场景
+    一次性提交整段音频等结果，不是流式协议的文件回放）。
+
+    端点=openspeech 大模型录音文件识别 v3（/api/v3/volc/big_model/recognition），
+    HTTP POST 整段 base64；凭据=perception.doubao.api_key 单钥匙（与 TTS/
+    流式 ASR 共用，多鉴权头并存——流式走 X-Api-Key 实证，批式文档是
+    App-Key/Access-Key 对，全部带上由服务端认）。失败抛 RuntimeError。
+    """
+    import base64
+    import json as _json
+
+    from infrastructure.perception.voice_output import _doubao_tts3_key
+
+    api_key = _doubao_tts3_key(instance_id)
+    if not api_key:
+        raise RuntimeError("豆包凭据未配置（config/local.yaml perception.doubao.api_key）")
+    url = "https://openspeech.bytedance.com/api/v3/volc/big_model/recognition"
+    headers = {
+        "X-Api-Key": api_key,
+        "X-Api-App-Key": api_key,
+        "X-Api-Access-Key": api_key,
+        "X-Api-Resource-Id": "volc.bigasr.auc.duration",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "user": {"uid": "digital_life_file_asr"},
+        "audio": {
+            "format": "wav",
+            "data": base64.b64encode(audio_bytes).decode(),
+        },
+        "request": {
+            "model_name": "big_model",
+            "enable_punct": True,
+            "enable_ddc": True,
+            "show_utterances": False,
+        },
+    }
+    with httpx.Client(timeout=600.0) as client:
+        r = client.post(url, headers=headers, content=_json.dumps(payload))
+    if r.status_code != 200:
+        raise RuntimeError(f"豆包文件识别 HTTP {r.status_code}: {r.text[:300]}")
+    data = r.json() or {}
+    # 正常返回 {"result": {"text": ...}}；业务错误在顶层 code/message
+    code = data.get("code") or (data.get("result") or {}).get("code")
+    text = (data.get("result") or {}).get("text") or data.get("text") or ""
+    if code not in (None, 0, "0", 1000, "1000") and not text:
+        raise RuntimeError(f"豆包文件识别失败 code={code}: {data.get('message') or ''}")
+    if not text.strip():
+        raise RuntimeError("豆包文件识别未返回文本")
+    return text.strip()
+
+
+def _transcribe_segment_custom(
+    audio_bytes: bytes, *, filename: str, config: PerceptionConfig, prompt: str = "",
+) -> str:
+    """自定义远程 ASR 端点（OpenAI Whisper 兼容形状：multipart file → {"text"}）。
+
+    凭据=file_asr.custom_token（Bearer 头，可空=匿名）；custom_url 必配。
+    返回体解析 {"text"}，非 JSON 则当纯文本。失败抛异常。
+    """
+    if not config.file_asr_custom_url:
+        raise RuntimeError("file_asr.custom_url 未配置")
+    data: dict[str, str] = {"stream": "false"}
+    if config.file_asr_custom_model:
+        data["model"] = config.file_asr_custom_model
+    if prompt:
+        data["prompt"] = prompt
+    files = {"file": (filename, audio_bytes, "audio/wav")}
+    headers: dict[str, str] = {}
+    if config.file_asr_custom_token:
+        headers["Authorization"] = f"Bearer {config.file_asr_custom_token}"
+    with httpx.Client(timeout=120.0) as client:
+        r = client.post(config.file_asr_custom_url, data=data,
+                        files=files, headers=headers)
+        r.raise_for_status()
+    try:
+        return (r.json() or {}).get("text", "").strip()
+    except ValueError:
+        return r.text.strip()
+
+
 def transcribe_file(
     audio_path: str | Path,
     *,

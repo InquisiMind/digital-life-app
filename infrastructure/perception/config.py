@@ -67,6 +67,15 @@ class PerceptionConfig:
     # 应用打开默认静默值守（2026-11-06 zhp）：豆包凭据已配的实例，语音会话
     # 一建立即进静默值守——说话只收集，喊名字才唤醒；文字对话不受影响。
     silent_open: bool = True
+    # 文件转写（材料管道：客户上传的音频文件→文本旁车）provider：
+    # glm=智谱 GLM ASR（HTTP，OpenAI 兼容，复用 asr_model/base_url/api_key）｜
+    # doubao=火山豆包（perception.doubao 单钥匙，流式协议文件模式）｜
+    # custom=自定义远程 ASR 端点（OpenAI 兼容形状：custom_url+custom_token）。
+    # 空=随 asr_provider。
+    file_asr_provider: str = ""
+    file_asr_custom_url: str = ""
+    file_asr_custom_token: str = ""
+    file_asr_custom_model: str = ""
     # 流式 ASR 节拍闸档位（voice_sense.yaml perception.stream.pace_mode）：
     # off/shadow/enforce；空=归 volc_sauc._pace_mode 落缺省 enforce
     # （正常实时进料物理上不可能超速，真超速=壳侧泵异常垃圾帧，丢弃无损）。
@@ -221,6 +230,7 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
     # 流式 ASR（豆包）配置
     asr_provider = (perc_cfg.get("asr_provider") or "glm").strip()
     stream_cfg = perc_cfg.get("stream_asr") or {}
+    file_asr = perc_cfg.get("file_asr") or {}
 
     return PerceptionConfig(
         enabled=bool(perc_cfg.get("enabled", False)),
@@ -239,6 +249,10 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
         asr_provider=asr_provider,
         stream_asr_provider=(str(stream_cfg.get("provider") or "").strip() or "volc_sauc"),
         stream_asr_pace_mode=str(stream_cfg.get("pace_mode") or "").strip().lower(),
+        file_asr_provider=str(file_asr.get("provider") or "").strip().lower(),
+        file_asr_custom_url=str(file_asr.get("custom_url") or "").strip(),
+        file_asr_custom_token=str(file_asr.get("custom_token") or "").strip(),
+        file_asr_custom_model=str(file_asr.get("custom_model") or "").strip(),
         silent_open=bool(perc_cfg.get("silent_open", True)),
         barge_in_scope=(str(perc_cfg.get("barge_in_scope") or "user").strip().lower()),
     )
