@@ -124,7 +124,7 @@ def _execution_hints(task: dict, plans: list[dict], notes: list[dict], speckit: 
 
     is_research = any(kw in title + description for kw in ("调研", "分析", "搜索", "了解", "学习", "研究", "报告", "文档"))
     if is_research:
-        hints.append("这是调研任务：web_search 搜资料，terminal 做数据分析，task_note 整理发现")
+        hints.append("这是调研任务：web-search search 搜资料（terminal 里），terminal 做数据分析，task_note 整理发现")
 
     hints.append("每完成一个步骤：task_plan complete 标记 + task_note add 记录（做了什么、结果是什么、下一步）")
     if not notes:

@@ -22,6 +22,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from infrastructure.platform_compat import hidden_console_kwargs
+
 logger = logging.getLogger("digital_life.infrastructure.materials")
 
 AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".amr", ".ogg", ".wma")
@@ -193,7 +195,8 @@ def transcribe_audio_file(path: str | Path, *, config,
                  "-segment_time", "600",
                  "-ac", "1", "-ar", "16000", "-vn",
                  str(big_dir / "chunk_%03d.wav")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800,
+                **hidden_console_kwargs())
             chunks = sorted(big_dir.glob("chunk_*.wav"))
             if not chunks:
                 raise RuntimeError("音频转码无输出（格式不支持或文件损坏）")
@@ -226,7 +229,8 @@ def _segment_loop(ff: str, path: str | Path, work: Path, segment_seconds: float,
          "-segment_time", str(int(segment_seconds)),
          "-ac", "1", "-ar", "16000", "-vn",
          str(seg_dir / "seg_%03d.wav")],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900,
+        **hidden_console_kwargs())
     seg_files = sorted(seg_dir.glob("seg_*.wav"))
     if not seg_files:
         raise RuntimeError("音频切分无输出（格式不支持或文件损坏）")

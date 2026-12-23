@@ -2850,7 +2850,7 @@ registry.register(
                 },
                 "reuse": {
                     "type": "integer",
-                    "description": "复用现有闹钟 id：只用本次 wake 日程段标注的 #N，或 sense_schedule / 复用报错提示里查到的——别凭记忆传（上次看到的可能已触发）。和 until 二选一；都不填则静眠。",
+                    "description": "复用现有闹钟 id：只用睡前提示卡 ⏰ 行里的 #id（rest 首次调用就返回，最顺手）、本次 wake 日程段标注的 #N、或复用报错提示里查到的——别凭记忆传（上次看到的可能已触发）。和 until 二选一；都不填则静眠。",
                 },
                 "hours": {"type": "number", "description": "（兼容）睡多少小时，until 优先"},
                 "mental_context": {"type": "string", "description": "给未来自己的留言"},
