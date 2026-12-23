@@ -36,15 +36,19 @@ def test_every_tool_module_imports_cleanly():
     assert not failed, f"工具模块导入失败（装载器会吞掉它，线上直接少工具）: {failed}"
 
 
-def test_capability_tools_are_registered_after_loading():
-    """实案里的三个工具必须在注册表里——它们是装载失败的直接受害者。"""
-    from interfaces.tools import ensure_loaded
+def test_capability_tools_retired_not_registered():
+    """capability_tools 五件 2026-12-23 转 dl-cap CLI（domain/capability/cli.py）——
+    注册面摘除后不得再出现在常驻表（防回装漂移）；本文件的头注历史（11-29
+    register_tool 装载失败实案）就是本守卫的由来，退役方向不变、守卫反转。"""
+    from interfaces.tools import TOOL_MODULES, ensure_loaded
     from interfaces.tools.registry import registry
 
     ensure_loaded()
+    assert "interfaces.tools.capability_tools" not in TOOL_MODULES
     registered = set(registry.get_all_tool_names())
-    missing = {"register_tool", "register_skill", "sense_my_tools"} - registered
-    assert not missing, f"capability_tools 没装上: {missing}"
+    residue = {"register_tool", "register_skill", "install_skill",
+               "sense_my_tools", "sense_capabilities"} & registered
+    assert not residue, f"已退役工具仍在常驻表: {residue}"
 
 
 # ── 静态检查：仓内不得导入目标模块里不存在的名字 ──────────────────────────────

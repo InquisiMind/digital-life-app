@@ -302,16 +302,17 @@ def test_sync_registries_runs_both_and_survives_one_failing(monkeypatch):
 
     calls: list[str] = []
     monkeypatch.setattr(tools, "_loaded", True)
+    monkeypatch.setattr(rs, "_sync_app_tools", lambda: calls.append("app") or False)
 
     def boom():
         raise RuntimeError("枚举炸了")
 
     monkeypatch.setattr(mt, "sync_mcp_tools", boom)
     monkeypatch.setattr(rs, "_sync_events", lambda: calls.append("events") or True)
-    assert rs.sync_registries() == {"mcp": False, "events": True}
+    assert rs.sync_registries() == {"mcp": False, "app_tools": False, "events": True}
     monkeypatch.setattr(mt, "sync_mcp_tools", lambda: calls.append("mcp") or True)
-    assert rs.sync_registries() == {"mcp": True, "events": True}
-    assert calls == ["events", "mcp", "events"]
+    assert rs.sync_registries() == {"mcp": True, "app_tools": False, "events": True}
+    assert calls == ["app", "events", "mcp", "app", "events"]
 
 
 def test_registries_are_not_touched_before_tools_are_loaded(monkeypatch):
@@ -322,8 +323,12 @@ def test_registries_are_not_touched_before_tools_are_loaded(monkeypatch):
 
     monkeypatch.setattr(tools, "_loaded", False)
     monkeypatch.setattr(mt, "sync_mcp_tools", lambda: pytest.fail("不该对账"))
+    # app 工具对账的同层闸在 _sync_app_tools 内部（_loaded 短路）——
+    # 真函数照跑，但底层重载必须不被触发
+    monkeypatch.setattr("domain.capability.lifecycle.load_registered_tools",
+                        lambda *a, **kw: pytest.fail("不该重载 app 工具"))
     monkeypatch.setattr(rs, "_sync_events", lambda: False)
-    assert rs.sync_registries() == {"mcp": False, "events": False}
+    assert rs.sync_registries() == {"mcp": False, "app_tools": False, "events": False}
 
 
 def test_instance_cron_loop_syncs_before_every_tick(monkeypatch):

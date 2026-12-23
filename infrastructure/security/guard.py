@@ -36,23 +36,15 @@ _TOOL_RISK: dict[str, int] = {
     # L2 执行：desktopctl 模块（2026-12-21 老七件套 computer_* 退役后的电脑操作，
     # 同一张风险账——动作=改宿主机全局状态与 terminal 同级，观察=只读）。模块工具
     # 必须显式登记：guard 对未登记名按 L4 fail-closed，不登记连截图都要确认。
-    "mcp_desktopctl_click": RISK_EXECUTE,
-    "mcp_desktopctl_type": RISK_EXECUTE,
-    "mcp_desktopctl_key": RISK_EXECUTE,
-    "mcp_desktopctl_scroll": RISK_EXECUTE,
-    "mcp_desktopctl_activate_window": RISK_EXECUTE,
-    "mcp_desktopctl_screenshot": RISK_READONLY,
-    "mcp_desktopctl_list_windows": RISK_READONLY,
     # L3 外发：对外世界
     "send_message": RISK_OUTBOUND,
     "send_chat_message": RISK_OUTBOUND,
-    "feishu_call": RISK_OUTBOUND,
-    "feishu_download": RISK_OUTBOUND,
-    "web_search": RISK_OUTBOUND,
+    # feishu_call/feishu_download/web_search 已退役（2026-12-23：lark-cli 与
+    # web-search CLI 接管，CLI 走 terminal 自身的 L2 分级）
     "research": RISK_OUTBOUND,
     # L4 元能力：自我扩权/子代理（模型注册的工具一律按 L4 对待）
-    "register_tool": RISK_META,
-    "register_skill": RISK_META,
+    # register_tool/register_skill 已转 dl-cap CLI（2026-12-23）；CLI 写入仍
+    # 穿 lifecycle 唯一实现，terminal 子进程本身按 L2 分级管
     "register_attachment": RISK_META,
     # 材料转录（2026-12-23）：读源音频写旁车——L1 工作区写（非元能力）；
     # path 参数标 x-role: source（读源豁免，与 register_attachment 同范式）。
@@ -67,6 +59,8 @@ _TOOL_RISK: dict[str, int] = {
     "todo_trigger": RISK_WORKSPACE_WRITE,
     "todo_plan": RISK_WORKSPACE_WRITE,
     "todo_note": RISK_WORKSPACE_WRITE,
+    # 视觉跟随开关（2026-12-23）：只写实例自己的 vision.follow 配置——L1 自管理写。
+    "vision_follow": RISK_WORKSPACE_WRITE,
     "add_cognition": RISK_WORKSPACE_WRITE,
     "add_lesson": RISK_WORKSPACE_WRITE,
     "add_insight": RISK_WORKSPACE_WRITE,

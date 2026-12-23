@@ -312,46 +312,9 @@ def register_task_tools(
         max_result_size_chars=8000,
     )
 
-    # ── task_skill：待办执行方法论按需取（2026-12-03 按需注入改制）──
-    def _handle_task_skill(args: Dict[str, Any], **_) -> str:
-        todo_id = (args.get("todo_id") or "").strip()
-        try:
-            from domain.todos import resolve_skill_for_task_type
-            task_type = ""
-            if todo_id:
-                d = get_task(todo_id)
-                if d is None:
-                    return _j({"ok": False, "reason": f"待办 {todo_id} 不存在"})
-                task_type = d.get("type") or (d.get("task") or {}).get("type") or ""
-            else:
-                tasks = list_tasks(status_filter="in_progress")
-                if tasks:
-                    task_type = tasks[0].get("type") or ""
-            return _j({
-                "ok": True,
-                "task_type": task_type or "(默认 todo_execution 通用方法论)",
-                "methodology": resolve_skill_for_task_type(task_type).strip(),
-            })
-        except Exception as e:
-            return _j({"ok": False, "reason": f"{type(e).__name__}: {e}"})
-
-    registry.register(
-        name="task_skill",
-        toolset="actions",
-        schema={
-            "name": "task_skill",
-            "description": "取待办的执行方法论全文（task.type→skill 映射）。开工/切换任务时调；不传 todo_id=当前 in_progress 那条。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "todo_id": {"type": "string", "description": "待办 ID（可选，缺省=最近 in_progress）"},
-                },
-            },
-        },
-        handler=_handle_task_skill,
-        check_fn=lambda: True,
-        emoji="🧭",
-    )
+    # ── task_skill 已退役（2026-12-23 zhp 拍板 CLI 化：90 天 0 调用）——
+    # 同逻辑转 dl-cap skill-task CLI（domain/capability/cli.py），底层
+    # resolve_skill_for_task_type 不变；恢复 = git 找回本段。
 
     # ── task_plan ──
     def _handle_task_plan(args: Dict[str, Any], **_) -> str:
@@ -448,7 +411,7 @@ def register_task_tools(
             if session_id.startswith("tx_task_reminder_") and not session_has_execution_attempt(session_id):
                 return _j({
                     "ok": False,
-                    "reason": "任务执行会话必须先调用 terminal / web_search / web_extract 等真实执行工具，再写入结果笔记",
+                    "reason": "任务执行会话必须先调用 terminal / web-search 等真实执行工具，再写入结果笔记",
                 })
             result = add_note(task_id, content)
             return _j(result)

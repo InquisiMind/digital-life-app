@@ -72,19 +72,22 @@ def test_def_tool_declarations_resolve_in_registry():
         "interfaces/tools/__init__.py 的 TOOL_MODULES）:\n  " + "\n  ".join(unresolved))
 
 
-def test_web_search_searxng_registration():
-    """web_search（2026-12-01 SearXNG 版）无条件注册——本机服务不可达时由
-    handler 返回引导性错误（回落 mcp_ddg_search），不再做 key 门控隐藏
-    （旧博查 API 版的 _configured 门控随实现退役）。"""
+def test_web_search_retired_and_cli_backend_alive():
+    """web_search 已退役（2026-12-23：SearXNG 三引擎全哑 0 条结果）；同一份
+    检索后端转 web-search CLI（infrastructure/mcp_servers/ddg_search.py），
+    必应中国站后端保持可用。"""
     from interfaces.tools import ensure_loaded
 
     ensure_loaded()
     from interfaces.tools.registry import registry
 
-    assert registry.get_schema("web_search") is not None
-    # 服务不可达路径：dispatch 不炸会话，返回引导性 error 文本
-    result = registry.dispatch("web_search", {"query": "测试"})
-    assert "error" in result or '"ok": true' in result or '"ok":true' in result
+    assert registry.get_schema("web_search") is None
+    assert registry.get_schema("mcp_ddg_search") is None  # 出厂 MCP 面同步摘除
+
+    # CLI 后端离线自检：不联网，只验模块可装载 + search 纯路径存在
+    from infrastructure.mcp_servers import ddg_search
+
+    assert callable(ddg_search.search) and callable(ddg_search.fetch)
 
 
 def test_core_manifest_modules_register_tools():

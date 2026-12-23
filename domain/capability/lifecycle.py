@@ -140,7 +140,9 @@ def handler(args: Dict[str, Any], **kwargs: Any) -> str:
         "file_path": str(rel_path),
         "scope": scope,
         "note": (
-            f"已注册并热加载。下次 LLM call 就能调用 '{tool_full_name}'。"
+            f"已写入 manifest 和源文件并热加载到本进程。"
+            f"引擎执行进程（注册面=dl-cap CLI，2026-12-23 zhp 拍板）下一拍唤醒"
+            f"对账后可见，然后就能调用 '{tool_full_name}'。"
             + note_tail
         ),
     }
@@ -375,7 +377,7 @@ def register_skill(
             f"已写入。{app_yaml_note}"
             f"下次 wake 在 skill_index 就能看到 '{name}'，"
             f"调 skill_view('{name}') 看完整方法论。"
-            f"修改时再调 register_skill 传同名即可覆盖。"
+            f"修改时再走 dl-cap skill-register 传同名即可覆盖。"
         ),
     }
 

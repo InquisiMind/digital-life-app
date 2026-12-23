@@ -34,13 +34,15 @@ class TestRiskLevels:
         assert risk_of("process") == RISK_EXECUTE
 
     def test_outbound_is_l3(self):
-        from infrastructure.security.guard import RISK_OUTBOUND, risk_of
-        for n in ("send_message", "feishu_call", "web_search"):
+        from infrastructure.security.guard import RISK_META, RISK_OUTBOUND, risk_of
+        for n in ("send_message", "send_chat_message"):
             assert risk_of(n) == RISK_OUTBOUND, n
+        # feishu_call/web_search 已退役（2026-12-23）——按未登记名 fail-closed
+        assert risk_of("web_search") == RISK_META, "退役名按未登记 fail-closed"
 
     def test_meta_is_l4_and_unknown_fails_closed(self):
         from infrastructure.security.guard import RISK_META, risk_of
-        assert risk_of("register_tool") == RISK_META
+        assert risk_of("register_attachment") == RISK_META
         assert risk_of("spawn_subagent") == RISK_META
         assert risk_of("totally_unknown_tool") == RISK_META, "未登记工具 fail-closed 按 L4"
 

@@ -1,16 +1,10 @@
 """感知观察工具（spec US2 / FR-014/FR-015）。
 
-主意识可主动调用的观察工具，内部复用 :mod:`infrastructure.perception` 流水线。
-与快捷键触发的区别：这些是**模型主动发起、同步执行、结果作为工具返回值**
-回到思考流——不产生新事件（spec FR-015）。
+模型主动发起、同步执行、结果作为工具返回值回到思考流——不产生新事件
+（spec FR-015）。内部复用 :mod:`infrastructure.perception` 流水线。
 
-两个工具：
-  - sense_audio   — 录一段麦克风音频 → ASR 转写
-  - sense_media   — 回看已落盘的原始媒体（快捷键触发时 media_path 指向的文件）
-
-外部依赖（按需 import，缺失时返回友好错误）：
-  - ``sounddevice`` + ``soundfile`` / ``wave``：录音（sense_audio）
-
+2026-12-23：sense_audio/sense_media 两个注册面摘除（90 天 0 调用），转
+dl-sense audio / dl-sense media CLI——handler 保留在本文件供 CLI 直调。
 （sense_screen 已废弃删除——2026-09-29；屏幕感知走快捷键触发的 daemon 链路。）
 """
 from __future__ import annotations
@@ -149,72 +143,6 @@ def _handle_sense_media(args: Dict[str, Any], **kwargs) -> str:
     return registry.tool_error(f"不支持的媒体类型: {p.suffix}")
 
 
-# ── 注册 ─────────────────────────────────────────────────────────────────────
-
-
-registry.register(
-    name="sense_audio",
-    toolset="actions",
-    schema={
-        "name": "sense_audio",
-        "description": (
-            "录一段麦克风音频并转写成文字。\n"
-            "\n"
-            "什么时候调：\n"
-            "  - 我想听一下周围的声音 / 对方在说什么\n"
-            "  - 对方说「听听」「周围有什么声音」时\n"
-            "\n"
-            "注意：需要 sounddevice 且授予麦克风权限。seconds 建议 3~15 秒。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "seconds": {
-                    "type": "number",
-                    "description": "录音时长（秒），1~30。默认 5。",
-                    "default": 5,
-                },
-            },
-            "required": [],
-        },
-    },
-    handler=_handle_sense_audio,
-    check_fn=lambda: True,
-    emoji="🎙️",
-)
-
-
-registry.register(
-    name="sense_media",
-    toolset="actions",
-    schema={
-        "name": "sense_media",
-        "description": (
-            "回看一个已落盘的原始媒体文件（图片/音频），返回视觉模型描述或 ASR 转写。\n"
-            "\n"
-            "什么时候调：\n"
-            "  - 收到 perception_signal / voice_note 语音事件，payload 里有 media_path，想看原始画面/听原始音频\n"
-            "  - 想确认感知系统理解得对不对\n"
-            "\n"
-            "支持：图片（png/jpg/webp）、音频（wav/mp3/m4a）。视频需先抽帧。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "media_path": {
-                    "type": "string",
-                    "description": "媒体文件绝对路径（来自 perception_signal/voice_note 事件的 media_path）",
-                },
-                "question": {
-                    "type": "string",
-                    "description": "对图片提的问题；音频忽略此参数。",
-                    "default": "",
-                },
-            },
-            "required": ["media_path"],
-        },
-    },
-    handler=_handle_sense_media,
-    check_fn=lambda: True,
-    emoji="🎬",
-)
+# ── 注册面（已摘）─────────────────────────────────────────────────────────────
+# sense_audio/sense_media 曾在此注册常驻（2026-12-23 转 dl-sense CLI 摘除，
+# handler 在上，dl-sense 直调；恢复 = git 找回本段注册块）。

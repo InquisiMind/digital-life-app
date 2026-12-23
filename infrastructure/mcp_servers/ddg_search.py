@@ -1,33 +1,25 @@
-"""自带 DDG 搜索 MCP server（出厂即活的联网检索，零 key）。
+"""联网搜索 + 网页抓取（零 key，本网络唯一稳定可用的免费上游）。
 
-为什么自带而不是让用户 uvx nickclyde/duckduckgo-mcp-server：终端用户机器上
-没有 uv/npm——社区 stdio server 的启动链在我们交付包里走不通；DDG 检索
-本身就一个库调用（ddgs），随包自带是唯一出厂可活形态。
+历史：出厂自带过一份同名 MCP stdio server（mcp_ddg_search/mcp_ddg_fetch），
+2026-12-23 zhp 拍板「业界都在转全部 CLI 化」后 MCP 面退役，同一份后端换成
+CLI 直出（terminal 里 `web-search` 一行可用，cli_index 已登记）。检索逻辑
+一个文件没动过：Bing 中国站抓取为主，ddgs 兜底。
 
-启动（stdio，由 mcp_client 按 mcp.servers.ddg 配置拉起）：
-    <引擎 python> infrastructure/mcp_servers/ddg_search.py
+CLI（web-search wrapper 指到本文件）：
+    web-search search "query" [--max N]   → 标题/链接/摘要列表
+    web-search fetch URL [--chars N]      → 剥标签后的正文文本
 
-配置（config/local.yaml，@python 由 mcp_client 解析为当前引擎解释器）：
-  mcp:
-    servers:
-      ddg:
-        transport: stdio
-        command: "@python"
-        args: ["infrastructure/mcp_servers/ddg_search.py"]
-
-工具：
-  - search(query, max_results=6)  → DDG 网页检索（标题/链接/摘要）
-  - fetch(url, max_chars=4000)    → 网页正文抓取（requests+正则剥标签，
-    够 search 配套的"打开看看"用；不上重解析器）
+上游事实（2026-11-11 起实测，2026-12-23 复测仍成立）：
+  - Bing 中国站 = 国内网络唯一稳定可达的免费搜索上游；
+  - DDG/wikipedia/brave 等在本网络全超时（ddgs 兜底只对海外网络有意义）；
+  - SearXNG 聚合（老 web_search 工具的后端）三个引擎全哑（baidu 解析错 /
+    duckduckgo 超时 / google SSL 挂）——已随之退役。
 """
 
 from __future__ import annotations
 
 import re
-
-from mcp.server.fastmcp import FastMCP
-
-mcp = FastMCP("ddg-search", instructions="DuckDuckGo 网页检索与网页抓取（零 key）")
+import sys
 
 
 def _bing_cn(query: str, max_results: int) -> list[dict[str, str]]:
@@ -60,7 +52,6 @@ def _bing_cn(query: str, max_results: int) -> list[dict[str, str]]:
     return rows
 
 
-@mcp.tool()
 def search(query: str, max_results: int = 6) -> str:
     """联网搜索。返回标题/链接/摘要列表，适合查时效性事实、新闻、资料。"""
     max_results = max(1, min(int(max_results or 6), 12))
@@ -93,7 +84,6 @@ def search(query: str, max_results: int = 6) -> str:
     return "\n\n".join(out)
 
 
-@mcp.tool()
 def fetch(url: str, max_chars: int = 4000) -> str:
     """抓取网页正文（剥脚本/样式/标签后的纯文本），用于打开搜索结果细看。"""
     try:
@@ -117,5 +107,30 @@ def fetch(url: str, max_chars: int = 4000) -> str:
     return text[:max_chars]
 
 
+def _main(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="web-search",
+        description="联网搜索 + 网页抓取（零 key；必应中国站主后端，ddgs 兜底）",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_search = sub.add_parser("search", help="联网搜索（标题/链接/摘要）")
+    p_search.add_argument("query", help="搜索词")
+    p_search.add_argument("--max", type=int, default=6, help="最多返回几条（1-12，缺省 6）")
+
+    p_fetch = sub.add_parser("fetch", help="抓取网页正文（剥标签纯文本）")
+    p_fetch.add_argument("url", help="网页 URL")
+    p_fetch.add_argument("--chars", type=int, default=4000, help="最多返回多少字符（200-20000，缺省 4000）")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "search":
+        print(search(args.query, args.max))
+    else:
+        print(fetch(args.url, args.chars))
+    return 0
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    sys.exit(_main(sys.argv[1:]))

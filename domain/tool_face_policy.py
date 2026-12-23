@@ -56,19 +56,11 @@ DEFAULT_CORE_TOOLS = frozenset(
         "sense_status",
         "sense_event_detail",
         "get_latest_input",
-        # 电脑操作族（2026-12-21 老七件套退役 → desktopctl 模块工具，走
-        # toolset="mcp" 进场；常驻清单与 mcp 组交集自动生效）
-        "mcp_desktopctl_screenshot",
-        "mcp_desktopctl_click",
-        "mcp_desktopctl_type",
-        "mcp_desktopctl_key",
-        "mcp_desktopctl_scroll",
-        "mcp_desktopctl_list_windows",
-        "mcp_desktopctl_activate_window",
-        # 查资料（MCP ddg 361 次 + SearXNG 聚合版 web_search，2026-12-01 接入）
-        "mcp_ddg_search",
-        "mcp_ddg_fetch",
-        "web_search",
+        # 电脑操作族（2026-12-21 老七件套退役 → desktopctl 模块；2026-12-23
+        # 两面 MCP 工具也卸了——电脑/微信操作走 desktopctl/desktop-wechat CLI，
+        # cli_index 进场，不占常驻面）
+        # 查资料（2026-12-23 web_search/mcp_ddg_* 退役 → web-search CLI，
+        # cli_index 进场；SearXNG 三引擎全哑、ddg 后端活的结论见 ddg_search.py 头注）
         # 静默值守（62 次）与附件登记（50 次）
         "set_silent_period",
         "register_attachment",

@@ -158,11 +158,6 @@ def render_tool_call_args_pointer(name: str, args_str: str) -> str:
         cmd = str(args.get("command") or "")
         first_word = cmd.split()[0] if cmd.split() else ""
         hint = _short(first_word + " " + " ".join(cmd.split()[1:3]), 40)
-    elif name == "feishu_call":
-        method = args.get("method", "")
-        path = str(args.get("path") or "")
-        path_tail = path.rstrip("/").split("/")[-1] if path else ""
-        hint = f"{method} {path_tail}".strip()
     elif name in ("recall_memory", "search_history"):
         query_fields = []
         for k in ("query", "subject", "predicate", "keyword"):

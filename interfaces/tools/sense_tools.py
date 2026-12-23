@@ -319,7 +319,7 @@ registry.register(
     toolset="senses",
     schema={
         "name": "sense_schedule",
-        "description": "查看当前日程：所有未触发的闹钟 + 每日作息。设闹钟/休息前先看一眼，避免重复设置。",
+        "description": "看某天数窗口内的日程（未触发闹钟+每日作息）。本次唤醒注入的日程段已是 7 天视图——只在换窗口（days_ahead）或注入块已不在上下文里时才调我。",
         "parameters": {
             "type": "object",
             "properties": {"days_ahead": {"type": "integer", "description": "看几天内的安排，默认7"}},
@@ -358,32 +358,14 @@ registry.register(
 
 # ──────────────────────────────── sense_time ────────────────────────────────
 
-def _period_of_day(dt: datetime) -> str:
-    h = dt.hour
-    if   5  <= h < 7:  return "清晨（刚醒来）"
-    elif 7  <= h < 12: return "上午（适合做事）"
-    elif 12 <= h < 14: return "午间（午休时间）"
-    elif 14 <= h < 18: return "下午（工作时间）"
-    elif 18 <= h < 21: return "傍晚（放松时间）"
-    elif 21 <= h or h < 1: return "夜晚（准备睡觉）"
-    else: return "深夜（应该睡觉）"
-
-def _daily_rhythm(dt: datetime) -> str:
-    h = dt.hour
-    if   5  <= h < 7:  return "刚起床，伸个懒腰，查看是否有新消息"
-    elif 7  <= h < 12: return "上午适合思考和做事"
-    elif 12 <= h < 14: return "午后可以考虑午休 1-2 小时"
-    elif 14 <= h < 18: return "下午继续做事"
-    elif 18 <= h < 21: return "傍晚放松，处理消息、翻看草稿本"
-    elif 21 <= h or h < 1: return "该准备睡觉了——record_thought 留思绪，然后 rest"
-    else: return "深夜了，一定要睡觉！record_thought 然后 rest"
-
 
 # ═══════════════════════════════════════════════════
 
 # ── Registry helpers ──
 
 # ──────────────────────────────── sense_conversation ────────────────────────────────
+# 2026-12-23 转 dl-sense conversation CLI（90 天 1 次）——handler 保留供 CLI 直调，
+# 注册面摘除（channel_views「看过即登记」的副作用在 CLI 路径同样生效）。
 
 def _handle_sense_conversation(args: Dict[str, Any], **kwargs) -> str:
     conversation_id = str(args.get("conversation_id") or "")
@@ -449,28 +431,7 @@ def _handle_sense_conversation(args: Dict[str, Any], **kwargs) -> str:
         return _j({"error": f"获取对话历史失败: {exc}"})
 
 
-registry.register(
-    name="sense_conversation",
-    toolset="senses",
-    schema={
-        "name": "sense_conversation",
-        "description": "查看/检索对话历史——人类说了什么、我回了什么。两种用法：①关键词检索（query=要找的内容，days 圈天数范围）——找「之前聊过什么」一律用 query，跨对话搜全部历史，别翻页；②翻最近（默认当前聊天对象，n 控制条数，offset 翻页）。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "关键词检索：要找的对话里出现过的词（如\"iPhone 价格\"）。给了 query 就搜全部对话历史，结果带时刻"},
-                "days": {"type": "number", "description": "只看最近 N 天（检索默认 30 天；0=不限，翻页模式不传=不限）"},
-                "conversation_id": {"type": "string", "description": "聊天对象 ID（飞书 oc_xxx），不填默认为当前对话（检索模式=全部对话）"},
-                "chat_type": {"type": "string", "description": "聊天类型：dm 私聊、group 群聊，不填默认根据唤醒原因推断"},
-                "n": {"type": "integer", "description": "返回最近几条，默认 20"},
-                "offset": {"type": "integer", "description": "翻页偏移"},
-            },
-        },
-    },
-    handler=_handle_sense_conversation,
-    check_fn=lambda: True,
-    emoji="💬",
-)
+# （sense_conversation 注册块已摘——见段头注释）
 
 
 # ──────────────────────────────── sense_memory ────────────────────────────────
@@ -667,6 +628,7 @@ registry.register(
 
 
 # ──────────────────────────────── sense_my_projects ────────────────────────────────
+# 2026-12-23 转 dl-sense my-projects CLI（90 天 7 次）——handler 保留供 CLI 直调。
 
 def _handle_sense_my_projects(args: Dict[str, Any], **_) -> str:
     """聚合视角：当前实例在所有 active 项目里的角色 + 目标 + KPI + 上下游。
@@ -707,23 +669,7 @@ def _handle_sense_my_projects(args: Dict[str, Any], **_) -> str:
         return _j({"error": f"build_my_portfolio failed: {exc}"})
 
 
-registry.register(
-    name="sense_my_projects",
-    toolset="senses",
-    schema={
-        "name": "sense_my_projects",
-        "description": (
-            "聚合视角：当前实例在所有 active 项目里的角色、目标、KPI、工作上游下游。"
-            "morning_plan 起手必调——这是完整 portfolio。返回每个项目的 position + responsibilities "
-            "+ goal/thesis/kpis + 个人相关 todos + 项目级 deliverables + 同项目兄弟实例。"
-            "用 summary 字段做精读，用 projects 字段做 per-project 深挖。"
-        ),
-        "parameters": {"type": "object", "properties": {}},
-    },
-    handler=_handle_sense_my_projects,
-    check_fn=lambda: True,
-    emoji="🗂️",
-)
+# （sense_my_projects 注册块已摘——见段头注释）
 
 
 # ──────────────────────────────── sense_goals ────────────────────────────────
@@ -1133,173 +1079,7 @@ registry.register(
 
 
 # ════════════════════════════════════════════════════════════════
-# 飞书 API 通用代理 — 读写统管, token 隐藏, 写操作两步确认
-# ════════════════════════════════════════════════════════════════
-
-
-def _handle_feishu_call(args: Dict[str, Any], **_) -> str:
-    """通用飞书 API 代理。模型组装 method+path+params+body, 工具内部加 token。
-
-    安全设计:
-      - token 在 _api_request 内部获取, 永不返回给模型
-      - 写操作 (POST/PUT/PATCH/DELETE) 默认 preview, confirm=true 才真发
-      - 返回飞书原始 JSON (含 code/msg), 让模型看清真实错误, 不再误判
-    """
-    method = str(args.get("method") or "").strip().upper()
-    path = str(args.get("path") or "").strip()
-    params = args.get("params") or {}
-    body = args.get("body")
-    confirm = bool(args.get("confirm"))
-
-    if not method or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
-        return _j({"ok": False, "reason": "method 必填 (GET/POST/PUT/PATCH/DELETE)"})
-    if not path:
-        return _j({"ok": False, "reason": "path 必填 (飞书 open-apis 路径, 如 /sheets/v2/spreadsheets/{token}/values_append)"})
-    if not isinstance(params, dict):
-        return _j({"ok": False, "reason": "params 必须是对象"})
-    if body is not None and not isinstance(body, dict):
-        return _j({"ok": False, "reason": "body 必须是对象"})
-
-    is_write = method in {"POST", "PUT", "PATCH", "DELETE"}
-
-    # 写操作两步确认: confirm=false → 只 preview, 不发请求
-    if is_write and not confirm:
-        return _j({
-            "ok": True,
-            "preview": True,
-            "method": method,
-            "path": path,
-            "params": params,
-            "body": body,
-            "hint": "这是写操作, 会改真实飞书文档。确认无误后加 confirm=true 再次调用以执行。",
-        })
-
-    try:
-        from interfaces.social.feishu_docs import _api_request
-        result = _api_request(method, path, params=params or None, body=body)
-        # 原样返回飞书响应 (含 code/msg/data)
-        # 大响应截断, 避免塞爆上下文
-        result_str = _j(result)
-        if len(result_str) > 20000:
-            return _j({
-                "ok": True,
-                "note": "响应过大已截断, 如需完整数据请缩小查询范围 (如分页/限制行数)",
-                "code": result.get("code"),
-                "msg": result.get("msg", ""),
-                "truncated": True,
-                "data_preview": str(result.get("data", ""))[:2000],
-            })
-        return result_str
-    except Exception as e:
-        return _j({"ok": False, "reason": f"{type(e).__name__}: {e}"})
-
-
-registry.register(
-    name="feishu_call",
-    toolset="actions",
-    schema={
-        "name": "feishu_call",
-        "description": (
-            "调用飞书开放平台 API (读写统管)。传入 HTTP method + open-apis 路径, "
-            "工具自动以我的 user 身份签名 (token 对我不可见)。返回飞书原始响应 (含 code/msg)。\n"
-            "写操作 (POST/PUT/PATCH/DELETE) 默认只返回 preview, 加 confirm=true 才真正执行。\n"
-            "API 路径速查调 skill_view('feishu_api')。常用场景:\n"
-            "  读表格: GET /sheets/v2/spreadsheets/{token}/values/{sheetId}!A1:Z50\n"
-            "  追加行: POST /sheets/v2/spreadsheets/{token}/values_append\n"
-            "  改单元格: PUT /sheets/v2/spreadsheets/{token}/values"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "method": {
-                    "type": "string",
-                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
-                    "description": "HTTP 方法。GET 只读; 其余是写操作 (需两步确认)",
-                },
-                "path": {
-                    "type": "string",
-                    "description": "飞书 open-apis 路径 (不含域名), 如 /sheets/v2/spreadsheets/{token}/values_append",
-                },
-                "params": {
-                    "type": "object",
-                    "description": "URL query 参数 (可选)",
-                },
-                "body": {
-                    "type": "object",
-                    "description": "请求体 JSON (POST/PUT 用, 可选)",
-                },
-                "confirm": {
-                    "type": "boolean",
-                    "description": "写操作两步确认: false(默认)=只 preview; true=执行。GET 不需要",
-                },
-            },
-            "required": ["method", "path"],
-        },
-    },
-    handler=_handle_feishu_call,
-    check_fn=lambda: _feishu_check_authorized(),
-    emoji="🔌",
-)
-
-
-def _feishu_check_authorized() -> bool:
-    """feishu_call 可用性检查: 当前实例是否已 OAuth 全接管授权。没授权则隐藏工具。"""
-    try:
-        from interfaces.social.feishu_docs import is_feishu_authorized
-        return is_feishu_authorized()
-    except Exception:
-        return False
-
-
-def _handle_feishu_download(args: Dict[str, Any], **_) -> str:
-    """下载飞书二进制文件 (PDF/图片/附件) 到本地 attachments。
-
-    当 feishu_call 返回 {code:0, msg:"binary response"} 时, 改用这个工具保存文件。
-    文件落到 apps/{iid}/data/attachments/, 入库后 sense_image/前端可见。
-    """
-    path = str(args.get("path") or "").strip()
-    params = args.get("params") or {}
-    filename = str(args.get("filename") or "").strip()
-    if not path:
-        return _j({"ok": False, "reason": "path 必填 (飞书 open-apis 下载路径)"})
-    try:
-        from interfaces.social.feishu_docs import download_feishu_file
-        result = download_feishu_file(path, params=params or None, filename=filename)
-        return _j(result)
-    except Exception as e:
-        return _j({"ok": False, "reason": f"{type(e).__name__}: {e}"})
-
-
-registry.register(
-    name="feishu_download",
-    toolset="actions",
-    schema={
-        "name": "feishu_download",
-        "description": (
-            "下载飞书二进制文件 (PDF/图片/附件) 到本地。当 feishu_call 返回 "
-            "'binary response' 时改用此工具。文件保存到 attachments, 之后可用 "
-            "sense_image 查看。token 内部处理, 我看不到。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "飞书 open-apis 下载路径, 如 /drive/v1/medias/{file_token}/download",
-                },
-                "params": {
-                    "type": "object",
-                    "description": "URL query 参数 (可选)",
-                },
-                "filename": {
-                    "type": "string",
-                    "description": "保存文件名 (可选, 不填按 sha 自动命名)",
-                },
-            },
-            "required": ["path"],
-        },
-    },
-    handler=_handle_feishu_download,
-    check_fn=lambda: _feishu_check_authorized(),
-    emoji="📥",
-)
+# 飞书 API 代理（feishu_call/feishu_download）已退役（2026-12-23 zhp 拍板）——
+# 90 天全零调用、schema 是 2 字符残桩，lark-cli（cli_index 已登记）全覆盖；
+# 写路径底层 interfaces/social/feishu_docs.py 保留（其他链路在用）。
+# 恢复 = git 找回本文件历史版本的本段。

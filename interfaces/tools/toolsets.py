@@ -15,18 +15,20 @@ CORE_TOOLS = [
     # 召回（覆盖/删除/实体查已随 _PRUNED_TOOLS 退役——update_cognition +
     # 认知状态机制覆盖；recall_memory + search_history 承载召回）
     "recall_memory", "search_history",
-    # 感知
-    "sense_file", "sense_status", "sense_conversation",
-    "sense_social_feed", "sense_schedule", "sense_my_projects", "sense_my_tools", "sense_image",
+    # 感知（conversation/my_projects/my_tools 三件低频读 2026-12-23 转 dl-sense/
+    # dl-cap CLI；schedule/social_feed 高频保留为常驻）
+    "sense_file", "sense_status",
+    "sense_social_feed", "sense_schedule", "sense_image",
     # 文件
     "write_file",
-    # 飞书 API 代理 (读写统管, token 隐藏, 写操作两步确认)
-    "feishu_call", "feishu_download",
+    # 飞书 API 代理已退役（2026-12-23：feishu_call/feishu_download 全零调用、
+    # schema 是 2 字符残桩，lark-cli 全覆盖；恢复 = git 找回 sense_tools 两段）
     # 行动
     "send_message", "rest", "terminal", "execute_code", "process",
-    "register_attachment", "register_tool",
-    # 技能
-    "skill_view", "skills_list", "register_skill",
+    "register_attachment",
+    # register_tool/register_skill 转 dl-cap CLI（2026-12-23 zhp 拍板 CLI 化）
+    # 技能（skills_list 转 dl-cap skills；skill_view=tier2 加载口保留）
+    "skill_view",
 ]
 
 
@@ -41,7 +43,6 @@ TOOLSETS = {
             "sense_todos",
             "sense_contacts",
             "contact_manage",  # 联系人整理（merge/rename/note）
-            "skills_list",
             "skill_view",
             "recall_tool_result",
         ],
@@ -56,6 +57,7 @@ TOOLSETS = {
             "terminal",
             "execute_code",
             "process",
+            "vision_follow",   # 视觉跟随开关（2026-12-23：常驻状态注册工具）
         ],
         "includes": [],
     },

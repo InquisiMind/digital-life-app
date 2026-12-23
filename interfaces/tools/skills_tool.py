@@ -1,7 +1,8 @@
-"""Skills 工具：渐进式披露的 tier 1（列表）+ tier 2/3（查看）。
+"""Skills 工具：渐进式披露的 tier 2/3（查看）。
 
-Tier 1 — skills_list：返回注册 skill 的 name + description（极低 token）
-Tier 2 — skill_view：返回完整 SKILL.md 正文
+Tier 1（skills_list 列表）2026-12-23 转 dl-cap skills CLI（90 天 0 调用，
+skill_index 唤醒块已承担发现职责）——handler 保留（dl-cap 直调）。
+Tier 2 — skill_view：返回完整 SKILL.md 正文（常驻保留，加载口）
 Tier 3 — skill_view(..., reference="xxx.md")：返回 references/ 下的文件
 """
 
@@ -46,7 +47,7 @@ def _find_skill(name: str) -> Path | None:
     return None
 
 
-# ── Tool 1：skills_list ──────────────────────────────────────────────────
+# ── skills 列表（tier 1，handler-only：dl-cap skills 直调，不再常驻）──────
 
 
 def _handle_skills_list(args: dict[str, Any], **kwargs) -> str:
@@ -91,7 +92,7 @@ def _handle_skills_list(args: dict[str, Any], **kwargs) -> str:
     return _j({"skills": result})
 
 
-# ── Tool 2：skill_view ─────────────────────────────────────────────────
+# ── Tool：skill_view（tier 2/3 加载口，常驻保留）────────────────────────
 
 
 def _handle_skill_view(args: dict[str, Any], **kwargs) -> str:
@@ -136,23 +137,6 @@ def _handle_skill_view(args: dict[str, Any], **kwargs) -> str:
 
 
 # ── Register ────────────────────────────────────────────────────────────
-
-
-registry.register(
-    name="skills_list",
-    toolset="senses",
-    schema={
-        "name": "skills_list",
-        "description": "列出所有已注册的 skill（name + description）。用于了解有哪些技能可用。需要用 skill 时调 skill_view(name) 看完整说明。",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-        },
-    },
-    handler=_handle_skills_list,
-    check_fn=lambda: True,
-    emoji="📖",
-)
 
 
 registry.register(

@@ -92,32 +92,39 @@ def test_board_row_carries_skill_name(tmp_path, monkeypatch):
     assert "✅" not in text
 
 
-def _task_skill_handler():
-    from interfaces.tools.registry import registry
-    return registry._tools["task_skill"].handler
+def _skill_task_cmd():
+    """2026-12-23 task_skill 工具转 dl-cap skill-task CLI——同一逻辑测 CLI 函数。"""
+    from domain.capability.cli import cmd_skill_task
+
+    return cmd_skill_task
 
 
-def test_task_skill_tool_returns_methodology(monkeypatch):
-    import domain.todos.tools as tt
-    monkeypatch.setattr(tt, "list_tasks", lambda status_filter=None, **kw: (
-        [{"title": "技术报", "type": "research", "status": "in_progress"}]))
+def test_task_skill_tool_returns_methodology(monkeypatch, capsys):
     import domain.todos as dt
+    monkeypatch.setattr(dt, "list_tasks", lambda status_filter=None, **kw: (
+        [{"title": "技术报", "type": "research", "status": "in_progress"}]))
     monkeypatch.setattr(dt, "resolve_skill_for_task_type",
                         lambda t: "## 研究方法论\n先立产出标准。")
-    out = json.loads(_task_skill_handler()({}))
-    assert out["ok"] is True
+    import argparse
+
+    rc = _skill_task_cmd()(argparse.Namespace(todo_id=""))
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["ok"] is True
     assert "先立产出标准" in out["methodology"]
 
 
-def test_task_skill_tool_by_todo_id(monkeypatch):
-    import domain.todos.tools as tt
-    monkeypatch.setattr(tt, "get_task",
-                        lambda tid: {"type": "development"} if tid == "t1" else None)
+def test_task_skill_tool_by_todo_id(monkeypatch, capsys):
     import domain.todos as dt
+    monkeypatch.setattr(dt, "get_task",
+                        lambda tid: {"type": "development"} if tid == "t1" else None)
     monkeypatch.setattr(dt, "resolve_skill_for_task_type", lambda t: "开发方法论占位")
-    out = json.loads(_task_skill_handler()({"todo_id": "t1"}))
-    assert out["ok"] is True and "开发方法论" in out["methodology"]
-    miss = json.loads(_task_skill_handler()({"todo_id": "nope"}))
+    import argparse
+
+    rc = _skill_task_cmd()(argparse.Namespace(todo_id="t1"))
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["ok"] is True and "开发方法论" in out["methodology"]
+    _skill_task_cmd()(argparse.Namespace(todo_id="nope"))
+    miss = json.loads(capsys.readouterr().out)
     assert miss["ok"] is False
 
 

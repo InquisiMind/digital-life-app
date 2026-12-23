@@ -52,6 +52,11 @@ KNOWN_CLIS: dict[str, str] = {
     "rsync": "文件同步",
     # 容器
     "docker": "容器管理",
+    # 引擎自带 CLI（2026-12-23 工具面 CLI 化 batch：常驻工具的 terminal 门面，
+    # wrapper 随数据根装在 ~/.local/bin；详细分工见数据根 local.yaml clis: 段）
+    "web-search": "联网搜索+网页抓取（search/fetch，必应中国站零 key）",
+    "dl-cap": "注册我的工具/技能+看能力清单（tool-register/skill-register/skills 等）",
+    "dl-sense": "环境感知读（conversation/my-projects/media/audio）",
 }
 
 # 索引行容量上限：一行说清，超出的靠自发现（宁缺勿噪）

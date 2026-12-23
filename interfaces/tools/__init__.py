@@ -12,7 +12,6 @@ TOOL_MODULES = [
     "interfaces.tools.sense_tools",
     "interfaces.tools.action_tools",
     "interfaces.tools.skills_tool",
-    "interfaces.tools.capability_tools",
     "interfaces.tools.vision_tool",
     "interfaces.tools.perception_tools",
     "interfaces.tools.memory_cognition_tools",
@@ -23,13 +22,18 @@ TOOL_MODULES = [
     "interfaces.tools.contact_tools",  # contact_manage：联系人整理（社交块引导 tool_more 召回）
     "interfaces.tools.code_execution_tool",
     "interfaces.tools.mcp_tools",
-    # web_search_tool：2026-12-01 重写为 SearXNG 版（zhp 拍板开源免费本地栈——
-    # 旧博查 API 版与更早爬虫版同日退役；SearXNG 服务 ~/tools/searxng:8888）。
-    "interfaces.tools.web_search_tool",
+    # web_search_tool / capability_tools 已退役（2026-12-23 zhp 拍板清理+CLI 化）：
+    #  - web_search：SearXNG 后端三引擎全哑（baidu 解析错/duckduckgo 超时/google
+    #    SSL 挂），0 条结果——真正活着的是出厂自带 ddg 的必应中国站后端，已整
+    #    体转 web-search CLI（infrastructure/mcp_servers/ddg_search.py，cli_index 登记）。
+    #  - capability_tools 五件（register_tool/register_skill/install_skill/
+    #    sense_my_tools/sense_capabilities）转 dl-cap CLI（domain/capability/cli.py，
+    #    注册写路径仍走 lifecycle 单一实现）；恢复 = git 找回文件 + 恢复本行。
     # computer_tools：2026-12-21 随老七件套整体退役（Quartz 驱动 + computer_*
     # 工具面）——电脑操作移交 modules/desktopctl 模块（MCP 工具面 + 专职定位
     # 模型）。恢复 = git 历史找回 computer_tools.py / driver.py 并恢复本行。
     "interfaces.tools.vision_follow_sources",   # 视觉跟随源（自 computer_tools 迁出；desktop 源改走 desktopctl）
+    "interfaces.tools.vision_follow_tool",      # 视觉跟随开关（2026-12-23 zhp：常驻状态做成注册工具）
     "interfaces.tools.voice_tools",
     # material_tools：2026-12-23 材料能力包（zhp 定调）——agent 可见的批式
     # ASR 转录工具（一次性提交非实时）；语音会话链工具不动、不进业务面。

@@ -59,24 +59,13 @@ def mcp_servers_config() -> dict[str, dict[str, Any]]:
 
 
 def _factory_servers() -> dict[str, Any]:
-    """出厂自带 server（零 key 即活，2026-11-11 生态接入 P0）。
+    """出厂自带 server（零 key 即活）。
 
-    DDG 搜索随包自带：终端用户机器没有 uvx/npm，社区 stdio server 的启动
-    链在交付包里走不通——检索本身一个库调用，自带是唯一出厂可活形态。
-    command 用 @python 占位（_server_cfg 解析），配置文件永不出现机器路径。"""
-    try:
-        from infrastructure.config import get_project_root
-
-        script = (
-            get_project_root() / "infrastructure" / "mcp_servers" / "ddg_search.py"
-        )
-    except Exception:  # noqa: BLE001
-        return {}
-    if not script.exists():
-        return {}
-    return {
-        "ddg": {"transport": "stdio", "command": "@python", "args": [str(script)]}
-    }
+    2026-12-23：随包自带的 ddg 搜索 MCP 已退役（mcp_ddg_search/mcp_ddg_fetch
+    转 web-search CLI，同一份后端 infrastructure/mcp_servers/ddg_search.py），
+    现在没有出厂 server；壳保留是为了配置合并逻辑不改动。
+    """
+    return {}
 
 
 def _server_cfg(server: str) -> dict[str, Any] | None:
