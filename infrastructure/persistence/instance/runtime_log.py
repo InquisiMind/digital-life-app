@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS turn (
 );
 CREATE INDEX IF NOT EXISTS idx_turn_order ON turn(wake_id, llm_call_seq, position_in_call);
 CREATE INDEX IF NOT EXISTS idx_turn_chat ON turn(chat_id, timestamp);
+-- 唤醒序号分配要查 MAX(wake_seq) WHERE instance_id=?（两表 UNION）。turn 是
+-- 审计库里最大的表（真机 2026-12-23：12.4 万行、库 642MB），没有这个索引就是
+-- 一次全表扫——实测冷页 745ms / 热页 24ms，全压在每次唤醒的组装里。带
+-- wake_seq 的覆盖索引让 MAX 变成一次 O(log n) 的索引探测。
+CREATE INDEX IF NOT EXISTS idx_turn_instance_seq ON turn(instance_id, wake_seq);
 """
 
 SCHEMA_INJECTION = """

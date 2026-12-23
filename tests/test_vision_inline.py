@@ -407,7 +407,11 @@ def test_build_follow_frame_message_states(monkeypatch, tmp_path):
 
 
 def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
-    """agent 咽喉：开→帧消息 append 到 payload 尾部（历史零改动）；关→零注入。"""
+    """agent 咽喉：开→帧消息 append 到 payload 尾部（历史零改动）；关→零注入。
+
+    2026-12-23 起取帧走「唤醒级后台预取」：第一次用的时候后台发起、前台最多
+    等 1 秒（zhp 定），所以这里用真 agent 壳（SimpleNamespace 没有预取器方法）。
+    """
     from infrastructure.ai import vision_inline as vi
     from infrastructure.ai.agent import AIAgent
 
@@ -424,18 +428,58 @@ def test_agent_apply_follow_frame_injects(monkeypatch, tmp_path):
     cfg.write_text(_yaml.safe_dump({"vision": {"follow": True,
                                                "follow_source": "unit_src"}}),
                    encoding="utf-8")
-    stub = SimpleNamespace(instance_id="i1", model="glm-5.3-flash",
-                       VISION_KEEP_TOOL_ROUNDS=3,
-                       _vision_over_cap=lambda payload: False)
+    ag = object.__new__(AIAgent)
+    ag.instance_id = "i1"
+    ag.model = "glm-5.3-flash"
+    ag._follow_pf = None
     payload = {"messages": [{"role": "user", "content": "早前轮次"}]}
-    AIAgent._apply_follow_frame(stub, payload)
+    AIAgent._apply_follow_frame(ag, payload)
     tail = payload["messages"][-1]
     assert tail["role"] == "user" and tail["content"][1]["type"] == "image_url"
     assert payload["messages"][0]["content"] == "早前轮次"
+    ag._close_follow_prefetch()
+
     cfg.write_text(_yaml.safe_dump({"vision": {"follow": False}}), encoding="utf-8")
     payload2 = {"messages": [{"role": "user", "content": "早前轮次"}]}
-    AIAgent._apply_follow_frame(stub, payload2)
+    AIAgent._apply_follow_frame(ag, payload2)
     assert len(payload2["messages"]) == 1
+    ag._close_follow_prefetch()
+
+
+def test_agent_follow_frame_waits_at_most_one_second(monkeypatch, tmp_path):
+    """取帧慢（截图卡住）→ 这一轮不带图就走，绝不为看一眼屏幕停住。
+
+    2026-12-23 zhp 定：「最多等 1 秒，没到就不带」。"""
+    import time as _time
+
+    import infrastructure.ai.vision_inline as vi
+    from infrastructure.ai.agent import AIAgent
+
+    cfg, _yaml = _patch_cfg(monkeypatch, tmp_path)
+    monkeypatch.setattr("domain.lifecycle.runtime_context.get_current_event_chat_id",
+                        lambda: "chat-unit")
+    frame = tmp_path / "f.png"
+    frame.write_bytes(_png_bytes())
+
+    def _slow(iid):
+        _time.sleep(2.0)
+        return {"path": str(frame), "name": "f.png", "kind": "image"}
+
+    vi.register_follow_source("slow_src", _slow)
+    cfg.write_text(_yaml.safe_dump({"vision": {"follow": True,
+                                               "follow_source": "slow_src"}}),
+                   encoding="utf-8")
+    ag = object.__new__(AIAgent)
+    ag.instance_id = "i1"
+    ag.model = "glm-5.3-flash"
+    ag._follow_pf = None
+    t0 = _time.perf_counter()
+    payload = {"messages": [{"role": "user", "content": "早前轮次"}]}
+    AIAgent._apply_follow_frame(ag, payload)
+    elapsed = _time.perf_counter() - t0
+    assert len(payload["messages"]) == 1          # 没到点就不带
+    assert elapsed < 1.5, f"等太久了：{elapsed:.2f}s"
+    ag._close_follow_prefetch()
 
 
 # ── 视觉跟随 TTL 自动收起（2026-12-06 zhp「没有自动关闭的设计」）──────────

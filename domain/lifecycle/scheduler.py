@@ -190,6 +190,34 @@ def _enabled_toolsets_for_reason(reason: str) -> list[str]:
     return enabled_toolsets_for_reason(reason)
 
 
+# ── 唤醒前缀带的取料函数（2026-12-23 zhp「很多查询可以并行去查」）─────────
+# 每个函数只做一件事：取料、返回文本。失败往上报（由 wake_blocks 逐块兜底：
+# 一块炸只丢它自己），这里不吞异常——吞了账上就看不出这块是空还是坏了。
+
+def _render_social_block(instance_id: str) -> str:
+    """联系人+群+岗位：决定回哪发哪。"""
+    from domain.social_context import render_social_context
+
+    return render_social_context(instance_id)
+
+
+def _render_schedule_block() -> str:
+    """近期日程+作息：闹钟带 id，方便 rest 时 reuse。"""
+    from domain.lifecycle.alarms import format_schedule_for_human, get_schedule_overview
+
+    return format_schedule_for_human(get_schedule_overview(days_ahead=7))
+
+
+def _render_my_board_block(instance_id: str = "") -> str:
+    """待办面板＝唯一待办面（task_board 已随 task_prompt 退役删除）。"""
+    from domain.lifecycle import clock
+    from domain.todos.board import render_my_board
+    from infrastructure.config import get_app_instance_id
+
+    iid = instance_id or get_app_instance_id() or ""
+    return render_my_board(iid, clock.now_dt()) if iid else ""
+
+
 def _patch_dangling_tool_calls(messages: list[dict]) -> list[dict]:
     """末尾悬空 tool_calls 清洗（2026-09-10，instance_restarted 续跑配套）。
 
@@ -729,6 +757,16 @@ def _wake_digital_life_inner_safe(
         [e.get("event_id") for e in pending_events] if isinstance(pending_events, list) else None,
     )
 
+    # 毫秒账开账（2026-12-23 zhp「毫秒级的账，没有日志没法去优化」）：从认出这件事
+    # 开始记，一段一段往下记，最后在 `wake legs` 一行里落全。
+    from . import wake_legs as _wake_legs
+    _ledger = _wake_legs.start(
+        instance_id,
+        event_ids=[e.get("event_id") for e in (pending_events or [])
+                   if isinstance(e, dict) and e.get("event_id")],
+        event_ts=_wake_legs.earliest_event_ts(pending_events),
+    )
+
     init_db()
 
     # 收尾段引用的审计句柄必须在任何早退路径前就绑定（2026-11-16 实案：
@@ -812,6 +850,10 @@ def _wake_digital_life_inner_safe(
     except Exception as e:
         logger.debug("Failed to record heartbeat: %s", e)
 
+    # 打点：开场杂项（init_db/backfill/reply context/心跳）走完——
+    # 剩下的 begin 段就是「续接判定 + 提示词渲染」，两段分开才看得出该压谁。
+    _ledger.mark("ctx")
+
     # 计算睡眠时长，传给 prompt 构建器区分"深度睡眠醒来"和"短暂休息继续"
     sleep_minutes = 0
     previous_wait_intent = None
@@ -827,12 +869,17 @@ def _wake_digital_life_inner_safe(
         pass
 
     # 构建唤醒 prompt（先构建，不更新状态——agent 失败时不留副作用）
-    # 窗口 memo 的 session 域键（2026-12-02 去重改制）：prompt 构建先于 935 行
-    # session 定案，这里提前判一次续接（只读，两次判定间无 session 写入）——
-    # 续接沿用旧 id（memo 跨轮去重生效）；非续接给一次性新键（memo 重置=新
-    # 会话首轮整块窗口引导）。
+    # 窗口 memo 的 session 域键（2026-12-02 去重改制）：prompt 构建先于 session
+    # 定案，这里提前判一次续接——续接沿用旧 id（memo 跨轮去重生效）；非续接给
+    # 一次性新键（memo 重置=新会话首轮整块窗口引导）。
+    # 2026-12-23：一次唤醒只判一次续接，结果往下传（原来这里判一次、下面定
+    # session 又判一次——每次都要摸一遍内存表 + 兜底 DB 查询）。
     try:
-        _memo_sid = _check_continuation(instance_id) or f"fresh:{time.time_ns()}"
+        prev_sid = _check_continuation(instance_id)
+    except Exception:
+        prev_sid = None
+    try:
+        _memo_sid = prev_sid or f"fresh:{time.time_ns()}"
     except Exception:
         _memo_sid = None
     action_prompt, ref_context, covered_event_ids, note_block = build_wake_prompt(reason, extra=extra, pending_events=pending_events,
@@ -849,8 +896,8 @@ def _wake_digital_life_inner_safe(
         reason, sleep_minutes, _pe_n, _branch, list(covered_event_ids),
         (action_prompt[:100] + "…") if len(action_prompt) > 100 else action_prompt,
     )
+    _ledger.mark("begin")      # 打点：认领→提示词搭好
     logger.info("Waking digital life: reason=%s, affair=%s", reason, affair_id)
-
     # 设置事务上下文
     set_current_affair(affair_id)
     try:
@@ -958,6 +1005,7 @@ def _wake_digital_life_inner_safe(
             model = ""
 
         # Provider 解析
+        _ledger.mark("session:cfg")   # 细分点：配置读表 → provider 解析
         try:
             runtime = resolve_runtime_provider(
                 requested=os.getenv("DIGITAL_LIFE_INFERENCE_PROVIDER"),
@@ -981,6 +1029,7 @@ def _wake_digital_life_inner_safe(
 
         # 主动探索的空闲锚 = 事务最近一次状态变化（下面的 update_affair 会刷新
         # updated_at），不再另有"醒来即标记活动"一步（2026-11-27 精力系统拆除）。
+        _ledger.mark("session:affair")   # 细分点：配置/provider/max_turns 走完
         clear_wait_intent(affair_id)
         update_affair(affair_id, status=AffairStatus.RUNNING)
         logger.info(
@@ -989,7 +1038,7 @@ def _wake_digital_life_inner_safe(
         )
 
         # 事务 ID：延续（上轮结束 <15min）则复用上轮 session；否则新建。
-        prev_sid = _check_continuation(instance_id)
+        # 续接判定沿用上面 prompt 构建前那一次的结果（同一 wake 判一次就够）。
         is_continuation = bool(prev_sid)
         session_id = prev_sid if is_continuation else make_wake_session_id(reason)
         logger.info(
@@ -1056,24 +1105,30 @@ def _wake_digital_life_inner_safe(
         except Exception:
             pass
 
-        # 技能缩印：独立稳块注入（不再拼入 system prompt）——2026-12-02 zhp
-        # 拍板：system prompt 只留身份层（L4+人格+附加指令），能力索引各自
-        # 独立 sys 块，dump 分层可读。
-        _skill_index = ""
-        try:
-            from interfaces.skills import render_skill_index
-            _skill_index = render_skill_index(instance_id)
-        except Exception:
-            pass
+        # 技能缩印 / CLI 索引 / 工作空间介绍：三块都是「读一堆文件、跑一堆 which」
+        # 的只读取料，彼此无依赖。2026-12-23 zhp「很多查询可以并行去查，查完一起
+        # 组装」——不再在这里当场算，改成把取料函数交给下面的并行池，
+        # 和经历流/社交/日程/待办一起扇出（原来串行算，光技能索引就要读 N 个
+        # SKILL.md、CLI 索引要跑 20 次 which）。
+        def _skill_block(_ctx) -> str:
+            # 技能缩印：独立稳块注入（不再拼入 system prompt）——2026-12-02 zhp 拍板：
+            # system prompt 只留身份层（L4+人格+附加指令），能力索引各自独立 sys 块。
+            try:
+                from interfaces.skills import render_skill_index
+                return render_skill_index(instance_id)
+            except Exception:
+                return ""
 
-        # 本机 CLI 索引（元理①「知道有什么」）：独立稳块，语法面仍靠 --help
-        # 现场发现，不预注入。
-        _cli_line = ""
-        try:
-            from domain.capability.cli_index import render_cli_index_line
-            _cli_line = render_cli_index_line()
-        except Exception:
-            pass
+        def _cli_block(_ctx) -> str:
+            # 本机 CLI 索引（元理①「知道有什么」）：语法面仍靠 --help 现场发现。
+            try:
+                from domain.capability.cli_index import render_cli_index_line
+                return render_cli_index_line()
+            except Exception:
+                return ""
+
+        def _workspace_block(_ctx) -> str:
+            return _render_workspace_intro(instance_id or "")
 
         # 项目职责已从 SYS prompt 移除 —— 合并到 todos 面板渲染(render_my_board 注入
         # 项目分组头时附带「岗位 / 协作者 / 目标」一行)。语义更干净:
@@ -1088,8 +1143,8 @@ def _wake_digital_life_inner_safe(
         except Exception:
             pass
 
-        # 工作空间介绍 — 不再拼入 _full_system, 改为 slow_ctx 的 sys_tool 注入(见下方)
-        _workspace_intro = _render_workspace_intro(instance_id or "")
+        # 工作空间介绍 — 不再拼入 _full_system，改走并行池取料、按 sys_tool 注入
+        # （取料函数见上 _workspace_block）。
 
         # _full_system = 纯身份层：L4 + persona (+ 服务级附加指令)。
         # 技能缩印/CLI 索引已拆独立稳块（见下方稳区注入）。
@@ -1234,10 +1289,52 @@ def _wake_digital_life_inner_safe(
         #   经历流按时间保真度分档：T0 原文（跨 session，流认时间不认 session——
         #   跨场切断的衔接天然连贯）/ T1 个体折叠 / T1.5 当前时段 slot 行 /
         #   T2 已封时段 / T3 昨天日块，见 domain/memory/memory/experience/renderer.py。
-        import time as _time
-        from domain.memory.memory.experience.renderer import render_experience_stream
-        exp = render_experience_stream(_session_db, session_id, _time.time())
-        prev_history = _patch_dangling_tool_calls(list(exp["raw_messages"]))
+        #
+        # 2026-12-23 zhp「很多查询可以并行去查，查完一起组装」：前缀带各块都是一次
+        # 只读取料（读文件/查库/跑 provider），彼此没有依赖——原来登记一块算一块，
+        # 总耗时=相加（今天实测这里 1~2 秒）。现在统一进 wake_blocks 并行池：
+        # 先扇出取料、再按**声明的顺序**拼（顺序=前缀缓存的稳定性，不能乱）。
+        from . import wake_blocks as _wb
+        from . import wake_legs as _legs
+
+        _ledger.mark("session")     # 打点：会话/agent/审计就绪 → 开始取料
+        _cur_ledger = _legs.for_current()
+        _blk_ctx = _wb.BlockContext(
+            instance_id=instance_id, session_id=session_id, reason=reason,
+            session_db=_session_db,
+        )
+
+        def _exp_stream(_ctx) -> Any:
+            import time as _time
+            from domain.memory.memory.experience.renderer import render_experience_stream
+            return render_experience_stream(_session_db, session_id, _time.time())
+
+        def _ext_blocks(_ctx) -> list:
+            from infrastructure import extension as _extension
+            return list(_extension.run_wake_context_providers(instance_id, reason))
+
+        _block_specs = [
+            # (tag, 取料函数)；tag 空 = 只取料不注入（经历流的结果要拼进 T0 前）
+            _wb.Block(note="experience_stream", render=_exp_stream),
+            _wb.Block(tag="skill_index", render=_skill_block),
+            _wb.Block(tag="cli_index", render=_cli_block),
+            _wb.Block(tag="workspace", render=_workspace_block),
+            _wb.Block(tag="social_context",
+                      render=lambda c: _render_social_block(c.instance_id)),
+            _wb.Block(tag="schedule", render=lambda _c: _render_schedule_block()),
+            # 扩展 provider 可能给多块，按返回的 sys_tool 各自成块（保持 provider 顺序）
+            _wb.Block(note="ext_context", render=_ext_blocks),
+            _wb.Block(tag="my_context",
+                      render=lambda c: _render_my_board_block(c.instance_id)),
+        ]
+        with (_cur_ledger.leg("assemble") if _cur_ledger is not None
+              else _legs.leg("assemble")):
+            _blk_results = _wb.run_blocks(_block_specs, _blk_ctx, ledger=_cur_ledger)
+        _blk_by_note = {r.note or r.tag: r for r in _blk_results}
+        _exp = _blk_by_note.get("experience_stream")
+        exp = (_exp.body if _exp is not None and isinstance(_exp.body, dict)
+               else {"raw_messages": [], "sys_blocks": []})
+        prev_history = _patch_dangling_tool_calls(list(exp.get("raw_messages") or []))
         if is_continuation and not prev_history:
             is_continuation = False
             prev_history = []
@@ -1254,59 +1351,41 @@ def _wake_digital_life_inner_safe(
         # ── 前缀带（铺在 T0 原文之前）：阅读序＝身份→环境→快照→压缩时间线→
         # 原文→事件。每块每 wake 只渲染一次、session 内恒定——占认知顶部
         # （primacy 注意区），又让逐轮增长的历史吃到完整前缀缓存。
+        # 取料已在上面并行做完，这里只按声明顺序拼（顺序不变=前缀缓存不受影响）。
         _pre_ctx: list = []
 
-        def _pre(tag: str, render) -> None:
-            """前缀带登记：单块渲染失败只记 debug（不炸 wake、不拖累其他块），空内容跳过。"""
-            try:
-                body = (render() or "").strip()
-            except Exception as exc:
-                logger.debug("%s inject failed: %s", tag, exc)
+        def _append_block(tag: str, body: Any) -> None:
+            """按顺序拼一块：空内容跳过；content 必须是 str（扩展 provider 给 list 的另走）。"""
+            if not body:
                 return
-            if body:
-                _pre_ctx.append({"role": "user", "content": body, "_sys_tool": tag})
+            text = body if isinstance(body, str) else str(body)
+            if not text.strip():
+                return
+            _pre_ctx.append({"role": "user", "content": text.strip(), "_sys_tool": tag})
 
-        _pre("skill_index", lambda: _skill_index)
-        _pre("cli_index", lambda: _cli_line)
-        _pre("workspace", lambda: _workspace_intro)
-
-        def _social():
-            from domain.social_context import render_social_context
-            return render_social_context(instance_id)
-
-        _pre("social_context", _social)  # 联系人+群+岗位：决定回哪发哪
-
-        def _schedule():
-            from domain.lifecycle.alarms import format_schedule_for_human, get_schedule_overview
-            return format_schedule_for_human(get_schedule_overview(days_ahead=7))
-
-        _pre("schedule", _schedule)  # 近期日程+作息：闹钟带 id，方便 rest 时 reuse
-
-        # 2026-12-03 zhp：task_skill 独立 T0 块退役——skill 名并入待办块
-        # （进行中条目行内一笔带过），方法论全文挂 todo start 返回与
-        # task_skill 工具（开工那一刻才是生效时刻）。
-
-        # 扩展唤醒上下文：业务层注册的 provider（tag 由 provider 自带）。
-        # 语义不变——"本次唤醒的快照"，按 wake_seq 记账，查看器按事件回放。
-        try:
-            from infrastructure import extension as _extension
-            for _blk in _extension.run_wake_context_providers(instance_id, reason):
-                _pre_ctx.append({
-                    "role": "user",
-                    "content": str(_blk.get("content") or ""),
-                    "_sys_tool": str(_blk.get("sys_tool") or "ext_context"),
-                })
-        except Exception as exc:
-            logger.debug("wake context providers failed: %s", exc)
-
-        def _my_board():
-            from domain.todos.board import render_my_board
-            from infrastructure.config import get_app_instance_id
-            from domain.lifecycle import clock
-            iid = get_app_instance_id() or ""
-            return render_my_board(iid, clock.now_dt()) if iid else ""
-
-        _pre("my_context", _my_board)  # 待办面板=唯一待办面（task_board 已随 task_prompt 退役删除）
+        # 拼装按声明顺序走一遍（顺序就是上面 _block_specs 的次序，和改造前逐字一致：
+        # 技能→CLI→工作区→社交→日程→扩展 provider→待办面板）。
+        for _r in _blk_results:
+            if _r.note == "experience_stream":
+                continue                      # 经历流的结果要拼 T0 前，见下
+            if _r.note == "ext_context":
+                # 扩展唤醒上下文：业务层注册的 provider（tag 由 provider 自带）。
+                # 语义不变——"本次唤醒的快照"，按 wake_seq 记账，查看器按事件回放。
+                for _blk in (_r.body if isinstance(_r.body, list) else []):
+                    try:
+                        _content = str(_blk.get("content") or "").strip()
+                        if not _content:
+                            continue
+                        _pre_ctx.append({
+                            "role": "user",
+                            "content": _content,
+                            "_sys_tool": str(_blk.get("sys_tool") or "ext_context"),
+                        })
+                    except Exception as exc:
+                        logger.debug("wake context provider block failed: %s", exc)
+                continue
+            if _r.tag:
+                _append_block(_r.tag, _r.body)
 
         # ── 前缀带尾：现状参考 + 压缩时间线。经历流本质是「时间的压缩」，
         # 紧贴 T0 原文之上——昨天/时段/折叠（压缩）→ 原文（刚刚）→ 事件，
@@ -1406,11 +1485,14 @@ def _wake_digital_life_inner_safe(
             except Exception:
                 logger.debug("Failed to record continuation in audit", exc_info=True)
 
+        _ledger.mark("history")     # 打点：经历流取料完 → 历史与上下文拼好
+
         def _run_agent():
             nonlocal agent_result, agent_error
             nonlocal _agent_started   # ← 关键仪表:agent 是否真正启动过
             try:
                 _agent_started = True   # 标记:从这一行起,事件已被 inline 进 prompt
+                _ledger.mark("pre")     # 打点：组装完 → 进 run_conversation（pre 段起点）
                 agent_result = agent.run_conversation(
                     action_prompt,
                     system_message=system_for_agent,
@@ -1423,13 +1505,12 @@ def _wake_digital_life_inner_safe(
                 agent_error = e
 
         context = copy_context()
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="l4-wake")
+        # 2026-12-23：这里原来建了个 max_workers=1 的线程池，却从没 submit 过
+        # （context.run 直接在调用线程上跑），是个空壳——删掉，别让人以为这里并行。
         try:
             context.run(_run_agent)
         except Exception as e:
             agent_error = e
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
 
         if agent_error:
             raise agent_error
@@ -1646,6 +1727,15 @@ def _wake_digital_life_inner_safe(
         set_current_affair(None)
         from infrastructure.config import reset_current_session_id
         reset_current_session_id(_session_id_token)
+
+        # 毫秒账落行（含异常/早退路径——没发出去的唤醒也要知道自己慢在哪一段）；
+        # 只落一次，正常路径上最后一个点就是 post=请求已发出。
+        try:
+            _ledger.finish()
+        except Exception:
+            pass
+        from . import wake_legs as _wl_clear
+        _wl_clear.clear()
 
     return summary
 

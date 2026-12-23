@@ -503,9 +503,37 @@ class SessionDB:
                 "ORDER BY started_at ASC"
             ).fetchall()
 
-    def get_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def get_messages(self, session_id: str, *, restore_segment: bool = True) -> list[dict[str, Any]]:
+        """按时间序取一场 session 的全部消息。
+
+        ``restore_segment=False``：纯读，不恢复段号（会话 JSON 镜像这类
+        后台读者用——写镜像不该动写侧的段号状态，2026-12-23）。
+        """
         with self._lock:
             rows = self._conn.execute("SELECT * FROM messages WHERE session_id=? ORDER BY timestamp, id", (session_id,)).fetchall()
+        messages = self._rows_to_messages(rows)
+        # 延续 session 时恢复 segment_index
+        if restore_segment:
+            self._restore_segment_index(session_id)
+        return messages
+
+    def get_segment_messages(self, session_id: str, segment_index: int) -> list[dict[str, Any]]:
+        """取某一段的全部消息（与 get_messages 同形：tool_calls 已解析、按时间序）。
+
+        经历流渲染用（2026-12-23）：36 小时窗里绝大多数段只会被折叠成一句话，
+        正文不必整库拉——只有真正进上下文的段才走这里按段取。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE session_id=? "
+                "AND CAST(COALESCE(segment_index, 0) AS INTEGER)=? ORDER BY timestamp, id",
+                (session_id, int(segment_index)),
+            ).fetchall()
+        return self._rows_to_messages(rows)
+
+    @staticmethod
+    def _rows_to_messages(rows) -> list[dict[str, Any]]:
+        """DB 行 → message dict（tool_calls 的 JSON 文本解析回结构）。"""
         messages = [dict(row) for row in rows]
         for message in messages:
             if message.get("tool_calls"):
@@ -513,8 +541,6 @@ class SessionDB:
                     message["tool_calls"] = json.loads(message["tool_calls"])
                 except Exception:
                     message["tool_calls"] = []
-        # 延续 session 时恢复 segment_index
-        self._restore_segment_index(session_id)
         return messages
 
     def _restore_segment_index(self, session_id: str) -> None:

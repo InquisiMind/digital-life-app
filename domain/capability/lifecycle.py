@@ -18,6 +18,7 @@ import logging
 import sys
 import textwrap
 import traceback
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -201,14 +202,67 @@ def _hot_load_tool(
         return {"ok": False, "reason": f"hot-load failed: {exc}", "traceback": traceback.format_exc()}
 
 
+def _tools_manifest_stamp(instance_id: str) -> tuple:
+    """工具 manifest 现状的指纹（mtime+size，按实例/项目/scopes 各文件一份）。
+
+    记忆化判据：指纹没变 = 清单没变 = 不必再重建一遍（重建会对每个 app_* 工具
+    importlib 重载一次模块，2026-12-23 实测这是每次唤醒都要付的固定成本）。
+    任何读不到的地方只跳过（指纹缺项只影响"能不能省这一遍"，不影响正确性）。
+    """
+    from domain.capability.store import resolve_manifest_path
+
+    root = project_root()
+    stamp: list = []
+    scopes: list[tuple[str, str]] = [("personal", ""), ("shared", "")]
+    try:
+        from domain.project.loader import load_all_projects
+        for pid, cfg in (load_all_projects() or {}).items():
+            if cfg.status != "active":
+                continue
+            if not cfg.get_position_for_instance(instance_id):
+                continue
+            scopes.append(("project", pid))
+    except Exception:
+        pass
+    for scope, pid in scopes:
+        try:
+            p = root / resolve_manifest_path(
+                scope, "tools", instance_id=instance_id,
+                project_id=pid if scope == "project" else "",
+            )
+            st = p.stat() if p.exists() else None
+            stamp.append((str(p), st.st_mtime_ns if st else 0, st.st_size if st else 0))
+        except Exception:
+            stamp.append((scope, pid, 0, 0))
+    return tuple(stamp)
+
+
+@lru_cache(maxsize=16)
+def _load_registered_tools_memo(instance_id: str, stamp: tuple) -> dict[str, int]:
+    return _load_registered_tools_uncached(instance_id)
+
+
 def load_registered_tools(instance_id: str = "") -> dict[str, int]:
     """启动时从 manifest 重建所有已注册的工具到 registry。
 
     扫 personal + shared + project 的 tools manifest, 对每个条目调 _hot_load_tool。
     在 _ensure_tools_loaded 末尾调用, 确保重启后工具不丢失。
 
+    2026-12-23 zhp「很多查询可以并行去查」的同一刀：清单没变就不重建。
+    判据是 manifest 文件的 (mtime, size) 指纹——register_tool/unregister 写
+    manifest 必然改 mtime，所以指纹变了就照旧重建，行为不变；没变就直接返回
+    上一次的结果（省掉每个 app_* 工具一次 importlib 重载）。
+
     返回 {"loaded": N, "failed": M}。
     """
+    try:
+        return _load_registered_tools_memo(instance_id, _tools_manifest_stamp(instance_id))
+    except Exception:
+        # 指纹算不出来（权限/异常）→ 老老实实重建一遍，别为省时间丢工具
+        return _load_registered_tools_uncached(instance_id)
+
+
+def _load_registered_tools_uncached(instance_id: str = "") -> dict[str, int]:
     from domain.capability.store import _read_all_manifests_for_instance
     root = project_root()
 

@@ -30,7 +30,7 @@ def test_stage_accumulates_ms():
 def test_chat_stage_tripwire():
     """_chat 各段包衰齐全 + 每调用清账 + LLM call 行旁落账 + run_conversation 前置段。"""
     src = inspect.getsource(agent_mod.AIAgent._chat)
-    for stage in ("signalled", "due_db", "recall", "prune", "compress",
+    for stage in ("signalled", "due_db", "recall", "prune", "op_recall", "compress",
                   "tools_def", "sanitize", "inline_img", "follow",
                   "tool_index", "customize"):
         assert f'self._stage("{stage}")' in src, stage
@@ -38,3 +38,23 @@ def test_chat_stage_tripwire():
     assert "wake assemble timing" in src
     src2 = inspect.getsource(agent_mod.AIAgent.run_conversation)
     assert "_t_entry" in src2 and "_entry_ms" in src2
+
+
+def test_wake_legs_tripwire():
+    """全程毫秒账的接线钉（2026-12-23 zhp「毫秒级的账」）。
+
+    agent 里的四个点（chat/payload/post）与调度侧的打点/落行都在——
+    少一个，真机 `wake legs` 那一行就会缺一段，账就断了。"""
+    chat = inspect.getsource(agent_mod.AIAgent._chat)
+    for mark in ('_wl.mark("chat")', '_wl.mark("payload")', '_wl.mark("post")'):
+        assert mark in chat, mark
+
+    import domain.lifecycle.scheduler as sched_mod
+
+    wake = inspect.getsource(sched_mod._wake_digital_life_inner_safe)
+    for mark in ('_ledger.mark("begin")', '_ledger.mark("session")',
+                 '_ledger.mark("history")', '_ledger.mark("pre")',
+                 "_ledger.finish()"):
+        assert mark in wake, mark
+    assert "_wake_legs.start(" in wake
+    assert "_wb.run_blocks(_block_specs" in wake

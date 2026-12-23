@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import logging
 import mimetypes
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -318,15 +319,28 @@ def set_follow_mode(instance_id: str, enabled: bool,
 def build_follow_frame_message(instance_id: str, model: str,
                                label: str = "") -> dict[str, Any] | None:
     """跟随模式开 + 脑子具备视觉 + 源取帧成功 → 临时 user 消息；否则 None。"""
+    _on, msg = follow_frame_and_mode(instance_id, model, label=label)
+    return msg
+
+
+def follow_frame_and_mode(instance_id: str, model: str,
+                          label: str = "") -> tuple[bool, dict[str, Any] | None]:
+    """一次取齐：跟随是否开着（给深度档用）+ 帧消息（取不到= None）。
+
+    拆成这个函数是为了让 **后台预取线程** 一次读完 app.yaml：调方在唤醒/每轮
+    开始时把整件事丢线程（读配置→截图→压图→base64→刷 TTL），等的那一头只取
+    现成结果——关键路径上不再付截图/读盘的时间（2026-12-23 zhp「截图、返回、
+    拼装也是一个过程，能不能同时做」「最多等 1 秒，没到就不带」）。
+    """
     on, source = follow_mode(instance_id)
     if not on or not should_inline(model, instance_id):
-        return None
+        return on, None
     frame = get_follow_frame(source, instance_id)
     if not frame:
-        return None
+        return on, None
     parts, hints = load_image_parts([frame])
     if not parts:
-        return None
+        return on, None
     # 真取到帧=跟随在被真实使用：刷新 TTL 计时（滚动会话窗，2026-12-06）。
     # 只在有对话语境的交互轮被调用（agent 咽喉已挡后台唤醒）→ 计时随
     # 对话滚动、随停止自然过期。
@@ -340,8 +354,106 @@ def build_follow_frame_message(instance_id: str, model: str,
         text += "\n" + note  # 源自带的对照内容（deskop：编号清单随帧拼接，12-10 zhp）
     if hints:
         text += "\n" + "\n".join(hints)
-    return {"role": "user",
-            "content": [{"type": "text", "text": text}, *parts]}
+    return on, {"role": "user",
+                "content": [{"type": "text", "text": text}, *parts]}
+
+
+# ══ 唤醒级后台预取（2026-12-23 zhp）══════════════════════════════════════
+# 取一帧的活=读 app.yaml 三四次 + subprocess 截屏 + PIL 压图 + base64；
+# 以前每一轮 LLM 请求都在关键路径上现做（真机见过卡 9 秒）。zhp 定：
+#   「打开视觉跟随的时候，你的组装、截图、返回、拼装是有一个过程，但是我希望
+#    它也是个同步的过程」→「最多等 1 秒，没到就不带」。
+# 形状：唤醒开始就后台发起，`_apply_follow_frame` 只取现成、等 1 秒上限；
+# 取到之后立刻再起一枪给下一轮（画面要新鲜，操作电脑时每步都得看当下）。
+# 后台线程用 copy_context 提交——实例身份跟着走，否则截的是别人家的屏。
+FOLLOW_WAIT_S = 1.0
+
+
+class FollowPrefetch:
+    """一个唤醒一份：后台取帧，前台取现成（等不过上限就不带）。"""
+
+    __slots__ = ("instance_id", "model", "_lock", "_event", "_msg", "_on",
+                 "_started", "_closed")
+
+    def __init__(self, instance_id: str, model: str) -> None:
+        self.instance_id = instance_id or ""
+        self.model = model or ""
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._msg: dict[str, Any] | None = None
+        # None=还不知道（第一枪没回来）；True/False=跟随开/关（给深度档用）
+        self._on: bool | None = None
+        self._started = False
+        self._closed = False
+
+    # ── 后台一枪 ─────────────────────────────────────────────────
+    def _capture(self) -> None:
+        import contextvars
+
+        def _work() -> None:
+            try:
+                on, msg = follow_frame_and_mode(self.instance_id, self.model)
+            except Exception:
+                on, msg = False, None
+            with self._lock:
+                if self._closed:
+                    return
+                self._on = on
+                self._msg = msg
+                self._event.set()
+
+        # 上下文要在**本线程**拷好、交给新线程跑：Thread 本身不继承 contextvars，
+        # 不拷的话线程里 get_app_instance_id() 解析到默认实例，截的是别人家的屏。
+        try:
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(_work,), name="follow-prefetch",
+                             daemon=True).start()
+        except Exception:
+            logger.debug("follow prefetch thread start failed", exc_info=True)
+            with self._lock:
+                self._msg = None
+                self._event.set()   # 起不来也要放行，别让等的人白等满 1 秒
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started or self._closed:
+                return
+            self._started = True
+        self._capture()
+
+    # ── 前台取现成 ────────────────────────────────────────────────
+    def take(self, timeout_s: float = FOLLOW_WAIT_S) -> dict[str, Any] | None:
+        """等最多 timeout_s 拿这一枪的帧消息；没到就不带（后台继续跑）。"""
+        self.start()
+        with self._lock:
+            # 跟随明确关着 = 这一枪不会有图、也不会再补——立刻放行，别白等 1 秒
+            if self._on is False and not self._event.is_set():
+                return None
+        got = self._event.wait(timeout_s)
+        with self._lock:
+            if not got:
+                return None          # 没到点：这一枪算放弃，等下一枪（关跟随也别空转）
+            msg = self._msg
+            self._msg = None
+            self._event.clear()
+            was_on = bool(self._on)
+            closed = self._closed
+        # 这一枪被取走了 → 立刻补一枪给下一轮（下一轮不等人也不缺图）。
+        # 跟随关着就不补——没人看屏幕，别空烧截图。
+        if not closed and was_on:
+            self._capture()
+        return msg
+
+    def mode_on(self) -> bool | None:
+        """跟随是否开着（已知时直接答，省一次 app.yaml 解析）；未知 None。"""
+        with self._lock:
+            return self._on if self._started else None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._msg = None
+            self._event.set()
 
 
 # ══ 视觉 3 轮保留（2026-11-18 zhp 拍板）══════════════════════════════════

@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
@@ -131,6 +132,251 @@ class ChatCancelled(Exception):
     """
 
 
+# ── dump 后台写（2026-12-23 zhp「都留，改后台写」）────────────────────────
+# 每次调模型前要落两份完整 JSON（字面输入 + 真实 payload，各约 200KB）。
+# 这两份是事后溯因用的，**请求本身一秒都不该等它**——以前同步写，20 万字符的
+# json.dumps(indent=2) + 目录 glob 清理都压在关键路径上。现在只算路径、
+# 立刻返回，序列化和写盘交给一个常驻后台线程（串行，保序，出错只记 debug）。
+_DUMP_Q: "queue.Queue[tuple]" = __import__("queue").Queue(maxsize=256)
+_DUMP_WRITER: list = [None]          # [Thread]，懒起
+_DUMP_WRITER_LOCK = threading.Lock()
+
+
+def _dump_writer_loop() -> None:
+    while True:
+        job = _DUMP_Q.get()
+        try:
+            if job is None:
+                return
+            path, obj, prune_dir, max_age_s, max_mb = job
+            try:
+                path.write_text(
+                    json.dumps(obj, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+            except Exception:
+                logger.debug("dump write failed: %s", path.name, exc_info=True)
+            if prune_dir is not None:
+                # 清理也在后台做（glob + stat 全目录），绝不在关键路径上
+                prune_dump_dir(prune_dir, max_age_s=max_age_s, max_mb=max_mb)
+        except Exception:
+            logger.debug("dump writer job failed", exc_info=True)
+        finally:
+            try:
+                _DUMP_Q.task_done()
+            except Exception:
+                pass
+
+
+def _submit_dump(path, obj, *, prune_dir=None, max_age_s=None, max_mb=200) -> bool:
+    """把一份 dump 丢给后台线程写；队列满（异常暴量）就丢掉这一份并记一行。"""
+    try:
+        with _DUMP_WRITER_LOCK:
+            th = _DUMP_WRITER[0]
+            if th is None or not th.is_alive():
+                th = threading.Thread(target=_dump_writer_loop,
+                                      name="llm-dump-writer", daemon=True)
+                _DUMP_WRITER[0] = th
+                th.start()
+        _DUMP_Q.put_nowait((path, obj, prune_dir, max_age_s, max_mb))
+        return True
+    except Exception:
+        logger.debug("dump queue full/closed — this dump skipped", exc_info=True)
+        return False
+
+
+def _flush_dumps(timeout_s: float = 5.0) -> None:
+    """等后台把已排的 dump 写完（测试与退出时用；请求路径永不调）。"""
+    try:
+        deadline = time.time() + timeout_s
+        while not _DUMP_Q.empty() and time.time() < deadline:
+            time.sleep(0.02)
+    except Exception:
+        pass
+
+
+# ── slow_ctx 审计双写后台化（2026-12-23 zhp「组装 0.5 秒以内都不可接受」）──
+# 唤醒装历史时，每个 sys 块要往审计库（runtime_log.db 的 injection 表，真机
+# 4.4 万行）写一行 slow_ctx，**每行一次 DELETE（同 wake 同块先清旧）+ INSERT +
+# commit**。审计是旁路账本：模型读不到、唤醒不等它。倒序排队写（保持原来的
+# 旧→新行号顺序，只换执行线程），写失败只记 debug。
+_AUDIT_Q: "queue.Queue[tuple]" = __import__("queue").Queue(maxsize=64)
+_AUDIT_WRITER: list = [None]
+_AUDIT_LOCK = threading.Lock()
+
+
+def _audit_writer_loop() -> None:
+    while True:
+        job = _AUDIT_Q.get()
+        try:
+            if job is None:
+                return
+            audit_ctx, sys_tool, content, before_call = job
+            try:
+                # 与 WakeContext.slow_ctx 等价，但「写在前第几次调用」用提交时刻
+                # 的快照：后台线程晚跑时 llm_call_seq 可能已经推进，不能现读。
+                audit_ctx.audit.inject(
+                    wake_id=audit_ctx.wake_id,
+                    wake_seq=audit_ctx.wake_seq,
+                    sys_tool=sys_tool,
+                    content=content,
+                    scope_id="*",
+                    injected_before_call=before_call,
+                    session_id=audit_ctx.session_id,
+                )
+            except Exception:
+                logger.debug("audit slow_ctx write failed (%s)", sys_tool, exc_info=True)
+        except Exception:
+            logger.debug("audit writer job failed", exc_info=True)
+        finally:
+            try:
+                _AUDIT_Q.task_done()
+            except Exception:
+                pass
+
+
+def _spawn_audit_slow_ctx(audit_ctx, items: list[tuple[str, str]]) -> None:
+    """把一批 slow_ctx 双写丢给后台（顺序与同步版一致；队列满就同步补写）。"""
+    try:
+        before_call = int(getattr(audit_ctx, "llm_call_seq", 0) or 0)
+        with _AUDIT_LOCK:
+            th = _AUDIT_WRITER[0]
+            if th is None or not th.is_alive():
+                th = threading.Thread(target=_audit_writer_loop,
+                                      name="audit-injection-writer", daemon=True)
+                _AUDIT_WRITER[0] = th
+                th.start()
+        for sys_tool, content in items:
+            try:
+                _AUDIT_Q.put_nowait((audit_ctx, sys_tool, content, before_call))
+            except Exception:
+                try:
+                    audit_ctx.slow_ctx(sys_tool, content)
+                except Exception:
+                    logger.debug("audit slow_ctx fallback write failed", exc_info=True)
+    except Exception:
+        logger.debug("audit writer spawn failed", exc_info=True)
+
+
+# ── session JSON 镜像后台写（2026-12-23 zhp「0.5 秒以内都不可接受」）──────
+# 前端「原始会话」页读的是这份 JSON（/sessions/{id}/raw 直接 FileResponse，
+# /full 读它再归一化）。以前**每轮**同步整份重写：从库拉全量消息（真机
+# 5809 条的 session 实测 31ms）+ json.dumps(indent=2) 16ms + 写盘 4ms ≈ 50ms
+# 压在唤醒关键路径上——而模型一个字都不读它。现在提交即返回（只记下这次
+# 要写哪个 session、用哪个库、内存兜底稿），序列化和写盘交给常驻线程；
+# 同一份文件合并排队只写最新一版，tmp + rename 原子落盘（读侧看不到半截）。
+_SLOG_PENDING: "dict[str, dict]" = {}
+_SLOG_LOCK = threading.Lock()
+_SLOG_CV = threading.Condition(_SLOG_LOCK)
+_SLOG_THREAD: list = [None]
+_SLOG_ACTIVE = [""]      # 正在写的那个 key（空=闲）；flush 等它清空
+_SLOG_MAX_PENDING = 64
+
+
+def _write_session_log_sync(path, session_db, session_id: str,
+                            fallback: list[dict[str, Any]]) -> None:
+    """会话 JSON 的同步实现（后台线程调；单一真实源是 DB）。
+
+    每次先从 DB 重新拉本 session 的所有 messages（按时间顺序）再写 JSON：
+    DB 的 replace_sys_tool_messages DELETE 才能正确反映到 JSON（不会出现
+    DELETE 后 JSON 还残留旧条目）。DB 读不到时退回提交时的内存稿。
+    """
+    payload: list[dict[str, Any]] = []
+    if session_db is not None and session_id:
+        try:
+            rows = session_db.get_messages(session_id, restore_segment=False)
+            for r in rows:
+                role = r.get("role") or "user"
+                m: dict[str, Any] = {"role": role}
+                if r.get("content") is not None:
+                    m["content"] = r["content"]
+                if r.get("tool_name"):
+                    m["name"] = r["tool_name"]
+                if r.get("tool_calls"):
+                    tc = r["tool_calls"]
+                    if isinstance(tc, str):
+                        try:
+                            tc = json.loads(tc)
+                        except Exception:
+                            tc = []
+                    m["tool_calls"] = tc
+                if r.get("tool_call_id"):
+                    m["tool_call_id"] = r["tool_call_id"]
+                # 镜像 reasoning(GLM reasoning_content)到 session JSON,
+                # 让前端会话视图能渲染模型"内心独白"、人审时看清思路连续性。
+                if r.get("reasoning"):
+                    m["reasoning"] = r["reasoning"]
+                m["timestamp"] = r.get("timestamp")
+                payload.append(m)
+        except Exception:
+            payload = []
+    body = payload or fallback
+    text = json.dumps({"messages": body}, ensure_ascii=False, indent=2, default=str)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _slog_writer_loop() -> None:
+    while True:
+        with _SLOG_CV:
+            while not _SLOG_PENDING:
+                _SLOG_CV.wait()
+            key, job = next(iter(_SLOG_PENDING.items()))
+            del _SLOG_PENDING[key]
+            _SLOG_ACTIVE[0] = key
+            _SLOG_CV.notify_all()
+        try:
+            _write_session_log_sync(job["path"], job["session_db"],
+                                    job["session_id"], job["fallback"])
+        except Exception:
+            logger.debug("session log write failed: %s", key, exc_info=True)
+        finally:
+            with _SLOG_CV:
+                _SLOG_ACTIVE[0] = ""
+                _SLOG_CV.notify_all()
+
+
+def _submit_session_log(path, *, session_db, session_id: str,
+                        fallback: list[dict[str, Any]]) -> bool:
+    """排一份会话 JSON 重写（同一文件只留最新一版）；永不阻塞、永不抛。"""
+    try:
+        key = str(path)
+        with _SLOG_CV:
+            if key not in _SLOG_PENDING and len(_SLOG_PENDING) >= _SLOG_MAX_PENDING:
+                _SLOG_PENDING.pop(next(iter(_SLOG_PENDING)), None)
+            _SLOG_PENDING[key] = {"path": path, "session_db": session_db,
+                                  "session_id": session_id, "fallback": fallback}
+            th = _SLOG_THREAD[0]
+            if th is None or not th.is_alive():
+                th = threading.Thread(target=_slog_writer_loop,
+                                      name="session-log-writer", daemon=True)
+                _SLOG_THREAD[0] = th
+                th.start()
+            _SLOG_CV.notify_all()
+        return True
+    except Exception:
+        logger.debug("session log submit failed", exc_info=True)
+        return False
+
+
+def _flush_session_logs(timeout_s: float = 5.0) -> None:
+    """等后台把已排的会话 JSON 写完（测试与退出时用；请求路径永不调）。"""
+    try:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            with _SLOG_CV:
+                if not _SLOG_PENDING and not _SLOG_ACTIVE[0]:
+                    return
+            time.sleep(0.02)
+    except Exception:
+        pass
+
+
 def prune_dump_dir(
     dump_dir: "Path", *, max_age_s: float | None, max_mb: int = 200
 ) -> int:
@@ -249,12 +495,17 @@ class AIAgent:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         # first_call_depth 的待用标记（_chat 消费一次后清空）
         self._first_call_depth_pending = (self.first_call_depth or "").strip()
+        # 视觉跟随预取器（2026-12-23）：一个 agent=一个 wake 一份，懒建；
+        # 唤醒收尾 close() 掉，别让残枪起下一枪。
+        self._follow_pf = None
         # LLM 节点抢占（response_policy.preempt_kinds）：配置了清单才注册
         # 取消事件——fire 方（软注入触发/worker 监听线程）据此通知在飞调用
         # 取消重拼。weakref.finalize 注销：校验"是本人注册的才移除"，晚于
         # 新 wake 注册时无害。
         self._cancel_event = None
         self._preempt_streak = 0
+        # 语音打断收声计数（2026-12-23）：被掐后重拼，连续超限就这一轮让出
+        self._voice_cut_streak = 0
         self._preempt_disabled = False
         # 工具让路计数（spec 008 FR-010）：一轮行动 = 一个 AIAgent，天然每轮归零；
         # 超过策略上限本轮剩余部分不再让路（防拉扯）。
@@ -425,7 +676,20 @@ class AIAgent:
             # 通用 dispatcher：含 _sys_tool tag 的 user msg 转 tool_call pair，
             # 无 tag 的 user（如 continuation 中拉回的旧 action_prompt 裸 user）保留原样。
             # 不再区分"新 session / 续用 session"路径，行为一致。
-            messages.extend(self._convert_user_to_tool(conversation_history))
+            #
+            # 2026-12-23（zhp「组装 0.5 秒以内都不可接受」）：这一步带 audit 时
+            # 要把 slow_ctx 注入逐块写审计库（injection 表 4.4 万行，最新一页
+            # 多半不在页缓存里时单次 INSERT+commit 实测冷 420ms / 热 3~5ms）。
+            # 审计是旁路账本——模型读不到、唤醒也不等它。先出内存里的消息
+            # （快的那部分），审计写盘挪到后台线程；写失败只记 debug（和原来
+            # 一样不影响唤醒）。
+            try:
+                _hist_conv = self._convert_user_to_tool(
+                    conversation_history, audit_async=True)
+            except TypeError:
+                # 兼容旧签名（测试替身/子类覆写没接这个参数）
+                _hist_conv = self._convert_user_to_tool(conversation_history)
+            messages.extend(_hist_conv)
             # 悬空 tool_calls 修复（wake 首装一次性，纯增量；见函数 docstring
             # 的安全边界——绝不删改已有消息，GLM reasoning 载体行原样保留）。
             _repair_unanswered_tool_calls(messages)
@@ -485,21 +749,23 @@ class AIAgent:
             self._reconcile_tool_jobs(messages)
         except Exception:
             logger.debug("tool job reconcile failed", exc_info=True)
-        # New session: load prior JSON content for merge.
-        # Continuation: conversation_history already includes prior messages → no base needed.
-        try:
-            if system_message and self.session_log_file.is_file() and self.session_log_file.stat().st_size > 0:
-                existing = json.loads(self.session_log_file.read_text(encoding="utf-8"))
-                self._log_base_messages = existing.get("messages", [])
-            else:
-                self._log_base_messages = []
-        except Exception:
-            self._log_base_messages = []
+        # 2026-12-23：这里原来每次唤醒都读一遍 session JSON 存进 _log_base_messages，
+        # 但全仓没有任何读者（写日志的 _write_log 早就是整份重写，不 merge 旧底）——
+        # 白付一次整份读盘，删掉。
 
         tool_calls_seen: list[dict[str, Any]] = []
         self._write_log(messages)
         # 前置段毫秒（wake assemble timing 的 pre= 值；首次 _chat 报告时消费）
         self._entry_ms = (_t.monotonic() - _t_entry) * 1000
+        # 视觉跟随预取（2026-12-23 zhp「最多等 1 秒，没到就不带」）：唤醒一开始
+        # 就后台发起一枪截图；等真正要拼 payload 时（首次 _chat）它多半已经好了。
+        # 只有交互轮才发起（后台唤醒无对话语境——跟随画面没有意义，省一次截图）。
+        try:
+            from domain.lifecycle.runtime_context import get_current_event_chat_id
+            if (get_current_event_chat_id() or "").strip():
+                self._follow_prefetch()
+        except Exception:
+            pass
         if not self._can_call_llm():
             final = "本地 L4 运行时已启动，但当前未配置可用的 OpenAI-compatible 模型接口。"
             self._append_message(session_id, "assistant", final)
@@ -619,6 +885,39 @@ class AIAgent:
             self._record_token_usage(response.get("raw") or response)
             assistant = response.get("message") or {}
             content = assistant.get("content") or ""
+            # ── 语音打断收声（finish_reason=voice_cut）：这不是「答完了」，
+            # 是「我正说着，人开口了」。2026-12-23 zhp：插话的代价不该是整轮
+            # 唤醒重来。走和抢占同一条路——不返回空、不算失败，循环 continue：
+            # 下一轮 _chat 的写后即显注入自然带上插话事件，只需重发一次请求。
+            # （以前：空响应 → 调度判 empty_response → 重驱 → 整个唤醒含全部
+            # 组装从零再来，真机见过 12 秒。）
+            _finish_reason = ((response.get("raw") or {}).get("choices") or [{}])[0].get(
+                "finish_reason") or ""
+            if _finish_reason == "voice_cut":
+                self._voice_cut_streak += 1
+                logger.info(
+                    "CHAT_VOICE_CUT streak=%d chars=%d — 不判失败，重拼请求"
+                    "（新的话由写后即显注入带上）",
+                    self._voice_cut_streak, len(content),
+                )
+                # 真说出口的半截照常入历史（前端气泡已由 _notify_voice_reply_cut
+                # 标「被打断未播完」）；下一轮模型看到自己说到哪，好接着回应。
+                if content:
+                    _cut_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                    messages.append(_cut_msg)
+                    self._append_message(session_id, "assistant", content,
+                                         finish_reason="voice_cut")
+                    self._write_log(messages)
+                if self._voice_cut_streak <= 3:
+                    # 速答档复位：下一轮是回应新那句话，仍要快。
+                    self._first_call_depth_pending = _depth_pending
+                    continue
+                # 连续被掐超限（人一直在说）：这一轮让出，别和人的话抢跑道。
+                # 事件该消费的已消费、该注入的已在注入路径上，下一轮唤醒自然接上。
+                self._close_follow_prefetch()
+                return {"final_response": content or "（被打断）",
+                        "tool_calls": tool_calls_seen, "status": "blocked"}
+            self._voice_cut_streak = 0
             # 入站 tool_calls 过渠道适配器：中转网关漏传 GLM 原生文本协议时恢复
             #（2026-11-02 生产热修回流——曾在生产漂移一个月未进 git）
             tool_calls = normalize_inbound_tool_calls(assistant.get("tool_calls") or [])
@@ -797,6 +1096,7 @@ class AIAgent:
                     spawn_query_features_if_enabled,
                 )
                 spawn_query_features_if_enabled(self, messages)
+                self._close_follow_prefetch()   # 收工：在飞的截图结果没人要了
                 return {"final_response": content, "tool_calls": tool_calls_seen, "status": "completed"}
 
             # 防瞎忙：检查本轮所有 tool_call 是否都是 sense-only 类
@@ -1044,6 +1344,7 @@ class AIAgent:
                     spawn_query_features_if_enabled,
                 )
                 spawn_query_features_if_enabled(self, messages)
+                self._close_follow_prefetch()   # 收工：在飞的截图结果没人要了
                 return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
         # for 循环结束——2026-12-14 前这里裸退出（无结语、无续跑闹钟，日志还
         # 假装「执行结束」）：12-14 晚 18:52 实案 write_file 干到一半被砍、任务
@@ -1096,6 +1397,7 @@ class AIAgent:
                 clear_wait_intent(aid)
         except Exception:
             logger.debug("force wrap-up affair update failed", exc_info=True)
+        self._close_follow_prefetch()   # 收工：还在飞的那一枪结果没人要了
         return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
 
     def _strip_old_reasoning(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1152,8 +1454,14 @@ class AIAgent:
             self._first_call_depth_pending = ""
             return {**(self.reasoning_config or {}), "depth": override}
         try:
-            from infrastructure.ai.vision_inline import follow_mode
-            if follow_mode(self.instance_id)[0]:
+            # 预取器已经把「跟随开没开」读出来了就直接用（省一次 app.yaml 解析）；
+            # 没预取（后台唤醒/跟随没开始）才真去读。
+            pf = getattr(self, "_follow_pf", None)
+            on = pf.mode_on() if pf is not None else None
+            if on is None:
+                from infrastructure.ai.vision_inline import follow_mode
+                on = follow_mode(self.instance_id)[0]
+            if on:
                 return {**(self.reasoning_config or {}), "depth": "quick"}
         except Exception:
             pass
@@ -1592,6 +1900,14 @@ class AIAgent:
 
     def _chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         self._stage_times = {}   # 每次调用一份账（_stage 累计；LLM call 行旁汇总）
+        # 唤醒毫秒账（2026-12-23）：记「首次 _chat 入口」这个点——同一 wake 里
+        # 后续工具轮再进来不重复记（ledger.mark 同名只留第一个）。
+        try:
+            from domain.lifecycle import wake_legs as _wl
+
+            _wl.mark("chat")
+        except Exception:
+            pass
         with self._stage("signalled"):
             consumed_normal = self._inject_signalled_events(messages)
         with self._stage("due_db"):
@@ -1607,7 +1923,9 @@ class AIAgent:
         # 操作现场的经验联想（DL_OP_RECALL=1 才启用，关=立即返回）。
         # 放在文字联想与孤儿裁剪之后：它注入的那一对不再被文字道当成新消息扫进去；
         # 文字道已经带过的经验这里不再带。
-        self._inject_op_recall(messages)
+        # 2026-12-23：补进分段账（此前没包，慢在这里也看不出来）。
+        with self._stage("op_recall"):
+            self._inject_op_recall(messages)
         url = self._chat_url()
         headers = self._protocol.headers(self.api_key)
         # 两层压缩串联（计时包衰；2026-12-08 zhp 口径修正）：1. _compact_old_tool_messages
@@ -1752,6 +2070,14 @@ class AIAgent:
         # 这些都对模型决策有实质影响——dump 必须在 POST 之前、payload 完整成型后做。
         # 这一份是 ground truth：任何"模型为什么这样做"的问题都能从这里溯因。
         self._dump_llm_payload(payload)
+        # 唤醒毫秒账：payload 成型（=可以发了）。从这一点到真发请求之间只剩
+        # 本地几件小事（inflight 标记），量出来才知道是不是真为 0。
+        try:
+            from domain.lifecycle import wake_legs as _wl
+
+            _wl.mark("payload")
+        except Exception:
+            pass
 
         # ── 流式（2026-10-28 落地）───────────────────────────────────────────
         # provider 声明 supports_stream 且未被 env 关闭 → SSE 流式消费：
@@ -1906,6 +2232,13 @@ class AIAgent:
                             _pc = threading.Thread(target=_preempt_watch, daemon=True)
                             _pc.start()
                     try:
+                        # 唤醒毫秒账：真发请求（同名只留第一个——重试不重复记）
+                        try:
+                            from domain.lifecycle import wake_legs as _wl
+
+                            _wl.mark("post")
+                        except Exception:
+                            pass
                         if use_stream:
                             data = self._post_chat_stream(client, url, headers, payload)
                         else:
@@ -2149,9 +2482,11 @@ class AIAgent:
         # 同一文件。诊断路径，绝不影响 LLM 流程。
         try:
             _dp = getattr(self, "_last_payload_dump_path", None)
-            if _dp and _dp.exists():
-                _d = json.loads(_dp.read_text(encoding="utf-8"))
-                _d["usage"] = {
+            _obj = getattr(self, "_last_payload_dump_obj", None)
+            if _dp is not None and isinstance(_obj, dict):
+                # 原稿可能还排在后台队列里没落盘——直接改内存里那一份再排一次，
+                # 队列串行保证顺序（原稿先写、回填后写）。
+                _obj["usage"] = {
                     "prompt_tokens": in_t,
                     "completion_tokens": out_t,
                     "cached_tokens": (
@@ -2159,10 +2494,7 @@ class AIAgent:
                         if isinstance(usage.get("prompt_tokens_details"), dict) else 0
                     ),
                 }
-                _dp.write_text(
-                    json.dumps(_d, ensure_ascii=False, indent=2, default=str),
-                    encoding="utf-8",
-                )
+                _submit_dump(_dp, _obj)
         except Exception:
             logger.debug("payload dump usage backfill failed", exc_info=True)
 
@@ -2173,11 +2505,17 @@ class AIAgent:
     def _can_call_llm(self) -> bool:
         return bool(self.model and (self.base_url or self.provider == "openai"))
 
-    def _convert_user_to_tool(self, messages: list[dict]) -> list[dict]:
+    def _convert_user_to_tool(self, messages: list[dict], *,
+                              audit_async: bool = False) -> list[dict]:
         """Convert role:user messages in conversation_history to assistant tool_call → tool result pairs.
 
         The action_prompt is appended separately as role:user after this conversion,
         so all user messages here are system context that should become tool results.
+
+        ``audit_async=True``：把 slow_ctx 的审计双写挪到后台线程（2026-12-23
+        zhp「组装 0.5 秒以内都不可接受」——审计是旁路账本，模型读不到、唤醒
+        不该等它写盘；injection 表最新一页不在页缓存里时单次插入实测冷 420ms）。
+        默认 False 保持同步语义（其它调用点/测试不受影响）。
         """
         if not messages:
             return messages
@@ -2193,6 +2531,8 @@ class AIAgent:
         # scheduler. The result list goes into the in-memory prompt; we don't
         # persist these old-style — the audit ctx records them via slow_ctx().
         slow_ctx_kinds = {"system_context", "experience_stream", "task_board", "social_context", "task_skill", "my_context", "chat_stream", "schedule", "workspace", "social_feed"}
+        audit_ctx = self.audit_ctx
+        pending: list[tuple[str, str]] = []
         for m in messages:
             role = m.get("role")
             if role != "user":
@@ -2211,14 +2551,19 @@ class AIAgent:
             assistant_msg, tool_msg = self._sys_tool_call(tool_name, content)
 
             # 写新 audit DB（slow_ctx_Kinds 的注入）；老 session_injections 已废。
-            if self.audit_ctx is not None and tool_name in slow_ctx_kinds:
-                try:
-                    self.audit_ctx.slow_ctx(tool_name, content)
-                except Exception:
-                    logger.debug("Failed to dual-write slow_ctx to audit DB", exc_info=True)
+            if audit_ctx is not None and tool_name in slow_ctx_kinds:
+                if audit_async:
+                    pending.append((tool_name, content))
+                else:
+                    try:
+                        audit_ctx.slow_ctx(tool_name, content)
+                    except Exception:
+                        logger.debug("Failed to dual-write slow_ctx to audit DB", exc_info=True)
             result.append(assistant_msg)
             result.append(tool_msg)
 
+        if audit_async and pending:
+            _spawn_audit_slow_ctx(audit_ctx, pending)
         return result
 
     def _sys_tool_call(self, name: str, content: str) -> tuple[dict, dict]:
@@ -2566,13 +2911,46 @@ class AIAgent:
         except Exception:
             pass
         try:
-            from infrastructure.ai.vision_inline import build_follow_frame_message
-            msg = build_follow_frame_message(
-                self.instance_id, self.model or "")
+            prefetch = self._follow_prefetch()
+            if prefetch is None:
+                return
+            # 最多等 1 秒（zhp 2026-12-23 定）：截图/压图在后台跑，跑到就带、
+            # 没跑到就不带——请求不再为看一眼屏幕停住；取走一帧后后台自动
+            # 补一枪给下一轮（每轮都是那一刻的画面）。
+            msg = prefetch.take()
             if msg is not None:
                 payload["messages"].append(msg)
         except Exception:
             logger.debug("follow frame inject failed", exc_info=True)
+
+    def _follow_prefetch(self):
+        """本 wake 的跟随预取器（懒建，一个 wake 一份）。
+
+        退出时由 scheduler 在唤醒收尾处 close()：唤醒结束还在飞的那一枪结果
+        没人要，别让它再起下一枪。
+        """
+        pf = getattr(self, "_follow_pf", None)
+        if pf is not None:
+            return pf
+        try:
+            from infrastructure.ai.vision_inline import FollowPrefetch
+
+            pf = FollowPrefetch(self.instance_id or "", self.model or "")
+            self._follow_pf = pf
+            pf.start()      # 一进来就发起：等的人稍后到，时间重叠着花
+            return pf
+        except Exception:
+            logger.debug("follow prefetch init failed", exc_info=True)
+            return None
+
+    def _close_follow_prefetch(self) -> None:
+        pf = getattr(self, "_follow_pf", None)
+        if pf is not None:
+            try:
+                pf.close()
+            except Exception:
+                pass
+            self._follow_pf = None
 
     def _apply_inline_images(self, payload: dict[str, Any]) -> None:
         """⑤图片直传（2026-11-06）：wake prompt 的图升级为多模态 content。
@@ -2671,14 +3049,13 @@ class AIAgent:
             file_path = dump_dir / (
                 f"{self.session_id or 'adhoc'}__wake_{wake_id}__call_{call_seq}__{dump['ts_unix_ms']}.json"
             )
-            file_path.write_text(
-                json.dumps(dump, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
-            )
-            # 记住路径：usage 只有响应才知道，_record_token_usage 事后回填写回
+            # 后台写（2026-12-23 zhp「都留，改后台写」）：请求不等落盘。
+            # 记住路径与内存里那份对象：usage 只有响应才知道，_record_token_usage
+            # 事后改同一份对象再排一次队（原稿先写、回填后写，顺序由队列保证）。
             self._last_payload_dump_path = file_path
-            # 顺手扫过期
-            self._purge_old_payload_dumps(dump_dir, max_hours=12)
+            self._last_payload_dump_obj = dump
+            _submit_dump(file_path, dump, prune_dir=dump_dir,
+                         max_age_s=12 * 3600, max_mb=200)
         except Exception:
             logger.debug("Failed to dump LLM payload", exc_info=True)
 
@@ -2727,12 +3104,9 @@ class AIAgent:
                 "messages": messages,
             }
             file_path = self._dumps_dir / f"{self.session_id or 'adhoc'}__wake_{wake_id}__call_{call_seq}.json"
-            file_path.write_text(
-                json.dumps(dump, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
-            )
-            # 顺手扫过期：清理 2 天前的 dump 文件
-            self._purge_old_dumps(max_days=1)  # 保留 1 天；旧的"前注入"快照，作为对比备份
+            # 后台写（2026-12-23 zhp「都留，改后台写」）：请求不等落盘。
+            _submit_dump(file_path, dump, prune_dir=self._dumps_dir,
+                         max_age_s=1 * 86400, max_mb=200)
         except Exception:
             logger.debug("Failed to dump LLM input", exc_info=True)
 
@@ -2750,50 +3124,22 @@ class AIAgent:
             pass
 
     def _write_log(self, messages: list[dict[str, Any]]) -> None:
-        """写 session JSON 日志。
+        """写 session JSON 日志（提交即返回，序列化与 DB 重读在后台线程）。
 
         JSON 文件是 messages 表的镜像快照 — 单一真实源是 DB。
-        每次写时先从 DB 重新拉本 session 的所有 messages（按时间顺序），
-        再写入 JSON。这样：
-        - DB 的 replace_sys_tool_messages DELETE 操作能正确反映到 JSON
-          （不会出现 DELETE 后 JSON 还残留旧条目）
-        - 不再依赖历史快照 merge（_log_base_messages 路径）
+        每次写时由后台先从 DB 重新拉本 session 的所有 messages（按时间顺序）
+        再整份写入 JSON（原因见 _write_session_log_sync 注释）。
+        2026-12-23 zhp「组装 0.5 秒以内都不可接受」：以前这一整串（拉库 +
+        json.dumps(indent=2) + 写盘，真机 5809 条 session 实测 ≈50ms）每轮
+        同步压在唤醒关键路径上，而模型根本不读它——现在只排队；同一文件
+        只写最新一版，tmp+rename 原子落盘，读侧永远读到完整 JSON。
         """
         try:
-            db_messages: list[dict[str, Any]] = []
-            if self.session_db and self.session_id:
-                try:
-                    rows = self.session_db.get_messages(self.session_id)
-                    for r in rows:
-                        role = r.get("role") or "user"
-                        m: dict[str, Any] = {"role": role}
-                        if r.get("content") is not None:
-                            m["content"] = r["content"]
-                        if r.get("tool_name"):
-                            m["name"] = r["tool_name"]
-                        if r.get("tool_calls"):
-                            tc = r["tool_calls"]
-                            if isinstance(tc, str):
-                                try:
-                                    import json as _j
-                                    tc = _j.loads(tc)
-                                except Exception:
-                                    tc = []
-                            m["tool_calls"] = tc
-                        if r.get("tool_call_id"):
-                            m["tool_call_id"] = r["tool_call_id"]
-                        # 镜像 reasoning(GLM reasoning_content)到 session JSON,
-                        # 让前端会话视图能渲染模型"内心独白"、人审时看清思路连续性。
-                        if r.get("reasoning"):
-                            m["reasoning"] = r["reasoning"]
-                        m["timestamp"] = r.get("timestamp")
-                        db_messages.append(m)
-                except Exception:
-                    pass
-            payload = db_messages or messages
-            self.session_log_file.write_text(
-                json.dumps({"messages": payload}, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
+            _submit_session_log(
+                self.session_log_file,
+                session_db=self.session_db,
+                session_id=self.session_id or "",
+                fallback=list(messages),
             )
         except Exception:
             logger.debug("Failed to write session log", exc_info=True)

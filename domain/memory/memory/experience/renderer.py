@@ -734,8 +734,146 @@ def render_experience_stream(session_db, current_session_id: str, now_ts: float)
             return {"raw_messages": [], "sys_blocks": []}
 
 
-def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, List[dict]]:
-    # 1. 收集最近段：跨 session 按时间（36h 窗覆盖今天 + 昨晚）
+def _collect_segments(
+    session_db, current_session_id: str, now_ts: float
+) -> List[Tuple[str, int, List[dict]]]:
+    """收集参与渲染的段 (session_id, seg_idx, messages)。
+
+    2026-12-23（zhp「组装 0.5 秒以内都不可接受」）：以前是「列出窗内 session →
+    每场全量拉正文」。36 小时里 26 场 / 1.7 万条，而真正进上下文的只有 T0 窗
+    内十几段 + 最新 6 条折叠摘要——其余 1.7 万条只是为了算一句摘要就被读了一遍。
+    现在按段取料：先查段清单（聚合查询），再只把**要进上下文**的段正文取回来
+    （T0 窗内的段 + 最新 ≤T1_MAX_ITEMS 条折叠段 + 需要虚拟切段的巨石段）。
+    渲染结果逐字不变；任何异常退回旧的整场读取（never-throw 兜底）。
+    """
+    try:
+        return _collect_segments_selective(session_db, current_session_id, now_ts)
+    except Exception:
+        logger.debug("selective segment collect failed; full fetch fallback", exc_info=True)
+        return _collect_segments_full(session_db, current_session_id, now_ts)
+
+
+def _rows_as_dicts(rows) -> List[dict]:
+    out: List[dict] = []
+    for r in rows or []:
+        if isinstance(r, dict):
+            out.append(r)
+            continue
+        try:
+            out.append(dict(r))
+        except Exception:
+            out.append({})
+    return out
+
+
+def _collect_segments_selective(
+    session_db, current_session_id: str, now_ts: float
+) -> List[Tuple[str, int, List[dict]]]:
+    conn = session_db._conn
+    window_start = now_ts - _SEGMENT_WINDOW_S
+    rows = conn.execute(
+        "SELECT DISTINCT session_id FROM messages WHERE timestamp >= ?",
+        (window_start,),
+    ).fetchall()
+    sids: List[str] = []
+    for d in _rows_as_dicts(rows):
+        sid = d.get("session_id")
+        if sid:
+            sids.append(sid)
+    if current_session_id and current_session_id not in sids:
+        sids.append(current_session_id)
+    if not sids:
+        return []
+
+    # 与旧路径同语义：这些 session 的段号若本实例没记着就从库里恢复。
+    # 这是「跨实例冷启动恢复」的唯一入口（advance_segment 依赖它，见
+    # SessionDB._restore_segment_index 注释）——按段取料不能把这个副作用弄丢。
+    for sid in sids:
+        try:
+            session_db._restore_segment_index(sid)
+        except Exception:
+            pass
+
+    placeholders = ",".join("?" * len(sids))
+    meta = _rows_as_dicts(conn.execute(
+        "SELECT session_id AS sid, CAST(COALESCE(segment_index, 0) AS INTEGER) AS idx, "
+        "COUNT(*) AS n, MIN(timestamp) AS st, MAX(timestamp) AS et "
+        f"FROM messages WHERE session_id IN ({placeholders}) "
+        "GROUP BY sid, idx",
+        tuple(sids),
+    ).fetchall())
+    meta_by_sid: Dict[str, List[dict]] = {}
+    for m in meta:
+        meta_by_sid.setdefault(str(m.get("sid") or ""), []).append(m)
+
+    # 该取正文的段：T0 窗内（原文进上下文）+ 最新 ≤T1_MAX_ITEMS 条折叠段
+    # （折叠摘要的第一档原料是段内 rest 自述，要正文）+ 可能要虚拟切段的巨石段。
+    need: List[Tuple[str, int]] = []
+    t0_start = now_ts - T0_WINDOW_S
+    fold_meta: List[Tuple[float, str, int]] = []
+    for sid, segs in meta_by_sid.items():
+        if not sid:
+            continue
+        for m in segs:
+            idx = int(m.get("idx") or 0)
+            end_ts = m.get("et") or m.get("st") or 0.0
+            n = int(m.get("n") or 0)
+            span = float(m.get("et") or 0.0) - float(m.get("st") or 0.0)
+            if end_ts and end_ts >= t0_start:
+                need.append((sid, idx))
+            else:
+                fold_meta.append((float(end_ts or 0.0), sid, idx))
+            # 单段 session 的巨石段防御（同旧路径条件，先用元数据判，避免白读）
+            if len(segs) == 1 and n > 12 and span > 30 * 60:
+                need.append((sid, idx))
+    fold_meta.sort(key=lambda x: x[0])
+    for _end, sid, idx in fold_meta[-T1_MAX_ITEMS:]:
+        need.append((sid, idx))
+
+    bodies: Dict[Tuple[str, int], List[dict]] = {}
+    missing = 0
+    for sid, idx in dict.fromkeys(need):
+        try:
+            bodies[(sid, idx)] = session_db.get_segment_messages(sid, idx)
+        except Exception:
+            bodies[(sid, idx)] = []
+            missing += 1
+    # 按段取料整体不可用（老库/假库没有这个方法）→ 退回旧全量路径，
+    # 别静默渲染成空（正文进不了上下文 = 失忆，比慢严重得多）。
+    if missing and not any(bodies.values()):
+        raise RuntimeError("segment-wise fetch unavailable")
+
+    segments: List[Tuple[str, int, List[dict]]] = []
+    for sid, segs in meta_by_sid.items():
+        if not sid:
+            continue
+        if len(segs) == 1:
+            m = segs[0]
+            body = bodies.get((sid, int(m.get("idx") or 0))) or []
+            # 存量巨石段防御（单段但消息多、跨时长）——虚拟切段只在正文到手时做
+            if body and len(body) > 12:
+                span = seg_end_ts(body) - seg_start_ts(body)
+                if span > 30 * 60:
+                    virtual = split_monolith_segment(body)
+                    if len(virtual) > 1:
+                        for i, seg in enumerate(virtual, start=1):
+                            segments.append((sid, i, seg))
+                        continue
+            if body:
+                segments.append((sid, int(m.get("idx") or 0), body))
+            continue
+        for m in segs:
+            idx = int(m.get("idx") or 0)
+            body = bodies.get((sid, idx))
+            if body:
+                segments.append((sid, idx, body))
+    return segments
+
+
+def _collect_segments_full(
+    session_db, current_session_id: str, now_ts: float
+) -> List[Tuple[str, int, List[dict]]]:
+    """旧路径：窗内 session 逐个全量拉正文（选择路径失败时的兜底）。"""
     segments: List[Tuple[str, int, List[dict]]] = []  # (session_id, seg_idx, messages)
     try:
         rows = session_db._conn.execute(
@@ -777,6 +915,14 @@ def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, Lis
         for idx, seg in by_idx.items():
             if seg:
                 segments.append((sid, idx, seg))
+    return segments
+
+
+def _render(session_db, current_session_id: str, now_ts: float) -> Dict[str, List[dict]]:
+    # 1. 收集最近段：跨 session 按时间（36h 窗覆盖今天 + 昨晚）——按段取料，见
+    #    _collect_segments（2026-12-23：只读要进上下文的段正文）。
+    segments: List[Tuple[str, int, List[dict]]] = _collect_segments(
+        session_db, current_session_id, now_ts)
 
     # 按段尾时间排序（因果序，不信任段号）
     segments.sort(key=lambda s: seg_end_ts(s[2]) or seg_start_ts(s[2]))
