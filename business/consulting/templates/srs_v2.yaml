@@ -36,6 +36,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
   - send_chat_message
   - sense_image
   - transcribe_audio
@@ -51,6 +52,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
   - terminal
   - skill_view
   - rest
@@ -62,6 +64,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
   - terminal
   - skill_view
   - rest
@@ -73,6 +76,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
   - send_chat_message
   - terminal
   - skill_view
@@ -80,41 +84,46 @@ roles:
   - project_todo_list
   - project_todo_update
 initial_todos:
-- title: T1 业务分析
+- title: T1 轻扫与信息清单
   assign_role: 业务分析师
-  detail: 读材料全部，输出 shared/srs2/业务分析报告.md（价值判断/场景闭环/现状流程/干系人/业务对象/触发/缺口清单）；质量检查者同步判。
-- title: T2 卡点A·业务确认
+  detail: 通读材料不做深度分析——搭粗轮廓（几条链路/角色/系统/判断点），逐个分析域对「需要什么信息 × 材料有没有 × 缺了影响哪个判断」，输出 shared/srs2/信息清单.md（含分级缺口问题）；质量检查者同步判「材料够不够往下走」。
+- title: T2 卡点A·信息补齐
   assign_role: SRS 项目经理
   after:
-  - T1 业务分析
-  detail: 挑影响客户拍板的缺口问客户，答复原话存档；价值判断+范围+现状流程+业务对象发客户窗确认。
-- title: T3 方案设计
+  - T1 轻扫与信息清单
+  detail: 把 blocking 缺口一次问客户，答复原话存档；重要口径（窗口天数/阈值/渠道/边界）逐个确认。
+- title: T3 深度业务分析
+  assign_role: 业务分析师
+  after:
+  - T2 卡点A·信息补齐
+  detail: 材料齐后做六域深度分析 + 情景清单 + 业务流转图：shared/srs2/业务分析报告.md（价值/干系人/流程/对象/触发/缺口）+ 情景清单.md（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例）+ 业务流转图.md（mermaid AS-IS+TO-BE 三层标注）；检查者重点撞边缘 case，情景覆盖不全=整链路不行。
+- title: T4 方案设计
   assign_role: 方案细化分析师
   after:
-  - T2 卡点A·业务确认
+  - T3 深度业务分析
   detail: 输入业务分析报告+客户答复，输出 shared/srs2/方案设计.md（业务步骤映射/业务链/agent 划分与边界/对象落地验证）。
-- title: T4 卡点B·方案确认
+- title: T5 卡点B·方案确认
   assign_role: SRS 项目经理
   after:
-  - T3 方案设计
+  - T4 方案设计
   detail: agent 个数/分工/对象落地/能力缺口发客户窗拍板，答复存档。
-- title: T5 撰稿
+- title: T6 撰稿
   assign_role: SRS 撰稿人
   after:
-  - T4 卡点B·方案确认
+  - T5 卡点B·方案确认
   detail: 输入业务分析报告+方案设计+客户答复，输出 shared/srs2/SRS规格.md（能力缺口如实写，待拍板项配问题）。
-- title: T6 质检
+- title: T7 质检
   assign_role: 质量检查者
   after:
-  - T5 撰稿
+  - T6 撰稿
   detail: 逐环节判定交付物成不成立，输出 shared/srs2/检查意见/；不成立的报项目经理打回。
-- title: T7 编译组装
+- title: T8 编译组装
   assign_role: SRS 项目经理
   after:
-  - T6 质检
+  - T7 质检
   detail: 规格定稿后整理成客户可读的最终稿 shared/srs2/SRS.md。
-- title: T8 卡点C·客户验收
+- title: T9 卡点C·客户验收
   assign_role: SRS 项目经理
   after:
-  - T7 编译组装
+  - T8 编译组装
   detail: 最终稿发客户验收，批注=改稿单。

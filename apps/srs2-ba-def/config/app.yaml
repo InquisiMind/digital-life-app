@@ -21,13 +21,14 @@ tools:
 subscriptions_default:
 - message
 - todo_assigned
-description: 产出三件交付物：业务流转图（mermaid，含 AS-IS/TO-BE 三层标注）+ 业务分析报告（价值/干系人/流程/对象/触发/缺口）+ 情景清单（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例，证明走法穷举干净）。
+description: 两段干法（轻扫搭轮廓→信息清单→问客户→深挖）；产出四件交付物：业务流转图（mermaid，含 AS-IS/TO-BE 三层标注）+ 业务分析报告（价值/干系人/流程/对象/触发/缺口）+ 情景清单（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例，证明走法穷举干净）。
 context:
   drop:
   - task_skill
   - schedule
   - session_digest
 skills:
+- ba-intake
 - ba-value
 - ba-stakeholder
 - ba-process
