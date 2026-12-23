@@ -142,6 +142,7 @@ registry.register(
             "properties": {
                 "path": {
                     "type": "string",
+                    "x-role": "source",  # 读源豁免（与 register_attachment 同范式）：工具内自解析白名单根
                     "description": "音频文件路径（相对路径在本 workspace 与各项目 shared/ 下解析）",
                 },
                 "save_sidecar": {
@@ -153,6 +154,7 @@ registry.register(
         },
     },
     handler=_handle_transcribe_audio,
+    is_async=True,  # 转录是分钟级阻塞活——异步 handler 走 run_async 不占 worker 事件环
     check_fn=lambda: True,
     emoji="🎙",
 )

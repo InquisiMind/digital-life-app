@@ -141,10 +141,16 @@ def _dispatch_one_shot(audio_bytes: bytes, *, filename: str, config,
     """材料 ASR 的 provider 分发（材料路径私有，不动既有 live 转写口）。
 
     glm=智谱 GLM ASR（复用 asr._transcribe_segment_glm）｜doubao=火山录音
-    文件识别批式｜custom=自定义远程端点。失败抛异常。"""
+    文件识别批式｜custom=自定义远程端点。失败抛异常。
+    file_asr.base_url 覆盖：GLM ASR 只在标准平台 /api/paas/v4，服务实例
+    主模型走 coding 端点时用它指回（不动 live 路径的 base_url 语义）。"""
     provider = (config.file_asr_provider or config.asr_provider or "glm").lower()
     from infrastructure.perception import asr as _asr
 
+    if getattr(config, "file_asr_base_url", "") and provider in ("glm", ""):
+        import dataclasses
+
+        config = dataclasses.replace(config, base_url=config.file_asr_base_url)
     if provider == "doubao":
         return _asr._transcribe_segment_doubao(
             audio_bytes, filename=filename, config=config, instance_id=instance_id)

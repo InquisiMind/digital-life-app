@@ -54,6 +54,9 @@ _TOOL_RISK: dict[str, int] = {
     "register_tool": RISK_META,
     "register_skill": RISK_META,
     "register_attachment": RISK_META,
+    # 材料转录（2026-12-23）：读源音频写旁车——L1 工作区写（非元能力）；
+    # path 参数标 x-role: source（读源豁免，与 register_attachment 同范式）。
+    "transcribe_audio": RISK_WORKSPACE_WRITE,
     "spawn_subagent": RISK_META,
     "message_subagent": RISK_META,
     "report_to_delegator": RISK_META,

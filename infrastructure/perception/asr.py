@@ -124,56 +124,86 @@ def _transcribe_segment_doubao(
     audio_bytes: bytes, *, filename: str, config: PerceptionConfig,
     instance_id: str | None = None,
 ) -> str:
-    """火山豆包·录音文件识别（**非实时流**，2026-12-23 zhp 定调：工具化场景
-    一次性提交整段音频等结果，不是流式协议的文件回放）。
+    """火山豆包·非流式整段识别（sauc ``bigmodel_nostream`` 变体）。
 
-    端点=openspeech 大模型录音文件识别 v3（/api/v3/volc/big_model/recognition），
-    HTTP POST 整段 base64；凭据=perception.doubao.api_key 单钥匙（与 TTS/
-    流式 ASR 共用，多鉴权头并存——流式走 X-Api-Key 实证，批式文档是
-    App-Key/Access-Key 对，全部带上由服务端认）。失败抛 RuntimeError。
+    2026-12-23 zhp 定调：工具化场景一次性提交全量音频、等整段结果返回，
+    不做逐句实时回传。与流式语音链共用同一把 perception.doubao 单钥匙、
+    同一 Seed-ASR 2.0 资源与帧协议，只是端点换 nostream（>15s 或收末帧后
+    才回一次全量结果，准确率优先；audio 经 materials 层转 16k 单声道）。
+    失败抛 RuntimeError。
     """
-    import base64
-    import json as _json
+    import io
+    import time as _time
+    import wave as _wave
 
+    import websocket as _wslib
+
+    from infrastructure.perception.volc_sauc import (
+        FRAME_SIZE,
+        RESOURCE_ID,
+        _HDR_AUDIO,
+        _HDR_AUDIO_LAST,
+        _HDR_FULL_CLIENT,
+        full_request,
+        make_frame,
+        parse_response,
+    )
     from infrastructure.perception.voice_output import _doubao_tts3_key
 
     api_key = _doubao_tts3_key(instance_id)
     if not api_key:
         raise RuntimeError("豆包凭据未配置（config/local.yaml perception.doubao.api_key）")
-    url = "https://openspeech.bytedance.com/api/v3/volc/big_model/recognition"
-    headers = {
-        "X-Api-Key": api_key,
-        "X-Api-App-Key": api_key,
-        "X-Api-Access-Key": api_key,
-        "X-Api-Resource-Id": "volc.bigasr.auc.duration",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "user": {"uid": "digital_life_file_asr"},
-        "audio": {
-            "format": "wav",
-            "data": base64.b64encode(audio_bytes).decode(),
-        },
-        "request": {
-            "model_name": "big_model",
-            "enable_punct": True,
-            "enable_ddc": True,
-            "show_utterances": False,
-        },
-    }
-    with httpx.Client(timeout=600.0) as client:
-        r = client.post(url, headers=headers, content=_json.dumps(payload))
-    if r.status_code != 200:
-        raise RuntimeError(f"豆包文件识别 HTTP {r.status_code}: {r.text[:300]}")
-    data = r.json() or {}
-    # 正常返回 {"result": {"text": ...}}；业务错误在顶层 code/message
-    code = data.get("code") or (data.get("result") or {}).get("code")
-    text = (data.get("result") or {}).get("text") or data.get("text") or ""
-    if code not in (None, 0, "0", 1000, "1000") and not text:
-        raise RuntimeError(f"豆包文件识别失败 code={code}: {data.get('message') or ''}")
-    if not text.strip():
-        raise RuntimeError("豆包文件识别未返回文本")
-    return text.strip()
+    try:
+        with _wave.open(io.BytesIO(audio_bytes)) as w:
+            frames = w.readframes(w.getnframes())
+    except Exception:  # noqa: BLE001 — 裸 PCM 兜底
+        frames = audio_bytes
+
+    endpoint = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream"
+    try:
+        ws = _wslib.create_connection(endpoint, timeout=10, header={
+            "X-Api-Key": api_key,
+            "X-Api-Resource-Id": RESOURCE_ID,
+        })
+        ws.settimeout(30.0)
+    except Exception as exc:
+        raise RuntimeError(f"豆包非流式连接失败: {exc}") from exc
+
+    def _read(max_wait: float):
+        ws.settimeout(max_wait)
+        while True:
+            msg = ws.recv()
+            if msg:
+                return parse_response(msg if isinstance(msg, bytes) else bytes(msg))
+
+    try:
+        ws.send_binary(make_frame(_HDR_FULL_CLIENT, full_request("")))
+        ack = _read(20)
+        if "_error" in ack:
+            raise RuntimeError(
+                f"豆包非流式握手失败 code={ack['_error']}: {str(ack.get('message'))[:200]}")
+        if not frames:
+            frames = b"\x00" * FRAME_SIZE  # 空音频补一帧静音走完协议
+        for i in range(0, len(frames), FRAME_SIZE):
+            chunk = frames[i:i + FRAME_SIZE]
+            hdr = _HDR_AUDIO_LAST if i + FRAME_SIZE >= len(frames) else _HDR_AUDIO
+            ws.send_binary(make_frame(hdr, chunk))
+        text = ""
+        deadline = _time.time() + min(600.0, 60.0 + len(frames) / 16000.0 * 2.0)
+        while _time.time() < deadline:
+            data = _read(30)
+            if "_error" in data:
+                raise RuntimeError(
+                    f"豆包非流式识别失败 code={data['_error']}: {str(data.get('message'))[:200]}")
+            text = (data.get("result") or {}).get("text") or text
+            if (data.get("_flags") or 0) & 0x2:  # 末帧标志（与流式同义）
+                break
+        return (text or "").strip()
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _transcribe_segment_custom(

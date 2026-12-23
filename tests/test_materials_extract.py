@@ -153,50 +153,59 @@ def test_custom_requires_url():
 
 
 def test_doubao_one_shot_submission(monkeypatch):
-    """豆包=一次性批式提交：整段 base64 进一个 HTTP POST，非流式回放。"""
-    import base64
+    """豆包=非流式整段一次提交（nostream）：全量音频帧+末帧 last，收一次全量文本。"""
+    import io
+    import wave as _wave
 
     from infrastructure.perception import asr as asr_mod
 
-    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_tts3_key",
-                        lambda iid=None: "fake-key")
-    captured = {}
+    sent = {"frames": [], "last": False, "endpoint": "", "headers": {}}
+    text_holder = {"n": 0}
 
-    class _R:
-        status_code = 200
+    def _fake_parse(msg):
+        text_holder["n"] += 1
+        if text_holder["n"] == 1:
+            return {"_seq": -1}  # 配置 ack
+        return {"result": {"text": " 到期前四十五天开始催 "}, "_flags": 0x2}
 
-        def json(self):
-            return {"result": {"text": " 到期前四十五天开始催 "}}
-
-        @property
-        def text(self):
-            return ""
-
-    class _Client:
-        def __init__(self, *a, **k):
+    class _WS:
+        def __init__(self):
             pass
 
-        def __enter__(self):
-            return self
+        def settimeout(self, t):
+            pass
 
-        def __exit__(self, *a):
-            return False
+        def send_binary(self, frame):
+            sent["frames"].append(frame)
 
-        def post(self, url, headers=None, content=None):
-            captured["url"] = url
-            captured["headers"] = headers or {}
-            captured["payload"] = json.loads(content)
-            return _R()
+        def recv(self):
+            return b"binary"
 
-    monkeypatch.setattr(asr_mod.httpx, "Client", _Client)
-    audio = b"RIFF-fake-wav"
+        def close(self):
+            pass
+
+    import infrastructure.perception.volc_sauc as vs
+
+    monkeypatch.setattr("infrastructure.perception.voice_output._doubao_tts3_key",
+                        lambda iid=None: "fake-key")
+    import websocket as _wslib_mod
+
+    monkeypatch.setattr(_wslib_mod, "create_connection",
+                        lambda ep, timeout=10, header=None: sent.__setitem__(
+                            "endpoint", ep) or sent["headers"].update(header or {}) or _WS())
+    monkeypatch.setattr(vs, "parse_response", _fake_parse)
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00" * 9600)  # 0.3s
     got = asr_mod._transcribe_segment_doubao(
-        audio, filename="a.wav", config=_cfg("doubao"),
-        instance_id="svc-test")
+        buf.getvalue(), filename="a.wav", config=_cfg("doubao"), instance_id="svc-test")
     assert got == "到期前四十五天开始催"
-    assert captured["payload"]["audio"]["data"] == base64.b64encode(audio).decode()
-    assert captured["headers"]["X-Api-Key"] == "fake-key"
-    assert captured["headers"]["X-Api-Resource-Id"] == "volc.bigasr.auc.duration"
+    assert "bigmodel_nostream" in sent["endpoint"]
+    assert sent["headers"]["X-Api-Key"] == "fake-key"
+    assert len(sent["frames"]) == 4  # 配置帧 + 3 音频帧（0.3s=3×100ms，末帧 last）
 
 
 def test_doubao_requires_credentials(monkeypatch):

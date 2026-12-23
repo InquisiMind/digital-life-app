@@ -73,6 +73,9 @@ class PerceptionConfig:
     # custom=自定义远程 ASR 端点（OpenAI 兼容形状：custom_url+custom_token）。
     # 空=随 asr_provider。
     file_asr_provider: str = ""
+    # GLM ASR 只在标准平台 /api/paas/v4；服务实例主模型走 coding 端点时，
+    # 文件 ASR 用这个覆盖指回标准平台（空=随 model base_url）。
+    file_asr_base_url: str = ""
     file_asr_custom_url: str = ""
     file_asr_custom_token: str = ""
     file_asr_custom_model: str = ""
@@ -250,6 +253,7 @@ def load_config(instance_id: str | None = None) -> PerceptionConfig:
         stream_asr_provider=(str(stream_cfg.get("provider") or "").strip() or "volc_sauc"),
         stream_asr_pace_mode=str(stream_cfg.get("pace_mode") or "").strip().lower(),
         file_asr_provider=str(file_asr.get("provider") or "").strip().lower(),
+        file_asr_base_url=str(file_asr.get("base_url") or "").strip().rstrip("/"),
         file_asr_custom_url=str(file_asr.get("custom_url") or "").strip(),
         file_asr_custom_token=str(file_asr.get("custom_token") or "").strip(),
         file_asr_custom_model=str(file_asr.get("custom_model") or "").strip(),
