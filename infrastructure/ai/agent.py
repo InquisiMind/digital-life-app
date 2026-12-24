@@ -2982,6 +2982,18 @@ class AIAgent:
         parts, hints = load_image_parts(images)
         if not parts:
             return
+        # 帧入账（2026-12-24 zhp「这一步模型看到的是谁家的帧」）：唤醒事件
+        # 直传的图记一行；出身看文件名（screen_*=CLI 截图、evi_*=点击回证）。
+        from infrastructure.ai.frame_ledger import record as _fl
+
+        try:
+            from domain.lifecycle.runtime_context import get_current_event_chat_id
+
+            _chat = get_current_event_chat_id() or ""
+        except Exception:
+            _chat = ""
+        _fl("wake_event", "", images, instance_id=self.instance_id,
+            session_id=getattr(self, "session_id", "") or "", note=_chat)
         hint_text = ("\n" + "\n".join(hints)) if hints else ""
         msgs = payload["messages"]
         # 3 轮保留（2026-11-18 zhp）：超轮次不重发真图——prompt 原文自带
@@ -4618,6 +4630,15 @@ class AIAgent:
                 img_msg = build_event_images_user_message(
                     payload, self.model, self.instance_id)
                 if img_msg is not None:
+                    # 帧入账（2026-12-24 zhp）：中途注入的图带事件 payload 的
+                    # source（cli:desktopctl:screenshot / click）——谁家的帧
+                    # 在账里直接可查。
+                    from infrastructure.ai.frame_ledger import record as _fl
+
+                    _fl("mid_inject", str(payload.get("source") or ""),
+                        payload.get("attachments") or [],
+                        instance_id=self.instance_id,
+                        session_id=self.session_id, note=f"event #{eid}")
                     user_msg["content"] = [
                         {"type": "text", "text": content}, *img_msg["content"]]
                     logger.info(

@@ -364,6 +364,11 @@ def follow_frame_and_mode(instance_id: str, model: str,
     parts, hints = load_image_parts([frame])
     if not parts:
         return on, None
+    # 帧入账（2026-12-24 zhp「这一步模型看到的是谁家的帧」）：建好即记，
+    # source=取帧源。
+    from infrastructure.ai.frame_ledger import record as _fl
+
+    _fl("follow", source, [frame], instance_id=instance_id)
     # 真取到帧=跟随在被真实使用：刷新 TTL 计时（滚动会话窗，2026-12-06）。
     # 只在有对话语境的交互轮被调用（agent 咽喉已挡后台唤醒）→ 计时随
     # 对话滚动、随停止自然过期。
