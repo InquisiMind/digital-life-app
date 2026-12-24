@@ -351,7 +351,8 @@ def _build_regex(template: str) -> tuple[re.Pattern[str], tuple[str, ...]] | Fal
     策略（2026-12-09 定稿）：不整模板强匹配——模板尾部常有可空 block 字段
     （{spoken_delay_block} 等），渲染后留空白行、外层还有 heartbeat wrapper，
     全匹配太脆。改为"前缀锚定 + 捕获到尾"：净文本 = 内容字段起点到文本尾部，
-    尾部 wrapper 行由 _WRAPPER_MARKERS 行级剔除、短尾部字面量（引号类）trim。
+    尾部 wrapper 行由 _WRAPPER_MARKERS 行级剔除、模板自己的固定尾字面量
+    （短的引号类 trim、长的整句替换成换行）一律剃掉，不限长度。
     """
     try:
         parts = list(string.Formatter().parse(template))
@@ -378,10 +379,15 @@ def _build_regex(template: str) -> tuple[re.Pattern[str], tuple[str, ...]] | Fal
                 if lit.strip():
                     anchor_len += len(lit.strip())
             else:
-                # 内容字段之后的字面量是尾部样板：中长的做行内替换（如
-                # "上一轮留下的备注："），极短的做尾剔除（如 awaiting_reply 的引号）
+                # 内容字段之后的字面量是模板的固定样板：全都要剃掉，**不限长度**。
+                # 短的做尾部 trim（如 awaiting_reply 的引号）；5 字以上的作为整句
+                # 固定话，在净文本里替换成换行——包括很长的一句（例如 2026-12-24
+                # 深夜 zhp 给 perception_signal 加的那句「如果这句话是和我说的…」，
+                # 47 字）。以前 5~20 字之外的一律不管，等于「固定模板不看长度」这条
+                # 只对短句成立；他写长尾句时正文就跟着进了记忆。
+                # 保险：字面量是模板自己写的固定话，真人几乎不可能逐字撞上。
                 s = lit.strip()
-                if 5 <= len(s) <= 20:
+                if len(s) >= 5:
                     suffix_lits.append("\n" + s)
                 elif 0 < len(s) <= 4:
                     suffix_lits.append(s)

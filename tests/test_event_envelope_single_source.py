@@ -79,6 +79,14 @@ def _render(template: str, ctx: dict[str, Any]) -> str:
             "{spoken_delay_block}\n{attachments_block}\n以上是对方原话。",
             "帮我订个会议室",
         ),
+        (
+            # 2026-12-24 深夜 zhp 真的这么改过（perception_signal 尾部 47 字）：
+            # 固定尾句不限长度都要剃掉，否则正文后面跟着模板话进记忆
+            "尾部加一句很长的固定话（47 字）",
+            "👁️ 语音消息。\n我的听觉信号：{transcript}\n{_merged_texts_block}\n\n"
+            "如果这句话是和我说的，我必须先调用send_message方法回应他一下，证明我听到了",
+            "帮我把表格排一下序",
+        ),
     ],
 )
 def test_hot_template_edit_needs_no_code_change(
@@ -87,12 +95,12 @@ def test_hot_template_edit_needs_no_code_change(
     """前端在设置页改完模板，判壳/剥壳自动跟（不需要动任何 .py）。"""
     from domain.lifecycle import event_registry as ER
 
-    kind = "perception_signal" if "speech" in template else "message"
+    kind = "perception_signal" if ("speech" in template or "transcript" in template) else "message"
     assert ER.set_user_template_override(kind, template) is True
 
     # 真实渲染路径（每次唤醒都走这里）
-    payload = {"text": utterance, "speech": utterance, "chat_id": "oc_x",
-               "sender_name": "浩普", "sender_id": "u1",
+    payload = {"text": utterance, "speech": utterance, "transcript": utterance,
+               "chat_id": "oc_x", "sender_name": "浩普", "sender_id": "u1",
                "spoken_delay_block": "", "attachments_block": ""}
     rendered = render_event_facts(kind, [{"event_id": 1, "kind": kind, "payload": payload}])
     assert utterance in rendered, f"{case}: 渲染丢了正文"
@@ -103,6 +111,9 @@ def test_hot_template_edit_needs_no_code_change(
     net, etype = sig.strip_envelope(rendered)
     assert utterance in net, f"{case}: 剥完正文丢了（{net!r}）"
     assert etype == kind, f"{case}: 剥出的类型不对（{etype!r}）"
+    # 模板自己的固定话不许留在净文本里（否则它跟着原话进记忆）
+    for lit in ("以上是对方原话。", "证明我听到了"):
+        assert lit not in net, f"{case}: 固定尾句漏进净文本（{net!r}）"
 
 
 def test_human_message_is_not_an_envelope() -> None:

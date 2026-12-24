@@ -414,10 +414,14 @@ event_types:
     consumption_policy: on_trigger
     # 双通道（2026-12-03 zhp）：转写事实落历史；点名应答纪律与打断三件套
     # （payload.notes 随带）只进提示层，不逐字留存。
+    # 2026-12-24 深夜 zhp 又改：事件层末尾加一句「先回应他一下，证明我听到了」
+    # （他写在这一层，照他的版本进出厂；剥壳按模板把固定尾切掉，见 signal._build_regex）。
     wake_prompt: |-
       👁️ 语音消息。
       我的听觉信号：{transcript}
       {_merged_texts_block}
+
+      如果这句话是和我说的，我必须先调用send_message方法回应他一下，证明我听到了
     note: |-
       先判断一下刚刚的语音事件，如果对方是和我说话
       - 我需要第一时间调用send_message方法回应，表示自己收到了。（如果不响应一嘴，对方会以为我没反馈有延迟）；
