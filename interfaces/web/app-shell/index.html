@@ -5459,7 +5459,7 @@ async function loadVisionSw(){
   try{
     const d=await(await fetch("/api/app/instances/"+selId+"/vision-follow")).json();
     _visionOn=!!(d&&d.ok&&d.enabled);
-  }catch(_){_visionOn=false;}
+  }catch(_){/* 读不到：保持上次的显示，等下一拍（周期刷新途中一次网络抖动不该把按钮闪成「关」） */}
   renderVisionSw();
 }
 function renderVisionSw(){
@@ -5478,11 +5478,16 @@ async function toggleVision(){
       {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:!_visionOn})});
     const d=await r.json();
     if(!d.ok){toast("设置失败："+(d.hint||"未知"));return;}
-    _visionOn=!_visionOn;renderVisionSw();
+    await loadVisionSw();   // 回显以服务器为准：下面有周期刷新在跑，本地取反撞上在途的那一拍会闪错
     toast(_visionOn?"视觉跟随已开 · TA 每轮自动看屏幕（仅视觉脑子注入）":"视觉跟随已关");
   }catch(_){toast("设置失败：网络错误");}
 }
 $("visionBtn").addEventListener("click",toggleVision);
+/* 回显跟着实际状态走（2026-12-24 zhp：visual_follow 工具在后台把状态关了，按钮还亮着「开」）：
+   以前只在页面加载 / 切实例 / 设置页手点时读一次。按钮现在自己周期读——窗口看得见时
+   每 5 秒一次，回到窗口立刻读一次（与下面实例列表的刷法同一套）。 */
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)loadVisionSw();});
+setInterval(()=>{if(!document.hidden)loadVisionSw();},5000);
 /* 浮窗交互终稿（zhp 2026-11-05：悬浮出现、移开消失）——
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
