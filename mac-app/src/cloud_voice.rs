@@ -31,7 +31,7 @@ static WS_CONNECTED_TICK: AtomicUsize = AtomicUsize::new(0);
 pub static MIC_MUTED: AtomicBool = AtomicBool::new(false);
 pub static MIC_SENT: AtomicUsize = AtomicUsize::new(0); // 本窗口累计发送字节（诊断用）
 pub static MIC_PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0); // 本窗口峰值*1000（诊断用）
-/// 给页面的实时音量（2026-12-23 zhp：声带在值守时「一直在简单地动、跟我的声音没关系」）。
+/// 给页面的实时音量（2026-12-23 zhp：声带在待机时「一直在简单地动、跟我的声音没关系」）。
 /// 采集线程每帧（10ms，消回声之后、没静音时）把这一帧的峰值×10000 记进来——只增不减，
 /// 由推送线程取走清零。只是读一个数：不碰音频通路；三条采集路径（AEC3 / VPIO / 裸采）都记。
 pub static MIC_LVL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -48,7 +48,7 @@ fn take_level() -> f32 {
 }
 
 /// 音量推送线程：收音期间每 50ms 把这 50ms 内的峰值发给页面（事件 v-lvl，{v:0~1}）。
-/// 页面此前只能靠「转写文字到了」顶一下声带——值守不转写，声带就只剩一条跟声音无关的
+/// 页面此前只能靠「转写文字到了」顶一下声带——待机不转写，声带就只剩一条跟声音无关的
 /// 底噪动画。跟「聆听」走（与 mic_thread 同一个起落），断线重连不打断。
 fn level_push_thread(app: AppHandle) {
     set_audio_thread_qos();   // 页面每帧在等这个数：别被 App Nap 拖成一阵一阵的
@@ -70,7 +70,7 @@ pub static AEC_CB_SAMPLES: AtomicUsize = AtomicUsize::new(0); // 本窗口回调
 pub static AEC_CB_DROP: AtomicUsize = AtomicUsize::new(0); // 回调 try_lock 失败丢弃次数
 /// 会话静默态跨重连保持（2026-11-11 zhp「重启之后保持之前的状态」）：下行
 /// silent_enter/silent_exit 刷新；重连 URL 带 mode=silent/persist 让引擎新
-/// 会话按原状态开局（引擎重启=壳自动重连，静默值守不再被打散成对话）。
+/// 会话按原状态开局（引擎重启=壳自动重连，静默待机不再被打散成对话）。
 /// 用户主动停（stop_session）清零——下次开语音回归对话态由用户意图决定。
 static SILENT_ON: AtomicBool = AtomicBool::new(false);
 static SILENT_PERSIST: AtomicBool = AtomicBool::new(false);
@@ -1954,11 +1954,11 @@ where
 /// 开场收音意图 → 静默标志。mode 与握手 URL 的 mode= 是同一套词
 /// （dialog / silent / persist，引擎 voice_ws_routes 只认这三个）。
 /// 新开会话由页面交意图——用户点击是唯一事实源：壳重新启动后进程内的标志
-/// 归零，页面记住的聆听/值守只能靠它带回来（2026-11-11「重启之后保持之前
-/// 的状态」此前只覆盖引擎重连；整个壳重启、静音下直接选聆听/值守，都开成对话）。
+/// 归零，页面记住的聆听/待机只能靠它带回来（2026-11-11「重启之后保持之前
+/// 的状态」此前只覆盖引擎重连；整个壳重启、静音下直接选聆听/待机，都开成对话）。
 fn start_intent(mode: &str) -> (bool, bool) {
     match mode {
-        "persist" => (true, true), // 值守：叫名字应一声，应完继续守
+        "persist" => (true, true), // 待机：叫名字应一声，应完继续待机
         "silent" => (true, false), // 聆听：只听不答，唤醒词命中才回对话
         _ => (false, false),       // 对话（没带、带错都按对话）
     }
@@ -2038,7 +2038,7 @@ pub fn start_session(app: AppHandle, instance: String, mode: &str) -> Result<(),
 
 pub fn stop_session(app: AppHandle) {
     RUNNING.store(false, Ordering::SeqCst);
-    // 用户主动停=清静默记忆（下次开语音由用户意图决定，不带陈旧值守态）
+    // 用户主动停=清静默记忆（下次开语音由用户意图决定，不带陈旧待机态）
     SILENT_ON.store(false, Ordering::SeqCst);
     SILENT_PERSIST.store(false, Ordering::SeqCst);
     if let Some(tx) = WS_TX.lock().unwrap().take() {
@@ -2060,7 +2060,7 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
     let port = api_port();
     // ws scheme：tokio-tungstenite 只认 ws://（http:// 会报 URL scheme not supported）
     // 静默态还原（2026-11-11 zhp「重启之后保持之前的状态」）：不带 mode=引擎默认
-    // 对话——静默值守被打散。标志的来路有两处：新开会话由页面经 voice_start 交
+    // 对话——静默待机被打散。标志的来路有两处：新开会话由页面经 voice_start 交
     // 意图（start_intent），之后引擎下行的 silent_enter / silent_exit 刷新；重连
     // 时原样带回（用户主动停已在 stop_session 清零，不会带出陈旧意图）
     let mode = mode_param(SILENT_ON.load(Ordering::SeqCst), SILENT_PERSIST.load(Ordering::SeqCst));
@@ -3336,7 +3336,7 @@ mod session_loop_tests {
 
 #[cfg(test)]
 mod session_control_tests {
-    //! 开场意图与握手 mode= 的往返（2026-12-06 壳重启丢值守判案）
+    //! 开场意图与握手 mode= 的往返（2026-12-06 壳重启丢待机判案）
     use super::*;
 
     #[test]
@@ -3344,7 +3344,7 @@ mod session_control_tests {
         assert_eq!(start_intent("dialog"), (false, false));
         assert_eq!(start_intent("silent"), (true, false));
         assert_eq!(start_intent("persist"), (true, true));
-        // 没带 / 带错：对话，绝不悄悄进值守
+        // 没带 / 带错：对话，绝不悄悄进待机
         assert_eq!(start_intent(""), (false, false));
         assert_eq!(start_intent("Persistent"), (false, false));
         for mode in ["silent", "persist"] {

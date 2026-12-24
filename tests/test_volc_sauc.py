@@ -542,7 +542,7 @@ class _EndMarkingServerWS:
 def test_end_marker_wakes_finish_wait():
     """主动收尾：服务端的结束标记（末个定稿随同一帧到）一到，finish 就该返回。
     以前只打日志，finish 每次干等满 4 秒——关流期间不许开新流，聆听档闲置关、
-    进值守关之后开口就是 3 秒多没字。"""
+    进待机关之后开口就是 3 秒多没字。"""
     s, got = _stream_with_hooks()
     s._started.set()
     final = _srv_frame({"result": {"utterances": [
@@ -594,7 +594,7 @@ def test_close_handshake_terminal_frame_is_not_a_stream_error():
 
 
 def test_close_handshake_error_before_server_ack_is_not_fatal():
-    """握手还没完成就被要求收尾（会话 stop / 进值守）：此后回的错误帧同样不算故障。"""
+    """握手还没完成就被要求收尾（会话 stop / 进待机）：此后回的错误帧同样不算故障。"""
     s, got = _stream_with_hooks()          # _started 未置 = 还没收到首个回包
     ws = _OneShotWS([_err_frame_bytes(55000000)])
     s._ws = ws
@@ -916,7 +916,7 @@ def test_perception_stream_asr_deep_merge_not_swallowed():
 
 
 # ──────────── 补送口：引擎自己补送的音频不过节拍闸（2026-12-12）────────────
-# 实锤：值守唤醒的回看（2s 回看+1.2s 余量+开流延迟=3.4~3.6s）一次性灌进闸，
+# 实锤：待机唤醒的回看（2s 回看+1.2s 余量+开流延迟=3.4~3.6s）一次性灌进闸，
 # 闸只放 3.1s，最新的 0.3~0.5s（检测器响之前 0.1s 到响之后 0.2~0.4s）被真丢
 # ——名字后面紧跟着说的字没了（「小满在么」→「小满在」）。
 
