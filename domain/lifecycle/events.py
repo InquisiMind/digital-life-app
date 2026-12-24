@@ -192,17 +192,17 @@ def _subscription_allows(kind: str, instance_channel: str,
                          source: str | None = None) -> bool:
     """非消息事件是否允许入队。channel 形如 instance:{uuid}(/子通道)。
 
-    source：screen_frame 的 payload.source——desktopctl click 的落点回证
-    （cli:desktopctl:click）按「动作收据」直通，不受视觉跟随门管（2026-12-23
-    zhp：定位单不许裸像素定稿，回证是点击结果的一部分；跟随 off 只该管
-    跟随馈源，不该把动作凭据一起拦掉）。"""
+    source：screen_frame 的 payload.source——desktopctl 自报的收据
+    （cli:desktopctl:click 落点回证 / cli:desktopctl:screenshot 模型自己
+    要的截图）按「自己要的眼睛」直通，不受视觉跟随门管（2026-12-23 zhp：
+    定位单不许裸像素定稿，回证是点击结果的一部分；2026-12-24 操作员实测
+    补 screenshot：跟随 off 只该管跟随馈源——CLI 化后截图进上下文只剩
+    自报一条路，mcp 结果回流桥不盖 terminal 工具，拦掉=拍了看不见）。"""
     if kind in _ALWAYS_PASSTHROUGH_KINDS:
         if kind == "screen_frame":
-            if source == "cli:desktopctl:click":
+            if str(source or "").startswith("cli:desktopctl:"):
                 return True
-            # 唯一受开关管的自面孔事件：视觉跟随 off 时不叫醒（图照发——
-            # 工具结果里的路径仍在，下一轮醒来可见；"画面已送达"的承诺变成
-            # "图已落账"，跟随开时才是"已到眼前"）。
+            # 跟随馈源（deskop 等非 CLI 来源）：视觉跟随 off 时不叫醒不入队。
             inst = instance_channel.split("/", 1)[0]
             if inst.startswith("instance:") and not _visual_follow_on(
                     inst[len("instance:"):]):

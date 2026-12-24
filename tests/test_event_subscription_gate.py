@@ -47,3 +47,34 @@ def test_no_subscription_config_allows_all(monkeypatch):
 
 def test_non_instance_channel_not_gated(strict_list):
     assert events_mod._subscription_allows("nurture_energy", "default") is True
+
+
+# ── CLI 自报收据直通（2026-12-24 操作员实测：跟随 off 时 screenshot 被拦=拍了看不见）──
+
+def test_cli_screenshot_receipt_passes_even_when_follow_off(monkeypatch, strict_list):
+    """模型自己调 desktopctl screenshot 拿回的帧=工具收据，直通；
+    跟随门只管跟随馈源，不管模型主动要的眼睛。"""
+    monkeypatch.setattr(events_mod, "_visual_follow_on", lambda iid: False)
+    assert events_mod._subscription_allows(
+        "screen_frame", "instance:4e5628b7-0000",
+        source="cli:desktopctl:screenshot") is True
+
+
+def test_cli_click_receipt_still_passes(monkeypatch, strict_list):
+    monkeypatch.setattr(events_mod, "_visual_follow_on", lambda iid: False)
+    assert events_mod._subscription_allows(
+        "screen_frame", "instance:4e5628b7-0000",
+        source="cli:desktopctl:click") is True
+
+
+def test_follow_feed_still_gated_when_follow_off(monkeypatch, strict_list):
+    """非 CLI 来源（deskop 跟随馈源）跟随 off 时仍被拦——门的本体语义不动。"""
+    monkeypatch.setattr(events_mod, "_visual_follow_on", lambda iid: False)
+    assert events_mod._subscription_allows(
+        "screen_frame", "instance:4e5628b7-0000", source="deskop") is False
+
+
+def test_follow_feed_passes_when_follow_on(monkeypatch, strict_list):
+    monkeypatch.setattr(events_mod, "_visual_follow_on", lambda iid: True)
+    assert events_mod._subscription_allows(
+        "screen_frame", "instance:4e5628b7-0000", source="deskop") is True
