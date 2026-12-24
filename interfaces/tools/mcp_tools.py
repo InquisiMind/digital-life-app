@@ -154,6 +154,15 @@ def _reflow_tool_image(server: str, tool: str, result: str) -> str:
                 mime="image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png",
                 local_path=str(dest), size_bytes=len(raw), sha256=sha)
             att = rec.attachment_id
+            # 帧总账第四口（2026-12-24 zhp「收口到一起」）：回流也是图进上下文
+            # 的一个时刻，跟唤醒直传/跟随/中途注入同账——谁家的帧可查。
+            try:
+                from infrastructure.ai.frame_ledger import record as _fl
+
+                _fl("tool_reflow", f"mcp:{server}:{tool}",
+                    [{"path": str(dest), "bytes": len(raw)}], instance_id=iid)
+            except Exception:  # noqa: BLE001 — 诊断账不打扰主链
+                logger.debug("reflow ledger failed", exc_info=True)
         except Exception:  # noqa: BLE001 — 附件登记失败降级为裸路径回流
             logger.debug("reflow attachment register failed", exc_info=True)
         if att:

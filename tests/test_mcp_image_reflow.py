@@ -131,3 +131,18 @@ def test_guard_risk_table_desktopctl_retired():
                  "mcp_desktopctl_scroll", "mcp_desktopctl_activate_window",
                  "mcp_desktopctl_screenshot", "mcp_desktopctl_list_windows"):
         assert risk_of(name) == RISK_META, f"{name} 应随 MCP 面退役按未登记 fail-closed"
+
+
+def test_reflow_writes_frame_ledger(_fake_env, _inst, tmp_path, monkeypatch):
+    """回流也是图进上下文的时刻——第四口记账（2026-12-24 zhp「收口到一起」）。"""
+    captured, _, _ = _fake_env
+    import infrastructure.ai.frame_ledger as fl
+
+    rows = []
+    monkeypatch.setattr(fl, "record", lambda *a, **kw: rows.append((a, kw)))
+    img = _png(tmp_path)
+    _reflow(json.dumps({"ok": True, "image_path": img}))
+    assert len(captured) == 1 and len(rows) == 1
+    args, kw = rows[0]
+    assert args[0] == "tool_reflow" and args[1] == "mcp:desktopctl:screenshot"
+    assert kw["instance_id"] == "inst-reflow-test"
