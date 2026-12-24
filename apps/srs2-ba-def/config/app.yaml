@@ -22,19 +22,19 @@ tools:
 subscriptions_default:
 - message
 - todo_assigned
-description: 两段干法（轻扫搭轮廓→信息清单→问客户→深挖）；产出四件交付物：业务流转图（mermaid，含 AS-IS/TO-BE 三层标注）+ 业务分析报告（价值/干系人/流程/对象/触发/缺口）+ 情景清单（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例，证明走法穷举干净）。
+description: 两段干法（核材料→问客户→深挖）；产出五件：信息清单 + 业务分析报告（价值/用户/干系人/实体/流程/情景/缺口/范围）+ 业务流程三段（现状/客户期望/应构建）+ 情景验证（case 撞流程回改）+ 实体映射（客户七类对平台十实体）。
 context:
   drop:
   - task_skill
   - schedule
   - session_digest
 skills:
-- ba-intake
-- ba-question
-- ba-value
-- ba-stakeholder
-- ba-process
-- ba-scenario
-- ba-entity
-- ba-trigger
-- ba-closure
+- 信息完备性
+- 背景与价值
+- 目标用户
+- 干系人
+- 实体建模
+- 业务流程
+- 情景验证
+- 分析报告
+- 写作方法

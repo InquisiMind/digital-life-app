@@ -12,7 +12,7 @@
     ## 下一页结论
     ...
 
-设计口径（与 srs2-writing/references/genre-deck.md 一致）：
+设计口径（与 写作方法/references/genre-deck.md 一致）：
   - 一页一个结论，标题句就是结论
   - 正文最多 6 行，超出时脚本截断并告警
   - 深色卡片风、16:9、中文用苹方/黑体

@@ -24,4 +24,4 @@ node check_mermaid.js <文件.md> [更多.md ...]
 模型会写 `c4[(["收到证书"])]` —— 外层方括号又套了合法的体育场形 `(["…"])`，
 整块 mermaid 报 `Parse error ... got 'SQS'`，客户页显示「图渲染失败」。
 这类错误纯机械可判，不该靠人眼发现。形状规则写在
-`apps/srs2-ba-def/skills/ba-process/SKILL.md` 的「节点形状总表」。
+`apps/srs2-ba-def/skills/业务流程/SKILL.md` 的「画法约定」一节。

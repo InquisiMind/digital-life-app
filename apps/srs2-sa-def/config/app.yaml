@@ -6,6 +6,9 @@ model:
   provider: deepseek-yoolee
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 skills:
+- 流程落地推演
+- agent 分工
+- 平台对照
 - 写作方法
 tools:
 - project_file_list
@@ -19,7 +22,7 @@ tools:
 subscriptions_default:
 - message
 - todo_assigned
-description: 产出 agent 方案：业务步骤映射为 agent 动作、串成业务链、拆到工具可执行、划分 agent 与边界、验证业务对象能否落地。
+description: 产出 agent 方案：先拿应构建流程逐环节落技术层（谁接/要什么数据/靠什么承接/平台能不能做）并记缺口，再验分工成不成立并细化到 Task 四栏与工具清单，最后把每条能力归三类（能直接做/换形态做/做不了）。
 context:
   drop:
   - task_skill

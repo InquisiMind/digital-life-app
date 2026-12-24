@@ -6,6 +6,8 @@ model:
   provider: deepseek-yoolee
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 skills:
+- 检查方法
+- 环节检查
 - 写作方法
 tools:
 - project_file_list
@@ -20,7 +22,7 @@ tools:
 subscriptions_default:
 - message
 - todo_assigned
-description: 随行判定交付物成不成立：拿大量边缘 case 逐个走一遍，走不通就判不成立；情景/分支覆盖不全=整链路方案不行（最高优先级判据）。
+description: 随行判定交付物成不成立：拿大量边缘 case 逐个撞，走不通就判不成立；五环节各查什么见环节检查；情景/分支覆盖不全=整链路方案不行。
 context:
   drop:
   - task_skill

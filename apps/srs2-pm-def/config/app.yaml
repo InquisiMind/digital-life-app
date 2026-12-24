@@ -6,7 +6,6 @@ model:
   provider: deepseek-yoolee
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 skills:
-- 客户材料与汇报
 - 写作方法
 tools:
 - sense_project_peers
