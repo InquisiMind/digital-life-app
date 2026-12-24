@@ -1088,7 +1088,11 @@ body.dopen #main{padding-right:460px}
 .dump-detail{flex:1;overflow:auto;padding:10px 12px}
 .dump-detail pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 /* JSON 树渲染器（2026-12-01 zhp 三定稿）：原本的 JSON 原样在，树形折叠+
-   语法着色。语法色仅此查看器使用（key=acc/串=绿/数=琥珀/布尔=橙），不进全局语义色 */
+   语法着色，仅此查看器使用，不进全局语义色。
+   着色改黑白（2026-12-24 zhp：「这个绿色和白色的底色很难看……固定成黑白色」）：原来写死的是给深底配的一套
+   （浅绿的串、浅黄的数、橙的布尔），界面换成浅色纸面后没跟着换——浅色下量过：串 1.71:1、
+   数 1.66:1、布尔 2.36:1，几乎看不见。现在跟着主题的纸面 / 墨色走：键 = 次级墨色，串 / 数 / 布尔 = 墨色，
+   括号箭头 = 弱色；浅色是黑字白底，深色是白字黑底 */
 .dump-tg{display:flex;gap:0;border:1px solid var(--hairline);border-radius:7px;overflow:hidden}
 .dump-tg span{padding:3px 9px;font-size:11px;color:var(--muted);cursor:pointer;user-select:none}
 .dump-tg span.on{background:color-mix(in srgb,var(--acc) 14%,var(--surface));color:var(--acc)}
@@ -1102,10 +1106,8 @@ body.dopen #main{padding-right:460px}
 .jt.closed>.jt-line .jt-arrow{transform:rotate(-90deg)}
 .jt-ell{display:none;color:var(--muted);margin:0 5px}
 .jt.closed>.jt-line .jt-ell{display:inline}
-.jt-key{color:var(--acc)}
-.jt-str{color:#8fd19e}
-.jt-num{color:#e5c07b}
-.jt-bool,.jt-null{color:#d19a66}
+.jt-key{color:var(--sub)}
+.jt-str,.jt-num,.jt-bool,.jt-null{color:var(--text)}
 .jt-br{color:var(--muted)}
 .jt-spacer{display:inline-block;width:12px}
 .dheadbtn{font-size:11px;color:var(--muted);cursor:pointer;border:1px solid var(--hairline);border-radius:7px;padding:3px 8px;background:transparent;font-family:inherit}

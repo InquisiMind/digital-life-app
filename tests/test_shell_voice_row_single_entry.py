@@ -333,6 +333,18 @@ def test_agent_copy_bar_sits_at_the_bubble_bottom_right():
         "收条时把跟位的监听一起拆掉"
 
 
+def test_model_input_tree_is_black_and_white():
+    """「模型输入」弹窗的 JSON 树是黑白的（dl-r17，2026-12-24 zhp：「那一步的输入……非常难以看出来……这个绿色和白色的底色很难看。
+    调一下这个颜色」）。原来写死的是给深底配的语法色：浅色纸面下量过 串 1.71:1 / 数 1.66:1 / 布尔 2.36:1。
+    锁住：颜色跟着主题的纸面 / 墨色走（键 = 次级墨色，串 / 数 / 布尔 / null = 墨色，括号 = 弱色），不许再写死色值。"""
+    html = _html()
+    assert ".jt-key{color:var(--sub)}" in html, "键 = 次级墨色"
+    assert ".jt-str,.jt-num,.jt-bool,.jt-null{color:var(--text)}" in html, "串 / 数 / 布尔 / null = 墨色"
+    assert ".jt-br{color:var(--muted)}" in html, "括号 = 弱色"
+    for gone in ("#8fd19e", "#e5c07b", "#d19a66"):
+        assert gone not in html, "给深底配的写死色值还在：" + gone
+
+
 # ── B. 行为：真实页面函数回放实锤时序 ───────────────────────────────────
 
 # 环境桩：只复刻被测代码用到的上屏/网络契约，不含任何被测逻辑
