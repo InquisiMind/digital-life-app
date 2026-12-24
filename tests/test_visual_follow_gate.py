@@ -67,9 +67,11 @@ def test_screenshot_frame_still_gated_when_receipt_passes(tmp_path, monkeypatch)
     cfg.mkdir(parents=True)
     (cfg / "visual_follow").write_text("off\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    # 同一跟随关状态：收据直通，跟随馈源（截图帧）照旧被拦——两者解耦
+    # 同一跟随关状态：CLI 自报收据全家直通（feaed6a——模型自己调 screenshot
+    # 拿回的帧与 click 回证同权，terminal 工具没有第二条进上下文的路）；
+    # 无 source 的跟随馈源照旧被拦——两者解耦
     assert ev._subscription_allows("screen_frame", "instance:abc",
                                    source=CLICK_RECEIPT_SOURCE) is True
     assert ev._subscription_allows("screen_frame", "instance:abc",
-                                   source="cli:desktopctl:screenshot") is False
+                                   source="cli:desktopctl:screenshot") is True
     assert ev._subscription_allows("screen_frame", "instance:abc") is False
