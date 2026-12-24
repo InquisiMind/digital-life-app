@@ -6650,20 +6650,6 @@ function openGuide(anchor){   // 完整配置指南（/guide，与 /settings 同
       fr.contentWindow.postMessage({type:"dl-skin",vars:vs,theme:document.documentElement.dataset.theme||"",
         accent:document.documentElement.dataset.accent||"blue"},"*");}catch(_){}}
 }
-/* 卡片从页眉下沿起（dl-r23）：页眉（实例行 + 页签行）多高随内容变、群房视图还藏页签，不写死——
-   每次打开现量它在窗口里的下沿，写进 --sys-top 当浮层的上内边距；开着的时候窗口拖大拖小再量一遍。
-   下限 54 = 图标栏顶带（红绿灯住的那一条）：页眉再矮也不压上去。 */
-(function(){
-  const ov=$("sysOverlay"),tabs=$("instTabs"),row=document.querySelector("#main .agentRow");
-  const place=()=>{
-    if(ov.hidden)return;
-    const el=(tabs&&!tabs.hidden)?tabs:row;   // 页签藏了（群房视图）就以实例行为准
-    const top=el?el.getBoundingClientRect().bottom:54;
-    document.documentElement.style.setProperty("--sys-top",Math.ceil(Math.max(54,top))+"px");
-  };
-  new MutationObserver(place).observe(ov,{attributes:true,attributeFilter:["hidden"]});
-  window.addEventListener("resize",place);
-})();
 $("wNext").addEventListener("click",()=>{
   $("wPg1").hidden=true;$("wPg2").hidden=false;   // 翻到第二页：快速开始四件事
 });
@@ -6679,8 +6665,8 @@ $("wGoVoice").addEventListener("click",()=>{pauseWelcome();openSysPanel("voice")
 $("wGoRename").addEventListener("click",()=>{pauseWelcome();openCfg();});
 
 /* 设置面板开着时点面板外（侧栏的对话/实例）即关面板（2026-11-10 zhp：
-   点具体对话应直接走过去，面板不该挡路）。2026-12-23 起面板是居中的浮层卡片，
-   压暗的底和卡片都让开侧栏和页眉（dl-r23，2026-12-24 起）；侧栏那一条保持可点——capture 阶段先收面板，点击照常落到
+   点具体对话应直接走过去，面板不该挡路）。2026-12-24 起外壳照实例配置弹窗：整窗压暗、卡片居中（dl-r24）；
+   侧栏那一条照常可点——capture 阶段先收面板，点击照常落到
    侧栏目标上；点在卡片外的压暗处=只收面板。主题/配色
    在面板编辑时已由 dl-theme/dl-accent 实时联动，直接隐藏不丢状态。 */
 document.addEventListener("click",(e)=>{
@@ -8570,29 +8556,26 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .ulab-chip:hover{background:var(--surface2)}
 .ulab-wrap.on .ulab-chip{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 38%,var(--hairline));background:color-mix(in srgb,var(--acc) 8%,var(--chat-response))}
 /* ═══ 系统设置 / 配置指南：全局弹窗（2026-12-23）═══
-   原型把系统设置做成 <dialog>：900×712 居中、圆角 16、发丝边、大而软的投影，浮在压暗的主区上，
-   200ms 轻抬入场。点卡片外=收起（原型点背面即关）。
-   压暗的底和卡片都让开窗口控件区（dl-r23，2026-12-24 zhp：「左上角的三个按钮覆盖出来了。。而类似微信之类的就不会」——
-   原先整窗压暗、卡片按整窗居中，窗口不大时卡片顶到左上角：三颗红绿灯是壳画在页面之上的，压暗压不到它，
-   绿灯就浮在卡片角上；卡片还切进图标栏）：
-     ① 左边让开图标栏——底从侧栏右缘起铺，卡片在侧栏以右居中：侧栏照常亮着、照常可点
-        （保住 zhp 2026-11-10「点具体对话应直接走过去，面板不该挡路」：点到侧栏的对话 = 收面板 + 直接切过去）；
-     ② 上边让开页眉——卡片只在页眉下沿以下居中，像系统的面板挂在工具栏下面：不压窗口按钮，页眉完整露着。
-        页眉多高不写死，脚本打开时现量写进 --sys-top（见 openGuide 后面那段）；54 是下限 = 红绿灯住的那条顶带。 */
+   原型把系统设置做成 <dialog>：居中卡片、圆角、发丝边、大而软的投影，浮在压暗的整窗上，200ms 轻抬入场。
+   点卡片外=收起（原型点背面即关）。
+   外壳照实例配置弹窗那一套（#cfgDrawer / #cfgBackdrop；dl-r24，2026-12-24 zhp：「这个设置。。有点太丑了。。你看实例配置就还好呀」）：
+     ① 整窗一层淡压暗；卡片 min(760px, …) × min(690px, 100vh − 28px) 在窗口里居中、上下各留 14，圆角 14、同一副投影；
+     ② 卡片不进图标栏：宽的上限 = 窗口宽 − 2 ×（侧栏宽 + 14）——左沿至少在侧栏右缘外 14px，
+        壳画在三颗红绿灯（x 8~55、离顶 16）上的那一块永远碰不到；
+     ③ 图标栏看着一起压暗，但照常能点（保住 zhp 2026-11-10「点具体对话应直接走过去，面板不该挡路」：
+        浮层本体不接点击，压暗画在不接点击的 ::before 上，接「点外面」的是 ::after、左缘从侧栏右缘起）。 */
 #sysOverlay{position:fixed;inset:0;z-index:35;display:flex;align-items:center;justify-content:center;
-  background:none;--band:var(--sys-top,54px);padding:var(--band) 0 0 var(--rail-min);animation:overlayIn .2s ease-out both;pointer-events:none}
-body:not(.rail-min) #sysOverlay{padding-left:var(--rail-full)}
-/* 压暗的底 = 接「点外面」的那层：从侧栏右缘起铺满（窄栏 60px / 展开时 216px） */
-#sysOverlay::before{content:"";position:absolute;inset:0;left:var(--rail-min);pointer-events:auto;
-  background:rgb(35 31 25/.29)}
-body:not(.rail-min) #sysOverlay::before{left:var(--rail-full)}
+  background:none;pointer-events:none;padding:14px 0;animation:overlayIn .2s ease-out both}
+#sysOverlay::before{content:"";position:absolute;inset:0;background:rgb(10 10 14/.34)}   /* 压暗：整窗一层，同 #cfgBackdrop */
 :root[data-theme="dark"] #sysOverlay::before{background:rgb(8 8 7/.51)}
+#sysOverlay::after{content:"";position:absolute;inset:0;left:var(--rail-min);pointer-events:auto}   /* 接「点外面」 */
+body:not(.rail-min) #sysOverlay::after{left:var(--rail-full)}
 #sysOverlay>iframe{position:relative;z-index:1;pointer-events:auto;
-  width:min(900px,calc(100vw - var(--rail-min) - 28px))!important;height:min(712px,calc(100vh - var(--band) - 28px))!important;
-  border:1px solid var(--edge)!important;border-radius:16px;background:var(--surface);
-  box-shadow:0 18px 55px #23392c18;animation:dlQuietLift .2s cubic-bezier(.22,.78,.26,1) both}
-body:not(.rail-min) #sysOverlay>iframe{width:min(900px,calc(100vw - var(--rail-full) - 28px))!important}
-:root[data-theme="dark"] #sysOverlay>iframe{box-shadow:0 20px 55px #0005}
+  width:min(760px,calc(100vw - (var(--rail-min) + 14px)*2))!important;height:min(690px,calc(100vh - 28px))!important;
+  border:1px solid var(--edge)!important;border-radius:14px;background:var(--surface);
+  box-shadow:0 18px 60px #00000047;animation:dlQuietLift .2s cubic-bezier(.22,.78,.26,1) both}
+body:not(.rail-min) #sysOverlay>iframe{width:min(760px,calc(100vw - (var(--rail-full) + 14px)*2))!important}
+:root[data-theme="dark"] #sysOverlay>iframe{box-shadow:0 20px 60px #000a}
 @keyframes dlQuietLift{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 
 /* ═══ 实例配置弹窗（2026-12-23，照原型布局逻辑重排）═══
@@ -8667,7 +8650,7 @@ body:not(.rail-min) #sysOverlay>iframe{width:min(900px,calc(100vw - var(--rail-f
 /* 从声音页点「查看系统默认声音」：设置浮层叠在抽屉上面（原型是 dialog 盖在它的实例弹窗上）；
    压暗的底铺满整窗——抽屉自己那层底在下面，点哪都只收设置、不碰抽屉 */
 #sysOverlay.dl-over-drawer{z-index:80}
-#sysOverlay.dl-over-drawer::before{left:0}
+#sysOverlay.dl-over-drawer::after{left:0}
 /* ═══ 图形头像（dl-glyph，2026-12-23 晚）═══
    原型：一枚浅底色圆角砖 + 一枚线描小图形。底 = 强调色的淡色，线 = 强调色——浅深两套、换强调色都跟着变；
    群 / 「新增」这类不是实例的砖用中性灰。各处原来的「字母砖」规则让位。 */

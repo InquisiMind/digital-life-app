@@ -4044,7 +4044,9 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
 /* ═══ 系统设置 · 纸面皮肤层（2026-12-23）═══
    取自 GPT 原型对系统设置页的改稿：左侧导航带图标、内容一栏 680 居中、分区用发丝线、
    「标签在上、输入在下」的竖排字段、33×19 开关；底栏只在该保存的两页出现。
-   色板不用原型预览自己的米色，改成和主窗口「一张纸面」同一套（见 index.html 皮肤层）。 */
+   色板不用原型预览自己的米色，改成和主窗口「一张纸面」同一套（见 index.html 皮肤层）。
+   2026-12-24 外壳改照实例配置弹窗（dl-r24，zhp：「这个设置。。有点太丑了。。你看实例配置就还好呀」）：
+   标题行做轻、左侧导航换成顶上横排下划线页签、页里不再重复大页标题；内容一栏仍 680 居中，后面几页自己的内部排版不动。 */
 :root{
  --bg:#f8f6f0;--surface:#f8f6f0;--surface2:#eeece5;
  --text:#252622;--muted:#65655d;--hairline:#dddad2;
@@ -4064,24 +4066,25 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
  --pref-hover:#f4efe414;--pref-active:#f4efe41f;--pref-glint:#ffffff0a;
 }}
 .syscard{background:linear-gradient(150deg,var(--pref-glint),transparent 42%),var(--surface)}
-.syshead{gap:9px;min-height:54px;box-sizing:border-box;padding:9px 17px 9px 22px;background:transparent}
-.pref-title{font-size:14px;font-weight:650;letter-spacing:.02em}
+.syshead{gap:0;min-height:52px;box-sizing:border-box;padding:0 20px;background:transparent}
+.pref-title{font-size:15px;font-weight:650;letter-spacing:0}
 .pref-icon{width:17px;height:17px;flex:0 0 17px;opacity:.82}
-.syshead>.pref-icon{color:var(--muted)}
-.syshead .dclose{margin:0;width:34px;height:34px;border-radius:9px}
+.syshead>.pref-icon,.sysnavitem>.pref-icon{display:none}   /* 标题行和页签不带图标（同实例配置） */
+.syshead .dclose{margin:0;width:26px;height:26px;border-radius:7px}
 .syshead .dclose:hover{background:var(--pref-hover);color:var(--text)}
-.sysnav{position:relative;isolation:isolate;width:178px;box-sizing:border-box;padding:20px 12px;border:0;background:transparent;gap:4px}
-.sysnav::after{content:"";position:absolute;inset:12px 0 12px auto;width:1px;background:linear-gradient(transparent,var(--hairline) 12%,var(--hairline) 88%,transparent);pointer-events:none}
-.sysnavitem{position:relative;display:flex;align-items:center;gap:10px;min-height:37px;padding:7px 10px;border-radius:8px;white-space:nowrap;margin:0}
-.sysnavitem:hover{color:var(--text);background:var(--pref-hover)}
-.sysnavitem.on{color:var(--text);background:var(--pref-active);font-weight:650}
-.sysnavitem.on::before{content:"";position:absolute;inset:11px auto 11px 0;width:2px;border-radius:3px;background:color-mix(in srgb,var(--acc) 72%,var(--muted))}
-.syscontent{background:transparent;padding:23px clamp(18px,4vw,40px) 34px;scrollbar-width:thin;scroll-padding:12px}
-.syspage{width:100%;max-width:680px;margin-inline:auto;box-sizing:border-box}
-.syspage>.v2-ptitle,.syspage>.secname.v2-ptitle,#sysModules>div:first-child>div:first-child{
- font-size:clamp(20px,3vw,25px) !important;font-weight:650 !important;line-height:1.22;letter-spacing:-.025em;
-}
-.syspage>.v2-ptitle,.syspage>.secname.v2-ptitle{margin:0 0 20px}
+.sysbody{flex-direction:column}
+.sysnav{position:relative;width:auto;box-sizing:border-box;flex:none;flex-direction:row;flex-wrap:nowrap;align-items:stretch;
+  padding:0 20px;border:0;border-right:0;border-bottom:1px solid var(--hairline);background:transparent;gap:18px;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:none;font-family:inherit}
+.sysnavitem{position:relative;display:inline-flex;align-items:center;gap:0;flex:none;min-height:0;margin:0;padding:3px 2px 9px;
+  border-radius:0;border-bottom:2px solid transparent;white-space:nowrap;font-family:inherit}
+.sysnavitem:hover{color:var(--text);background:none}
+.sysnavitem.on{color:var(--text);background:none;font-weight:650;border-bottom-color:var(--acc)}
+.syscontent{background:transparent;padding:3px 20px 15px;scrollbar-width:thin;scroll-padding:12px}
+.sysStats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}   /* 用量方块固定四列：两行块一样宽，不满一行留空 */
+.syspage{width:100%;max-width:none;margin-inline:0;box-sizing:border-box}   /* 内容占满、和页签左缘对齐（同实例配置） */
+.syspage>.v2-ptitle,.syspage>.secname.v2-ptitle,#sysModules>div:first-child>div:first-child,#sysModules .events-page-title,
+.syspage[data-sp="registry"]>div:first-child>div:first-child{display:none}   /* 页名在页签上，页里不再重复一行大标题（同实例配置） */
 #sysModules>div:first-child{flex-wrap:wrap;row-gap:9px}
 .syspage .secname:not(.v2-ptitle),.syspage .v2-cap{margin-top:22px;color:var(--text);font-weight:650}
 .syspage>.v2-ptitle+.secname,.syspage>.v2-ptitle+.v2-cap{margin-top:0}
@@ -4111,14 +4114,13 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
 #provForm{background:color-mix(in srgb,var(--surface) 60%,var(--pref-card));padding:14px !important}
 :where(button,summary):focus-visible, .syspage label:has(input:focus-visible){outline:2px solid var(--pref-ring);outline-offset:2px}
 @media(max-width:650px){
- .sysnav{width:132px;padding-inline:7px}.sysnavitem{gap:6px;padding-inline:7px}.syscontent{padding-inline:17px}
+ .syshead,.sysnav,.syscontent{padding-inline:14px}   /* 窄窗口三处一起缩，标题 / 页签 / 内容仍对着同一条线 */
  .syspage .fvrow:has(label .pnote){flex-wrap:wrap}
  .syspage .fvrow:has(label .pnote) label{white-space:normal;min-width:0}
 }
 @media(max-width:490px){
- .sysbody{flex-direction:column}.sysnav{flex-direction:row;width:100%;overflow-x:auto;overflow-y:hidden;align-items:center;padding:7px 10px;border-bottom:1px solid var(--hairline);scrollbar-width:thin}.sysnav::after{display:none}
- .sysnavitem{flex:none;min-height:33px;padding:5px 8px}.sysnavitem.on::before{inset:auto 9px 0;width:auto;height:2px}
- .syshead{padding-inline:13px}.syscontent{padding:16px 12px 24px}.syspage .card:not(details){padding-inline:9px}
+ .sysnav,.syscontent{padding-inline:12px}
+ .syshead{padding-inline:12px}.syscontent{padding-block:3px 15px}.syspage .card:not(details){padding-inline:9px}
  .syspage .trow{flex-wrap:wrap}.syspage .fvrow{align-items:start}
  .syspage .fvrow label{width:80px}.syspage .dl-seg span{padding-inline:6px}
  #provList>div>div:first-child{flex-wrap:wrap}
@@ -4132,7 +4134,7 @@ function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/<
 .syspage .dl-seg input:checked+span{background:var(--pref-card);color:var(--text);box-shadow:0 1px 3px #1d160a26}
 .syspage .dl-seg .segsub{background:var(--pref-hover);color:var(--muted);font-size:10.5px;line-height:15px}
 .syspage .dl-seg input:checked+span .segsub{color:var(--ui-accent-label);background:var(--ui-accent-tint)}
-/* 页头：原型里是它自己的预览角标把关闭键顶到最右的；角标不拿，关闭键得自己靠右 */
+/* 页头：标题行不带图标，关闭键靠右 */
 .syshead>#sysClose{margin-left:auto}
 </style>
 <style id="settings-page-polish">

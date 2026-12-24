@@ -706,31 +706,89 @@ def test_composer_row_order_is_mic_vision_sec_attach():
     assert order == sorted(order), "底行顺序变了：%s" % order
 
 
-def test_settings_dialog_clears_rail_header_and_window_buttons():
-    """dl-r23：系统设置 / 配置指南的浮层——压暗的底和卡片都让开窗口控件区（zhp：「左上角的三个按钮覆盖出来了。。
-    而类似微信之类的就不会」）。红绿灯是壳画在页面之上的，网页里的压暗盖不住它；原先卡片按整窗居中、四周只留 14px，
-    窗口不大时顶到左上角：绿灯浮在卡片角上，卡片还切进图标栏。现在：
-      ① 压暗的底画在接「点外面」的 ::before 上，从图标栏右缘起铺——图标栏照常亮着、照常可点；
-      ② 卡片在图标栏以右、页眉下沿以下居中；页眉下沿不写死，打开时现量写进 --sys-top，下限 54（红绿灯住的那条顶带）。"""
+def _rule(html, head, end="}"):
+    """从 head 开头的那条规则取到第一个 end 为止。"""
+    i = html.index(head)
+    return html[i:html.index(end, i)]
+
+
+def test_settings_dialog_shares_the_instance_config_shell():
+    """dl-r24：系统设置 / 配置指南的浮层外壳 = 实例配置弹窗那一套（zhp 2026-12-24：「这个设置。。有点太丑了。。
+    你看实例配置就还好呀」）。上一版 dl-r23 让卡片躲页眉、图标栏单独亮着，结果是一张又矮又宽的卡片，
+    压暗的页眉、亮着的图标栏、卡片三层深浅摞在一起。现在卡片和 #cfgDrawer 是同一张：
+      ① 整窗一层淡压暗（色值同 #cfgBackdrop），宽高 / 圆角同 #cfgDrawer，窗口里居中、上下各留 14；
+      ② 卡片不进图标栏：宽的上限 = 窗口宽 − 2 ×（图标栏宽 + 14）——壳画在三颗红绿灯（x 8~55、离顶 16）
+         上的那一块永远碰不到（dl-r23 立的规矩，接着守）；
+      ③ 图标栏看着一起压暗，但照常可点（zhp 2026-11-10「点具体对话应直接走过去，面板不该挡路」）：
+         浮层本体不接点击，压暗画在不接点击的 ::before 上，接「点外面」的 ::after 从图标栏右缘起铺。"""
     html = _html()
-    assert "width:min(900px,calc(100vw - 28px))" not in html and "height:min(712px,calc(100vh - 28px))" not in html, \
-        "卡片又按整窗算了（会顶到红绿灯上）"
-    assert "#sysOverlay{background:rgb(35 31 25/.29)" not in html and "#sysOverlay{background:rgb(8 8 7/.51)}" not in html, \
-        "压暗又画回整窗了（图标栏会被压暗）"
-    ov = html[html.index("#sysOverlay{position:fixed;inset:0;z-index:35;"):]
-    ov = ov[:ov.index("}")]
-    assert "background:none" in ov and "--band:var(--sys-top,54px)" in ov and "padding:var(--band) 0 0 var(--rail-min)" in ov, ov
-    i = html.index("#sysOverlay::before{")
-    dim = html[i:html.index("}", i)]
-    assert "inset:0;left:var(--rail-min);pointer-events:auto;" in dim and "background:rgb(35 31 25/.29)" in dim, dim
-    assert 'body:not(.rail-min) #sysOverlay::before{left:var(--rail-full)}' in html
-    assert html.count("background:rgb(35 31 25/.29)") == 1 and html.count("background:rgb(8 8 7/.51)") == 1, \
-        "压暗的底只该有一处（再画一层就会盖到图标栏上）"
-    assert "width:min(900px,calc(100vw - var(--rail-min) - 28px))!important;height:min(712px,calc(100vh - var(--band) - 28px))!important;" in html
-    assert 'body:not(.rail-min) #sysOverlay>iframe{width:min(900px,calc(100vw - var(--rail-full) - 28px))!important}' in html
-    # 页眉下沿现量：三个打开入口都只摘 hidden，所以盯着 hidden 属性；窗口拖大拖小再量一遍
-    j = html.index("/* 卡片从页眉下沿起（dl-r23）")
-    place = html[j:html.index("\n})();\n", j)]
-    assert 'attributeFilter:["hidden"]' in place and 'window.addEventListener("resize",place);' in place, \
-        "页眉下沿那段没盯着 hidden / 没跟着窗口变化重量"
-    assert 'Math.ceil(Math.max(54,top))+"px"' in place and "(tabs&&!tabs.hidden)?tabs:row" in place
+    drawer = _rule(html[html.rindex("#cfgDrawer{width:min("):], "#cfgDrawer{width:min(")   # 最后一条才是现在生效的宽高
+    m = re.search(r"width:min\((\d+)px,calc\(100vw - \d+px\)\);height:min\((\d+)px,calc\(100vh - (\d+)px\)\)", drawer)
+    assert m, "实例配置弹窗的宽高规则变了，系统设置的卡片要跟着对：%s" % drawer[:120]
+    w, h, gap = (int(x) for x in m.groups())      # gap = 窗口高 − 卡片高 的余量，上下平分
+    pad = gap // 2
+    assert pad * 2 == gap, gap
+    rgba = re.search(r"background:(rgba\([\d,]+,\.\d+\))", _rule(html, "#cfgBackdrop{")).group(1)
+    dim = "rgb(%s/%s)" % tuple(rgba[5:-1].replace(",", " ", 2).rsplit(",", 1))   # rgba(10,10,14,.34) → rgb(10 10 14/.34)
+    radius = re.search(r"border-radius:(\d+px)", _rule(html, "#cfgDrawer{")).group(1)
+    # 浮层本体：满窗、不接点击、上下各留 pad（卡片居中靠它）
+    ov = _rule(html, "#sysOverlay{position:fixed;inset:0;z-index:35;")
+    assert "background:none;pointer-events:none;padding:%dpx 0;" % pad in ov, ov
+    # ① 压暗：整窗一层，画在不接点击的 ::before 上，只画这一处
+    assert _rule(html, "#sysOverlay::before{") == '#sysOverlay::before{content:"";position:absolute;inset:0;background:%s' % dim
+    assert html.count("background:%s" % dim) == 1
+    # ③ 接「点外面」的是 ::after，从图标栏右缘起；图标栏展开时跟着挪；抽屉压在下面时铺满整窗
+    assert _rule(html, "#sysOverlay::after{") == '#sysOverlay::after{content:"";position:absolute;inset:0;left:var(--rail-min);pointer-events:auto'
+    assert 'body:not(.rail-min) #sysOverlay::after{left:var(--rail-full)}' in html
+    assert html.count("#sysOverlay.dl-over-drawer::after{left:0}") == 1
+    assert html.count("#sysOverlay::before{") == 2 and html.count("#sysOverlay::after{") == 2, "压暗 / 接点击各只定义一次（深色那一条另算）"
+    # ① 卡片 = 实例配置那张：宽高同一套，窗口里居中、上下各留 pad，圆角同
+    # ② 宽的上限带着图标栏宽：窗口不够宽 / 图标栏展开时按同一式子收窄，左沿至少在图标栏右缘外 pad
+    card = ("width:min(%dpx,calc(100vw - (var(--rail-min) + %dpx)*2))!important;"
+            "height:min(%dpx,calc(100vh - %dpx))!important;" % (w, pad, h, gap))
+    assert html.count(card) == 1, card
+    assert ('body:not(.rail-min) #sysOverlay>iframe{width:min(%dpx,calc(100vw - (var(--rail-full) + %dpx)*2))!important}' % (w, pad)) in html
+    assert 'border:1px solid var(--edge)!important;border-radius:%s;background:var(--surface);' % radius in html
+    # dl-r23 那套撤干净：不再让页眉，也不再「打开时量页眉下沿」
+    for gone in ("--sys-top", "--band", "dl-r23", "calc(100vw - var(--rail-min) - 28px)", "rgb(35 31 25/.29)", "/* 卡片从页眉下沿起"):
+        assert gone not in html, "dl-r23 的东西没撤干净：" + gone
+
+
+def test_settings_page_follows_the_instance_config_dialog():
+    """dl-r24：设置页里面照实例配置弹窗的排法（同一条 zhp 2026-12-24）。12-23 那层「纸面皮肤」是竖排图标导航 +
+    一行大页标题，和实例配置（轻标题行、顶上横排下划线页签、内容占满）不是一套话。在那一层里就地改
+    （<style id="dl-paper-settings">，不在后面再叠一层；别的会话给语音 / 模型 / 模块几页做的内部排版不动）：
+      ① 标题行做轻（同 .dhead：min-height 52、padding 0 20、15 号 650、不带图标），关闭键靠右；
+      ② 左侧竖排导航 → 顶上横排下划线页签（同 .cfgtabs / .ctab：一行不折、间距 18、下沿发丝线；
+         选中 = 墨色 650 + 强调色下划线）；
+      ③ 页里不再重复一行大页标题（页名在页签上）；
+      ④ 内容占满、和页签左缘对齐（不再 680 居中）；用量方块固定四列。"""
+    html = INDEX.with_name("settings.html").read_text(encoding="utf-8")
+    a = html.index('<style id="dl-paper-settings">')
+    layer = html[a:html.index("</style>", a)]
+    assert layer.count("dl-r24") == 1, "这一层里没有 dl-r24 的改动（或写了两遍）"
+    for rule in (
+        ".syshead{gap:0;min-height:52px;box-sizing:border-box;padding:0 20px;background:transparent}",
+        ".syshead>.pref-icon,.sysnavitem>.pref-icon{display:none}",
+        ".syshead>#sysClose{margin-left:auto}",
+        ".sysbody{flex-direction:column}",
+        ".sysnavitem.on{color:var(--text);background:none;font-weight:650;border-bottom-color:var(--acc)}",
+        ".syscontent{background:transparent;padding:3px 20px 15px;",
+        ".sysStats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}",
+        ".syspage{width:100%;max-width:none;margin-inline:0;box-sizing:border-box}",
+        '.syspage[data-sp="registry"]>div:first-child>div:first-child{display:none}',
+    ):
+        assert html.count(rule) == 1 and rule in layer, "这条规则应当正好一处、且在这一层里：%s（%d 处）" % (rule, html.count(rule))
+    nav = _rule(layer, ".sysnav{")
+    assert "flex-direction:row;flex-wrap:nowrap" in nav and "padding:0 20px;" in nav and "border-bottom:1px solid var(--hairline)" in nav, nav
+    assert "border-bottom:2px solid transparent" in _rule(layer, ".sysnavitem{")
+    # ② 页签和页一一对上（七个）；页签行在内容区上面
+    tabs = re.findall(r'<button class="sysnavitem[^"]*" data-sp="([a-z]+)">', html)
+    assert tabs == ["general", "models", "voice", "computer", "security", "modules", "registry"], tabs
+    assert sorted(re.findall(r'<div[^>]*class="syspage"[^>]*data-sp="([a-z]+)"', html)) == sorted(tabs), "页签和页没对上"
+    body = html[html.index('<div class="sysbody">'):]
+    assert body.index('<div class="sysnav">') < body.index('<div class="syscontent">')
+    # 旧的竖排导航 / 大页标题撤干净
+    for gone in ("width:178px", ".sysnavitem.on::before{", ".sysnav::after{", ".syspage{width:100%;max-width:680px",
+                 "clamp(20px,3vw,25px) !important"):
+        assert gone not in html, "竖排导航 / 大页标题的旧规则还在：" + gone
