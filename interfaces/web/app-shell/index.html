@@ -2197,7 +2197,9 @@ const AV_GLYPHS=[
   ["sail","M5 18h14M7 15.5 12.5 4v11.5M14 9l4.5 6.5H14"],
   ["bulb","M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.3h6c0-1 .4-1.8 1-2.3A7 7 0 0 0 12 2z"]];
 const AV_ICON={users:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
-  plus:"M12 5v14M5 12h14"};                                  // 不是实例的砖：群 / 新增
+  plus:"M12 5v14M5 12h14",                                 // 不是实例的砖：群 / 新增
+  cfg:"M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",   // 右键菜单用（dl-r27）：实例配置 = 三根推子
+  pause:"M6 4h4v16H6zM14 4h4v16h-4z",play:"M6 4 20 12 6 20z"};                   // 停用实例 / 启用实例
 let _avImg={},AV_IMG_URL={};        // 实例 ID → 有没有传过图片 / 那张图片取回来后的本地地址
 /* 「哪些实例传过图」记在本机页面（dl_av_has）：只在打开抽屉见过一次、或刚上传过之后才记。
    早先的做法是每个实例上屏就 HEAD 一下 —— 没传图的实例回 404，撞「零 JS 错误」那道护栏（12-23 晚实测）。 */
@@ -2230,6 +2232,7 @@ function avSetHead(el,id,icon){el.classList.add("av-tile","lg");if(!icon)el.clas
   if(id&&!icon)avEnsureImg(id);}
 /* ══ 会话混排（⑪：单聊=实例 + 群聊=teamwork 组；spec: specs/mac-app-sidebar-conversations）══ */
 let selGroup=null;   // 当前打开的群房间（null=实例视图）
+let _convRows=[];    // 侧栏上一次画出来的行：右键菜单按它认「实例行 / 群聊行」（dl-r27）
 /* 选中态收口（2026-11-09 zhp"切实例底色不变"本质修）：高亮=状态即时投影
    （纯 DOM class 同步，零 fetch、同步执行）；列表数据刷新（loadConversations）
    =远端同步，两线正交。变更入口唯一=两个 setter；判定逻辑唯一来源=本函数。
@@ -2265,7 +2268,7 @@ function renderConversations(convs){
   const el=$("convList");el.innerHTML="";
   /* 会话列表=全部注册实例（2026-11-06 zhp：既然是实例就该在——旧 dl_my 收编
      名单会把迁移进来的实例挡在侧栏外，已废弃过滤） */
-  const rows=convs;
+  const rows=convs;_convRows=convs;   // 留给右键菜单认行（dl-r27）
   if(!rows.length){el.innerHTML='<div class="pnote" style="padding:8px 14px">还没有会话 · 和小满说第一句话</div>';return;}
   for(const c of rows){
     const b=document.createElement("button");b.className="citem";b.dataset.id=c.id;
@@ -3839,18 +3842,25 @@ function cfgActiveStateText(){
   el.innerHTML=on?'<span style="color:var(--ok);font-weight:600">● 运行中</span> · 正常接消息、定时唤醒与主动任务'
                  :'<span style="color:var(--muted);font-weight:600">○ 已停用</span> · 不占进程、不会被唤醒，配置与记忆原样保留';
 }
+/* 启用 / 停用实例的唯一入口（dl-r27：配置里的开关和侧栏右键菜单走同一个口）。停用 = 不占进程、不会被唤醒，
+   配置与记忆原样保留，随时能启用回来。成了返回 true；成功后列表里的点、主区头部、状态行一起跟上。 */
+async function setInstanceActive(id,want){
+  try{
+    const r=await fetch("/api/employee/instances/"+id+"/active",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({active:want})});
+    const d=await r.json();
+    if(!d.ok){toast("设置失败："+(d.reason||"未知"));return false;}
+    const it=instances.find(i=>i.id===id);if(it)it.active=want;
+    loadConversations();   // 行上的点跟着变
+    if(id===selId){$("cfgActive").checked=want;renderInstances();cfgActiveStateText();
+      if(!running){setActLine(null,false);setVoiceStatePill();}}
+    toast(want?"实例已启用":"实例已停用（配置保留）");
+    return true;
+  }catch(_){toast("设置失败：网络错误");return false;}
+}
 $("cfgActive").addEventListener("change",async(e)=>{
   if(!selId)return;
   const want=e.target.checked;
-  try{
-    const r=await fetch("/api/employee/instances/"+selId+"/active",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({active:want})});
-    const d=await r.json();
-    if(!d.ok){e.target.checked=!want;toast("设置失败："+(d.reason||"未知"));cfgActiveStateText();return;}
-    const it=instances.find(i=>i.id===selId);if(it)it.active=want;
-    renderInstances();cfgActiveStateText();
-    if(!running){setActLine(null,false);setVoiceStatePill();}
-    toast(want?"实例已启用":"实例已停用（配置保留）");
-  }catch(_){e.target.checked=!want;cfgActiveStateText();toast("设置失败：网络错误");}
+  if(!await setInstanceActive(selId,want)){e.target.checked=!want;cfgActiveStateText();}
 });
 let detailTimer=null;
 /* 会话切换 chips（zhp 2026-11-04：004 单执行者下语音会 mid-session 注入正在跑的会话，
@@ -8932,33 +8942,59 @@ pin.innerHTML='<svg viewBox="0 0 24 24" width="15" height="15" fill="none" strok
   const add=document.createElement("button");add.id="railAdd";add.type="button";add.title="新增";
   add.setAttribute("aria-haspopup","menu");add.setAttribute("aria-expanded","false");
   add.innerHTML='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>';
+  /* 一张菜单，几处用（dl-r25 的「＋」；dl-r27 起侧栏的右键也走它）：开的时候现装行，同一时刻页面上只有这一张。
+     items=[{label,icon,act}]；pos 给了（右键）就贴着鼠标开，没给贴着「＋」开；都不出窗。 */
   const menu=document.createElement("div");menu.id="railMenu";menu.setAttribute("role","menu");menu.hidden=true;
-  menu.innerHTML=
-    '<button type="button" class="rpop" role="menuitem" data-act="inst"><span class="ic">'+avSvg("plus")+'</span><span>新增实例</span></button>'+
-    '<button type="button" class="rpop" role="menuitem" data-act="group"><span class="ic">'+avSvg("users")+'</span><span>新建群聊</span></button>';
   document.body.append(menu);   // 挂在 body 上：侧栏自己 overflow:hidden，挂里面会被裁
-  /* 菜单贴着「＋」开：展开态在它正下方、右缘对齐；收起态栏只有 60 宽，贴着它往右开；都不出窗 */
-  const place=()=>{const r=add.getBoundingClientRect(),min=document.body.classList.contains("rail-min");
-    menu.style.left=(min?r.right+6:Math.max(8,r.right-menu.offsetWidth))+"px";
-    menu.style.top=Math.max(8,Math.min(min?r.top-5:r.bottom+4,innerHeight-menu.offsetHeight-8))+"px";};
-  const openMenu=()=>{menu.hidden=false;place();add.classList.add("on");add.setAttribute("aria-expanded","true");
+  const PLUS=[   // 「＋」的两项；侧栏空白处右键也是这张
+    {label:"新增实例",icon:avSvg("plus"),act:()=>{$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}},   // 打开即填默认模板（小满）
+    {label:"新建群聊",icon:avSvg("users"),act:()=>openGroupWiz(add)},
+  ];
+  let items=[],back=null;   // back=按 Esc / Tab 收菜单时焦点还给谁（「＋」或右键的那一行）
+  /* 贴着开：「＋」= 展开态在它正下方、右缘对齐，收起态栏只有 60 宽、贴着它往右开；右键 = 左上角落在鼠标上；都不出窗 */
+  const place=pos=>{const r=add.getBoundingClientRect(),min=document.body.classList.contains("rail-min");
+    const x=pos?pos.x:(min?r.right+6:Math.max(8,r.right-menu.offsetWidth));
+    const y=pos?pos.y:(min?r.top-5:r.bottom+4);
+    menu.style.left=Math.max(8,Math.min(x,innerWidth-menu.offsetWidth-8))+"px";
+    menu.style.top=Math.max(8,Math.min(y,innerHeight-menu.offsetHeight-8))+"px";};
+  const openMenu=(list,pos,from)=>{items=list;back=from||add;
+    menu.innerHTML=list.map((it,i)=>'<button type="button" class="rpop" role="menuitem" data-i="'+i+'"><span class="ic">'+it.icon+'</span><span>'+esc(it.label)+'</span></button>').join("");
+    menu.hidden=false;place(pos);
+    add.classList.toggle("on",list===PLUS);add.setAttribute("aria-expanded",list===PLUS?"true":"false");   // 开的是「＋」那张时「＋」才带亮底
     menu.querySelector(".rpop").focus();};
-  const closeMenu=()=>{if(menu.hidden)return;menu.hidden=true;add.classList.remove("on");add.setAttribute("aria-expanded","false");};
-  const act=async what=>{closeMenu();
-    if(what==="inst"){$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}   // 打开即填默认模板（小满）
-    else await openGroupWiz(add);};
+  const closeMenu=()=>{if(menu.hidden)return;menu.hidden=true;back=null;add.classList.remove("on");add.setAttribute("aria-expanded","false");};
+  const act=async i=>{const it=items[i];closeMenu();if(it)it.act();};
   const bar=document.createElement("div");bar.id="railBar";bar.append(pin,add);
   side.prepend(bar);   // 开关独立挂在侧栏最顶上，不进 .sec（窄栏态 .sec 的标题会被隐藏，放里面会跟着消失）
-  add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu():closeMenu();});
-  menu.addEventListener("click",e=>{const b=e.target.closest(".rpop");if(b)act(b.dataset.act);});
+  add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu(PLUS):closeMenu();});
+  menu.addEventListener("click",e=>{const b=e.target.closest(".rpop");if(b)act(+b.dataset.i);});
+  menu.addEventListener("contextmenu",e=>e.preventDefault());   // 菜单自己上面点右键：不弹系统菜单（原生菜单也这样）
   menu.addEventListener("keydown",e=>{
-    if(e.key==="Escape"){e.stopPropagation();closeMenu();add.focus();return;}
-    if(e.key==="Tab"){closeMenu();add.focus();return;}   // 焦点交还「＋」，Tab 接着往下走
+    if(e.key==="Escape"){e.stopPropagation();const b=back;closeMenu();if(b&&b.isConnected)b.focus();return;}
+    if(e.key==="Tab"){const b=back;closeMenu();if(b&&b.isConnected)b.focus();return;}   // 焦点交还开它的那一位，Tab 接着往下走
     if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;e.preventDefault();
     const it=[...menu.querySelectorAll(".rpop")],i=it.indexOf(document.activeElement);
     it[(i+(e.key==="ArrowDown"?1:it.length-1))%it.length].focus();});
   document.addEventListener("click",e=>{if(!menu.hidden&&!menu.contains(e.target)&&!add.contains(e.target))closeMenu();});
+  document.addEventListener("contextmenu",e=>{if(!menu.hidden&&!menu.contains(e.target))closeMenu();},true);   // 右键别处 = 换一张（原生菜单也这样）
   window.addEventListener("resize",closeMenu);
+  /* 右键（dl-r27，zhp 2026-12-24：列表行的右键是系统自带的英文菜单 Back / Reload，换成中文的）——只管侧栏这一块：
+       实例行 = 实例配置 / 停用（启用）实例；群聊行 = 群聊设置；空白处 = 「＋」那两项；开关 / 系统设置这些键上不弹。
+     侧栏里的输入框（建群面板的名字框）不拦——剪切复制粘贴要靠系统菜单；侧栏外面（对话、输入框）一律不动。
+     Mac 上 Ctrl+点按也是右键，走同一条；右键只对准那一行，不把当前实例切过去。 */
+  side.addEventListener("contextmenu",e=>{
+    if(e.target.closest("input,textarea,[contenteditable]:not([contenteditable='false'])"))return;
+    const row=e.target.closest(".citem"),c=row&&_convRows.find(x=>x.id===row.dataset.id),pos={x:e.clientX,y:e.clientY};
+    if(c&&c.type==="direct"){const it=instances.find(i=>i.id===c.id)||{id:c.id};e.preventDefault();
+      openMenu([
+        {label:"实例配置",icon:avSvg("cfg"),act:async()=>{if(selGroup||it.id!==selId)await switchInstance(it);openCfg();}},   // 配置弹窗跟着当前实例走：别的实例先切过去
+        it.active!==false?{label:"停用实例",icon:avSvg("pause"),act:()=>setInstanceActive(it.id,false)}
+                          :{label:"启用实例",icon:avSvg("play"),act:()=>setInstanceActive(it.id,true)},
+      ],pos,row);return;}
+    if(c){e.preventDefault();openMenu([{label:"群聊设置",icon:avSvg("users"),act:async()=>{if(!selGroup||selGroup.id!==c.id)await openGroupRoom(c);openGroupCfg();}}],pos,row);return;}
+    if(e.target.closest("button")&&!add.contains(e.target)){e.preventDefault();return;}   // 开关 / 系统设置：右键不弹
+    e.preventDefault();openMenu(PLUS,pos);   // 空白处：和「＋」同一张
+  });
   pin.addEventListener("click",e=>{e.stopPropagation();pinned=!pinned;localStorage.setItem(KEY,pinned?"1":"0");apply();});
   apply();
   /* 窄栏态只有头像：把会话名同步到 title，悬浮能看到是谁 */

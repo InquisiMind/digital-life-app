@@ -849,12 +849,11 @@ def test_rail_plus_opens_one_menu_for_new_instance_and_new_group():
     ):
         assert html.count(rule) == 1, "这条规则应当正好一处（现在 %d）：%s" % (html.count(rule), rule)
     assert "#railPin{width:34px" not in html, "开关自己那条规则没并进「开关 / ＋」这一条"
-    # ③ 菜单只有这两项；两项各走各的
-    inst = '<span class="ic">\'+avSvg("plus")+\'</span><span>新增实例</span></button>'
-    group = '<span class="ic">\'+avSvg("users")+\'</span><span>新建群聊</span></button>'
-    assert html.count(inst) == 1 and html.count(group) == 1 and html.count('role="menuitem"') == 2, "菜单项不是正好这两项"
-    assert html.count('if(what==="inst"){$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}') == 1   # 打开即填默认模板，照旧
-    assert html.count("else await openGroupWiz(add);") == 1
+    # ③ 菜单只有这两项；两项各走各的（dl-r27：行改成开菜单时现装，两项装在 PLUS 这张清单里）
+    inst = '{label:"新增实例",icon:avSvg("plus"),act:()=>{$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}}'
+    group = '{label:"新建群聊",icon:avSvg("users"),act:()=>openGroupWiz(add)},'
+    assert html.count(inst) == 1 and html.count(group) == 1, "菜单项不是正好这两项"
+    assert html.count("const PLUS=[") == 1 and html.count("menu.innerHTML=list.map(") == 1, "菜单行不是开的时候现装"
     assert html.count("async function openGroupWiz(anchor){") == 1 and html.count("function placeGroupWiz(anchor){") == 1
     assert "getBoundingClientRect" in _rule(html, "function placeGroupWiz(anchor){"), "小面板没有跟着触发它的「＋」定位"
     assert html.count("placeGroupWiz(anchor);") == 2, "小面板打开时贴一次、清单填进来再贴一次"
@@ -862,8 +861,8 @@ def test_rail_plus_opens_one_menu_for_new_instance_and_new_group():
         'const bar=document.createElement("div");bar.id="railBar";bar.append(pin,add);',
         "side.prepend(bar);",
         "document.body.append(menu);",        # 挂在 body 上：侧栏自己 overflow:hidden
-        'add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu():closeMenu();});',
-        'if(e.key==="Escape"){e.stopPropagation();closeMenu();add.focus();return;}',
+        'add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu(PLUS):closeMenu();});',
+        'if(e.key==="Escape"){e.stopPropagation();const b=back;closeMenu();if(b&&b.isConnected)b.focus();return;}',
         'document.addEventListener("click",e=>{if(!menu.hidden&&!menu.contains(e.target)&&!add.contains(e.target))closeMenu();});',
         'pin.title=pinned?"收起成图标栏":"展开侧栏";closeMenu();',
     ):
@@ -873,3 +872,42 @@ def test_rail_plus_opens_one_menu_for_new_instance_and_new_group():
     # ④ 旧的两行撤干净
     for gone in ("btnNewTop", "btnNewGroup", "dl-new", "nav#side #newInstForm"):
         assert gone not in html, "旧按钮的东西没撤干净：" + gone
+
+def test_instance_row_context_menu_is_chinese_and_offers_config_and_toggle():
+    """dl-r27（zhp 2026-12-24：「列表栏的实例进行右键……只有实例配置吧……删除启用实例和停用实例吧，删除的话……
+    我最好在实例里面去做」）：侧栏行右键从系统自带的英文菜单 Back / Reload 换成中文菜单——
+      ① 实例行 = 实例配置 / 停用（启用）实例，按当前状态二选一；群聊行 = 群聊设置；空白处 = 「＋」那两项；
+      ② 开关 / 系统设置这些键上右键不弹；侧栏里的输入框（建群面板的名字框）不拦，剪切复制粘贴照旧走系统菜单；
+         侧栏外面（对话、输入框）一律不动——页面里接右键的地方只有三处（菜单自己 / 文档级收菜单 / 侧栏）；
+      ③ 右键只对准那一行，不把当前实例切过去；「实例配置」在别的实例上 = 先切过去再开它的配置；
+      ④ 启用 / 停用收成一个入口 setInstanceActive，配置里的开关和右键菜单走同一个口；
+      ⑤ 菜单还是那一张（同一时刻页面上只有一份），Esc / Tab 收起时焦点回到开它的那一行。"""
+    html = _html()
+    # ① 三种落点
+    assert 'if(c&&c.type==="direct"){const it=instances.find(i=>i.id===c.id)||{id:c.id};e.preventDefault();' in html
+    for row in ('{label:"实例配置",icon:avSvg("cfg"),', '{label:"停用实例",icon:avSvg("pause"),', '{label:"启用实例",icon:avSvg("play"),'):
+        assert html.count(row) == 1, "实例行的菜单项不对：" + row
+    assert html.count('{label:"群聊设置",icon:avSvg("users"),') == 1
+    assert 'it.active!==false?{label:"停用实例"' in html and ':({label:"启用实例"' not in html
+    # ② 边界：输入框放行、按键不弹、只有侧栏接
+    assert 'if(e.target.closest("input,textarea,[contenteditable]:not([contenteditable=\'false\'])"))return;' in html
+    assert 'if(e.target.closest("button")&&!add.contains(e.target)){e.preventDefault();return;}' in html
+    assert html.count('addEventListener("contextmenu"') == 3, "接右键的地方应当正好 3 处（菜单自己 / 文档级收菜单 / 侧栏）"
+    assert 'side.addEventListener("contextmenu",e=>{' in html
+    # ③ 不切实例：右键和 openMenu 之间没有 switch（只有「实例配置」那一下才切）
+    rule = _rule(html, "  side.addEventListener(\"contextmenu\",e=>{", end="\n  });")
+    assert "switchInstance" not in rule.split('label:"实例配置"')[0], "右键就把实例切走了"
+    assert 'act:async()=>{if(selGroup||it.id!==selId)await switchInstance(it);openCfg();}' in html
+    # ④ 启用 / 停用单入口
+    assert html.count("async function setInstanceActive(id,want){") == 1
+    assert html.count("if(!await setInstanceActive(selId,want)){e.target.checked=!want;cfgActiveStateText();}") == 1
+    assert html.count('fetch("/api/employee/instances/"+id+"/active"') == 1, "停用请求应当只有一处（都在 setInstanceActive 里）"
+    assert html.count('fetch("/api/employee/instances/"+selId+"/active"') == 0, "配置开关那支还留着自己发请求——没走同一个口"
+    # ⑤ 一张菜单 + 焦点回去
+    assert html.count("let items=[],back=null;") == 1 and html.count("const openMenu=(list,pos,from)=>{items=list;back=from||add;") == 1
+    assert "function closeMenu(){if(menu.hidden)return;menu.hidden=true;back=null;" in html or "const closeMenu=()=>{if(menu.hidden)return;menu.hidden=true;back=null;" in html
+    assert 'if(b&&b.isConnected)b.focus();return;}' in html
+    # 菜单自己上面点右键：不收、也不弹系统菜单
+    assert 'menu.addEventListener("contextmenu",e=>e.preventDefault());' in html
+    assert 'document.addEventListener("contextmenu",e=>{if(!menu.hidden&&!menu.contains(e.target))closeMenu();},true);' in html
+
