@@ -39,9 +39,18 @@ APP="target/release/bundle/macos/Digital Life.app"
 /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Digital Life 需要使用麦克风进行语音对话'" "$APP/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Digital Life 可能需要使用摄像头进行视觉理解'" "$APP/Contents/Info.plist" 2>/dev/null || true
 
-# ── 出机清洗：主二进制 panic 路径里的构建机家目录（2026-11-12 终扫 638 处实锤）──
+# ── 出机清洗：MacOS 目录全部二进制的 panic 路径里的构建机家目录 ──
+#   （2026-11-12 终扫主程序 638 处实锤；2026-12-24 v1.5.32 实锤 ws_probe 等
+#   新增帮手二进制同样嵌 /Users/<构建机>/.cargo 路径——清洗与后面的全包
+#   扫描必须同一口径，来什么二进制洗什么，不能靠清单记名字）
 # 清洗表与备料步（package-local.sh）共用 packaging/stage_common.py 的同一份身份置换表
-/usr/bin/python3 packaging/stage_common.py scrub --path "$APP/Contents/MacOS/digital-life"
+SCRUB_PATHS=()
+for bin in "$APP"/Contents/MacOS/*; do
+    if [ -f "$bin" ] && [ -x "$bin" ] && file "$bin" | grep -q Mach-O; then
+        SCRUB_PATHS+=(--path "$bin")
+    fi
+done
+/usr/bin/python3 packaging/stage_common.py scrub "${SCRUB_PATHS[@]}"
 # 清洗后对整个 .app 再扫一遍（备料目录 + 主程序）：有残留就停，不进签名/封 DMG
 if /usr/bin/python3 packaging/stage_common.py residue --path "$APP"; then
     echo "  ✅ 整包零真名零路径"
