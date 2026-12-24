@@ -704,3 +704,33 @@ def test_composer_row_order_is_mic_vision_sec_attach():
     row = row[:row.index('<button id="sendBtn"')]
     order = [row.index(x) for x in ('<div id="micWrap"', '<button id="visionBtn" ', '<div id="secWrap"', '<button id="attBtn" ', '<input id="attInput"')]
     assert order == sorted(order), "底行顺序变了：%s" % order
+
+
+def test_settings_dialog_clears_rail_header_and_window_buttons():
+    """dl-r23：系统设置 / 配置指南的浮层——压暗的底和卡片都让开窗口控件区（zhp：「左上角的三个按钮覆盖出来了。。
+    而类似微信之类的就不会」）。红绿灯是壳画在页面之上的，网页里的压暗盖不住它；原先卡片按整窗居中、四周只留 14px，
+    窗口不大时顶到左上角：绿灯浮在卡片角上，卡片还切进图标栏。现在：
+      ① 压暗的底画在接「点外面」的 ::before 上，从图标栏右缘起铺——图标栏照常亮着、照常可点；
+      ② 卡片在图标栏以右、页眉下沿以下居中；页眉下沿不写死，打开时现量写进 --sys-top，下限 54（红绿灯住的那条顶带）。"""
+    html = _html()
+    assert "width:min(900px,calc(100vw - 28px))" not in html and "height:min(712px,calc(100vh - 28px))" not in html, \
+        "卡片又按整窗算了（会顶到红绿灯上）"
+    assert "#sysOverlay{background:rgb(35 31 25/.29)" not in html and "#sysOverlay{background:rgb(8 8 7/.51)}" not in html, \
+        "压暗又画回整窗了（图标栏会被压暗）"
+    ov = html[html.index("#sysOverlay{position:fixed;inset:0;z-index:35;"):]
+    ov = ov[:ov.index("}")]
+    assert "background:none" in ov and "--band:var(--sys-top,54px)" in ov and "padding:var(--band) 0 0 var(--rail-min)" in ov, ov
+    i = html.index("#sysOverlay::before{")
+    dim = html[i:html.index("}", i)]
+    assert "inset:0;left:var(--rail-min);pointer-events:auto;" in dim and "background:rgb(35 31 25/.29)" in dim, dim
+    assert 'body:not(.rail-min) #sysOverlay::before{left:var(--rail-full)}' in html
+    assert html.count("background:rgb(35 31 25/.29)") == 1 and html.count("background:rgb(8 8 7/.51)") == 1, \
+        "压暗的底只该有一处（再画一层就会盖到图标栏上）"
+    assert "width:min(900px,calc(100vw - var(--rail-min) - 28px))!important;height:min(712px,calc(100vh - var(--band) - 28px))!important;" in html
+    assert 'body:not(.rail-min) #sysOverlay>iframe{width:min(900px,calc(100vw - var(--rail-full) - 28px))!important}' in html
+    # 页眉下沿现量：三个打开入口都只摘 hidden，所以盯着 hidden 属性；窗口拖大拖小再量一遍
+    j = html.index("/* 卡片从页眉下沿起（dl-r23）")
+    place = html[j:html.index("\n})();\n", j)]
+    assert 'attributeFilter:["hidden"]' in place and 'window.addEventListener("resize",place);' in place, \
+        "页眉下沿那段没盯着 hidden / 没跟着窗口变化重量"
+    assert 'Math.ceil(Math.max(54,top))+"px"' in place and "(tabs&&!tabs.hidden)?tabs:row" in place
