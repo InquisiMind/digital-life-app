@@ -260,7 +260,7 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     ⑥ r13 的规矩不变：只有一张脸、裁头的那一刀钉在输入框上沿、整条绝对定位不占排版、减弱动效直接切。"""
     html = _html()
     band = html[html.index("function draw(now){"):html.index("  /* 「有输入」的来源")]   # 小人的逐帧画法：在 IIFE 里（有缩进），_fn_block 认不了
-    rig = html[html.index("/* ① 声带（dl-r13 / dl-r14）"):html.index("/* ② 字幕 / 显隐 / 模式字 */")]
+    rig = html[html.index("/* ① 声带（dl-r13 / dl-r14）"):html.index("/* ② 字幕 / 显隐 */")]
     assert "if(rev<=0||span<40||!wantUp){" in band, "没输入 = 没有线，只有小人：线只在它起着的时候有"
     # ② 起不起不看音量
     assert "const wantUp=typed||!!capText||busy||herVoice||now-sentAt<SENT_WAIT||now-lastWord<HOLD||now-lastHer<HER_HOLD;" in band, \
@@ -662,3 +662,20 @@ def test_kid_eye_enlarges_in_place_on_stir():
     assert (".dl-kid .eye.open circle{fill:currentColor;stroke:none;transition:transform 140ms ease;"
             "transform-box:fill-box;transform-origin:center}") in html, "眼珠的缩放原点要在圆心"
     assert ".dl-kid.stir .eye.open circle{transform:translateY(-.6px) scale(1.3)}" in html
+
+
+def test_composer_row_is_four_icons_only():
+    """dl-r20：输入框底下一行只留四个图标（收音状态 / 添加文件 / 视觉跟随 / 安全档位）。
+    发送键左边的「聆听中 / 静默聆听」小条、麦克风后面的模式小字、右上角的视觉跟随钮都删了；
+    安全档位只剩盾牌（档位名进悬停提示）；输入框边那只眼睛关着时必须是划线的那只。"""
+    html = _html()
+    assert 'id="asrChip"' not in html and "setAsrChip" not in html and "asrPulse" not in html
+    assert "dl-mode" not in html and "modeEl" not in html and "MODE_TXT" not in html
+    assert 'id="visionSw"' not in html and "visionSw" not in html
+    assert '$("visionBtn").addEventListener("click",toggleVision);' in html
+    assert '<span id="secPillTx">' not in html and "pcaret" not in html
+    assert "#secPill{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;" in html
+    assert 'pill.title="安全档位："+SEC_ZH[pol]+' in html
+    assert "#secPill svg{width:15px;height:15px;flex-shrink:0}" in html
+    # 视觉跟随的两只眼：没开藏睁眼那只、开了藏划线那只
+    assert "#visionBtn svg#visionBtnOn{display:none!important}" in html and "#visionBtn.on svg.icoff{display:none!important}" in html

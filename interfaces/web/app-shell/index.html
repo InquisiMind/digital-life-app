@@ -380,15 +380,8 @@ body.tauri-macos .sideTop{padding-left:78px}
 /* ── 活动状态=头部临时行（2026-11-10 zhp 四次定调"微信正在输入逻辑"：
    cSt 活动期显示"思考中/调用 xx/正在输入…"，活动消失即隐、无常驻件；
    悬浮胶囊三版全废（挡内容/语义错/丑）。── */
-/* ASR 状态 chip（输入行右侧，zhp 定位：右=ASR）── */
-#asrChip{display:none;align-items:center;gap:5px;font-size:11px;color:var(--muted);
-  padding:3px 10px;border-radius:999px;flex-shrink:0;
-  background:color-mix(in srgb,var(--acc) 9%,transparent);margin-right:2px}
-#asrChip.on{display:flex}
-@keyframes asrPulse{0%,100%{opacity:.4;transform:scale(.8)}50%{opacity:1;transform:scale(1.05)}}
-#asrChip i{width:6px;height:6px;border-radius:50%;background:var(--acc);animation:asrPulse 1.4s ease-in-out infinite}
-#asrChip.tx{color:color-mix(in srgb,var(--warn) 80%,var(--text))}
-#asrChip.tx i{background:var(--warn)}
+/* dl-r20（12-24 zhp：「输入框的右下角……也显示静默聆听。我觉得整块是否都可以删除去去了。因为他表达的状态在多个地方已经有显示了」）：
+   这里原有「聆听中 / 静默聆听 / 转写中」状态小条，整块删了——同一个状态，麦克风按钮的样子、名字旁的状态图标、声带里的小人都在表达 */
 .typing{display:inline-flex;gap:4px;padding:11px 14px}
 .typing i{width:6px;height:6px;border-radius:50%;background:var(--muted);animation:tp 1.2s ease-in-out infinite}
 .typing i:nth-child(2){animation-delay:.15s}
@@ -757,9 +750,8 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
   background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
 #attBtn:hover{color:var(--text);border-color:color-mix(in srgb,var(--acc) 40%,transparent)}
 #attBtn svg{width:15px;height:15px}
-/* visionBtn 视觉跟随输入框侧开关（2026-11-15 zhp「开关应该是和输入框这边的」）：
-   与 attBtn 同款 26px 圆形钮；缺省关=灰斜杠，开=主题色眼睛。右上角 visionSw
-   保留作状态显示，两钮同状态同写口（renderVisionSw 双刷）。 */
+/* visionBtn 视觉跟随开关（2026-11-15 zhp「开关应该是和输入框这边的」；dl-r20：视觉是输入的语义，
+   只留输入框边这一个，右上角那只删了）：与 attBtn 同款 26px 圆形钮；缺省关=灰斜杠，开=主题色眼睛。 */
 #visionBtn{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
   background:transparent;color:var(--muted);border:none;cursor:pointer;flex-shrink:0}
 #visionBtn:hover{color:var(--text)}
@@ -862,20 +854,18 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 /* 安全档位 pill + 上拉菜单（2026-11-06 zhp：参考 ZCode 输入框权限选择器范式——
    高频切换面放输入框旁，系统设置卡保留为管理面） */
 #secWrap{position:relative;display:flex;align-items:center;flex-shrink:0;margin-left:2px}
-/* ZCode 范式：档位=文字 pill 无底色，颜色即状态（zhp 2026-11-06 参考 ZCode 输入框） */
-#secPill{display:flex;align-items:center;gap:5px;height:28px;padding:0 6px;border-radius:8px;
-  background:transparent;color:#7fe0a8;border:none;
-  font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+/* dl-r20（12-24 zhp：「这里就四个图标。状态，添加文件，视觉跟随，安全设置」）：档位只剩盾牌图标，和「＋」同款的圆钮；
+   颜色仍是档位（自主绿 / 询问橙 / 锁紧红），档位名进悬停提示；悬停照旧弹档位菜单 */
+#secPill{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
+  background:transparent;color:#7fe0a8;border:none;cursor:pointer;flex-shrink:0}
 #secPill[data-pol="ask"]{color:#f0a35e}
 #secPill[data-pol="strict"]{color:#e57368}
-/* hover 只抬背景不动字色——档位颜色是状态语义（ask 橙/strict 红），hover 覆盖会吞掉它 */
-#secPill:hover{background:var(--surface2);border-color:color-mix(in srgb,var(--acc) 40%,transparent)}
-#secPill svg{width:14px;height:14px;flex-shrink:0}
-#secPill .pcaret{width:10px;height:10px;opacity:.6}
-#secPop{position:absolute;bottom:34px;left:0;z-index:60;display:none;flex-direction:column;gap:3px;
+#secPill:hover{background:var(--surface2)}
+#secPill svg{width:15px;height:15px;flex-shrink:0}
+#secPop{position:absolute;bottom:32px;left:0;z-index:60;display:none;flex-direction:column;gap:3px;
   background:var(--surface);border:1px solid var(--hairline);border-radius:12px;padding:5px;width:264px;
   box-shadow:0 8px 24px rgba(0,0,0,.45)}
-/* 贴脸+桥全覆盖：bottom 34（pill 高 28）=空隙 6px，桥 12px 无死隙——此前 44px 留 16px
+/* 贴脸+桥全覆盖：bottom 32（pill 高 26）=空隙 6px，桥 12px 无死隙——此前 44px 留 16px
    空隙只搭 10px 桥，壳里鼠标穿死隙 hover 断=菜单秒关永远点不到（zhp 2026-11-06） */
 #secPop::after{content:"";position:absolute;top:100%;left:0;right:0;height:12px}
 #secWrap:hover #secPop,#secWrap.open #secPop{display:flex}
@@ -975,14 +965,6 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 #ttsSw svg.icoff{display:none!important}
 #ttsSw.off #ttsSwOn{display:none!important}
 #ttsSw.off #ttsSwOff{display:block!important}
-/* visionSw 视觉跟随头部开关（2026-11-15 zhp「和声音一样」：与 ttsSw 同构——
-   一键图标按钮+斜杠态；缺省关=灰斜杠，开=主题色眼睛） */
-#visionSw{color:var(--muted)}
-#visionSw.on{color:var(--pri)}
-#visionSw svg{width:16px;height:16px}
-#visionSw svg.icoff{display:none!important}
-#visionSw.on #visionSwOn{display:block!important}
-#visionSw.on #visionSwOff{display:none!important}
 @keyframes actspin{to{transform:rotate(360deg)}}
 /* muteBtn 已删（2026-11-05 zhp：输入输出解耦后"关麦留会话"语义死亡——不收音走 micBtn 三态；
    "不让 TA 说话"是输出侧的事，走顶部喇叭开关）。
@@ -1259,7 +1241,7 @@ svg.ic{width:14px;height:14px}
         </div>
 
 <!-- 实例配置/执行过程一级按钮化（2026-11-06 zhp：不再藏进 ··· 菜单） -->
-<button class="hbtn" id="ttsSw" title="语音回复开关：关掉后 TA 只回文字不说话"><svg id="ttsSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5.5 5.5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg id="ttsSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg></button><button class="hbtn" id="visionSw" title="视觉跟随已关：需要 TA 持续盯屏干活时开启"><svg id="visionSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg id="visionSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line x1="22" y1="2" x2="2" y2="22"/></svg></button><button class="hbtn" id="btnDrawer" title="执行过程"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></button>
+<button class="hbtn" id="ttsSw" title="语音回复开关：关掉后 TA 只回文字不说话"><svg id="ttsSwOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5.5 5.5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg id="ttsSwOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg></button><button class="hbtn" id="btnDrawer" title="执行过程"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></button>
 <button class="hbtn" id="btnCfg" title="实例配置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg></button>
       </div>
       <div class="tabs" id="instTabs">
@@ -1352,8 +1334,6 @@ svg.ic{width:14px;height:14px}
         <div id="secWrap">
           <button id="secPill" title="安全档位：助手能自动做什么，由你定">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <span id="secPillTx">自主</span>
-            <svg class="pcaret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <div id="secPop">
             <div class="sphead">安全档位</div>
@@ -1364,7 +1344,6 @@ svg.ic{width:14px;height:14px}
           </div>
         </div>
         <span class="csp"></span>
-          <div id="asrChip" title="语音输入状态"><i></i><span>聆听中</span></div>
           <button id="sendBtn" title="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>
           </div>
         </div>
@@ -2392,7 +2371,7 @@ async function openGroupRoom(g){
   const it2=$("instTabs");if(it2)it2.hidden=true;   // 群房只管消息，实例 tab 行隐藏
   /* 右上角按钮语境化（2026-11-09 zhp：群房里语音开关/执行过程抽屉无意义，
      齿轮=群设置）——离开群房在 switchInstance 恢复 */
-  {const t1=$("ttsSw");if(t1)t1.hidden=true;const v1=$("visionSw");if(v1)v1.hidden=true;const v2=$("visionBtn");if(v2)v2.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
+  {const t1=$("ttsSw");if(t1)t1.hidden=true;const v2=$("visionBtn");if(v2)v2.hidden=true;const d1=$("btnDrawer");if(d1)d1.hidden=true;}
   {const c1=$("btnCfg");if(c1)c1.title="群设置";}
   if(running)setStatus("群房间是视图——语音仍绑定当前实例",false);
   await tickGrp();   // 立即拉一次，不等 3s 轮询
@@ -2540,7 +2519,7 @@ async function traceToExperience(senderName, tsMs, msgText){
 async function switchInstance(it){
   const wasGroup=!!selGroup;   // 先记离开前是否群房（2026-11-09 zhp"小满对话出现群里内容"根因：同实例早退不清群房残影）
   if(wasGroup){   // 离开群房：恢复右上角实例语义按钮（群房时隐藏的三个）
-    {const t1=$("ttsSw");if(t1)t1.hidden=false;const v1=$("visionSw");if(v1)v1.hidden=false;const v2=$("visionBtn");if(v2)v2.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
+    {const t1=$("ttsSw");if(t1)t1.hidden=false;const v2=$("visionBtn");if(v2)v2.hidden=false;const d1=$("btnDrawer");if(d1)d1.hidden=false;}
     {const c1=$("btnCfg");if(c1)c1.title="实例配置";}
   }
   setSelGroup(null);   // 离开群房间视图（高亮即时投影，不依赖后续 fetch）
@@ -4612,18 +4591,6 @@ async function vpAnnotateNew(el,pop){
     } else toast(d.reason||"新建失败");
   }catch(e){toast("新建失败");}
 }
-/* ASR 状态 chip（输入行右侧）：listen=聆听中 / tx=转写中 / null=隐藏 */
-let _asrChipT=null;
-function setAsrChip(mode){
-  const c=$("asrChip");
-  if(!mode){c.classList.remove("on");return;}
-  c.classList.add("on");c.classList.toggle("tx",mode==="tx");
-  // 文案感知静默态（2026-11-11 zhp"还没静默"误导根因）：静默期 chip 不能
-  // 和对话态同词——"聆听中"挂在输入框旁最显眼，盖过耳朵 orb/紫 pill
-  c.querySelector("span").textContent=mode==="tx"?"转写中":(_silentOn?"静默聆听":"聆听中");
-  if(_asrChipT){clearTimeout(_asrChipT);_asrChipT=null;}
-  if(mode==="tx")_asrChipT=setTimeout(()=>setAsrChip("listen"),1600);   // 转写停 1.6s 回聆听态
-}
 let curReply=null,replyFullSet=false;   // agent_reply 全文已上屏标记（tts_segment 分段播不再拼，根治全文+分段双重拼接）
 /* 单显示源（2026-11-09 zhp 定模型）：气泡文本唯一活源=reply_delta（模型输出
    内容句子边界，与 TTS 入队同边界同源）+ agent_reply（express 全文收拢）；
@@ -4887,7 +4854,6 @@ function setSilentUI(on,kws,persist){
   setVoiceStatePill();
   syncRecPopChecks();   // 浮窗开着也即时跟手（原地类切换不闪烁，重建才需要避让 hover）
   persistVoiceMode();
-  if(!$("asrChip").classList.contains("tx"))setAsrChip("listen");   // 静默翻转同步 chip 文案（tx 态由 1.6s 定时器自然带回）
 }
 /* agent 活动态徽标（zhp 2026-11-05）：思考/工具调用/处理中实时显示——一眼知道没卡住。
    spinning=true 时头像呼吸光环+徽标转点；null=清除回空闲 */
@@ -4953,7 +4919,7 @@ function voiceEvForView(m){
 /* 会话在跑（握手到达 / 补握手）→ 页面进入"会话中"。hello 与补握手共用同一段：
    running 只在这里置真——投影靠它决定 out 行由谁画（tickHist），收音徽标/菜单勾选也看它。 */
 function onSessionAlive(){
-  running=true;ttsFrames=0;_restSeen=false;setBusyAnim(false);setActLine(null,false);renderLivePill("");reconnN=0;setVoiceStatePill();veStart();setAsrChip("listen");   // 声浪生命体启动（壳模式无 Analyser，用转写活动驱动）
+  running=true;ttsFrames=0;_restSeen=false;setBusyAnim(false);setActLine(null,false);renderLivePill("");reconnN=0;setVoiceStatePill();veStart();   // 声浪生命体启动（壳模式无 Analyser，用转写活动驱动）
   _pendingSilent=false;_pendingPersist=false;   /* 意图已随握手 mode= 交给引擎建立即生效（2026-11-09 根修）；此前 hello 后再发 set_silent 指令=引擎自动值守覆盖用户点击的两段式竞态 */
   setMicMuted(micMuted);setMic(true);
 }
@@ -4961,12 +4927,12 @@ function dispatchVoiceEvent(m){
 _wsLiveAt=Date.now();   // 入站事件活水位（ws 分支判活用，2026-11-08 接线）：半开僵尸 ws 的 readyState 恒 OPEN 不可信
 switch(m.type){
   case "hello":onSessionAlive();break;   // 静默期演示默认关；服务端有 silent 事件时再点亮收集态
-  case "partial":{renderLivePill(m.text||"");veKick();setAsrChip("tx");   // 壳模式声浪源：转写在流动=有声音进来
+  case "partial":{renderLivePill(m.text||"");veKick();   // 壳模式声浪源：转写在流动=有声音进来
     $("stListen").querySelector(".st").textContent="对话 · 已发 0 段";
     $("stLText2").textContent=m.text||"";
     if(!curTurn&&m.text)turnInput(m.text,"语音·转写中");
     break;}
-  case "sentence":{renderLivePill("");setAsrChip("listen");break;}   // 这段话已投递（断句判断通过、通道与事件已写入；先于 event_sent 到）：胶囊清空。定稿到达时不再单独下发
+  case "sentence":{renderLivePill("");break;}   // 这段话已投递（断句判断通过、通道与事件已写入；先于 event_sent 到）：胶囊清空。定稿到达时不再单独下发
   case "event_sent":{
     /* 占位名两代措辞都算「未识别」（新「说话人」/存量「未知说话人」）——占位不是身份 */
     const speaker=m.speaker||"";
@@ -5251,7 +5217,7 @@ function endSession(sendStop,keepSilent){
     try{if(ws)ws.close();}catch(_){}
     ws=null;stopCapture();stopAllAudio();
   }
-  closeReply();renderLivePill("");_restSeen=false;setBusyAnim(false);setAsrChip(null);
+  closeReply();renderLivePill("");_restSeen=false;setBusyAnim(false);
   setMic(false);$("stripZone").hidden=true;renderInstances();
   setActLine(null,false);setVoiceStatePill();
 }
@@ -5367,7 +5333,7 @@ function setSecPill(pol){
   pol=SEC_ZH[pol]?pol:"loose";
   const pill=$("secPill");
   pill.dataset.pol=pol;
-  $("secPillTx").textContent=SEC_ZH[pol];
+  pill.title="安全档位："+SEC_ZH[pol]+" · 助手能自动做什么，由你定";
   document.querySelectorAll("#secPop .rpop").forEach(b=>b.classList.toggle("cur",b.dataset.pol===pol));
 }
 async function loadSecPolicy(){
@@ -5471,7 +5437,7 @@ async function loadVisionSw(){
   renderVisionSw();
 }
 function renderVisionSw(){
-  for(const id of ["visionSw","visionBtn"]){
+  for(const id of ["visionBtn"]){
     const b=$(id);if(!b)continue;
     b.classList.toggle("on",_visionOn);
     b.title=_visionOn
@@ -5490,7 +5456,6 @@ async function toggleVision(){
     toast(_visionOn?"视觉跟随已开 · TA 每轮自动看屏幕（仅视觉脑子注入）":"视觉跟随已关");
   }catch(_){toast("设置失败：网络错误");}
 }
-$("visionSw").addEventListener("click",toggleVision);
 $("visionBtn").addEventListener("click",toggleVision);
 /* 浮窗交互终稿（zhp 2026-11-05：悬浮出现、移开消失）——
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
@@ -8563,10 +8528,8 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 #micBtn.run.sil{transform:none!important}
 /* 原 #livePill 降级成纯字幕源：本体不显示（文字搬到 .dl-cap，由脚本同步） */
 #livePill{display:none!important}
-/* 模式小字：跟在麦克风后面（原型：🎤 聆听 ˄），点它弹收音菜单（对话/聆听/值守/静音） */
-.dl-mode{font-size:11.5px;color:var(--sub);padding:0 6px 0 2px;cursor:pointer;white-space:nowrap;user-select:none;display:inline-flex;align-items:center;gap:3px}
-.dl-mode::after{content:"";width:6px;height:6px;border-right:1.3px solid currentColor;border-bottom:1.3px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.7}
-.dl-mode:hover{color:var(--text)}
+/* dl-r20（12-24 zhp：「……右侧的待机和他的下拉图标，我觉得是多余的。他就只显示图标即可，不需要显示文字」）：
+   麦克风后面原有模式小字「对话 / 聆听 / 待机 ⌄」，删了——收音状态只看麦克风按钮自己的图标，悬停它照旧弹收音菜单 */
 
 /* ── 抽屉：按需浮在纸上的一页 ── */
 #drawer{background:var(--surface);border-left:1px solid var(--hairline);transition:transform var(--dur-2) var(--ease)}
@@ -8906,10 +8869,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     }).observe(actEl,{childList:true,characterData:true,subtree:true});
   }
 
-  /* ② 字幕 / 显隐 / 模式字 */
-  const modeEl=document.createElement("span");modeEl.className="dl-mode";
-  const crow=footer.querySelector(".crow"),micBox=mic&&(mic.closest("#micWrap")||mic);if(crow&&micBox)crow.insertBefore(modeEl,micBox.nextSibling);   // 麦克风后面：[🎤 对话 ˄]
-  const MODE_TXT={run:"对话",sil:"值守",mute:"静音"};
+  /* ② 字幕 / 显隐 */
   let bandOn=false;
   function sync(){
     const on=mic.classList.contains("run")&&!mic.classList.contains("mute");
@@ -8923,13 +8883,11 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     else if(mic.classList.contains("sil"))mode="值守";
     // 字幕只来自你正在说的话（zhp：「要知道它跟我说的字是不一样的」），落在线上方；模式交给小人——眼睛、呼吸跟着换
     band.dataset.mode=mode;rig.setCaption((pill.querySelector(".lvt")||{}).textContent||"");
-    modeEl.textContent=mic.classList.contains("run")?mode:"未开启";
     band.dataset.listen=mode==="聆听"?"1":"0";
   }
   new MutationObserver(sync).observe(pill,{attributes:true,childList:true,subtree:true,characterData:true,attributeFilter:["class"]});
   if(mic)new MutationObserver(sync).observe(mic,{attributes:true,attributeFilter:["class"]});
   if(badge)new MutationObserver(sync).observe(badge,{childList:true,subtree:true,characterData:true});
-  modeEl.addEventListener("click",()=>{try{mic&&mic.click();}catch(_){/* 菜单由原逻辑管 */}});
   sync();
 
   /* ③ 侧栏：默认收成 60px 图标栏（localStorage 记忆）；点开关在「图标栏 / 展开」之间切——不悬停展开（12-23 晚 zhp） */
