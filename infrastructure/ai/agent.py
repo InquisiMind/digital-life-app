@@ -142,6 +142,67 @@ _DUMP_WRITER: list = [None]          # [Thread]，懒起
 _DUMP_WRITER_LOCK = threading.Lock()
 
 
+# dump 里的内联二进制只留引用（2026-12-24 zhp「图片不应该占空间」）。图在
+# payload 里是 base64 正文，一张全分辨率截图的数据 URL 一百多万字符；真机实测
+# llm_payload_dumps 200MB 里 55MB（27%）是这坨 base64。dump 是事后溯因用的，
+# 没有谁从 dump 里取图看（查看器只展示树），真图在附件账本里——所以写盘前把
+# 字节换成一行引用：原字节数 + 原字节 sha256（可直接对 attachments 账本的
+# sha256 列）。发给模型的 payload 一个字节不动。
+_DATA_URL_RE = re.compile(r"^data:([A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+);base64,(.+)$", re.S)
+
+
+def _inline_bytes_ref(b64: str) -> str:
+    """base64 正文 → 一行引用（原字节数 + 原字节 sha256）；解不开就只报字符数。"""
+    import base64 as _b64
+
+    try:
+        raw = _b64.b64decode(b64, validate=False)
+        digest = hashlib.sha256(raw).hexdigest()
+    except Exception:
+        return f"[omitted {len(b64)} base64 chars]"
+    return f"[omitted {len(raw)} bytes sha256={digest}]"
+
+
+def _strip_inline_bytes(obj: Any) -> Any:
+    """把内联 base64（OpenAI 式 data URL / anthropic 式 base64 source）换成引用。
+
+    只复制「有改动的那条路径」上的容器，其余原样引用；一处都没有就返回原对象。
+    遍历先取快照（list(...)）：这是在后台线程里走主线程还在用的对象，主线程
+    这会儿可能正往某条消息里删键，直接迭代会炸。
+    """
+    if isinstance(obj, dict):
+        items = list(obj.items())
+        is_b64_source = obj.get("type") == "base64"
+        media = str(obj.get("media_type") or "")
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in items:
+            if isinstance(v, str) and v.startswith("data:"):
+                m = _DATA_URL_RE.match(v)
+                if m and not m.group(2).startswith("[omitted"):   # 已是引用→幂等
+                    v = f"data:{m.group(1)};base64,{_inline_bytes_ref(m.group(2))}"
+                    changed = True
+            elif (is_b64_source and k == "data" and isinstance(v, str)
+                  and media.startswith("image/") and not v.startswith("[omitted")):
+                v = _inline_bytes_ref(v)
+                changed = True
+            else:
+                nv = _strip_inline_bytes(v)
+                changed = changed or nv is not v
+                v = nv
+            out[k] = v
+        return out if changed else obj
+    if isinstance(obj, list):
+        out_l: list[Any] = []
+        changed = False
+        for v in list(obj):
+            nv = _strip_inline_bytes(v)
+            changed = changed or nv is not v
+            out_l.append(nv)
+        return out_l if changed else obj
+    return obj
+
+
 def _dump_writer_loop() -> None:
     while True:
         job = _DUMP_Q.get()
@@ -151,7 +212,8 @@ def _dump_writer_loop() -> None:
             path, obj, prune_dir, max_age_s, max_mb = job
             try:
                 path.write_text(
-                    json.dumps(obj, ensure_ascii=False, indent=2, default=str),
+                    json.dumps(_strip_inline_bytes(obj), ensure_ascii=False,
+                               indent=2, default=str),
                     encoding="utf-8",
                 )
             except Exception:
@@ -650,6 +712,11 @@ class AIAgent:
         # 不清账（重试流重发同前缀 → dedup 跳过 → 只念新尾巴）。
         self._voice_spoken_text = ""
         self._voice_msg_spoke_any = False
+        # 提示层（round_note）去重账本：**按整个唤醒**一份（2026-12-24 根修）。
+        # 旧实现把 set 建在 _consume_human_events 里=每次调用一份，于是同一段
+        # 提示会随每次中途投递再贴一遍（09:15 实况：同一段提示在同一份 payload
+        # 第 31/40/62 条各一份）。
+        self._wake_seen_notes: set[str] = set()
         # 每个 wake 推进一次段号。设计语义：segment_index = wake 序号，单调递增。
         # 同一 wake 内的所有消息（system/user/assistant/tool/sys_tool 注入）共享同一段号。
         # 这是新段启始的唯一入口；append_message 自身不自增。
@@ -1974,6 +2041,10 @@ class AIAgent:
         # 不支持的图走原 sense_image 提示兜底，两路互斥不重复。
         with self._stage("inline_img"):
             self._apply_inline_images(payload)
+        # ── 图片不常驻（2026-12-24 zhp「画面只有实时有用，没有视觉残留」）──
+        # 只留最近 N 张真图，更早的换文字占位（带 vision_id 可重看）。
+        with self._stage("img_retire"):
+            self._retire_old_images(payload)
         # ── 视觉跟随（2026-11-14 zhp：源与模式解耦）──────────────────────
         # 模式开 + 脑子具备视觉 → 源（desktop/摄像头…）的当前帧贴到消息末尾。
         # wire 层临时 user 消息不落库：每轮都是注入时刻抓的当下帧（即时性），
@@ -2876,8 +2947,9 @@ class AIAgent:
     # （sense_image 按 id 重看）。看得见与每轮重发字节解耦。
     # 这条闸只属于「历史里真堆图」的图片：随消息图片会随对话留在上下文里，
     # 不封顶就无限堆积。跟随帧是另一条路（_apply_follow_frame）：逐请求
-    # 临时注入、不进历史，永远只带最新一张，堆积不存在，轮次上限对它
-    # 只会误伤长任务，故不适用（2026-12-10 实弹证伪）。
+    # 临时注入、不进历史——单图模式带最新一张，多帧模式一条消息里带最近 N 帧
+    # （2026-12-24），都不会越积越多，轮次上限对它只会误伤长任务，故不适用
+    # （2026-12-10 实弹证伪）。
     VISION_KEEP_TOOL_ROUNDS = 3
 
     def _vision_over_cap(self, payload: dict[str, Any]) -> bool:
@@ -2900,7 +2972,10 @@ class AIAgent:
         单 wake 连发 8 call、单 call 40 万 token 的实案即此形态。跟随画面
         只有"与人交互"才需要看。
         不设轮次上限（2026-12-10 语义修正）：跟随帧是逐请求临时注入、
-        不进历史，上下文里永远只有「此刻最新一张」，堆积风险不存在——
+        不进历史，上下文里每一轮只有「这一枪的帧」（单图=此刻最新一张；
+        vision.follow_frames>1 时=最近 N 帧排在同一条消息里，2026-12-24
+        zhp「决定它是单图片还是放视频帧」——多帧由 desktopctl 的滚动采集
+        一直在拍，这里照样只取现成、不等），堆积风险不存在——
         轮次封顶对它只会误伤长任务（前置对话把预算烧光，正事一张图
         都没见过）。轮次上限只属于历史里真堆图的那条路
         （_apply_inline_images 随消息图片）。"""
@@ -3027,12 +3102,67 @@ class AIAgent:
                 return
         logger.debug("inline images: 未定位到 wake prompt 消息，跳过")
 
+    # ── 图片不常驻（2026-12-24 zhp「画面只有实时有用，没有视觉残留」）──────
+    # 图在 payload 里是 base64 正文，历史里留几张就每轮重发几张（09:15 实案：
+    # 9 张截图同时在上下文里，每轮白烧带宽和 token）。人看图也只有实时意义，
+    # 我们就不是多模态录音机：**只留最近 N 张真图**，更早的原地换成一行动
+    # 文字占位（带 vision_id，需要重看就 sense_image 按 id 取回）。DB 不动，
+    # 只改这一份 payload——历史原文里图还在，模型显式要看时调得回来。
+    MAX_LIVE_IMAGES = 2
+
+    def _retire_old_images(self, payload: dict[str, Any]) -> None:
+        """把除最近 MAX_LIVE_IMAGES 张之外的图换成文字占位（就地改 payload）。
+
+        占位文本保留两条信息：①这张图是什么（附件名/来源）；②怎么再看
+        （vision_id → sense_image(attachment_id)）。图多时逐张列一行，不合并
+        （合并后模型分不清是哪一张，重看时会抓错）。
+        """
+        msgs = payload.get("messages") or []
+        # 先数出所有带图消息的位置（按出现顺序=时间顺序）
+        holders: list[int] = []
+        for i, m in enumerate(msgs):
+            c = m.get("content")
+            if isinstance(c, list) and any(
+                isinstance(p, dict) and p.get("type") == "image_url" for p in c
+            ):
+                holders.append(i)
+        if len(holders) <= self.MAX_LIVE_IMAGES:
+            return
+        retired = holders[: len(holders) - self.MAX_LIVE_IMAGES]
+        total = 0
+        for idx in retired:
+            m = msgs[idx]
+            parts = m.get("content") or []
+            texts = []
+            n_img = 0
+            for p in parts:
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    n_img += 1
+                else:
+                    texts.append(str((p or {}).get("text") or "") if isinstance(p, dict) else str(p))
+            base_text = "".join(texts).strip()
+            ids = [str(x) for x in (m.get("_img_ids") or []) if str(x)]
+            if ids:
+                how = "、".join(f"vision_id={v}" for v in ids) + "（调 sense_image 重看）"
+            else:
+                how = "需要重看调 sense_image"
+            note = (f"（画面已收起：这条消息里的 {n_img} 张图不在上下文里了，"
+                    f"{how}）")
+            m["content"] = (base_text + "\n" + note).strip() if base_text else note
+            m.pop("_img_ids", None)
+            total += n_img
+        if total:
+            logger.info("inline images: 收起 %d 张旧图（保留最近 %d 张真图）",
+                        total, self.MAX_LIVE_IMAGES)
+
     def _dump_llm_payload(self, payload: dict[str, Any]) -> None:
         """真实发给 LLM 的字面 payload，在 HTTP POST 之前写一份完整 JSON。
 
         区别于 _dump_llm_input（调用在 _chat 之前、缺 signalled_events/entity_recall
         注入、缺 provider custom payload）—— 这一份是 **HTTP 字节流的 JSON 包装**。
         任何关于"模型为什么这样做"的问题都能从这份 dump 完整溯因——无需考古重建。
+        例外是内联图片/二进制：只落一行引用（字节数 + sha256，见
+        _strip_inline_bytes），真图在附件账本里——2026-12-24 zhp「图片不应该占空间」。
 
         保留策略：12 小时（半天），覆盖"出问题后再回看"的常态窗口。
         半天 = ~10-15 wake × 每个 wake 数十 LLM call = 数千 dump 文件，单文件 ~200KB，
@@ -3096,7 +3226,7 @@ class AIAgent:
             "model": "glm-5.2",
             "call_seq": 2,                # 本 session 第几次 LLM call
             "timestamp": "...",
-            "messages": [...]             # 字面 LLM input（含 reasoning 注入）
+            "messages": [...]             # 字面 LLM input（含 reasoning 注入；内联图片只留引用）
           }
 
         清理策略：含 2 天内的 dump（最近 ~48h），更老的自动删除。每次写新文件
@@ -3278,13 +3408,18 @@ class AIAgent:
         return self._compact_messages(system_msgs + compressed)
 
     def _get_compression_threshold(self) -> int:
-        """从配置读取压缩阈值，默认 76K tokens。"""
+        """压缩阈值（输入 token 总量，含系统提示与工具说明这个硬成本）。
+
+        2026-12-24 zhp：原值 76800（注释按「128K 窗口的 60%」估的）扣掉系统
+        提示+工具说明≈1.4 万后只剩 6.3 万给历史，偏小。实测本机模型
+        （deepseek-v4.1-flash-1214 @ 百炼 tokenplan）真实能收 26.7 万 token 的
+        输入（HTTP 200，usage.prompt_tokens=266707），18 万留足安全边。"""
         try:
             import os
-            threshold = int(os.environ.get("COMPRESSION_TOKEN_THRESHOLD", "76800"))
+            threshold = int(os.environ.get("COMPRESSION_TOKEN_THRESHOLD", "180000"))
             return threshold
         except Exception:
-            return 76800
+            return 180000
 
     # ── tool 上下文压缩（与 _maybe_compress_messages 互补的另一层）──────────
     # _maybe_compress_messages 处理「整 segment 范围」的叙事化（用 narrative_xxx
@@ -3754,17 +3889,44 @@ class AIAgent:
     _WAKE_DIGEST_ROW_CLAMP = 400         # 生成原料逐行截断
     _WAKE_DIGEST_PROMPT_CLAMP = 100_000  # 生成原料总字符钳制（保生成调用可进上下文）
 
+    # 一张图按多少 token 估（2026-12-24 用真机 usage 反推校准）。
+    # 真机实测（1024x663 JPEG，140KB）：9 张图 真实 prompt_tokens 29211、
+    # 纯文字估 22766 → 图占 6445，即每张 ≈716 token；另一批 8 张反推
+    # 1208~1302。取 1000 作中位口径（略偏保守，宁可早触发压缩）。
+    _IMAGE_TOKEN_EST = 1000
+
     def _est_tokens(self, rows: list[dict[str, Any]]) -> int:
         """token 估算：中文为主 ~1.5-1.6 chars/token，英文 ~4——/1.8 保守口径，
         确保该压缩时能真正触发。**含 args**：tool_calls 的 JSON（id/name/
         arguments 线格式）真实进 payload，旧口径漏计 ≈38%（2026-12-08
-        实测 230 行调用 ≈4.3万字符）——预算数学必须算它。"""
+        实测 230 行调用 ≈4.3万字符）——预算数学必须算它。
+
+        **图片不数字符**（2026-12-24 根修）。旧口径对 content parts 直接
+        `str(...)` 再数长度——base64 的 `data:image/jpeg;base64,/9j/4AAQ…`
+        被当正文数字符：一张 1024x663 截图 base64 ≈19 万字符 → 折 8.6 万
+        token，而模型实际只按 ≈1000 token 计（虚高 80~90 倍）。后果：一挂
+        截图就每轮判「超预算」→ 兜底阀把历史砍到 50 条，流水/经历流/待办
+        面板全被剃掉（2026-12-24 09:19 实案：51 条 = 系统提示 + 50）。
+        现在图片按张计固定值，正文仍按字数。
+        """
         total = 0
+        images = 0
         for m in rows:
-            total += len(str(m.get("content") or ""))
+            content = m.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        total += len(str(part))
+                        continue
+                    if part.get("type") == "image_url":
+                        images += 1
+                    else:
+                        total += len(str(part.get("text") or ""))
+            else:
+                total += len(str(content or ""))
             if m.get("tool_calls"):
                 total += len(json.dumps(m["tool_calls"], ensure_ascii=False))
-        return int(total / 1.8)
+        return int(total / 1.8) + images * self._IMAGE_TOKEN_EST
 
     def _refold_watermark(self, var_limit: int) -> int:
         """替换水位（两水位之 B）：可压部分超过它且纪要覆盖点已落后 → 重生成。
@@ -4525,6 +4687,10 @@ class AIAgent:
         群模板含 ``群：{chat_name}（{chat_id}）``——模型既能判断回复路径、也能
         正确附带发送上下文。
 
+        提示层去重（2026-12-24 根修）：``_wake_seen_notes`` 挂在实例上、唤醒开始
+        时清空——同一段提示在**整个唤醒**内只贴一次。旧实现每次调用新建 set，
+        连续几句语音各是独立事件、分次投递，同一提示就贴了三四遍。
+
         投递语义（2026-09-21 #124 双投事故重构，write-then-show）：
         "模型看到" 的入口（append 进 live 上下文）放在持久化成功之后——
         优先走 ``session_db.append_message_with_consume`` 同文件单事务
@@ -4534,7 +4700,10 @@ class AIAgent:
         返回投递失败的事件列表，调用方只标记成功者。
         """
         failed: list[dict] = []
-        seen_notes: set[str] = set()  # 同一轮注入内同类型提示去重（zhp 双通道拍板）
+        # 提示去重账本按整个唤醒一份（懒建：测试替身/旧实例没有这个字段）
+        _notes_seen = getattr(self, "_wake_seen_notes", None)
+        if _notes_seen is None:
+            _notes_seen = self._wake_seen_notes = set()
 
         for ev in events:
             eid = ev.get("event_id")
@@ -4616,6 +4785,16 @@ class AIAgent:
                 failed.append(ev)
                 continue
 
+            # 中途投递先刷新对话流水（2026-12-24 zhp）。
+            # 流水是「唤醒那一刻」画的快照；他后面又在会话中途说一句，旧实现
+            # 只把这句话追加进去、**从不重画流水**——她上下文里还是几分钟前
+            # 那一版（09:15 实况：会话中途注入三条，流水块一直是唤醒开头那份）。
+            # 这里原地替换成最新一块：永远只有一块、永远最新、仍然贴在这条
+            # 事件正上方（先刷流水、再 append 事件消息）。
+            _refresh_chat_stream_block(
+                messages, payload.get("chat_id") or "",
+                getattr(self, "session_id", None))
+
             # 事务已提交 → 消息必然持久化且事件必然消费，append live 上下文。
             # 2026-11-14 注入形态收敛：单条 user 消息（历史上是 sys_tool 对）。
             # 带本地图的事件（screen_frame）图 parts 直接并进这条消息——图不能
@@ -4641,6 +4820,15 @@ class AIAgent:
                         session_id=self.session_id, note=f"event #{eid}")
                     user_msg["content"] = [
                         {"type": "text", "text": content}, *img_msg["content"]]
+                    # 记下这些图的可召回 id（出上下文后要能 sense_image 重看）
+                    try:
+                        from infrastructure.ai.vision_inline import vision_id_for
+                        _ids = [v for v in (vision_id_for(a) for a in
+                                            (payload.get("attachments") or [])) if v]
+                        if _ids:
+                            user_msg["_img_ids"] = _ids
+                    except Exception:
+                        pass
                     logger.info(
                         "inline images: %d part 直传（screen_frame 注入，model=%s）",
                         len(img_msg["content"]), self.model)
@@ -4653,8 +4841,13 @@ class AIAgent:
             except Exception:
                 _ev_note = ""
             messages.append(user_msg)
-            if _ev_note and _ev_note not in seen_notes:
-                seen_notes.add(_ev_note)
+            # 提示层去重**按整个唤醒**（2026-12-24 根修）。
+            # 旧实现这集合是「每次 _consume_human_events 一个新 set」——他连着
+            # 说两三句时每句是独立事件、分几次投递，同一段提示就被贴三遍
+            # （09:15 实案：同一段 220 字提示在同一份 payload 里出现在第
+            # 31/40/62 条）。改成挂在实例上、唤醒开始时清空。
+            if _ev_note and _ev_note not in _notes_seen:
+                _notes_seen.add(_ev_note)
                 # 提示层独立 sys 块（同 wake 路径）：跟在各自事件消息之后
                 self._attach_round_note(messages, _ev_note)
             if self.audit_ctx is not None:
@@ -4665,6 +4858,10 @@ class AIAgent:
 
         return failed
 
+    def _refresh_chat_stream(self, messages: list[dict[str, Any]],
+                             chat_id: str) -> None:
+        """会话中途投递时重画对话流水块（兼容入口，实现见模块级函数）。"""
+        _refresh_chat_stream_block(messages, chat_id, self.session_id)
 
     def _notify_manual_events(self, events: list[dict], messages: list[dict[str, Any]]) -> None:
         """Notify about non-message events as tool result (no auto-consume)."""
@@ -5377,6 +5574,46 @@ def _sanitize_payload_messages(messages: list[dict[str, Any]]) -> None:
             "(assistant without tool result — DS would 400)",
             dropped_calls,
         )
+
+
+def _refresh_chat_stream_block(messages: list[dict[str, Any]],
+                              chat_id: str,
+                              session_id: str | None = None) -> None:
+    """会话中途投递时重画对话流水块（2026-12-24 zhp「中途也要更新」）。
+
+    - 块在 messages 里**原地替换**（找 `_sys_tool == "chat_stream"` 那条 user
+      行）→ 永远只有一块、位置不变；
+    - 没有旧块就贴到当前尾部（紧跟其后 append 的就是这条新事件 = 贴在正上方）；
+    - 本次事件那句这次还没 append，所以不排它——排重靠与历史行比对，
+      下一轮刷新自然收敛；
+    - 任何失败静默（流水是增强，不能破投递）。
+
+    模块级函数（不是实例方法）：测试替身 `_FakeAgent` 直接借真实现调用，
+    不需要补齐实例属性。
+    """
+    cid = (chat_id or "").strip()
+    if not cid:
+        return
+    try:
+        from domain.lifecycle.chat_stream import is_voice_chat, render_stream_text
+
+        if not is_voice_chat(cid) and not cid.startswith(("oc_", "ou_")):
+            return      # 只给真对话通道刷（系统通道/工具地址不刷）
+        body = render_stream_text(cid, session_id)
+    except Exception:
+        logger.debug("mid-session chat_stream render failed", exc_info=True)
+        return
+    if not body:
+        return
+    for i, m in enumerate(messages):
+        if m.get("role") == "user" and m.get("_sys_tool") == "chat_stream":
+            messages[i] = {"role": "user", "content": body,
+                           "_sys_tool": "chat_stream"}
+            logger.info("mid-session chat_stream refreshed in place (chat=%s)",
+                        cid[:16])
+            return
+    messages.append({"role": "user", "content": body, "_sys_tool": "chat_stream"})
+    logger.info("mid-session chat_stream appended (chat=%s)", cid[:16])
 
 
 def _round_note_content(note_block: str | None) -> str:

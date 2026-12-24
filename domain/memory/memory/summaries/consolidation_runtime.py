@@ -2136,14 +2136,6 @@ def record_session_digest(session_db: Any, session_id: str) -> Optional[Dict[str
     return digest_data
 
 
-def _load_review_watermark(db: sqlite.Connection, session_id: str) -> Optional[float]:
-    row = db.execute(
-        "SELECT ended_at FROM consolidation_review WHERE session_id=?",
-        (session_id,),
-    ).fetchone()
-    return float(row["ended_at"]) if row else None
-
-
 def _save_review_watermark(db: sqlite.Connection, session_id: str, ended_at: float) -> None:
     db.execute(
         "INSERT OR REPLACE INTO consolidation_review (session_id, ended_at, reviewed_at) "

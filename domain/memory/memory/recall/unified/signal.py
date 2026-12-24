@@ -92,6 +92,19 @@ _RETIRED_TEMPLATES: tuple[tuple[str, str], ...] = (
         "{spoken_delay_block}\n{_merged_texts_block}\n{attachments_block}",
         "group_message",
     ),
+    # perception_signal 上一代（~2026-12-24，头行带「（点名/对话延续）」；
+    # zhp 把这套措辞定为出厂新标准时换的，存量会话里全是旧头行）
+    (
+        "👁️ 语音消息（点名/对话延续）。\n我的听觉信号：{transcript}\n{_merged_texts_block}",
+        "perception_signal",
+    ),
+    # instance_restarted 上一代（~2026-12-24，去掉「（不是我的错误）。原对话
+    # 历史已接续加载。」）
+    (
+        "⏸️→▶️ 系统重启打断了我上一个工作段（不是我的错误）。原对话历史已接续加载。\n"
+        "打断时距最后一次动作：{turn_age_s} 秒（中断时刻：{interrupted_at}）",
+        "instance_restarted",
+    ),
 )
 
 # ── 模板历史落盘（2026-12-11 zhp 问"改措辞会不会剥不掉"的第二层）──

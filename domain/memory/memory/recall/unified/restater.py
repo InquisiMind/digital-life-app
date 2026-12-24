@@ -142,12 +142,6 @@ def _parse_features_block(text: str) -> dict | None:
         return None
 
 
-def _extract_note(text: str) -> str | None:
-    """兼容旧接口：只取笔记正文（不分类）。"""
-    _kind, note = _parse_reply(text)
-    return note
-
-
 def add_restatement_experience(text: str, *, features: dict | None = None) -> dict:
     """经历类复述入库：phase=experience、source=restate、短期层。
 

@@ -259,56 +259,6 @@ def _speech_atom(api: List[dict], i: int) -> Optional[List[int]]:
     return atom
 
 
-def _segment_speech_digest(segment: List[dict], budget: int) -> Tuple[str, int]:
-    """段内「我说过的话」原文摘要：返回 (一行文本, 占用字符数)。
-
-    折叠带的摘要只说「做了什么」，不说「我说了什么」——人被压缩后最先丢的
-    就是上一句回的话是什么。这里把发言类调用的正文按时间排一行，参数剃掉，
-    整体受 budget 限制（超了从旧句丢，最近的优先留）。
-    """
-    if budget <= 0:
-        return "", 0
-    said: List[str] = []
-    for m in segment:
-        if m.get("role") != "assistant" or not m.get("tool_calls"):
-            continue
-        tcs = m.get("tool_calls")
-        if isinstance(tcs, str):
-            try:
-                tcs = json.loads(tcs)
-            except Exception:
-                continue
-        hhmm = ""
-        ts = m.get("timestamp")
-        try:
-            if ts is not None:
-                hhmm = datetime.fromtimestamp(float(ts)).strftime("%H:%M")
-        except (TypeError, ValueError):
-            hhmm = ""
-        for tc in tcs if isinstance(tcs, list) else []:
-            fn = (tc or {}).get("function") or {}
-            if str(fn.get("name") or "") not in SPEECH_TOOL_NAMES:
-                continue
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except Exception:
-                args = {}
-            text = str(args.get("text") or args.get("message") or "").strip()
-            if not text:
-                continue
-            if len(text) > SPEECH_DIGEST_ITEM_CHARS:
-                text = text[:SPEECH_DIGEST_ITEM_CHARS] + "…"
-            said.append((f"{hhmm} {text}".strip()) if hhmm else text)
-    if not said:
-        return "", 0
-    prefix = "  ▸ 我说过："
-    out = prefix + " ／ ".join(said)
-    while said and len(out) > budget:
-        said.pop(0)  # 丢最旧的一句
-        out = prefix + " ／ ".join(said)
-    return (out, len(out)) if said else ("", 0)
-
-
 def _slim_speech_row(m: dict) -> dict:
     """发言类调用压成「只留正文」的形态：剃掉 wait_reply/channel/附件等参数。
 

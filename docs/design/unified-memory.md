@@ -276,6 +276,7 @@ domain/memory/memory/recall/unified/
 | P1-4 | digest_session cognition_state 混用 NULL/archived | 统计需防御 | 直接 SQL 改 archived→NULL |
 | P2-5 | 历史 1576 行 session_id 未回填 | 旧数据无时序连边 | 回填脚本 from chunk_hash |
 | C 监控 | heartbeat 没有 noise_n | 看不到当前垃圾率 | _unified_layer_stats 加 |
+| 已移除 | _unified_layer_stats 已于 2026-12-22 作为死代码移除（全库零引用） | — | 如需监控另行设计 |
 | eval 重设 | eval 集从 entity_index 自派生 → 清理后 answer 失效 → precision 假低 | 30 case 独立金标集 |
 | 独立 golden eval | 缺素质 | 不依赖 entity_index | 30 条人工标定 |
 
