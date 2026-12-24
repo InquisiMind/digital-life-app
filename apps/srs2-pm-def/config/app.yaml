@@ -1,12 +1,13 @@
 runtime_kind: definition
 active: true
-display_name: SRS 项目经理
+display_name: SRS v2.0·项目经理
 model:
   name: glm-5.3-flash
   provider: deepseek-yoolee
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 skills:
 - srs2-report
+- srs2-writing
 tools:
 - sense_project_peers
 - send_chat_message
@@ -17,7 +18,6 @@ tools:
 - project_todo_create
 - project_todo_list
 - project_todo_update
-- sense_conversation
 - search_history
 - sense_file
 - skill_view
@@ -30,7 +30,6 @@ tools:
 - terminal
 - execute_code
 - process
-- web_search
 subscriptions_default:
 - message
 - todo_assigned

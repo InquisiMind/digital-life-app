@@ -1,6 +1,6 @@
 runtime_kind: definition
 active: true
-display_name: SRS 撰稿人
+display_name: SRS v2.0·撰稿人
 model:
   name: glm-5.3-flash
   provider: deepseek-yoolee
@@ -23,3 +23,5 @@ context:
   - task_skill
   - schedule
   - session_digest
+skills:
+- srs2-writing

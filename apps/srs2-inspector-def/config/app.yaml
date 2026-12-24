@@ -1,6 +1,6 @@
 runtime_kind: definition
 active: true
-display_name: 质量检查者
+display_name: SRS v2.0·质量检查者
 model:
   name: glm-5.3-flash
   provider: deepseek-yoolee
@@ -24,3 +24,5 @@ context:
   - task_skill
   - schedule
   - session_digest
+skills:
+- srs2-writing
