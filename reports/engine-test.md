@@ -1,5 +1,5 @@
-# engine-test @ 1e7ff23 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51541182773
+# engine-test @ b113693 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51613404252
 
 ## job/step 结论
 ```
@@ -11,10 +11,10 @@ job: windows-build -> in_progress
   step: Run dtolnay/rust-toolchain@stable -> success
   step: Run swatinem/rust-cache@v2 -> success
   step: Package resources (runtime/deps/engine + 备料自检 + 出机安检) -> success
-  step: Cargo build (release, limited jobs) -> success
-  step: Shell unit tests (cargo test --release) -> success
-  step: Built binary carries no builder identity -> success
-  step: Build NSIS installer -> in_progress
+  step: Cargo build (release, limited jobs) -> in_progress
+  step: Shell unit tests (cargo test --release) -> pending
+  step: Built binary carries no builder identity -> pending
+  step: Build NSIS installer -> pending
   step: Install + smoke test（真装真跑，两种安装路径各一遍） -> pending
   step: Upload installer -> pending
   step: Upload smoke report + screenshots -> pending
@@ -32,17 +32,20 @@ job: engine-windows-test -> in_progress
   step: Install engine + capabilities + dev -> success
   step: Run engine test suite -> failure
   step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> in_progress
+  step: Upload test log -> in_progress
+  step: Publish report to ci-report branch -> pending
   step: Post Run actions/setup-python@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
 ```
 ## 日志尾部（pytest-win.log，最后 150 行）
 ```
-E       }
+E   assert 0 == 1
+E    +  where 0 = sum(<generator object test_without_my_voice_the_placeholder_stays_and_it_says_so_once.<locals>.<genexpr> at 0x0000022F4A0DA9B0>)
+------------------------------ Captured log call ------------------------------
+WARNING  infrastructure.perception.vad:vad.py:73 silero VAD model not found at D:\\a\\digital-life-app\\digital-life-app\\models\\vad\\silero_vad.onnx \u2014 fallback energy gate\nWARNING  infrastructure.perception.voice.ns:ns.py:55 ns denoiser init failed \u2014 \u5265\u79bb\u524d\u7aef\u9000\u56de\u539f\u8def\u5f84\nTraceback (most recent call last):\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 45, in init_denoiser\n    den = make()\n          ^^^^^^\n  File "D:\\a\\digital-life-app\\digital-life-app\\infrastructure\\perception\\voice\\ns.py", line 31, in <lambda>\n    lambda: sherpa_onnx.OfflineSpeechDenoiser(\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: Load model from C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_without_my_voice_the_plac0\\models\\ns\\gtcrn_simple.onnx failed:Load model C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_without_my_voice_the_plac0\\models\\ns\\gtcrn_simple.onnx failed. File doesn't exist\nINFO     infrastructure.perception.web_voice:web_voice.py:4582 web-voice void watermark raised 0.00 \u2192 1798125911.17 (first confirmed text)\nINFO     infrastructure.perception.web_voice:web_voice.py:5147 web-voice utterance owner set: '' label='\u8bf4\u8bdd\u4eba' att=False\nINFO     infrastructure.perception.voice.transcript:transcript.py:103 [buf-trace] definite in='\u7b2c\u4e00\u53e5\u3002' bg=0 ed=96000 -> enqueue queue='\u7b2c\u4e00\u53e5\u3002' done=1\nINFO     infrastructure.perception.web_voice:web_voice.py:5322 [asr-perf] sentence done: provider=volc_sauc partial_n=0 \u9996\u5b57\u2192\u6210\u53e5=0.00s text=\u7b2c\u4e00\u53e5\u3002\nINFO     infrastructure.perception.web_voice:web_voice.py:1171 web-voice speaker tag at flush: source=gave-up took=0ms\nINFO     infrastructure.perception.web_voice:web_voice.py:5682 web-voice flush as '\u8bf4\u8bdd\u4eba' (id='')\nINFO     infrastructure.perception.voice.transcript:transcript.py:103 [buf-trace] consume force=True unc=False REMOVED='\u7b2c\u4e00\u53e5\u3002' -> left done=0 live=''\nINFO     infrastructure.perception.web_voice:web_voice.py:1106 web-voice speaker tag bg: kind=def took=1ms audio=3.0s who=-\nINFO     infrastructure.perception.speaker_tag:speaker_tag.py:188 speaker profile built: instance=inst-tag labeled_me=0 usable=0\nINFO     infrastructure.perception.speaker_tag:speaker_tag.py:195 speaker registry empty: instance=inst-tag (each member needs 4+ labeled sentences)\nINFO     infrastructure.perception.web_voice:web_voice.py:5587 web-voice deliver-stop: older playback revoked (void=1798125911.17)\nINFO     infrastructure.perception.web_voice:web_voice.py:5737 web-voice utterance final (\u505c\u5634\u2192\u51fa\u961f N/A \uff5c definite\u2192\u51fa\u961f 0.00s \uff5c force(\u4f1a\u8bdd\u505c/\u8bf4\u8bdd\u4eba\u5207\u6362)): \u8bf4\u8bdd\u4eba\uff1a\u7b2c\u4e00\u53e5\u3002\nINFO     infrastructure.perception.web_voice:web_voice.py:5616 web-voice flush clocks: at=1798125911.173 vad\u9759\u9ed8=N/A \u58f0\u5b66\u95e8\u9759\u9ed8=N/A \u505c\u5634\u9759\u9ed8=0.00 \u5b57\u6ca1\u53d8=0.00 \u4e91\u6ca1\u52a8\u9759=0.00 \u8349\u7a3f\u6ca1\u65b0\u5b57=N/A \u5b9a\u7a3f\u9759\u9ed8=0.00 \u5f85\u6295=0.00 \u95f8\u653e\u884c\u2192\u51fa\u961f=2ms \u4e91\u672b\u8ddd\u5230\u8fbe=N/A \u4e91\u672b\u2192\u4eba\u58f0\u672b=N/A\nINFO     infrastructure.perception.web_voice:web_voice.py:4582 web-voice void watermark raised 1798125911.17 \u2192 1798125911.18 (first confirmed text)\nINFO     infrastructure.perception.web_voice:web_voice.py:5147 web-voice utterance owner set: '' label='\u8bf4\u8bdd\u4eba' att=False\nINFO     infrastructure.perception.voice.transcript:transcript.py:103 [buf-trace] definite in='\u7b2c\u4e8c\u53e5\u3002' bg=96000 ed=192000 -> enqueue queue='\u7b2c\u4e8c\u53e5\u3002' done=1\nINFO     infrastructure.perception.web_voice:web_voice.py:5322 [asr-perf] sentence done: provider=volc_sauc partial_n=0 \u9996\u5b57\u2192\u6210\u53e5=0.00s text=\u7b2c\u4e8c\u53e5\u3002\nINFO     infrastructure.perception.web_voice:web_voice.py:1171 web-voice speaker tag at flush: source=gave-up took=0ms\nINFO     infrastructure.perception.web_voice:web_voice.py:5682 web-voice flush as '\u8bf4\u8bdd\u4eba' (id='')\nINFO     infrastructure.perception.voice.transcript:transcript.py:103 [buf-trace] consume force=True unc=False REMOVED='\u7b2c\u4e8c\u53e5\u3002' -> left done=0 live=''\nINFO     infrastructure.perception.web_voice:web_voice.py:1106 web-voice speaker tag bg: kind=def took=0ms audio=3.0s who=-\nINFO     infrastructure.perception.web_voice:web_voice.py:5587 web-voice deliver-stop: older playback revoked (void=1798125911.18)\nINFO     infrastructure.perception.web_voice:web_voice.py:5737 web-voice utterance final (\u505c\u5634\u2192\u51fa\u961f N/A \uff5c definite\u2192\u51fa\u961f 0.00s \uff5c force(\u4f1a\u8bdd\u505c/\u8bf4\u8bdd\u4eba\u5207\u6362)): \u8bf4\u8bdd\u4eba\uff1a\u7b2c\u4e8c\u53e5\u3002\nINFO     infrastructure.perception.web_voice:web_voice.py:5616 web-voice flush clocks: at=1798125911.175 vad\u9759\u9ed8=N/A \u58f0\u5b66\u95e8\u9759\u9ed8=N/A \u505c\u5634\u9759\u9ed8=0.00 \u5b57\u6ca1\u53d8=0.00 \u4e91\u6ca1\u52a8\u9759=0.00 \u8349\u7a3f\u6ca1\u65b0\u5b57=N/A \u5b9a\u7a3f\u9759\u9ed8=0.00 \u5f85\u6295=0.00 \u95f8\u653e\u884c\u2192\u51fa\u961f=2ms \u4e91\u672b\u8ddd\u5230\u8fbe=N/A \u4e91\u672b\u2192\u4eba\u58f0\u672b=N/A
 ============================== warnings summary ===============================
 tests/test_attachment_multimodal.py::test_register_attachment_local_png_file
-  D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:139: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
+  D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:47: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
     import imghdr
 
 tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_import
@@ -52,6 +55,22 @@ tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_impo
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ===========================
 FAILED tests/test_attachment_gc.py::test_raw_revives_md_inline_copy_from_workspace_original - assert (404 == 200)
+FAILED tests/test_llm_preempt_guard.py::test_shot_lands_when_the_connection_is_up - AssertionError: \u5728\u98de\u8c03\u7528\u6ca1\u88ab\u6390\u65ad\nassert False\n +  where False = wait(3)\n +    where wait = <threading.Event at 0x22f456a4c80: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_missed_shot_waits_for_the_connection_then_lands - AssertionError: \u6253\u7a7a\u540e\u8c03\u7528\u4e00\u76f4\u6ca1\u7ed3\u675f\uff08\u8001\u884c\u4e3a\uff1a\u5e72\u7b49\u5230\u8bfb\u8d85\u65f6\uff09\nassert False\n +  where False = wait(6)\n +    where wait = <threading.Event at 0x22f456a5460: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_cancel_flag_cuts_the_in_flight_call - AssertionError: {'done': <threading.Event at 0x22f456ac4a0: unset>}
+assert (False)
+ +  where False = wait(3)
+ +    where wait = <threading.Event at 0x22f456ac4a0: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_missed_bell_is_caught_by_the_poll - AssertionError: {'done': <threading.Event at 0x22f456aff50: unset>}
+assert (False)
+ +  where False = wait(3)
+ +    where wait = <threading.Event at 0x22f456aff50: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_shutdown_reports_whether_it_reached_a_socket - AssertionError: {'done': <threading.Event at 0x22f4553f410: unset>}
+assert (False)
+ +  where False = wait(3)
+ +    where wait = <threading.Event at 0x22f4553f410: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_chat_cuts_the_in_flight_call_when_someone_calls - AssertionError: \u5728\u98de\u8c03\u7528\u6ca1\u88ab\u6390\u65ad\nassert False\n +  where False = wait(4)\n +    where wait = <threading.Event at 0x22f4553d970: unset>.wait
+FAILED tests/test_llm_preempt_guard.py::test_chat_missed_shot_ends_as_soon_as_the_connection_is_up - AssertionError: \u6253\u7a7a\u540e\u8c03\u7528\u4e00\u76f4\u6ca1\u7ed3\u675f\uff08\u8001\u884c\u4e3a\uff1a\u5e72\u7b49\u5230\u8bfb\u8d85\u65f6\uff09\nassert False\n +  where False = wait(8)\n +    where wait = <threading.Event at 0x22f4554bce0: unset>.wait
 FAILED tests/test_log_gc.py::test_rotate_keeps_only_tail_of_oversized_file - AssertionError: assert 'line-0118\nl...\nline-0199\n' == 'line-0110\nl...\nline-0199\n'
   
   - line-0110
@@ -162,31 +181,12 @@ FAILED tests/test_member_state_labels.py::test_idle_without_work_is_plain_idle -
 FAILED tests/test_member_state_labels.py::test_working_is_reported - ModuleNotFoundError: No module named 'business.consulting.status'
 FAILED tests/test_service_due_index.py::test_orphan_sweep_semantics - ModuleNotFoundError: No module named 'business.consulting.governance'
 FAILED tests/test_service_due_index.py::test_state_db_cache_respects_contextvar - AssertionError: assert (False)
- +  where False = <built-in method endswith of str object at 0x000001FB9A7F4500>('svc-aaa/data/state.db')
- +    where <built-in method endswith of str object at 0x000001FB9A7F4500> = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_state_db_cache_respects_c0\\apps\\svc-aaa\\data\\state.db'.endswith
+ +  where False = <built-in method endswith of str object at 0x0000022F49D2E600>('svc-aaa/data/state.db')
+ +    where <built-in method endswith of str object at 0x0000022F49D2E600> = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_state_db_cache_respects_c0\\apps\\svc-aaa\\data\\state.db'.endswith
+FAILED tests/test_speaker_tag.py::test_the_two_switches_are_independent - assert (True is False)
+ +  where True = <function capturing at 0x0000022F37C28EA0>()
+ +    where <function capturing at 0x0000022F37C28EA0> = ua.capturing
 FAILED tests/test_speaker_tag.py::test_without_my_voice_the_placeholder_stays_and_it_says_so_once - assert 0 == 1
- +  where 0 = sum(<generator object test_without_my_voice_the_placeholder_stays_and_it_says_so_once.<locals>.<genexpr> at 0x000001FB9A947370>)
-FAILED tests/test_tool_yield.py::TestBudgets::test_full_background_with_nobody_calling_waits_in_line_then_runs - AssertionError: assert {'c0-0'} == {'c0-0', 'c0-..., 'c0-5', ...}
-  
-  Extra items in the right set:
-  'c0-2'
-  'c0-6'
-  'c0-1'
-  'c0-3'
-  'c0-7'
-  'c0-4'
-  'c0-5'
-  
-  Full diff: (-: missing in left side, +: extra in left side)
-    {
-        'c0-0',
-  -     'c0-1',
-  -     'c0-2',
-  -     'c0-3',
-  -     'c0-4',
-  -     'c0-5',
-  -     'c0-6',
-  -     'c0-7',
-    }
-13 failed, 3498 passed, 72 skipped, 1 xpassed, 2 warnings in 401.46s (0:06:41)
+ +  where 0 = sum(<generator object test_without_my_voice_the_placeholder_stays_and_it_says_so_once.<locals>.<genexpr> at 0x0000022F4A0DA9B0>)
+20 failed, 3554 passed, 72 skipped, 1 xpassed, 2 warnings in 330.02s (0:05:30)
 ```
