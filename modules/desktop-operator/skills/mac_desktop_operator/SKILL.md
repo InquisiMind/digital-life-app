@@ -1,7 +1,7 @@
 ---
 name: mac_desktop_operator
 description: 操作这台 Mac 上的微信（desktop-wechat CLI）。动微信前先调 status 看现状。
-version: 0.4.0
+version: 0.5.0
 platforms: [macos]
 ---
 
@@ -65,6 +65,21 @@ platforms: [macos]
 7. **用完收尾。** 我们切过去的会话，调 `release` 切回去。
 8. **消息发不出去不要换着说法硬试。** 先看失败原因：名单外就找人放行，`busy` 就等
    用户，屏幕锁定就告诉他。
+
+## 兜底：手动操作微信界面（desktopctl）
+
+desktop-wechat 不可用、或要操作微信界面本身（搜索、点候选、看画面）时才走这路：
+
+1. `desktopctl windows` 找微信窗号 → `activate` 前置。
+2. `click --target "微信左上角的搜索框"` → `type --target 搜索框` 输名字。
+3. `screenshot` 确认搜索结果出现，**点结果项打开聊天**（别只按回车——搜索框里的
+   回车可能被输入法吃掉）。
+4. **点聊天输入框聚焦**再 `type`，回车单独 `key --key Return` 发。
+5. 发之前 `desktopctl read-title --expect <目标会话名>` 对账——发错群断在这里。
+6. `screenshot` 确认绿色气泡出现，闭环。
+
+坑（11/14 实测仍适用）：type 里的 `\n` 不可靠，文字和回车拆两步；不点输入框直接
+打字会落空（`focused_by_click:false` 就是预警）。
 
 ## 分册
 
