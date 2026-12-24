@@ -664,7 +664,8 @@ def drawer_gate(page, base: str, root: Path) -> None:
     _append_drawer_turns(root, DRAWER_TURNS, 2)
     check(_wait_turns(page, n0 + 2), "⑥D 新内容已上时间线", f"{n0}→{page.locator('#turns .trn').count()} 轮")
     top1 = first_tool.evaluate("el=>el.getBoundingClientRect().top")
-    check(first_tool.evaluate("el=>el.dataset.probe") is None, "⑥D 确实重画过（不是没刷新）")
+    # 2026-12-24 时间线一套画法：没变的块不碰——新内容到了（上一条已核），正在看的这一块还是原来那个节点
+    check(first_tool.evaluate("el=>el.dataset.probe") == "old", "⑥D 没变的块原节点还在（没变的不碰）")
     check("exp" in (first_tool.get_attribute("class") or ""), "⑥D 重画后点开的行还开着")
     check(abs(top1 - top0) <= 1, "⑥D 重画后视线不动（正在看的行停在原位）", f"挪了 {top1 - top0:.1f}px")
     shown = page.locator("#turnsNew").is_visible()

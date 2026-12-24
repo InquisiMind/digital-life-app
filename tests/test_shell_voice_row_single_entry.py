@@ -373,7 +373,7 @@ function renderSilentQuote(){}
 function renderSilentFlush(sm,speaker,ts){OUT.flush=(OUT.flush||0)+1;const el=addUserMsg("silent:"+(sm.trigger||""),ts,null,speaker?"":"tx");el.querySelector(".who").innerHTML=(speaker||"我")+" · "+when(ts);return el;}
 function attachVpAnnotate(el,aid,quality){OUT.ann.push({el,aid,quality});}
 function attachUtterLabel(el,it){OUT.ulab.push({el,it});return el;}   // 话语标注（2026-12-17）：语音行才挂「是我 / 混 / 不是我」
-function pillSay(){}let curTurn=null,_restSeen=false;
+function pillSay(){}function tlLiveInputDone(){}let _restSeen=false;   // 这一帧不再往时间线末尾写实时块，只把「在飞」的那句话落定稿（2026-12-24 时间线重做）
 function _isMetaText(){return false;}
 globalThis.setTimeout=()=>1;globalThis.clearTimeout=()=>{};
 const pending=[];   // 未决的投影请求，按发出顺序；测试给出响应

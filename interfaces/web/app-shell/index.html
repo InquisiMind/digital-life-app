@@ -1062,12 +1062,6 @@ body.dopen #main{padding-right:460px}
 .trc-h:hover{background:color-mix(in srgb,var(--muted) 7%,var(--bg))}
 .trc-h .t{margin-left:auto;font-weight:400;font-size:11px;color:var(--muted);opacity:.8;white-space:nowrap}
 .wt{flex:none;font-size:11px;font-weight:600;padding:1px 7px;border-radius:5px;background:color-mix(in srgb,var(--acc2) 16%,var(--bg));color:color-mix(in srgb,var(--acc2) 75%,var(--text))}
-.tsteps{display:flex;flex-wrap:wrap;gap:3px 10px;margin:2px 0;font-size:12px;color:var(--muted);line-height:1.5}
-.tsteps span{display:inline-flex;align-items:center;gap:4px;min-width:0}
-.tsteps span svg{width:12px;height:12px;flex:none;stroke:var(--muted)}
-.tsteps.tout{color:var(--acc)}
-.think{margin:2px 0;font-size:12px;color:var(--muted);cursor:pointer;user-select:none;opacity:.9}
-.think.open{white-space:pre-wrap;user-select:text;max-height:220px;overflow:auto;line-height:1.55;cursor:zoom-out}
 .wt-mid{background:color-mix(in srgb,var(--acc2) 10%,var(--bg));color:color-mix(in srgb,var(--acc2) 65%,var(--text))}   /* 注入=唤醒同族弱一档（zhp：两者理论是一个），硬编码浅紫是深色白块炸弹 */
 .trc-h .hp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;font-size:11px;color:var(--muted)}
 /* 展开正文：无灰底（浅色下灰底闷，zhp 2026-11-06），留 hairline 分隔即可 */
@@ -1075,6 +1069,9 @@ body.dopen #main{padding-right:460px}
 .trc.open .ctx{display:block}
 .trn{border-left:2px solid color-mix(in srgb,var(--muted) 25%,var(--bg));margin:4px 0 4px 5px;padding-left:9px}
 .trn-ts{font-size:11px;color:var(--muted);opacity:.7;text-align:right;padding:2px 4px 0;font-family:ui-monospace,Menlo,monospace}
+/* 在飞的块（还没落库的那几句）：描边带一点主题色，库里有了那一行就换成中性色——只换颜色不动排版 */
+.trc.tl-live{border-color:color-mix(in srgb,var(--acc) 45%,var(--bg))}
+.trn.tl-live{border-left-color:color-mix(in srgb,var(--acc) 55%,var(--bg))}
 /* 「输入」跳转 chip（2026-12-01 zhp：执行流每轮就地看该时机模型上下文） */
 .dumpchip{display:inline-block;margin-left:6px;padding:1px 7px;font-size:11px;border:1px solid color-mix(in srgb,var(--acc) 40%,var(--surface));border-radius:8px;color:var(--acc);cursor:pointer;user-select:none;opacity:1;font-family:inherit}
 .dumpchip:hover{background:color-mix(in srgb,var(--acc) 14%,var(--surface))}
@@ -1155,7 +1152,6 @@ body.dopen #main{padding-right:460px}
 .tstate.bg{background:color-mix(in srgb,var(--warn) 18%,var(--bg));color:color-mix(in srgb,var(--warn) 80%,var(--text))}
 .tstate.done{background:color-mix(in srgb,var(--ok) 14%,var(--bg));color:color-mix(in srgb,var(--ok) 80%,var(--text))}
 .tstate.fail{background:color-mix(in srgb,var(--danger) 12%,var(--bg));color:color-mix(in srgb,var(--danger) 84%,var(--text))}
-.tsteps .tstate{margin-left:2px;padding:0 5px}
 .tclk{font-weight:500;font-variant-numeric:tabular-nums;opacity:.9}
 .hl .rok.bad{color:color-mix(in srgb,var(--danger) 82%,var(--text))}
 /* 带状态标的调用行：工具名 + 状态占一行，入参摘要只占剩下的宽度、放不下就省略——
@@ -1172,7 +1168,6 @@ body.dopen #main{padding-right:460px}
 .rst{font-size:11px;font-weight:600;border-radius:4px;padding:0 5px;line-height:15px}
 .rst.ok{color:color-mix(in srgb,var(--ok) 78%,var(--text));background:color-mix(in srgb,var(--ok) 14%,var(--bg))}
 .rst.bad{color:color-mix(in srgb,var(--danger) 78%,var(--text));background:color-mix(in srgb,var(--danger) 14%,var(--bg))}
-.turn.voice{border-left-color:var(--acc2);background:color-mix(in srgb,var(--acc2) 9%,var(--bg))}
 .vbadge2{font-size:8.5px;font-weight:700;letter-spacing:.3px;color:#fff;background:var(--acc2);border-radius:4px;padding:1px 5px}
 
 /* 授权卡（005 M2 · 2026-11-06）：对话流内嵌，批准后 TA 原样重试即过 */
@@ -3858,13 +3853,6 @@ $("cfgActive").addEventListener("change",async(e)=>{
   }catch(_){e.target.checked=!want;cfgActiveStateText();toast("设置失败：网络错误");}
 });
 let detailTimer=null;
-function drawerLive(kind,text){
-  const t=$("turns");
-  const n=t.querySelector(".mutedNote");if(n)n.remove();
-  const el=document.createElement("div");el.className="turn";el.dataset.role="assistant";
-  el.innerHTML=`<div class="sec2"><span class="rbadge assistant">${esc(kind)}</span></div><div class="tq">${esc(String(text||"").slice(0,300))}</div>`;
-  t.appendChild(el);t.scrollTop=t.scrollHeight;
-}
 /* 会话切换 chips（zhp 2026-11-04：004 单执行者下语音会 mid-session 注入正在跑的会话，
    抽屉默认明细可能是一次更早的主动唤醒会话，用户找不到自己刚说的话——
    加 chips 供切换会话、默认仍选最近一条；mid-session 注入的语音条目在明细中高亮。
@@ -3887,7 +3875,7 @@ function renderSessList(){
     const b=document.createElement("button");
     b.className="ssrow"+(s.id===sessSelId?" on":"");
     const {name,ts}=sessChipLabel(s);
-    const fresh=sessPinned&&s.id===sessList[0].id&&s.id!==sessSelId;   // 钉住提示：最新会话标"新"
+const fresh=s.id===sessList[0].id&&s.id!==sessSelId;   // 最新那场不是正在看的这场 = 标「新」（钉住了、或翻到上面没跟过去）
     // 事件名左（超长省略）· 时间右（zhp 2026-11-06：两边分开不挨着）
     b.innerHTML=`<span class="sn">${esc(name)}${fresh?'<span class="nd">●新</span>':""}</span><span class="st">${esc(ts)}</span>`;
     b.title=name+" · 查看该会话明细";
@@ -3905,13 +3893,20 @@ async function loadSessChips(){
   if(!_evTypes.length){try{_evTypes=(await(await fetch("/api/system/event-types")).json()).event_types||[];}catch(_){}}
   const r=await fetch("/api/employee/sessions?limit=8");
   const d=await r.json();
+  const prevTop=sessList.length?sessList[0].id:"";
   sessList=d.sessions||d.items||[];
+  if(sessList.length&&sessList[0].id!==prevTop)for(const it of tlLive)it.sid=sessList[0].id;   // 最新的一场换人了：在飞的东西跟着挪过去（半句 / 思考 / 回复都会落在这一场）
   if(sessPinned&&!sessList.some(s=>s.id===sessSelId)){
     if(sessSelId===sessStick){   /* 日程跳转进的历史会话（不在最近 8 条）：钉住不回落 */
       sessList.unshift(sessStickRow(sessSelId));
     }else{sessPinned=false;sessSelId="";}   // 选中的掉出列表 → 回落跟随最新
   }
-  if(!sessPinned&&sessList.length)sessSelId=sessList[0].id;   // 默认跟随最近会话（DESC 首条）
+  if(!sessPinned&&sessList.length&&sessSelId!==sessList[0].id){
+    /* 正在看的那场还没看完（往上翻着）= 不切走，按钉住处理，最新那场在清单上标「新」
+       （zhp 2026-12-24：滑到上面的时候不要跳走；原来无条件跟最新，后台一开新的一场整场被换掉） */
+    if(sessSelId&&$("drawer").classList.contains("open")&&!turnsAtBottom($("turns")))sessPinned=true;
+    else sessSelId=sessList[0].id;   // 默认跟随最近会话（DESC 首条）
+  }
   renderSessList();
 }
 /* 跳转用的伪清单行：抽屉清单只拉最近 8 条，日程点到的更早 session 靠它占位高亮 */
@@ -3964,19 +3959,24 @@ function toolCallState(c,turnTs,jobs,nowMs,waiting){
   if(!fresh)return {mark:"",chip:'<i class="tstate">没有返回</i>',body:"<i>返回结果</i><pre>（无）</pre>"};
   return {mark:"",chip:`<i class="tstate run" title="正在执行">${waiting?"等前一步":"执行中"}${clock}</i>`,body:"<i>返回结果</i><pre>（还没有返回）</pre>"};
 }
-async function loadSessDetail(sid,force){
-  const t=$("turns");
-  const idxP=loadDumpIdx(sid);   // 并行拉 dump 时间索引（「输入」chip 用）
-  const fr=await fetch("/api/employee/sessions/"+sid+"/full");
-  const fd=await fr.json();
-  const msgs=(fd.messages||(fd.payload&&fd.payload.messages)||[]);
-  // 增量感知（2026-11-05 zhp"执行过程必须实时"）：签名=会话+条数+尾条长度，
-  // 无新内容不重建；有新内容全量重渲时间线（活跃对话追加在同一 session）。
-  const _sig=sid+":"+msgs.length+":"+String((msgs[msgs.length-1]||{}).content||"").length;
-  if(!force&&t.dataset.sig===_sig)return;
-  t.dataset.sig=_sig;t.dataset.sid=sid;
-  /* ── pass1：回合制组装（范式移植服务台「唤醒轨迹」）——唤醒/注入为章，
-     一条 assistant 为一轮（思考/独白/调用兼容），rest 轮尾归一 ── */
+/* ══ 执行过程时间线（2026-12-24 重做。zhp：「执行过程的渲染有的时候会跳…有的时候会乱序」+ 三条验收：
+      详细的执行过程照旧能看 / 实时更新 / 翻到上面看的时候不跳到底）══
+   原来是两条画路在抢同一块地方：实时帧（听到半句、想、回、调工具）往 #turns 末尾追加一个轻量块，
+   抽屉开着时每 2 秒又把整段 innerHTML 推倒、按库里那份重画一遍。隔离引擎里重放一次一问一答量到的：
+     · 每来一条新记录整段换一次皮（8 秒里整段重画 3~5 次，原有的块一个不剩、全换成新节点）；
+     · 实时块一被重画抹掉，后面的实时更新就写进一个已经不在页面上的孤儿块里——她正在想什么、正在回什么
+       要等库里有了那一行才看得到（从她开始想 / 开始回算，各要等 1.3~2 秒）；
+     · 没钉住会话时永远跟着最新的一场：看着旧记录，后台一开新的一场整场被换掉。
+   现在一套画法（zhp 2026-12-11 给对话区定的「账本是唯一事实、渲染=投影」搬到时间线）：
+     1 库里落账的那份是唯一的画家（sessBlocks 把消息行组装成「章 / 轮」，组装逐字不动）；
+     2 每一块带一个稳定的键：没变的一律不碰，变了的只换这一块，点开的行跟着键留着（tlMount）；
+     3 库里还没有的内容（刚听到的半句、正在想、正在回）作为「在飞尾巴」接在末尾，样式和落库后一样，
+       库里一有了对应时刻之后的行就撤掉——同一段内容从「在飞」换成「落库」，位置不变；
+     4 滚动只有一条规矩（同对话区）：在底部 = 跟随最新；往上翻了 = 原地不动，新内容只在下面追加并亮「新内容」，
+       这时候来了新的一场会话也不切走（清单上给最新那场标「新」，见 loadSessChips）。 */
+/* ── pass1：回合制组装（范式移植服务台「唤醒轨迹」）——唤醒/注入为章，
+   一条 assistant 为一轮（思考/独白/调用兼容），rest 轮尾归一 ── */
+function sessBlocks(msgs){
   const blocks=[];let seenUser=false;const callById={};let curTurn=null;
   for(const m of msgs){
     if(m.role==="user"){
@@ -4029,9 +4029,9 @@ async function loadSessDetail(sid,force){
     }
     // system（意识唤醒模板长文）不渲染
   }
-  /* ── pass2：渲染 ── */
-  dumpIdx=await idxP.catch(()=>[]);   // 「输入」chip 时间索引
-  // 转过后台的调用：按任务号查结局（这个会话的后台任务一览，只读）
+  return blocks;
+}
+async function sessJobs(sid,blocks){   // 转过后台的调用：按任务号查结局（这个会话的后台任务一览，只读）
   const jobs={};
   if(blocks.some(b=>b.k==="turn"&&(b.calls||[]).some(c=>c.bg))){
     try{
@@ -4039,117 +4039,223 @@ async function loadSessDetail(sid,force){
       ((await jr.json()).jobs||[]).forEach(j=>{jobs[String(j.job_id)]=j;});
     }catch(_){}
   }
-  const chipHtml=(ts,isEvent)=>{
-    const d=dumpForTs(ts,isEvent);
-    return d?`<span class="dumpchip" title="查看这个时机的模型输入" onclick="event.stopPropagation();openDumpModal('${esc(d.file)}')">输入</span>`:"";
-  };
-  const foldStep=(cls,label,txt,cap)=>{
-    const one=String(txt||"").replace(/\s+/g," ").trim();
-    return `<div class="step ${cls} fold" onclick="this.classList.toggle('exp')"><div class="k">${label}</div><div class="x"><span class="prev">${esc(one.slice(0,80))}${one.length>80?"…":""}</span><span class="full">${_mdLite(String(txt||"").slice(0,cap))}</span></div></div>`;
-  };
-  let h2=`<div class="mutedNote2">执行过程（${msgs.length} 条 · 时间正序）</div>`;
-  const nowMs=Date.now();
-  blocks.forEach(b=>{
-    if(b.k==="event"){
-      const raw=String(b.txt||"");
-      const mm=raw.match(/唤醒原因\s*\n+([^\n]+)/);
-      const hint=(mm?mm[1]:(raw.split("\n").find(l=>l.trim())||"事件")).trim();
-      const sp=(raw.match(/发言：([^\n]+)/)||[])[1]||"";
-      const pv=(hint+(sp?" · "+sp:"")).replace(/\s+/g," ").trim();
-      // 空行折叠：注入文本里成段空白在窄栏里就是"一大块空白"（zhp 2026-11-06）
-      const txt=raw.replace(/\n\s*\n+/g,"\n").trim();
-      h2+=`<div class="trc evc" data-ts="${b.ts||""}"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span>${chipHtml(b.ts,true)}</div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
+  return jobs;
+}
+function sessBlockHtml(b,chipHtml,foldStep,jobs,nowMs){   // 一块 → 一段 html（章 / 轮 / 孤儿结果）；没有可画的返回空串
+  if(b.k==="event"){
+    const raw=String(b.txt||"");
+    const mm=raw.match(/唤醒原因\s*\n+([^\n]+)/);
+    const hint=(mm?mm[1]:(raw.split("\n").find(l=>l.trim())||"事件")).trim();
+    const sp=(raw.match(/发言：([^\n]+)/)||[])[1]||"";
+    const pv=(hint+(sp?" · "+sp:"")).replace(/\s+/g," ").trim();
+    // 空行折叠：注入文本里成段空白在窄栏里就是"一大块空白"（zhp 2026-11-06）
+    const txt=raw.replace(/\n\s*\n+/g,"\n").trim();
+    return `<div class="trc evc" data-ts="${b.ts||""}"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt ${b.first?"":"wt-mid"}">${b.first?"唤醒":"注入"}</span><span class="t">${b.ts?hhmmssms(b.ts):""}</span><span class="hp">${esc(pv.slice(0,70))}</span>${chipHtml(b.ts,true)}</div><div class="ctx">${_mdLite(txt.slice(0,4000))}</div></div>`;
+    return;
+  }
+  if(b.k==="orphan")return `<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmssms(b.ts):""}</div></div>`;
+  let inner="";
+  if(b.think)inner+=foldStep("st-think","思考",b.think,20000);   // 思考给全文（原 1500 截断：一次推理常三五千字，zhp 2026-12-11「思考过程要能看」）；上限只防病态
+  if(b.content)inner+=foldStep("st-input","独白",b.content,1200);
+  let openSeen=false;b.calls.forEach(c=>{const waiting=openSeen;if(!c.result&&!c.bg&&c.name!=="rest"&&_freshTurn(b.ts,nowMs))openSeen=true;
+    if(c.name==="rest"){
+      // 休息也展开看全量（zhp 2026-11-06：解析效果+原始调用两态）
+      b.restRendered=true;
+      const one=String(b.restArgs||"").replace(/\s+/g," ").trim();
+      inner+=`<div class="step st-rest fold" onclick="this.classList.toggle('exp')"><div class="k">休息</div><div class="x"><span class="prev">${esc(one.slice(0,90))||"进入休息，等待下次唤醒"}${one.length>90?"…":""}</span><span class="full"><i>给未来自己的留言</i><div>${_mdLite(b.restArgs)}</div><i>原始调用</i><pre>${esc(String(c.args).slice(0,2000))}</pre>`+(c.result?`<i>返回</i><pre>${esc(String(c.result).slice(0,800))}</pre>`:"")+`</span></div></div>`;
       return;
     }
-    if(b.k==="orphan"){h2+=`<div class="step st-result"><div class="k">结果</div><div class="x">${_mdLite(b.txt)}</div><div class="trn-ts">${b.ts?hhmmssms(b.ts):""}</div></div>`;return;}
-    let inner="";
-    if(b.think)inner+=foldStep("st-think","思考",b.think,20000);   // 思考给全文（原 1500 截断：一次推理常三五千字，zhp 2026-12-11「思考过程要能看」）；上限只防病态
-    if(b.content)inner+=foldStep("st-input","独白",b.content,1200);
-    let openSeen=false;b.calls.forEach(c=>{const waiting=openSeen;if(!c.result&&!c.bg&&c.name!=="rest"&&_freshTurn(b.ts,nowMs))openSeen=true;
-      if(c.name==="rest"){
-        // 休息也展开看全量（zhp 2026-11-06：解析效果+原始调用两态）
-        b.restRendered=true;
-        const one=String(b.restArgs||"").replace(/\s+/g," ").trim();
-        inner+=`<div class="step st-rest fold" onclick="this.classList.toggle('exp')"><div class="k">休息</div><div class="x"><span class="prev">${esc(one.slice(0,90))||"进入休息，等待下次唤醒"}${one.length>90?"…":""}</span><span class="full"><i>给未来自己的留言</i><div>${_mdLite(b.restArgs)}</div><i>原始调用</i><pre>${esc(String(c.args).slice(0,2000))}</pre>`+(c.result?`<i>返回</i><pre>${esc(String(c.result).slice(0,800))}</pre>`:"")+`</span></div></div>`;
-        return;
-      }
-      if(c.name==="entity_recall"&&!c.bg){
-        // 联想专属卡（2026-11-10 zhp：执行记录里要看到联想渲染——此前只是通用
-        // "调用"行不显眼）。摘要=命中统计行，展开=全部认知片段（_mdLite 渲染）
-        const res=String(c.result||"");
-        const stat=((res.match(/命中\s*\d+\s*实体[^\n]*/)||[""])[0].split("如需更多调")[0]).trim();
-        const one=(stat||"联想记忆注入").replace(/\s+/g," ");
-        inner+=`<div class="step st-recall fold" onclick="this.classList.toggle('exp')"><div class="k">联想</div><div class="x"><span class="prev">${esc(one.slice(0,90))}${one.length>90?"…":""}</span><span class="full">${_mdLite(res.slice(0,1200))}</span></div></div>`;
-        return;
-      }
-      if((c.name==="send_chat_message"||c.name==="send_message")&&!c.bg){
-        // 发言升格：默认解析后的可读正文，点击展开原始调用参数+返回（zhp 2026-11-06 两态）
-        const failed=/"(sent|ok)":\s*false/.test(String(c.result||""));
-        let body="",to="";
-        try{const a=JSON.parse(c.args||"{}");body=a.text||"";to=a.chat_id||"";}catch(_){body=c.args;}
-        const toTxt=to?"→ "+to:"";
-        const rawPart=`<i>原始调用</i><pre>${esc(String(c.args).slice(0,2000))}</pre>`+(c.result?`<i>返回结果</i><pre>${esc(String(c.result).slice(0,800))}</pre>`:"");
-        if(failed){
-          inner+=`<div class="step st-say fold" style="opacity:.55" data-ct="${esc(String(body).replace(/\s+/g," ").slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">发言·未送达</div><div class="x"><span class="prev">${_mdLite(String(body).slice(0,100))}${String(body).length>100?"…":""}</span><span class="full">${_mdLite(String(body).slice(0,300))}${toTxt?`<div class="say-to">${esc(toTxt)}</div>`:""}${rawPart}</span></div></div>`;
-          return;
-        }
-        inner+=`<div class="step st-say fold" data-ct="${esc(String(body).replace(/\s+/g," ").slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">发言</div><div class="x"><span class="prev">${_mdLite(String(body).slice(0,120))}${String(body).length>120?"…":""}</span><span class="full">${_mdLite(String(body).slice(0,900))}${toTxt?`<div class="say-to">${esc(toTxt)}</div>`:""}${rawPart}</span></div></div>`;
-        return;
-      }
-      const argsOne=String(c.args||"").replace(/\s+/g," ");
-      const ts=toolCallState(c,b.ts,jobs,nowMs,waiting);   // 三态：执行中 / 已转后台（+结局）/ 照旧
-      inner+=`<div class="step st-tool fold" data-ct="${esc(argsOne.slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">调用</div><div class="x"><span class="hl"><b class="tn">${esc(c.name||"工具")}</b>${ts.mark}${ts.chip}<span class="prev"> ${esc(argsOne.slice(0,70))}${argsOne.length>70?"…":""}</span></span><span class="full"><i>调用参数</i><pre>${esc(c.args)}</pre>${ts.body}</span></div></div>`;
-    });
-    if(b.rested&&!b.restRendered)inner+=`<div class="step st-rest"><div class="k">休息</div><div class="x">${esc("进入休息，等待下次唤醒"+(b.restArgs?" · "+b.restArgs.slice(0,80):""))}</div></div>`;   // 调用项缺失时的兜底（正常已在上方可展开渲染）
-    if(inner){
-      const chip=chipHtml(b.ts,false);
-      const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}${chip}</div>`:(chip?`<div class="trn-ts">${chip}</div>`:"");
-      h2+=`<div class="trn" data-ts="${b.ts||""}">${inner}${ttx}</div>`;
+    if(c.name==="entity_recall"&&!c.bg){
+      // 联想专属卡（2026-11-10 zhp：执行记录里要看到联想渲染——此前只是通用
+      // "调用"行不显眼）。摘要=命中统计行，展开=全部认知片段（_mdLite 渲染）
+      const res=String(c.result||"");
+      const stat=((res.match(/命中\s*\d+\s*实体[^\n]*/)||[""])[0].split("如需更多调")[0]).trim();
+      const one=(stat||"联想记忆注入").replace(/\s+/g," ");
+      inner+=`<div class="step st-recall fold" onclick="this.classList.toggle('exp')"><div class="k">联想</div><div class="x"><span class="prev">${esc(one.slice(0,90))}${one.length>90?"…":""}</span><span class="full">${_mdLite(res.slice(0,1200))}</span></div></div>`;
+      return;
     }
+    if((c.name==="send_chat_message"||c.name==="send_message")&&!c.bg){
+      // 发言升格：默认解析后的可读正文，点击展开原始调用参数+返回（zhp 2026-11-06 两态）
+      const failed=/"(sent|ok)":\s*false/.test(String(c.result||""));
+      let body="",to="";
+      try{const a=JSON.parse(c.args||"{}");body=a.text||"";to=a.chat_id||"";}catch(_){body=c.args;}
+      const toTxt=to?"→ "+to:"";
+      const rawPart=`<i>原始调用</i><pre>${esc(String(c.args).slice(0,2000))}</pre>`+(c.result?`<i>返回结果</i><pre>${esc(String(c.result).slice(0,800))}</pre>`:"");
+      if(failed){
+        inner+=`<div class="step st-say fold" style="opacity:.55" data-ct="${esc(String(body).replace(/\s+/g," ").slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">发言·未送达</div><div class="x"><span class="prev">${_mdLite(String(body).slice(0,100))}${String(body).length>100?"…":""}</span><span class="full">${_mdLite(String(body).slice(0,300))}${toTxt?`<div class="say-to">${esc(toTxt)}</div>`:""}${rawPart}</span></div></div>`;
+        return;
+      }
+      inner+=`<div class="step st-say fold" data-ct="${esc(String(body).replace(/\s+/g," ").slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">发言</div><div class="x"><span class="prev">${_mdLite(String(body).slice(0,120))}${String(body).length>120?"…":""}</span><span class="full">${_mdLite(String(body).slice(0,900))}${toTxt?`<div class="say-to">${esc(toTxt)}</div>`:""}${rawPart}</span></div></div>`;
+      return;
+    }
+    const argsOne=String(c.args||"").replace(/\s+/g," ");
+    const ts=toolCallState(c,b.ts,jobs,nowMs,waiting);   // 三态：执行中 / 已转后台（+结局）/ 照旧
+    inner+=`<div class="step st-tool fold" data-ct="${esc(argsOne.slice(0,120))}" onclick="this.classList.toggle('exp')"><div class="k">调用</div><div class="x"><span class="hl"><b class="tn">${esc(c.name||"工具")}</b>${ts.mark}${ts.chip}<span class="prev"> ${esc(argsOne.slice(0,70))}${argsOne.length>70?"…":""}</span></span><span class="full"><i>调用参数</i><pre>${esc(c.args)}</pre>${ts.body}</span></div></div>`;
   });
-  const view=turnsSnap(t,sid);   // 重画前记下看的人的视图（展开态/滚动位/是否在底部，见下方 helper）
-  t.innerHTML=h2||'<div class="mutedNote">本会话暂无明细</div>';
-  turnsRestore(t,view);tickElapsed();
+  if(b.rested&&!b.restRendered)inner+=`<div class="step st-rest"><div class="k">休息</div><div class="x">${esc("进入休息，等待下次唤醒"+(b.restArgs?" · "+b.restArgs.slice(0,80):""))}</div></div>`;   // 调用项缺失时的兜底（正常已在上方可展开渲染）
+  if(inner){
+    const chip=chipHtml(b.ts,false);
+    const ttx=b.ts?`<div class="trn-ts">${hhmmssms(b.ts)}${chip}</div>`:(chip?`<div class="trn-ts">${chip}</div>`:"");
+    return `<div class="trn" data-ts="${b.ts||""}">${inner}${ttx}</div>`;
+  }
+  return "";
 }
-/* ── 时间线视图状态：重画不拽走正在看的内容（2026-12-11 zhp「展开旧步骤在看，
-   新消息一来就跳到底」）──
-   根因不在「有新内容就全量重画」（时间线没有 keyed diff，整段重画便宜且正确），
-   而在重画前后把看的人的视图一起清了：①无条件 scrollTop=scrollHeight
-   ②展开态/滚动位随旧 DOM 被丢弃——点开的行自己合上、视线被拽到底。
-   规则同主流聊天窗：看的人在底部=跟随最新；往上翻了=原地不动，新内容只追加在
-   下方并亮「新内容」；换会话/首次打开=定位到最新。
-   行的稳定键=所属轮时间戳+轮内步序（早先行可能被库侧删除改写，不用全表序号）。 */
+const chipHtml=(ts,isEvent)=>{
+  const d=dumpForTs(ts,isEvent);
+  return d?`<span class="dumpchip" title="查看这个时机的模型输入" onclick="event.stopPropagation();openDumpModal('${esc(d.file)}')">输入</span>`:"";
+};
+const foldStep=(cls,label,txt,cap)=>{
+  const one=String(txt||"").replace(/\s+/g," ").trim();
+  return `<div class="step ${cls} fold" onclick="this.classList.toggle('exp')"><div class="k">${label}</div><div class="x"><span class="prev">${esc(one.slice(0,80))}${one.length>80?"…":""}</span><span class="full">${_mdLite(String(txt||"").slice(0,cap))}</span></div></div>`;
+};
 const TURNS_STICK_PX=48;   // 距底部不足此值算「在底部」（约一行，容忍亚像素）
 function turnsAtBottom(t){return t.scrollHeight-t.scrollTop-t.clientHeight<=TURNS_STICK_PX;}
-function turnsSnap(t,sid){
-  const first=t.dataset.viewSid!==sid;   // 换会话/首次渲染：没有可保留的视图
-  const s={first,sid,stick:!first&&turnsAtBottom(t),exp:new Set(),open:new Set(),anchor:null,top:t.scrollTop};
-  if(first)return s;
-  t.querySelectorAll(".step.exp[data-rk]").forEach(el=>s.exp.add(el.dataset.rk));
-  t.querySelectorAll(".trc.open[data-ts]").forEach(el=>s.open.add(el.dataset.ts));
-  const top=t.getBoundingClientRect().top;   // 锚=顶部第一个露出的行，重画后让它停在原位
-  for(const el of t.children){
-    const off=el.getBoundingClientRect().top-top;
-    if(off+el.offsetHeight>0){s.anchor={ts:el.dataset.ts||"",off};break;}
-  }
-  return s;
+/* ── 在飞尾巴：库里还没有、但正在发生的内容 ──
+   每项 {kind,sid,since,at,text,…}：since=诞生时刻（秒）——库里有了这个时刻之后的对应行就撤；
+   sid=挂在哪场会话下面看：最新那场（唤醒就落在那里）。看旧会话时在飞的不显示，历史视图保持安静。
+   kind=input 刚说出的话（转写中 → 已发出）；think 正在想；out 正在回。
+   文字的来源和对话气泡同一条规矩（reply_delta 增量 + agent_reply 全文收拢；tts_segment 只管配音同步）。 */
+const TL_LIVE_TTL_MS=10*60*1000;   // 在飞项最多留这么久（话没被接住、被去重丢掉的时候不至于一直挂着）
+let tlDB={sid:"",items:[]},tlBlocks=[],tlLive=[],tlPaintQ=false;   // tlBlocks=最近一次从库里组装出来的块（给在飞的回复认「库里已经有了」用）
+function tlLiveSid(){return sessList.length?sessList[0].id:"?";}   // 清单还没拉到先记个问号，清单一到就归到最新那场
+function tlLiveInput(text,src,streaming){   // 听到半句：同一句的后续 partial 往同一项里写；打字发的每条各算一项
+  const now=Date.now()/1000;
+  let it=streaming?tlLast("input",i=>!i.sent&&i.streaming):null;
+  if(!it){it={kind:"input",sid:tlLiveSid(),since:now,at:now,text:"",sent:false,streaming:!!streaming};tlLive.push(it);}
+  if(text)it.text=text;if(src)it.src=src;it.at=now;tlPaint();
 }
-function turnsRestore(t,s){
-  /* 步键落 data-rk、轮/章键补落 data-ts（各步是拼串模板，不在每处模板里传键） */
-  t.querySelectorAll(".trn").forEach((trn,k)=>{
-    if(!trn.dataset.ts)trn.dataset.ts="i"+k;
-    trn.querySelectorAll(":scope > .step").forEach((st,i)=>{st.dataset.rk=trn.dataset.ts+"|"+i;});
+function tlLiveInputDone(text){   // 整句投出：把还没发的那一条落定稿、标「已发出」——带字的是语音句（认转写中的那一项），
+  const now=Date.now()/1000;   // 不带字的是打字发的（认自己那一项）；都对不上就单起一条，不并进别的句
+  let it=tlLast("input",i=>!i.sent&&(text?i.streaming:!i.streaming));
+  if(!it){it={kind:"input",sid:tlLiveSid(),since:now,at:now,text:"",sent:false,streaming:false};tlLive.push(it);}
+  if(text)it.text=text;it.sent=true;it.streaming=false;it.at=now;tlPaint();
+}
+function tlLiveDrop(){   // 打字发的没发出去（重复 / 引擎没起 / 网络）：撤掉，不留一条「已发出」的假账
+  const it=tlLast("input",i=>!i.sent&&!i.streaming);
+  if(it)tlLive.splice(tlLive.indexOf(it),1);tlPaint();
+}
+function tlLast(kind,ok){let it=null;for(const i of tlLive)if(i.kind===kind&&(!ok||ok(i)))it=i;return it;}   // 同类取最后一个（接二连三的思考 / 回复各算各的）
+function tlLiveThink(text){   // 接在一轮还没收尾的思考后面写；上一轮收过尾的留着等库里认领，不抢它的位置
+  const now=Date.now()/1000;let it=null;for(const i of tlLive)if(i.kind==="think"&&!i.done)it=i;
+  if(!it){it={kind:"think",sid:tlLiveSid(),since:now,at:now,text:"",done:false};tlLive.push(it);}
+  it.text+=text||"";it.at=now;tlPaint();
+}
+function tlLiveThinkEnd(text){   // 思考收尾：引擎随 end 带本轮全文（≤4000 字）——比增量攒下来的长就认它（增量可能漏收）
+  const now=Date.now()/1000;let it=null;for(const i of tlLive)if(i.kind==="think"&&!i.done)it=i;
+  if(!it){it={kind:"think",sid:tlLiveSid(),since:now,at:now,text:"",done:false};tlLive.push(it);}
+  if(text&&text.length>it.text.length)it.text=text;it.done=true;it.at=now;tlPaint();
+}
+function tlLiveOut(text){
+  const now=Date.now()/1000,it=tlLast("out");
+  if(!it||now-it.at>=8){tlLive.push({kind:"out",sid:tlLiveSid(),since:now,at:now,text:""});}   // 上一段的增量停了 8 秒以上 = 新的一段
+  const cur=tlLast("out");cur.text+=text||"";cur.at=now;tlPaint();
+}
+function tlLiveOutSet(text){   // 回复全文到了（不流式的回复只有这一帧带字）
+  const now=Date.now()/1000;let it=tlLast("out");
+  if(!it||now-it.at>=30){it={kind:"out",sid:tlLiveSid(),since:now,at:now,text:""};tlLive.push(it);}
+  it.text=text||it.text;it.at=now;tlPaint();
+}
+function tlLiveKeep(it,blocks,now){   // 撤的条件：过期；或库里已经有了这一段（blocks 给了才判）
+  if(now-it.since*1000>TL_LIVE_TTL_MS)return false;
+  if(it.kind==="out"&&now-it.at*1000>8000)return false;    // 回复的增量停了 = 说完了
+  if(it.kind==="input"){   // 话落库 = 一章（唤醒 / 注入）；转写中的半句 45 秒没下文就不等了
+    if(blocks&&blocks.some(b=>b.k==="event"&&(+b.ts||0)>=it.since))return false;
+    return it.sent||now-it.at*1000<45000;
+  }
+  if(!blocks)return true;
+  /* 想完 / 回完 = 一轮：按时刻认（这一轮的时刻在它诞生之后），也按内容认（开回的那一行可能比增量先落库——
+     发言的全文就写在调用参数里）：库里哪一轮已经含着这段话的开头，就算落库了 */
+  const key=JSON.stringify(String(it.text||"")).slice(1,25).replace(/"$/,"");   // 开头 24 个字（按 JSON 转义后的样子比）
+  return !blocks.some(b=>{if(b.k!=="turn")return false;return (+b.ts||0)>=it.since||(key.length>=12&&JSON.stringify(b).includes(key));});
+}
+function tlLiveHtml(it){
+  const one=String(it.text||"").replace(/\s+/g," ").trim();
+  const chip=(cls,txt,t0,title)=>`<i class="tstate ${cls}" title="${title}">${txt}${t0?`<span class="tclk" data-t0="${t0}"></span>`:""}</i>`;
+  const fold=(cls,label,prev,full)=>`<div class="step ${cls} fold" onclick="this.classList.toggle('exp')"><div class="k">${label}</div><div class="x"><span class="prev">${prev}</span><span class="full">${_mdLite(full)}</span></div></div>`;
+  const more=(s,n)=>s?esc(s.slice(0,n))+(s.length>n?"…":""):"…";
+  if(it.kind==="input")return `<div class="trc evc tl-live"><div class="trc-h" onclick="this.parentElement.classList.toggle('open')"><span class="wt${it.sent?" wt-mid":""}">输入</span><span class="t">${hhmmssms(it.since)}</span><span class="hp">${more(one,70)}</span>${chip(it.streaming?"run":"done",it.streaming?"转写中":"已发出",0,"正在发生、还没落库")}</div><div class="ctx">${_mdLite(String(it.text||"").slice(0,4000))}</div></div>`;
+  if(it.kind==="think")return `<div class="trn tl-live">${fold("st-think","思考",more(one,80),String(it.text||"").slice(0,20000))}<div class="trn-ts">${hhmmssms(it.since)}${chip(it.done?"done":"run",it.done?("想完 · "+one.length+" 字"):"思考中",it.done?0:Math.round(it.since*1000),"正在发生、还没落库")}</div></div>`;
+  return `<div class="trn tl-live">${fold("st-say","发言",one?_mdLite(one.slice(0,120)):"",String(it.text||"").slice(0,1200))}<div class="trn-ts">${hhmmssms(it.since)}${chip("run","正在回",Math.round(it.since*1000),"正在发生、还没落库")}</div></div>`;
+}
+/* ── 键控挂载：没变的不碰、变了的只换这一块；滚动一条规矩 ──
+   块的稳定键=类型+时刻+同键序号（早先行可能被库侧删除改写，不用全表序号）。
+   展开态按「步骤标签 + 轮内序号」留：变了的轮只换自己，点开的行照样开着。 */
+function tlPaint(){   // 实时帧一来就重画尾巴：一帧最多画一次；抽屉没开 / 没选会话不画（开着再画）
+  if(tlPaintQ||!sessSelId||!$("drawer").classList.contains("open"))return;
+  tlPaintQ=true;requestAnimationFrame(()=>{tlPaintQ=false;tlRender();});
+}
+function tlHash(s){let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return s.length+":"+h;}
+function tlStepKey(s){const k=s.querySelector(".k");return (k?k.textContent:"")+"|"+[...s.parentElement.children].indexOf(s);}
+function tlSetHtml(el,html){
+  const was=[...el.querySelectorAll(".step.exp")].map(tlStepKey),ch=el.querySelector(".trc"),open=!!ch&&ch.classList.contains("open");
+  el.innerHTML=html;
+  el.querySelectorAll(".step").forEach(s=>{if(was.includes(tlStepKey(s)))s.classList.add("exp");});
+  const ch2=el.querySelector(".trc");if(open&&ch2)ch2.classList.add("open");
+}
+function tlMount(t,items,sid){
+  const first=t.dataset.viewSid!==sid;   // 换会话 / 首次渲染：没有可保留的视图
+  const stick=first||turnsAtBottom(t);   // 看的人在底部 = 跟随最新
+  let anchor=null;
+  if(!stick){   // 没在跟随：锚=顶部第一个露出的块，挂完让它停在原位（上方有行长高也不挪视线）
+    const top=t.getBoundingClientRect().top;
+    for(const el of t.children){const off=el.getBoundingClientRect().top-top;if(off+el.offsetHeight>0){anchor={key:el.dataset.key||"",off};break;}}
+  }
+  const have=new Map();for(const el of [...t.children])have.set(el.dataset.key,el);
+  const keep=new Set(items.map(it=>it.key));
+  for(const el of [...t.children])if(!keep.has(el.dataset.key))el.remove();   // 键不在清单里 = 该走的
+  let added=false;
+  items.forEach((it,i)=>{
+    const h=it.h||(it.h=tlHash(it.html));
+    let el=have.get(it.key);
+    if(!el){el=document.createElement("div");el.className="tli";el.dataset.key=it.key;el.innerHTML=it.html;el.dataset.h=h;added=true;}
+    else if(el.dataset.h!==h){tlSetHtml(el,it.html);el.dataset.h=h;}
+    const at=t.children[i]||null;
+    if(at!==el)t.insertBefore(el,at);
   });
-  t.querySelectorAll(".trc").forEach((ch,k)=>{if(!ch.dataset.ts)ch.dataset.ts="e"+k;});
-  t.querySelectorAll(".step[data-rk]").forEach(el=>{if(s.exp.has(el.dataset.rk))el.classList.add("exp");});
-  t.querySelectorAll(".trc[data-ts]").forEach(el=>{if(s.open.has(el.dataset.ts))el.classList.add("open");});
-  t.dataset.viewSid=s.sid;
-  if(s.first||s.stick){t.scrollTop=t.scrollHeight;turnsNewHide();return;}
-  const a=s.anchor;   // 没在跟随：锚行回到原位（上方有行长高也不挪视线）
-  const el=a&&t.querySelector('.trn[data-ts="'+a.ts+'"],.trc[data-ts="'+a.ts+'"]');
-  if(el)t.scrollTop+=el.getBoundingClientRect().top-t.getBoundingClientRect().top-a.off;
-  else t.scrollTop=s.top;
-  turnsNewShow();   // 新内容已在下方追加，何时下去由看的人决定
+  t.dataset.viewSid=sid;
+  if(stick){t.scrollTop=t.scrollHeight;turnsNewHide();return;}
+  if(anchor){const el=[...t.children].find(c=>c.dataset.key===anchor.key);
+    if(el)t.scrollTop+=el.getBoundingClientRect().top-t.getBoundingClientRect().top-anchor.off;}
+  if(added)turnsNewShow();   // 新内容已在下方追加，何时下去由看的人决定
+}
+function tlRender(){
+  const t=$("turns"),sid=sessSelId;
+  if(!t||!sid||!$("drawer").classList.contains("open"))return;
+  /* 这里按过期清，外加一条：回复那一行可能比增量先落库（全文写在调用参数里）——末尾几轮里已经有了这段话，
+     就不另起一行在飞的（想 / 半句的「库里有了就撤」在 loadSessDetail 里整份判） */
+  const tail=tlDB.sid===sid?tlBlocks.slice(-4):null;
+  tlLive=tlLive.filter(it=>tlLiveKeep(it,it.kind==="out"&&tail?tail:null,Date.now()));
+  const items=(tlDB.sid===sid?tlDB.items:[{key:"head",html:'<div class="mutedNote">本会话暂无明细</div>'}]).slice();
+  for(const it of tlLive)if(it.sid===sid)items.push({key:"live:"+it.kind+":"+Math.round(it.since*1000),html:tlLiveHtml(it)});
+  tlMount(t,items,sid);
+}
+async function loadSessDetail(sid,force){
+  const t=$("turns");
+  const idxP=loadDumpIdx(sid);   // 并行拉 dump 时间索引（「输入」chip 用）
+  const fr=await fetch("/api/employee/sessions/"+sid+"/full");
+  const fd=await fr.json();
+  if(sid!==sessSelId)return;   // 等待期间换了会话：这份结果作废，不往别场的时间线里画
+  const msgs=(fd.messages||(fd.payload&&fd.payload.messages)||[]);
+  // 增量感知（2026-11-05 zhp"执行过程必须实时"）：签名=会话+条数+尾条（角色 / 长度 / 调用号 / 时刻），
+  // 没变不重建——省的是一次组装；真变了也只动变了的块（tlMount）
+  const last=msgs[msgs.length-1]||{};
+  const _sig=sid+":"+msgs.length+":"+String(last.role||"")+":"+String(last.content||"").length+":"+String(last.tool_call_id||"")+":"+String(last.ts||"");
+  if(!force&&t.dataset.sig===_sig)return;
+  const blocks=sessBlocks(msgs);
+  dumpIdx=await idxP.catch(()=>[]);   // 「输入」chip 时间索引
+  const jobs=await sessJobs(sid,blocks);
+  if(sid!==sessSelId)return;
+  t.dataset.sig=_sig;t.dataset.sid=sid;
+  const nowMs=Date.now(),cnt={};
+  const items=msgs.length?[{key:"head",html:`<div class="mutedNote2">执行过程（${msgs.length} 条 · 时间正序）</div>`}]:[];
+  for(const b of blocks){
+    const html=sessBlockHtml(b,chipHtml,foldStep,jobs,nowMs);if(!html)continue;
+    const pfx=b.k+":"+(b.ts||"");cnt[pfx]=(cnt[pfx]||0)+1;items.push({key:pfx+":"+cnt[pfx],html});
+  }
+  tlDB={sid,items};tlBlocks=blocks;
+  const now=Date.now();   // 库里有了对应时刻之后的行 = 这段已经落库：在飞尾巴撤掉（别场的不归这里管）
+  tlLive=tlLive.filter(it=>(it.sid&&it.sid!==sid&&it.sid!=="?")||tlLiveKeep(it,blocks,now));
+  tlRender();tickElapsed();
 }
 function turnsNewShow(){const b=$("turnsNew");if(b)b.hidden=false;}
 function turnsNewHide(){const b=$("turnsNew");if(b)b.hidden=true;}
@@ -4201,36 +4307,8 @@ function hideDrawer(){
   document.body.classList.remove("dopen");
   if(detailTimer){clearInterval(detailTimer);detailTimer=null;}
   sessPinned=false;sessSelId="";sessStick="";calBlockById={};   // 关抽屉复位：下次打开重新默认选最近会话（日程跳转钉住一并清）
-  const tv=$("turns");delete tv.dataset.viewSid;delete tv.dataset.sig;turnsNewHide();   // 视图同理：下次打开重新定位到最新（这次的展开/滚动位不跨开合保留）
+  const tv=$("turns");delete tv.dataset.viewSid;delete tv.dataset.sig;tv.replaceChildren();tlDB={sid:"",items:[]};turnsNewHide();   // 视图同理：下次打开重新定位到最新（这次的展开/滚动位不跨开合保留——块也清掉，免得点开的行跟着键留到下次）
 }
-function drawerAdd(html){
-  const t=$("turns");const n=t.querySelector(".mutedNote");if(n)n.remove();
-  const stick=turnsAtBottom(t);   // 活动块追加同一条规则：看的人往上翻了就不拽（见 turnsSnap）
-  const el=document.createElement("div");el.className="turn";el.innerHTML=html;
-  t.appendChild(el);if(stick)t.scrollTop=t.scrollHeight;else turnsNewShow();return el;
-}
-let curTurn=null;
-function turnInput(text,src){
-  curTurn=drawerAdd(`<div class="tt">${hhmmssms()} · 事件</div>
-    <div class="sec2">输入${src?"（"+esc(src)+"）":""}</div><div class="tq">${esc(text)}</div>
-    <div class="sec2">执行</div><div class="tsteps"></div>`);
-}
-/* 执行步内联渲染降噪（契约：specs/contracts/C1-page-components.md §1 组件表——对话组件=「消息气泡+内联执行步」；specs/contracts/C3-gap-analysis.md §2）
-   内部名映射不裸奔、连续同名聚合、thinking 折叠、输出行替换不追加——细节全收在本 helper 块。 */
-const TOOL_LABELS={"__thinking__":"思考","rest":"休息/设闹钟","send_message":"说话"};
-function toolLabel(name){
-  const n=String(name||"").trim();
-  if(TOOL_LABELS[n])return TOOL_LABELS[n];                 // 已知内部工具映射为中文
-  return n?n.toLowerCase().replace(/_/g," "):"工具";       // 其余 snake_case → 小写空格
-}
-/* 步骤三态（spec 008 第二步，FR-015）：没结束的写「执行中」并走秒，转到后台的写
-   「已转后台」，结束的带 ✓ / ✗ 和结局。此前「卡住了」和「在执行」在界面上长得一样
-   （同一个对勾图标，只差一个 ✓）。行上记：job=后台任务号（事件带号时按号认行）、
-   bg=转到过后台、q=当时在排队、fail=结局是失败、st=结局的说法、t0=计时起点（毫秒）：
-   执行中从起跑算，转后台从转后台那一刻算。 */
-const STEP_ICON_OK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>';
-const STEP_ICON_RUN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/></svg>';
-const STEP_ICON_BAD='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/></svg>';
 function fmtElapsed(ms){
   const s=Math.max(0,Math.round(ms/1000)),ss=String(s%60).padStart(2,"0");   // 秒数补两位：一分钟内字宽不变，同一行后面的字不跟着抖
   return s<60?`${ss} 秒`:`${Math.floor(s/60)} 分 ${ss} 秒`;
@@ -4240,104 +4318,18 @@ function tickElapsed(){   // 已用时长每秒走一格：只改写着起跑时
   document.querySelectorAll("#turns .tclk[data-t0]").forEach(el=>{el.textContent=" "+fmtElapsed(now-(+el.dataset.t0||now));});   // 只动计时小字：步骤行自己也带起跑时刻，选宽了会把整行冲掉
 }
 setInterval(tickElapsed,1000);
-function renderStepLine(s){
-  const n=+s.dataset.n||1,det=s.dataset.det||"",ok=!!s.dataset.ok;
-  const head=(s.dataset.fail?STEP_ICON_BAD:(ok?STEP_ICON_OK:STEP_ICON_RUN))+esc(s.dataset.lb)+(n>1?` ×${n}`:"");
-  let st;
-  if(!ok)st=`<i class="tstate ${s.dataset.bg?"bg":"run"}" title="${s.dataset.bg?"工具转到了后台继续跑，结局回来后更新到这里":"正在执行"}">${s.dataset.bg?(s.dataset.q?"已转后台 · 排队中":"已转后台"):"执行中"}<span class="tclk" data-t0="${+s.dataset.t0||Date.now()}"></span></i>`;
-  else if(s.dataset.fail)st=`<i class="tstate fail">${esc(s.dataset.st||"失败")}</i>`;
-  else if(s.dataset.bg)st=`<i class="tstate done">已结束</i>`;
-  else st=" ✓";
-  s.innerHTML=ok?`${head}${det?` · ${esc(det)}`:""}${st}`:`${head}${st}${det?` · ${esc(det)}`:""}`;
-  tickElapsed();
-}
-function stepByJob(job){   // 按任务号找步骤行：同名的前后两次调用分得开
-  return job?$("turns").querySelector(`.tsteps span[data-job="${CSS.escape(String(job))}"]`):null;
-}
+/* 步骤三态（spec 008 第二步，FR-015）的样子归时间线（toolCallState）：没结束的写「执行中」走秒、
+   转到后台的写「已转后台」、结束的带 ✓ / ✗。这里只剩两件跟后台任务有关的事。 */
 const _bgJobs=new Set();   // 收到过「转后台」通知的任务号：它们晚到的「结束」事件不再动界面
-function turnStep(icon,label,detail,ok,job){
-  const steps=curTurn?curTurn.querySelector(".tsteps"):null;if(!steps)return null;
-  const lb=toolLabel(label);const det=String(detail||"").trim();
-  const own=job?stepByJob(job):null;   // 带任务号的：落到它自己那一行，不看最后一行
-  const last=own||steps.lastElementChild;
-  if(job&&own&&!ok&&own.dataset.bg){   // 让路通知先到、已为这个任务立过行：这里只是起跑，补上入参
-    if(det)own.dataset.det=det;renderStepLine(own);return own;
-  }
-  // 连续同名步骤聚合：`休息/设闹钟 ×3 ✓`，保留最后一个 detail。带任务号的另起一行——
-  // 同名的前后两次调用（一次转后台、一次正常跑完）并成一行的话，前一次的结局就没处落了
-  if(last&&last.dataset.lb===lb&&!(job&&last.dataset.job!==job)){
-    if(ok&&!last.dataset.ok){last.dataset.ok="1";delete last.dataset.t0;renderStepLine(last);return last;}   // 同一步的完成回执，不重复计数
-    last.dataset.n=(+last.dataset.n||1)+1;
-    last.dataset.det=det||last.dataset.det||"";
-    last.dataset.ok=ok?"1":"";
-    if(ok)delete last.dataset.t0;   // 新的一次同名调用：这一行从此代表这一次，上一次的后台 / 失败标记清掉
-    else{last.dataset.t0=String(Date.now());["bg","fail","q","st"].forEach(k=>delete last.dataset[k]);}
-    if(job)last.dataset.job=job;else delete last.dataset.job;
-    renderStepLine(last);return last;
-  }
-  const s=document.createElement("span");
-  s.dataset.lb=lb;s.dataset.n="1";s.dataset.det=det;s.dataset.ok=ok?"1":"";
-  if(job)s.dataset.job=job;
-  if(!ok)s.dataset.t0=String(Date.now());
-  renderStepLine(s);steps.appendChild(s);
-  return s;
-}
-function stepJobNote(m){   // 后台任务的两条通知：转后台 / 结束（带任务号）
-  const job=m.job_id?String(m.job_id):"";if(!job)return;
-  if(m.phase==="yield"){
-    _bgJobs.add(job);if(_bgJobs.size>500)_bgJobs.delete(_bgJobs.values().next().value);
-    const s=stepByJob(job)||turnStep(null,m.tool||"工具",m.args||"",false,job);
-    if(!s)return;
-    s.dataset.bg="1";if(m.queued)s.dataset.q="1";
-    const yts=+m.ts||Date.now()/1000;   // 转后台那一刻（事件带 ts）；没带就按收到通知的时刻
-    s.dataset.t0=String(Math.round(yts*1000));
-    renderStepLine(s);return;
-  }
-  if(m.phase!=="end")return;
-  const s=stepByJob(job);if(!s)return;   // 抽屉没开着、或重画后这一行已不在：结局由时间线按任务号查接口显示
-  s.dataset.ok="1";delete s.dataset.t0;
-  if(m.status&&m.status!=="ok"){s.dataset.fail="1";s.dataset.st=m.label||m.status;}
-  if(m.summary)s.dataset.det=String(m.summary).slice(0,80);
-  renderStepLine(s);
+function stepJobNote(m){   // 后台任务「转后台」通知：只记任务号（界面由随后的 drawerKick(true) 按任务号查接口重画）
+  if(m&&m.phase==="yield"&&m.job_id){_bgJobs.add(String(m.job_id));if(_bgJobs.size>500)_bgJobs.delete(_bgJobs.values().next().value);}
 }
 let _drawerKickT=null,_drawerKickF=false;
-function drawerKick(force){   // 工具起了 / 转后台 / 结束：让时间线尽快重画（节流 150ms；抽屉没开或没选会话不动）
+function drawerKick(force){   // 工具起了 / 收尾 / 转后台 / 结束：让时间线尽快对上库里那一行（节流 150ms；抽屉没开或没选会话不动）
   if(!sessSelId||!$("drawer").classList.contains("open"))return;
   if(force)_drawerKickF=true;   // 被催过「强制」就记住：后台任务的结局不落新消息，靠签名感知不到
   if(_drawerKickT)return;
   _drawerKickT=setTimeout(()=>{const f=_drawerKickF;_drawerKickT=null;_drawerKickF=false;loadSessDetail(sessSelId,f).catch(()=>{});},150);
-}
-function turnOut(text){   // 连续"输出 →"行：新输出替换上一条，不追加
-  if(!curTurn)return;
-  let o=curTurn.querySelector(".tout");
-  if(!o){o=document.createElement("div");o.className="tsteps tout";curTurn.appendChild(o);}
-  const t=String(text||"");
-  o.innerHTML=`<span style="color:var(--acc)">输出 → ${esc(t.slice(0,60))}${t.length>60?"…":""}</span>`;
-}
-function turnThinking(text){   // thinking 默认折叠一行「思考…」，点开看全文（复用 .think 样式）
-  if(!curTurn){const ts=$("turns").querySelectorAll(".turn");curTurn=ts[ts.length-1]||null;}
-  // 兜底查询在抽屉轮块容器（此前查 msgsEl 聊天流，.turn 只存在于抽屉=永不命中）
-  if(!curTurn)curTurn=drawerAdd(`<div class="tt">${hhmmssms()} · 执行过程</div><div class="tsteps"></div>`);
-  let th=curTurn.querySelector(".think");
-  if(!th){
-    th=document.createElement("div");th.className="think";th.title="点开/收起思考全文";
-    th.textContent="思考…";th.dataset.full="";
-    th.addEventListener("click",()=>{
-      const open=th.classList.toggle("open");
-      th.textContent=open?(th.dataset.full||"思考…"):(th.dataset.done||"思考…");
-    });
-    curTurn.appendChild(th);
-  }
-  th.dataset.full+=(text||"");   // 流式累积进 dataset，折叠态只显示一行占位
-}
-function turnThinkingEnd(text){   // 思考收尾：折叠行落字数（增量可能漏收，引擎随 end 补 ≤4000 字全文）
-  const ts=$("turns").querySelectorAll(".turn .think");
-  const th=ts[ts.length-1]||null;
-  if(!th)return;
-  if(text&&!th.dataset.full)th.dataset.full=text;
-  const n=(th.dataset.full||"").length;
-  th.dataset.done=n?`思考完 · ${n} 字`:"思考完";
-  th.textContent=th.dataset.done;
 }
 
 /* 前端异常上报（2026-11-05 抽屉双开排查）：壳 webview TAURI 分支的 JS 异常
@@ -4959,7 +4951,7 @@ switch(m.type){
   case "partial":{renderLivePill(m.text||"");veKick();   // 壳模式声浪源：转写在流动=有声音进来
     $("stListen").querySelector(".st").textContent="对话 · 已发 0 段";
     $("stLText2").textContent=m.text||"";
-    if(!curTurn&&m.text)turnInput(m.text,"语音·转写中");
+    if(m.text)tlLiveInput(m.text,"语音",true);   // 听到半句：时间线尾巴先出「输入」一章（落库后原位换成落库的样子）
     break;}
   case "sentence":{renderLivePill("");break;}   // 这段话已投递（断句判断通过、通道与事件已写入；先于 event_sent 到）：胶囊清空。定稿到达时不再单独下发
   case "event_sent":{
@@ -4981,7 +4973,7 @@ switch(m.type){
     }
     histKick();
     pillSay();
-    if(curTurn){const _tq=curTurn.querySelector(".tq");if(_tq)_tq.textContent=body;}   // curTurn 可能是回复合/执行过程泡（无 .tq）——空指针会炸断本帧后续处理（18:43 实锤 19 连炸）
+    tlLiveInputDone(body);
     _restSeen=false;break;}
   case "draft_state":{   // 收音明细数据（已录未上屏：待注入+静默累计统一时间线）
     recState={pending:m.pending||"",silent:!!m.silent,silent_n:m.silent_n||0,silent_texts:m.silent_texts||[]};
@@ -4997,13 +4989,13 @@ switch(m.type){
     vlog("evicted",(m.text||"").slice(0,120));wantSession=false;endSession(false,true);toast("语音会话已在另一个窗口开启，这边已断开");break;
   case "stopped":   // 壳侧会话收尾广播（引擎退出/连接死亡等非页面发起的结束）：复位 UI 防"待机中"僵尸（2026-11-08 实测：master 换届杀会话，页面徽标卡待机）——endSession 幂等，用户已停的场景重复复位无害
     if(running||wantSession){vlog("stopped","page-running-reset");endSession(false,true);}break;
-  case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text,m.format,m.attachments);histKick();setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;   // 007 切片A：事件可带 format/attachments（壳桥 emit_raw 整包转发）；histKick=催投影立刻对账（out 行单一事实：账本行先落库，投影一来就认领刚画的气泡，不等 3 秒轮询）
+  case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text,m.format,m.attachments);tlLiveOutSet(m.text);histKick();setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;   // 007 切片A：事件可带 format/attachments（壳桥 emit_raw 整包转发）；histKick=催投影立刻对账（out 行单一事实：账本行先落库，投影一来就认领刚画的气泡，不等 3 秒轮询）
   case "turn_timing":{  // 链路七段耗时（后端每轮下发）：一眼看清慢在哪段
     const NAMES={asr:"转写",endpoint:"断句",event:"入队",consume:"调度",gen:"生成",synth:"合成",play:"起播"};
     const parts=Object.keys(NAMES).filter(k=>m[k]!=null&&m[k]>0).map(k=>`${NAMES[k]} ${m[k]}s`);
     break;}
   case "reply_delta":{
-    if(_postStop){turnOut(m.text);break;}   // stop 后迟到的 delta 不复活气泡
+    if(_postStop)break;   // stop 之后迟到的增量不进时间线（这一回复已经停了）
     if(!replyFullSet){
       if(m.format==="markdown"||_mdSrc!=null){   // 007 T026：md 活口锁定本回复，格式后到即纠正
         replyAddDeltaMd(m.text);
@@ -5012,27 +5004,26 @@ switch(m.type){
         if(!(rb&&rb.textContent.endsWith(m.text)))replyAddDelta(m.text);
       }
     }
-    turnOut(m.text);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;}
+    tlLiveOut(m.text);setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;}
   case "tts_segment":{
     // 纯音频同步信号（2026-11-09 单显示源模型）：文本只进执行过程时间线，
     // 不碰气泡——气泡唯一活源=reply_delta + agent_reply 全文收拢
     if(m.seq!=null&&m.seq>=0)_pendingSegSeq=m.seq;   // 归属紧随其后的 WAV 二进制（stop_tts 回报停播位置靠它，2026-11-07：curSeq 原来从未被赋值=回报从未发出）
-    turnOut(m.text);setActLine("说话中 · 随时打断",false);break;}
+    setActLine("说话中 · 随时打断",false);break;}   // 文字不取：时间线的回复只认 reply_delta / agent_reply（同对话气泡）
   case "agent_step":{const tn=m.tool||m.name||m.step||"工具";
     const running=(m.phase==="start")||m.status==="running";   // 引擎发 phase=start/end；m.status 从不存在（旧读法让每步都被判"完成"）
-    // detail 键名对齐引擎实发（web_voice._step_event_payload：args/result brief）——
-    // 此前读 args_summary/summary（引擎从不发）=步骤明细恒空
+    // 这一步的明细不由实时帧自己画（起跑 / 收尾只催时间线对上库里那一行，见「执行过程时间线」一段）；
     // 转到后台的那一步，晚到的「结束」不动界面（spec 008 第二步）：结局由随后的 tool_job 事件报；
     // 她这时多半已在做别的事，顶部提示行不该被这条旧步骤清掉（第一步的已知毛病）
     if(!running&&m.job_id&&_bgJobs.has(String(m.job_id)))break;
-    turnStep(null,tn,m.args_summary||m.args||m.result||m.summary||"",!running,m.job_id);
+    if(!running)drawerKick();   // 步骤收尾：结果行已落库，催时间线尽快对上
     if(running){setActLine(tn==="__thinking__"?"思考中":(tn==="send_message"?"正在输入…":("调用 "+tn+"…")),true);if(tn!=="__thinking__")drawerKick();}
     else if(tn==="rest"){_restSeen=true;setBusyAnim(false);setActLine("休息了",false);}   // 判断结束进休息：常驻可见+律动落回柔和底（zhp：让人知道他行动完、在休息不输出）
     else setActLine(null,false);break;}
   case "tool_job":stepJobNote(m);drawerKick(true);break;   // 后台任务转后台 / 结束（带任务号，spec 008 第二步）
-  case "thinking_delta":_restSeen=false;turnThinking(m.text);
+  case "thinking_delta":_restSeen=false;tlLiveThink(m.text);
     setActLine("思考中"+(m.text?(" · "+m.text.replace(/\s+/g," ").trim().slice(-26)):"…"),true);break;   // 微信逻辑：头部临时行带思考尾
-  case "thinking_end":turnThinkingEnd(m.text);setActLine(null,false);break;
+  case "thinking_end":tlLiveThinkEnd(m.text);setActLine(null,false);break;
   case "enroll_progress":{   // 声纹注册进度 → 设置 iframe（面板在 settings.html）
     const fr=document.getElementById("sysFrame");
     if(fr&&fr.contentWindow)try{fr.contentWindow.postMessage({type:"dl-vp-progress",data:m},"*");}catch(_){}
@@ -6002,7 +5993,7 @@ async function sendText(){
       if(!gatts.length&&!text)return;
     }
     if(!text&&!gatts.length)return;
-    inp.value="";turnInput(text||"（附件）","文字");
+    inp.value="";   // 群聊消息不进这一场的执行过程（各实例各自落账）
     try{
       const body={text,sender_name:"zhp"};if(gatts.length)body.attachments=gatts;
       const r=await fetch("/api/app/groups/"+encodeURIComponent(selGroup.id)+"/messages",
@@ -6026,25 +6017,26 @@ async function sendText(){
   // 两个分支的发送回显都交给通道投影（tickHist）——本地不先插气泡，
   // 库落账是唯一事实，渲染=投影（zhp 通道抽象；避免双渲染）
   if(running){   // 语音会话中：mid-session 注入，ws 事件流也会带；投影轮询推游标防重
-    turnInput(text,"文字");
+    tlLiveInput(text||"（附件）","文字");   // 时间线尾巴先出「输入」一章（落库后原位换成落库的样子）
     try{
       const r=await fetch("/internal/voice/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const d=await r.json();
+      if(d&&d.ok)tlLiveInputDone();else tlLiveDrop();
       if(!d.ok&&d.error==="duplicate")addSysLine("内容与上一条重复");
       else if(!d.ok&&d.error)addSysLine("发送失败："+d.error);
       histKick();   // 立即投影（ws 流为主、投影兜底：死 ws 时消息不至于不见）
-    }catch(_){addSysLine("发送失败：网络错误");}
+    }catch(_){tlLiveDrop();addSysLine("发送失败：网络错误");}
     return;
   }
   // 未连语音：HTTP 直发（通道入口落账+发事件），成功后立即拉一次投影
-  turnInput(text,"文字");
+    tlLiveInput(text||"（附件）","文字");   // 时间线尾巴先出「输入」一章（落库后原位换成落库的样子）
   try{
     const r=await fetch("/internal/voice/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const d=await r.json();
-    if(d&&d.ok)histKick();
-    else if(d&&d.error==="duplicate")addSysLine("内容与上一条重复");
-    else addSysLine("发送失败："+((d&&(d.error||d.reason))||"引擎未启动"));
-  }catch(_){addSysLine("发送失败：网络/引擎未启动");}
+    if(d&&d.ok){tlLiveInputDone();histKick();}
+    else{tlLiveDrop();if(d&&d.error==="duplicate")addSysLine("内容与上一条重复");
+    else addSysLine("发送失败："+((d&&(d.error||d.reason))||"引擎未启动"));}
+  }catch(_){tlLiveDrop();addSysLine("发送失败：网络/引擎未启动");}
 }
 $("sendBtn").addEventListener("click",sendText);
 /* IME 组合态守卫（2026-11-10 zhp：拼音选词回车直接把半截消息发了）：
