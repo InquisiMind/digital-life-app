@@ -559,6 +559,14 @@ class WeChatDriver:
                     self.tracer.log("wechat.front-activate", ok=True, seconds=round(self._clock() - took_over, 2))
                 return
 
+    def _still_front(self) -> bool:
+        """中途前台闸（2026-12-24）：人随时会切走前台——微信一失焦，搜索
+        浮层就被它自己收掉，后续 capture_region 截到的全是别的应用，按旧
+        坐标点下去就是盲点。ms 级读一次前台 pid，切走了就老实罢手，让外层
+        下一轮重新 ensure_front + 重取几何 + 重开搜索（自愈），而不是把
+        「看着像候选」的东西点掉。"""
+        return self.backend.front_pid() == self.pid
+
     def _tree_is_exposed(self, idx: AXIndex, state: InputState) -> bool:
         """界面树有没有真的暴露出来：看得见会话头，或者至少有会话行。窗口只剩外壳按钮时两者都没有。
 
@@ -888,12 +896,18 @@ class WeChatDriver:
                         self._search_dismiss()
                     return False, f"搜索框没点成：{why}"
                 activated = False
+                front_lost = False
                 probe_cv = None
                 probe_frames = 0
                 probe_failed = 0
                 probe_started = self._clock()
                 for _ in range(8):
                     self._sleep(0.25 if probe_cv is None else 0.3)   # 下拉出现通常在半秒内，第一拍快探
+                    if not self._still_front():
+                        # 中途被切前台：浮层已被微信自己收掉，再拍就是别人的屏
+                        front_lost = True
+                        why = "等浮层时微信被切到前台之外——浮层已被收掉，本轮作废，下轮重新提前台重搜"
+                        break
                     _at = self._clock()
                     try:
                         probe = self.perceiver.frames.capture_region(results_region)
@@ -917,6 +931,11 @@ class WeChatDriver:
                 if activated:
                     self._trace_frame(f"step1-overlay-a{attempt}", probe_cv, name)
                 if not activated:
+                    if front_lost:
+                        # 失焦即浮层自收：不再当「浮层开着」清场（清场点击也是盲的）
+                        overlay_open = False
+                        self._sleep(1.0)
+                        continue
                     # 两类失败要分开说（12-09 实证：点击其实成功、是读回瞎了——截屏撞车/弹窗挡着），
                     # 一律说「浮层没出现」会把眼睛的病当成手的病
                     if probe_cv is None:
@@ -945,8 +964,14 @@ class WeChatDriver:
             cv_ov = None
             baseline = tuple(texts)
             refreshed = False
+            front_lost = False
             for poll in range(5):
                 self._sleep(0.5 if poll == 0 else 0.3)
+                if not self._still_front():
+                    # 中途被切前台：结果区拍到的已是别人的屏，「刷新了」会误判
+                    front_lost = True
+                    why = "等结果刷新时微信被切到前台之外——浮层已被收掉，本轮作废，下轮重新重搜"
+                    break
                 try:
                     region_frame = self.perceiver.frames.capture_region(results_region)
                 except Exception:  # noqa: BLE001 - 截不到就再等一轮
@@ -957,6 +982,12 @@ class WeChatDriver:
                 if any(_paste_landed(s, name) for s in lines_now) or tuple(lines_now) != baseline:
                     refreshed = True
                     break
+            if front_lost:
+                # 失焦即浮层自收：框里残留的词也不可信，整段重搜
+                overlay_open = False
+                box_ready = False
+                self._sleep(1.0)
+                continue
             if not refreshed:
                 why = "结果区没刷新：词可能没进去，下轮清掉重打"
                 box_ready = False
@@ -996,6 +1027,12 @@ class WeChatDriver:
                     return False, self._no_exact_match_reason(name)
             opened = False
             for line in lines:
+                if not self._still_front():
+                    # 点候选前最后一道闸：行坐标是几百毫秒前拍帧算的，切走就不可信
+                    why = "点候选前微信被切到前台之外——行位置不可信，本轮作废，下轮重新重搜"
+                    overlay_open = False
+                    box_ready = False
+                    break
                 point = ((line.box[0] + line.box[2]) / 2, (line.box[1] + line.box[3]) / 2)
                 ok, why = self._cv_click(point)
                 if not ok:
