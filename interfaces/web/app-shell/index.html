@@ -8527,7 +8527,7 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .dl-kid .face,.dl-kid .paw{fill:color-mix(in srgb,var(--acc) 9%,transparent);stroke:currentColor;stroke-width:1.4}
 .dl-kid .ln,.dl-kid .eye path,.dl-kid .zz{stroke:currentColor;stroke-width:1.4;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .dl-kid .cheek{fill:#f47b73;opacity:.32;stroke:none}
-.dl-kid .eye.open circle{fill:currentColor;stroke:none;transition:transform 140ms ease}
+.dl-kid .eye.open circle{fill:currentColor;stroke:none;transition:transform 140ms ease;transform-box:fill-box;transform-origin:center}   /* 原点在眼珠自己身上（dl-r19）：.stir 的放大、坐着等的上移都以圆心为准——缺省原点在整张图的原点，放大会把眼珠甩出脸 */
 .dl-kid .eye.open circle{clip-path:inset(calc(var(--lid,0)*62%) 0 0 0)}   /* 打盹（dl-r14）：眼皮从上面搭下来，--lid 0~1 由脚本给；眨眼管外面那一层的 scaleY，互不碍 */
 .dl-kid.wait .eye.open circle{transform:translateY(-.5px)}                /* 坐着等她：眼睛往上看，望着对话那边 */
 .dl-kid.stir .eye.open circle{transform:translateY(-.6px) scale(1.3)}     /* 她换了一步：眼睛睁大一下 */

@@ -652,3 +652,13 @@ def test_kid_lip_flap_follows_her_voice_only():
     assert "const mouth=capText?Math.max(level,herLv*.8):herLv*.8;" not in html, "你的音量不再驱动嘴和身子"
     assert "const lift=herVoice?herLv*.8:0;" in html
     assert ".dl-kid .mouth{transform:scaleY(.185)!important}" in html, "减弱动效：嘴钉在合着（跟着 transform:none 就等于永远全开）"
+
+
+def test_kid_eye_enlarges_in_place_on_stir():
+    """她换一步时眼珠「睁大一下」是原地放大（dl-r19，2026-12-24 zhp：「动不动眼睛就往右下撇……眼珠子都离开他的脸了」）。
+    改前：圆的缩放原点缺省在整张图的原点上——.stir 放大 1.3 倍时右眼被甩到脸心外 10.9px（脸半径 9px）、左眼掉到嘴边，300ms 后弹回。
+    锁住：眼珠的缩放原点在它自己身上。"""
+    html = _html()
+    assert (".dl-kid .eye.open circle{fill:currentColor;stroke:none;transition:transform 140ms ease;"
+            "transform-box:fill-box;transform-origin:center}") in html, "眼珠的缩放原点要在圆心"
+    assert ".dl-kid.stir .eye.open circle{transform:translateY(-.6px) scale(1.3)}" in html
