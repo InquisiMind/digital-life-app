@@ -1,9 +1,9 @@
-# engine-test @ 0b519f9 (engine-windows-test)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51001049362
+# engine-test @ 1e7ff23 (engine-windows-test)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51541182773
 
 ## job/step 结论
 ```
-job: windows-build -> success
+job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
   step: Run astral-sh/setup-uv@v5 -> success
@@ -14,18 +14,17 @@ job: windows-build -> success
   step: Cargo build (release, limited jobs) -> success
   step: Shell unit tests (cargo test --release) -> success
   step: Built binary carries no builder identity -> success
-  step: Build NSIS installer -> success
-  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> success
-  step: Upload installer -> success
-  step: Upload smoke report + screenshots -> success
-  step: Upload build logs -> success
-  step: Publish reports to ci-report branch -> success
-  step: Verdict：壳单测有失败 → 这次出的包不可用 -> skipped
-  step: Post Run swatinem/rust-cache@v2 -> success
-  step: Post Run actions/setup-node@v4 -> success
-  step: Post Run astral-sh/setup-uv@v5 -> success
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
+  step: Build NSIS installer -> in_progress
+  step: Install + smoke test（真装真跑，两种安装路径各一遍） -> pending
+  step: Upload installer -> pending
+  step: Upload smoke report + screenshots -> pending
+  step: Upload build logs -> pending
+  step: Publish reports to ci-report branch -> pending
+  step: Verdict：壳单测有失败 → 这次出的包不可用 -> pending
+  step: Post Run swatinem/rust-cache@v2 -> pending
+  step: Post Run actions/setup-node@v4 -> pending
+  step: Post Run astral-sh/setup-uv@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: engine-windows-test -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -40,42 +39,7 @@ job: engine-windows-test -> in_progress
 ```
 ## 日志尾部（pytest-win.log，最后 150 行）
 ```
-E       line-0178
-E       line-0179
-E       line-0180
-E       line-0181
-E       line-0182
-E       line-0183
-E       line-0184
-E       line-0185
-E       line-0186
-E       line-0187
-E       line-0188
-E       line-0189
-E       line-0190
-E       line-0191
-E       line-0192
-E       line-0193
-E       line-0194
-E       line-0195
-E       line-0196
-E       line-0197
-E       line-0198
-E       line-0199
-______________________ test_stamp_caps_deep_beyond_limit ______________________
-tests\test_mcp_tools_source_stamp.py:60: in test_stamp_caps_deep_beyond_limit
-    assert "late.py" not in joined                            # \u8d85\u6df1\u88ab\u622a\u6389
-    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-E   AssertionError: assert 'late.py' not in '.\na\\b\\c\...src\\main.py'
-E     
-E     'late.py' is contained here:
-E       .
-E       a\b\c\d\e\f\g\late.py
-E     ?               +++++++
-E       ctl
-E       ctl
-E       src\helper.py
-E       src\main.py
+E       }
 ============================== warnings summary ===============================
 tests/test_attachment_multimodal.py::test_register_attachment_local_png_file
   D:\a\digital-life-app\digital-life-app\interfaces\tools\vision_tool.py:139: DeprecationWarning: 'imghdr' is deprecated and slated for removal in Python 3.13
@@ -87,6 +51,7 @@ tests/test_channel_config_convergence.py::test_gate_runs_before_the_adapter_impo
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ===========================
+FAILED tests/test_attachment_gc.py::test_raw_revives_md_inline_copy_from_workspace_original - assert (404 == 200)
 FAILED tests/test_log_gc.py::test_rotate_keeps_only_tail_of_oversized_file - AssertionError: assert 'line-0118\nl...\nline-0199\n' == 'line-0110\nl...\nline-0199\n'
   
   - line-0110
@@ -179,6 +144,7 @@ FAILED tests/test_log_gc.py::test_rotate_keeps_only_tail_of_oversized_file - Ass
     line-0197
     line-0198
     line-0199
+FAILED tests/test_materials_extract.py::test_resolve_audio_path_candidates - assert (None is not None)
 FAILED tests/test_mcp_tools_source_stamp.py::test_stamp_caps_deep_beyond_limit - AssertionError: assert 'late.py' not in '.\na\\b\\c\...src\\main.py'
   
   'late.py' is contained here:
@@ -189,5 +155,38 @@ FAILED tests/test_mcp_tools_source_stamp.py::test_stamp_caps_deep_beyond_limit -
     ctl
     src\helper.py
     src\main.py
-2 failed, 3154 passed, 70 skipped, 1 xpassed, 2 warnings in 342.08s (0:05:42)
+FAILED tests/test_member_state_labels.py::test_busy_without_alarm_is_flagged - ModuleNotFoundError: No module named 'business.consulting.status'
+FAILED tests/test_member_state_labels.py::test_busy_with_alarm_is_not_flagged - ModuleNotFoundError: No module named 'business.consulting.status'
+FAILED tests/test_member_state_labels.py::test_resting_shows_wake_time - ModuleNotFoundError: No module named 'business.consulting.status'
+FAILED tests/test_member_state_labels.py::test_idle_without_work_is_plain_idle - ModuleNotFoundError: No module named 'business.consulting.status'
+FAILED tests/test_member_state_labels.py::test_working_is_reported - ModuleNotFoundError: No module named 'business.consulting.status'
+FAILED tests/test_service_due_index.py::test_orphan_sweep_semantics - ModuleNotFoundError: No module named 'business.consulting.governance'
+FAILED tests/test_service_due_index.py::test_state_db_cache_respects_contextvar - AssertionError: assert (False)
+ +  where False = <built-in method endswith of str object at 0x000001FB9A7F4500>('svc-aaa/data/state.db')
+ +    where <built-in method endswith of str object at 0x000001FB9A7F4500> = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\pytest-of-runneradmin\\pytest-0\\test_state_db_cache_respects_c0\\apps\\svc-aaa\\data\\state.db'.endswith
+FAILED tests/test_speaker_tag.py::test_without_my_voice_the_placeholder_stays_and_it_says_so_once - assert 0 == 1
+ +  where 0 = sum(<generator object test_without_my_voice_the_placeholder_stays_and_it_says_so_once.<locals>.<genexpr> at 0x000001FB9A947370>)
+FAILED tests/test_tool_yield.py::TestBudgets::test_full_background_with_nobody_calling_waits_in_line_then_runs - AssertionError: assert {'c0-0'} == {'c0-0', 'c0-..., 'c0-5', ...}
+  
+  Extra items in the right set:
+  'c0-2'
+  'c0-6'
+  'c0-1'
+  'c0-3'
+  'c0-7'
+  'c0-4'
+  'c0-5'
+  
+  Full diff: (-: missing in left side, +: extra in left side)
+    {
+        'c0-0',
+  -     'c0-1',
+  -     'c0-2',
+  -     'c0-3',
+  -     'c0-4',
+  -     'c0-5',
+  -     'c0-6',
+  -     'c0-7',
+    }
+13 failed, 3498 passed, 72 skipped, 1 xpassed, 2 warnings in 401.46s (0:06:41)
 ```
