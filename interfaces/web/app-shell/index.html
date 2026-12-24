@@ -1251,8 +1251,6 @@ svg.ic{width:14px;height:14px}
       </div>
       <div id="railScroll">
         <div id="convList"></div>
-        <button class="dl-new" id="btnNewTop" type="button" title="新增实例"><span class="av-tile neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></span><span class="dl-new-t">新增实例</span></button>
-        <button class="dl-new" id="btnNewGroup" type="button" title="新建群聊"><span class="av-tile neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/></svg></span><span class="dl-new-t">新建群聊</span></button>
       </div>
       <div class="sbstat" id="sbStat"></div>
       <div class="sbstat" id="appVer" style="padding:0 0 4px;opacity:.55"></div>
@@ -2405,10 +2403,10 @@ async function openGroupRoom(g){
   await tickGrp();   // 立即拉一次，不等 3s 轮询
 }
 /* 新建群聊 popover（2026-11-06 群=通道：成员=已注册实例；2026-11-07 轻量 popover 化） */
-async function openGroupWiz(){
+async function openGroupWiz(anchor){   // anchor：触发它的「＋」，小面板贴着它开（dl-r25）
   $("gwName").value="";
   const list=$("gwMembers");list.innerHTML='<div class="gw-empty">加载实例清单…</div>';
-  $("groupWiz").classList.add("on");
+  $("groupWiz").classList.add("on");placeGroupWiz(anchor);
   try{
     if(!(instances||[]).length){const r=await fetch("/api/employee/instances");instances=(await r.json()).instances||[];}
     const pool=(instances||[]).filter(i=>!i.spawned);   // 可拉进群的=服务实例（非人偶）
@@ -2421,18 +2419,20 @@ async function openGroupWiz(){
     list.innerHTML=cand.map(i=>{const nm=i.display_name||i.id.slice(0,8);
       return `<label class="gw-emp"><input type="checkbox" value="${esc(i.id)}">${avTile(i.id,"sm gw-av")}<span class="gw-nm">${esc(nm)}</span><span class="gw-chk">✓</span></label>`;}).join("");
     const upd=()=>{const n=list.querySelectorAll("input:checked").length;$("gwCount").textContent=n?`已选 ${n} 人`:"";};
-    list.onchange=upd;upd();
+    list.onchange=upd;upd();placeGroupWiz(anchor);   // 清单填进来高度变了，再贴一次
   }catch(e){list.innerHTML='<div class="gw-empty">实例清单加载失败</div>';$("gwOk").disabled=true;}
 }
-$("btnNewGroup").addEventListener("click",async e=>{
-  e.stopPropagation();
-  const w=$("groupWiz");
-  if(w.classList.contains("on")){w.classList.remove("on");return;}
-  await openGroupWiz();
-});
+/* 小面板的位置（dl-r25；原来写死在窗口左上角，离按钮老远）：
+   展开态在顶上那行「＋」的正下方、右缘对齐；收起态栏只有 60 宽，贴着图标列表底下那枚「＋」往右开；底边不出窗。 */
+function placeGroupWiz(anchor){
+  const w=$("groupWiz"),a=anchor&&anchor.getBoundingClientRect?anchor.getBoundingClientRect():null;if(!a)return;
+  const min=document.body.classList.contains("rail-min");
+  w.style.left=(min?a.right+6:Math.max(8,a.right-196))+"px";
+  w.style.top=Math.max(8,Math.min(min?a.top-13:a.bottom+4,innerHeight-w.offsetHeight-8))+"px";
+}
 document.addEventListener("click",e=>{
   const w=$("groupWiz");
-  if(w.classList.contains("on")&&!w.contains(e.target)&&e.target.id!=="btnNewGroup")w.classList.remove("on");
+  if(w.classList.contains("on")&&!w.contains(e.target)&&!e.target.closest("#railMenu,#railAdd"))w.classList.remove("on");
 });
 $("gwOk").addEventListener("click",async()=>{
   const name=($("gwName").value||"").trim();
@@ -2594,10 +2594,7 @@ const WZ_TPLS={
 `},
   blank:{name:"伙伴",wake:"",role:"",persona:_=>"## 我的样子\n\n（用第一人称写：我说话是什么风格、我做什么、我不做什么）"},
 };
-$("btnNewTop").addEventListener("click",()=>{
-  $("wizard").classList.add("on");$("wzName").focus();
-  wzApplyTpl();   // 打开即填默认模板（小满）：名字/唤醒词/人设一次到位
-});
+/* 新增实例的入口并进侧栏顶上的「＋」菜单（dl-r25，见文件末尾侧栏一段）；下面是向导自己 */
 $("wzCancel").addEventListener("click",()=>{$("wizard").classList.remove("on");});
 $("wizard").addEventListener("click",e=>{if(e.target.id==="wizard")$("wizard").classList.remove("on");});
 /* 模板选择（v2：模板卡即选即填名字/唤醒词/人设；头像=模板色块，自定义头像后续版本）
@@ -8337,13 +8334,19 @@ body.rail-min nav#side{width:var(--rail-min)}
 nav#side .sideTop{order:-1;flex:0 0 54px;height:54px;padding:0;margin:0;align-items:flex-start}
 body:not(.tauri) nav#side::before{content:"";flex:0 0 54px;order:-2}
 /* 开关：34px，和下面的会话头像同一列 */
-#railPin{width:34px;height:34px;margin:0 0 8px;border:none;background:transparent;color:var(--muted);border-radius:9px;cursor:pointer;
+/* 顶上一行（dl-r25 zhp：「加号放到展开收起那一行的最右侧，下拉选新增实例还是新建群聊」）：
+   左 = 开关，右 =「＋」，都是 34px；下面紧跟会话列表。 */
+#railBar{display:flex;align-items:center;justify-content:space-between;height:34px;margin:0 0 8px}
+#railPin,#railAdd{width:34px;height:34px;border:none;background:transparent;color:var(--muted);border-radius:9px;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;padding:0;flex:0 0 auto}
-#railPin:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-body.rail-min #railPin{color:var(--sub)}
+#railPin:hover,#railAdd:hover,#railAdd.on{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+body.rail-min #railPin,body.rail-min #railAdd{color:var(--sub)}
 /* 收起态（dl-r5）：只有头像一列，其余都收 */
-body.rail-min nav#side #convList .ci-main,body.rail-min nav#side #convList .tghead,
-body.rail-min nav#side .dl-new-t,body.rail-min nav#side #btnNewGroup,body.rail-min nav#side #newInstForm{display:none!important}
+body.rail-min nav#side #convList .ci-main,body.rail-min nav#side #convList .tghead{display:none!important}
+/* 收起态：顶上那一行放不下两个 34，拆开——开关留顶上居中，「＋」落到图标列表底下、系统设置上面（不跟列表滚） */
+body.rail-min #railBar{display:contents}
+body.rail-min #railAdd{order:1;margin:8px auto 2px}
+nav#side .sadd#btnSys{order:2}
 /* dl-r7 收起态：栏宽还是 60，左右内边距收到 8（内容 44），选中底做成 44 宽的正方形——
    原来底是 34×44 的竖长条，包着 26 的方砖，远看就像砖被压扁了（zhp：「实例图标都压扁了，为啥呢」）。 */
 body.rail-min nav#side{padding-left:8px;padding-right:8px}
@@ -8352,10 +8355,9 @@ body.rail-min nav#side #convList .citem{width:44px;margin:0 auto;justify-content
 body.rail-min nav#side #convList .citem.sel{background:color-mix(in srgb,var(--acc) 10%,transparent);box-shadow:none}
 body.rail-min nav#side #convList .citem.sel::before{content:"";position:absolute;left:0;top:50%;width:2px;height:12px;margin-top:-6px;
   border-radius:1px;background:var(--acc)}   /* 收起态的选中：头像砖左边一根小竖条（原型 compact 同款；再往左会被滚动区裁掉） */
-body.rail-min nav#side .dl-new{justify-content:center;padding:8px 0;gap:0}   /* 收起态只留一枚「＋」（新增实例）；建群展开后再说 */
 body.rail-min nav#side .sadd#btnSys{justify-content:center;padding:9px 0;gap:0;font-size:0}
 body.rail-min nav#side .sadd#btnSys svg{margin:0}
-/* 滚动区：会话列表 + 两行「＋」一起滚，底部那行不跟着走 */
+/* 滚动区：只有会话列表；「＋」和「系统设置」常驻，不跟着走 */
 #railScroll{flex:1 1 0;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:2px;
   padding-top:2px;scrollbar-width:none}   /* 收起态不留滚动条的位（34px 宽放不下）；展开态用细条 */
 body:not(.rail-min) nav#side #railScroll{scrollbar-width:thin}
@@ -8371,10 +8373,11 @@ nav#side .citem .dot:not(.ok){display:none}   /* 离线的灰点像「未读」�
 nav#side .citem:hover{background:color-mix(in srgb,var(--text) 5%,transparent)}
 nav#side .citem.sel{background:color-mix(in srgb,var(--acc) 9%,transparent);
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 22%,transparent)}   /* 展开态：淡底 + 1px 同色描边，不画竖条 */
-/* 列表下面两行「＋」（原型：＋ 数字生命）：中性砖 + 次一级的字 */
-nav#side .dl-new{display:flex;align-items:center;gap:8px;width:100%;min-height:38px;padding:6px 8px 6px 4px;border:0;border-radius:9px;
-  background:transparent;color:var(--sub);font-size:13px;font-weight:500;text-align:left;cursor:pointer}
-nav#side .dl-new:hover{background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--text)}
+/* 「＋」点开的小菜单（新增实例 / 新建群聊）：纸白小卡 + 软阴影，和录音菜单同一套（行用 .rpop） */
+#railMenu{position:fixed;z-index:60;display:flex;flex-direction:column;gap:2px;min-width:152px;box-sizing:border-box;
+  padding:5px;animation:wzIn .16s cubic-bezier(.22,1,.36,1)}
+#railMenu[hidden]{display:none}
+#railMenu .rpop{font-size:13px;font-weight:500;padding:7px 10px 7px 8px}
 /* 底部：只留「系统设置」一行（图标 + 字），上面一道发丝线 */
 nav#side #sbStat,nav#side #appVer{display:none!important}
 /* 底部「系统设置」上面不画线（12-23 深夜 zhp：「设置上面有一条横线，很畸形」；收起时那截线只剩 60px 宽，原型里也没有） */
@@ -8569,7 +8572,7 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .dhead{padding:12px 14px;font-size:12.5px}
 
 /* ── 浮层统一：纸白 + 软阴影 ── */
-#recPop,.vp-pop,.ulab-pop,#v2Tip{background:var(--surface);border:1px solid var(--edge);
+#recPop,#railMenu,.vp-pop,.ulab-pop,#v2Tip{background:var(--surface);border:1px solid var(--edge);
   box-shadow:0 2px 4px rgb(23 36 43/.15),0 22px 49px -18px var(--depth),inset 0 1px var(--rim);border-radius:12px}
 .rpop{border-radius:8px}
 .rpop:hover{background:color-mix(in srgb,var(--acc) 9%,transparent)}
@@ -8925,15 +8928,45 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
   if(badge)new MutationObserver(sync).observe(badge,{childList:true,subtree:true,characterData:true});
   sync();
 
-  /* ③ 侧栏：默认收成 60px 图标栏（localStorage 记忆）；点开关在「图标栏 / 展开」之间切——不悬停展开（12-23 晚 zhp） */
+  /* ③ 侧栏：默认收成 60px 图标栏（localStorage 记忆）；点开关在「图标栏 / 展开」之间切——不悬停展开（12-23 晚 zhp）
+     顶上一行 = 开关（左）+「＋」（右）；点「＋」开一张小菜单：新增实例 / 新建群聊（dl-r25 zhp）。 */
   const side=q("nav#side");if(!side)return;
   const KEY="dl_rail_pinned";
   let pinned=localStorage.getItem(KEY)==="1";            // 默认不固定=窄栏
   const apply=()=>{document.body.classList.toggle("rail-min",!pinned);pin.classList.toggle("on",pinned);
-    pin.title=pinned?"收起成图标栏":"展开侧栏";};
+    pin.title=pinned?"收起成图标栏":"展开侧栏";closeMenu();};
   const pin=document.createElement("button");pin.id="railPin";pin.type="button";
-  pin.innerHTML='<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>';
-  side.prepend(pin);   // 开关独立挂在侧栏最顶上，不进 .sec（窄栏态 .sec 的标题会被隐藏，放里面会跟着消失）
+pin.innerHTML='<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>';
+  const add=document.createElement("button");add.id="railAdd";add.type="button";add.title="新增";
+  add.setAttribute("aria-haspopup","menu");add.setAttribute("aria-expanded","false");
+  add.innerHTML='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>';
+  const menu=document.createElement("div");menu.id="railMenu";menu.setAttribute("role","menu");menu.hidden=true;
+  menu.innerHTML=
+    '<button type="button" class="rpop" role="menuitem" data-act="inst"><span class="ic">'+avSvg("plus")+'</span><span>新增实例</span></button>'+
+    '<button type="button" class="rpop" role="menuitem" data-act="group"><span class="ic">'+avSvg("users")+'</span><span>新建群聊</span></button>';
+  document.body.append(menu);   // 挂在 body 上：侧栏自己 overflow:hidden，挂里面会被裁
+  /* 菜单贴着「＋」开：展开态在它正下方、右缘对齐；收起态栏只有 60 宽，贴着它往右开；都不出窗 */
+  const place=()=>{const r=add.getBoundingClientRect(),min=document.body.classList.contains("rail-min");
+    menu.style.left=(min?r.right+6:Math.max(8,r.right-menu.offsetWidth))+"px";
+    menu.style.top=Math.max(8,Math.min(min?r.top-5:r.bottom+4,innerHeight-menu.offsetHeight-8))+"px";};
+  const openMenu=()=>{menu.hidden=false;place();add.classList.add("on");add.setAttribute("aria-expanded","true");
+    menu.querySelector(".rpop").focus();};
+  const closeMenu=()=>{if(menu.hidden)return;menu.hidden=true;add.classList.remove("on");add.setAttribute("aria-expanded","false");};
+  const act=async what=>{closeMenu();
+    if(what==="inst"){$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}   // 打开即填默认模板（小满）
+    else await openGroupWiz(add);};
+  const bar=document.createElement("div");bar.id="railBar";bar.append(pin,add);
+  side.prepend(bar);   // 开关独立挂在侧栏最顶上，不进 .sec（窄栏态 .sec 的标题会被隐藏，放里面会跟着消失）
+  add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu():closeMenu();});
+  menu.addEventListener("click",e=>{const b=e.target.closest(".rpop");if(b)act(b.dataset.act);});
+  menu.addEventListener("keydown",e=>{
+    if(e.key==="Escape"){e.stopPropagation();closeMenu();add.focus();return;}
+    if(e.key==="Tab"){closeMenu();add.focus();return;}   // 焦点交还「＋」，Tab 接着往下走
+    if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;e.preventDefault();
+    const it=[...menu.querySelectorAll(".rpop")],i=it.indexOf(document.activeElement);
+    it[(i+(e.key==="ArrowDown"?1:it.length-1))%it.length].focus();});
+  document.addEventListener("click",e=>{if(!menu.hidden&&!menu.contains(e.target)&&!add.contains(e.target))closeMenu();});
+  window.addEventListener("resize",closeMenu);
   pin.addEventListener("click",e=>{e.stopPropagation();pinned=!pinned;localStorage.setItem(KEY,pinned?"1":"0");apply();});
   apply();
   /* 窄栏态只有头像：把会话名同步到 title，悬浮能看到是谁 */

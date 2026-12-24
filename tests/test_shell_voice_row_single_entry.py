@@ -819,3 +819,57 @@ def test_settings_page_follows_the_instance_config_dialog():
     for gone in ("width:178px", ".sysnavitem.on::before{", ".sysnav::after{", ".syspage{width:100%;max-width:680px",
                  "clamp(20px,3vw,25px) !important"):
         assert gone not in html, "竖排导航 / 大页标题的旧规则还在：" + gone
+
+def test_rail_plus_opens_one_menu_for_new_instance_and_new_group():
+    """dl-r25：侧栏顶上那一行 = 展开开关（左）+「＋」（右）；点「＋」开一张小菜单：新增实例 / 新建群聊
+    （zhp 2026-12-24：「展开状态下……把这个按钮放到展开收起那一行的最右侧……有个加号，加号下拉可选择是新增实例
+    还是新建群聊」）。列表底下那两行「＋ 新增实例 / 新建群聊」撤了。收起态栏只有 60 宽、一行放不下两个 34，
+    这一行拆开：开关留顶上，「＋」落到图标列表底下、系统设置上面（不跟列表滚），点开的是同一张菜单——
+    原先收起时建不了群。
+      ① 顶上一行 #railBar：开关和「＋」都是 34，两端对齐，样子同一套；
+      ② 收起态的拆法 = 这一行自己不占位（display:contents），两个键各自参与侧栏的排；「收起只留头像」那条规则、
+         「会话列表占满剩余高度」那条规则原样还在——后两条是这一刀自己踩过的坑：改一行注释漏了收尾符，
+         下一条规则整条被吞进注释，「系统设置」就离开了窗口底部、首行上挪 2px；
+      ③ 菜单只有这两项，分别走向导 / 建群小面板；小面板贴着「＋」开（原来写死在窗口左上角，离按钮老远）；
+         点外面、Esc、切展开收起都会把菜单收掉；
+      ④ 旧的两行按钮和它们的监听撤干净——不留会空指针的 $("btnNewTop")。"""
+    html = _html()
+    # ① ②
+    for rule in (
+        "#railBar{display:flex;align-items:center;justify-content:space-between;height:34px;margin:0 0 8px}",
+        "#railPin,#railAdd{width:34px;height:34px;border:none;",
+        "#railPin:hover,#railAdd:hover,#railAdd.on{",
+        "body.rail-min #railBar{display:contents}",
+        "body.rail-min #railAdd{order:1;margin:8px auto 2px}",
+        "nav#side .sadd#btnSys{order:2}",
+        "body.rail-min nav#side #convList .ci-main,body.rail-min nav#side #convList .tghead{display:none!important}",
+        "#railScroll{flex:1 1 0;min-height:0;",
+        "#railMenu[hidden]{display:none}",
+        "#recPop,#railMenu,.vp-pop,.ulab-pop,#v2Tip{",      # 菜单的纸白小卡 + 软阴影走录音菜单同一条
+    ):
+        assert html.count(rule) == 1, "这条规则应当正好一处（现在 %d）：%s" % (html.count(rule), rule)
+    assert "#railPin{width:34px" not in html, "开关自己那条规则没并进「开关 / ＋」这一条"
+    # ③ 菜单只有这两项；两项各走各的
+    inst = '<span class="ic">\'+avSvg("plus")+\'</span><span>新增实例</span></button>'
+    group = '<span class="ic">\'+avSvg("users")+\'</span><span>新建群聊</span></button>'
+    assert html.count(inst) == 1 and html.count(group) == 1 and html.count('role="menuitem"') == 2, "菜单项不是正好这两项"
+    assert html.count('if(what==="inst"){$("wizard").classList.add("on");$("wzName").focus();wzApplyTpl();}') == 1   # 打开即填默认模板，照旧
+    assert html.count("else await openGroupWiz(add);") == 1
+    assert html.count("async function openGroupWiz(anchor){") == 1 and html.count("function placeGroupWiz(anchor){") == 1
+    assert "getBoundingClientRect" in _rule(html, "function placeGroupWiz(anchor){"), "小面板没有跟着触发它的「＋」定位"
+    assert html.count("placeGroupWiz(anchor);") == 2, "小面板打开时贴一次、清单填进来再贴一次"
+    for wire in (
+        'const bar=document.createElement("div");bar.id="railBar";bar.append(pin,add);',
+        "side.prepend(bar);",
+        "document.body.append(menu);",        # 挂在 body 上：侧栏自己 overflow:hidden
+        'add.addEventListener("click",e=>{e.stopPropagation();$("groupWiz").classList.remove("on");menu.hidden?openMenu():closeMenu();});',
+        'if(e.key==="Escape"){e.stopPropagation();closeMenu();add.focus();return;}',
+        'document.addEventListener("click",e=>{if(!menu.hidden&&!menu.contains(e.target)&&!add.contains(e.target))closeMenu();});',
+        'pin.title=pinned?"收起成图标栏":"展开侧栏";closeMenu();',
+    ):
+        assert html.count(wire) == 1, "这处接线应当正好一处（现在 %d）：%s" % (html.count(wire), wire[:70])
+    # 建群小面板的「点外面关」不再认旧按钮，改认菜单和「＋」（点菜单项那一一下不能把它又关上）
+    assert '!e.target.closest("#railMenu,#railAdd"))w.classList.remove("on");' in html and 'e.target.id!=="btnNewGroup"' not in html
+    # ④ 旧的两行撤干净
+    for gone in ("btnNewTop", "btnNewGroup", "dl-new", "nav#side #newInstForm"):
+        assert gone not in html, "旧按钮的东西没撤干净：" + gone
