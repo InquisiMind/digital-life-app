@@ -134,12 +134,49 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--on", action="store_true", help="开视觉跟随（截图帧会叫醒我）")
     g.add_argument("--off", action="store_true", help="关视觉跟随（截图只落账不叫醒）")
     p_follow.add_argument("--instance", default=None)
+    # 滚动采集（2026-12-24 zhp「视觉跟随…视频帧…当它启动的时候就滚动」）：引擎
+    # 开视觉跟随时 ensure，每轮取帧 latest，关跟随 stop。查询类命令不碰
+    # Quartz/mss/PIL——它们在每轮请求的路上，要轻。
+    p_ring = sub.add_parser("ring", help="滚动采集：视觉跟随「带最近几帧」的取帧源")
+    r_sub = p_ring.add_subparsers(dest="ring_cmd", required=True)
+    r_sub.add_parser("status")
+    p_latest = r_sub.add_parser("latest")
+    p_latest.add_argument("--n", type=int, default=4, help="要最近几帧（旧→新）")
+    for _name, _help in (("ensure", "不在拍就把它叫起来（立刻返回，不等第一帧）"),
+                         ("run", "采集进程本体（ensure 拉起来的就是它）")):
+        _p = r_sub.add_parser(_name, help=_help)
+        _p.add_argument("--fps", type=float, default=1.0)
+        _p.add_argument("--width", type=int, default=1024)
+        _p.add_argument("--quality", type=int, default=55)
+        _p.add_argument("--keep", type=int, default=8)
+        _p.add_argument("--idle-s", type=float, default=1800.0)
+        _p.add_argument("--monitor", type=int, default=1)
+    r_sub.add_parser("stop")
 
     args = parser.parse_args(argv)
     # 别名归一：argparse 的 aliases 打进来时 args.cmd 停在别名原样，分发按正名比对
     args.cmd = {"list_windows": "windows", "activate_window": "activate",
                 "close_window": "close-window", "ax_tree": "ax-tree",
                 "ax_click": "ax-click", "ax_read": "ax-read"}.get(args.cmd, args.cmd)
+    if args.cmd == "ring":
+        from . import ring as ring_mod
+
+        params = ring_mod.RingParams.make(
+            fps=getattr(args, "fps", None), width=getattr(args, "width", None),
+            quality=getattr(args, "quality", None), keep=getattr(args, "keep", None),
+            idle_s=getattr(args, "idle_s", None), monitor=getattr(args, "monitor", None))
+        if args.ring_cmd == "status":
+            out = ring_mod.status()
+        elif args.ring_cmd == "latest":
+            out = ring_mod.latest(args.n)
+        elif args.ring_cmd == "ensure":
+            out = ring_mod.ensure(params)
+        elif args.ring_cmd == "stop":
+            out = ring_mod.stop()
+        else:
+            return ring_mod.run(params)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok", True) else 3
     from .actions import Desktopctl
     from .config import Config
 

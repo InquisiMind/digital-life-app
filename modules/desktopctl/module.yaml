@@ -10,9 +10,12 @@ description: >-
   Mac 电脑操作：截屏看画面、按一句"目标描述"点击/打字/按键/滚动、窗口枚举与激活。
   坐标由内置专职定位模型解（坐标域自动换算），带定位失败/画面变动三态与点击前复验。
 runtime:
-  kind: none                 # 无常驻进程：MCP stdio 服务由宿主每次调用按需起
+  kind: none                 # 无常驻服务：MCP stdio 服务由宿主每次调用按需起
                              # （deskop 的 managed serve 是它有 Unix-socket 常驻
-                             # 服务；desktopctl 的动作全在按连接起的 stdio 进程里）
+                             # 服务；desktopctl 的动作全在按连接起的 stdio 进程里）。
+                             # 唯一的例外是 `ring` 滚动采集（2026-12-24）：引擎的
+                             # 视觉跟随要带多帧时用 `ring ensure` 把它叫起来一直拍，
+                             # 没人取满 30 分钟自己退——按需起、不常驻。
 auth: {}                     # 无事件产出；无对外发送
 config_schema: []            # 业务参数在模块自己的状态目录（config.json）
 # MCP 工具面已卸（2026-12-23 zhp 拍板清理过渡期重复）：12 个工具

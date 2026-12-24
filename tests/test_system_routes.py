@@ -753,6 +753,32 @@ def test_event_templates_api_list_and_put(isolated_project):
     assert msg4["overridden"] is False and msg4["prompt"] == msg4["default_prompt"]
 
 
+def test_event_templates_api_module_types_have_factory_baseline(isolated_project):
+    """模块登记的事件类型也要有出厂基线（2026-12-24 zhp「有两个事件里面没内容」）。
+
+    基座 event_types.yaml 里没有 deskop.*——它们登记在 module_event_types.yaml。
+    出厂基线只读基座的话，模板编辑页这两条显示空白、清空覆写还会把模板抹成
+    空串（拿空白当出厂值写回注册表）。
+    """
+    from domain.lifecycle.event_registry import get_factory_prompt
+
+    # 隔离根里没有 module_event_types.yaml——补一份，形状同运行时落盘
+    (isolated_project / "config").mkdir(parents=True, exist_ok=True)
+    (isolated_project / "config" / "module_event_types.yaml").write_text(
+        "event_types:\n"
+        "  deskop.wechat_message:\n"
+        "    display_name: 微信来消息\n"
+        "    module: deskop\n"
+        "    wake_prompt: 微信「{chat}」来消息了：{text}\n"
+        "    note: 先判断要不要回。\n",
+        encoding="utf-8",
+    )
+    assert get_factory_prompt("deskop.wechat_message") == "微信「{chat}」来消息了：{text}"
+    assert get_factory_prompt("deskop.wechat_message", layer="note") == "先判断要不要回。"
+    # 基座类型不受影响：仍取基座那份
+    assert "💬" in get_factory_prompt("message")
+
+
 def test_instance_event_templates_api(isolated_project, app_with_one_instance):
     """实例层 API：GET 带 global/instance 两份；PUT 写入即见。"""
     from application.api.app_config_routes import (
