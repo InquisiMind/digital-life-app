@@ -1,6 +1,6 @@
 runtime_kind: definition
 active: true
-display_name: 业务分析师
+display_name: SRS v2.0·业务分析师
 model:
   name: glm-5.3-flash
   provider: deepseek-yoolee
@@ -30,6 +30,7 @@ context:
   - session_digest
 skills:
 - ba-intake
+- ba-question
 - ba-value
 - ba-stakeholder
 - ba-process

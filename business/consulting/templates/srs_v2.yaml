@@ -1,7 +1,7 @@
-name: SRS编制v2·五岗
-group: consulting
+name: SRS编制 v2.0（五岗）
+group: p1a29ce2fe7d
 watchdog: true
-description: SRS v2 流水线｜业务分析+方案细化双岗设计、随行质检、三道卡点；核心=信息缺口追问循环（缺口不清零不过卡点）。
+description: SRS 编制 v2.0｜五岗：项目经理/业务分析师/方案细化/撰稿/质量检查。两段干法（先轻扫交信息清单，材料补齐再深挖）+ 情景清单全覆盖 + 三道卡点。
 roles:
 - def: srs2-pm-def
   name: SRS 项目经理
@@ -53,6 +53,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - send_chat_message
   - deliver_to_shared
   - terminal
   - skill_view
@@ -65,6 +66,7 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - send_chat_message
   - deliver_to_shared
   - terminal
   - skill_view
@@ -97,12 +99,12 @@ initial_todos:
   assign_role: 业务分析师
   after:
   - T2 卡点A·信息补齐
-  detail: 材料齐后做六域深度分析 + 情景清单 + 业务流转图：shared/srs2/业务分析报告.md（价值/干系人/流程/对象/触发/缺口）+ 情景清单.md（链路→出发点→动机→条件→情景卡→覆盖矩阵→测试用例）+ 业务流转图.md（mermaid AS-IS+TO-BE 三层标注）；检查者重点撞边缘 case，情景覆盖不全=整链路不行。
+  detail: 材料齐后做六域深度分析 + 情景清单 + 业务流转图：shared/srs2/业务分析报告.md（价值/干系人/流程/对象/触发/缺口）+ 情景清单.md（链路 → **出发点清单（每通道一行，八列含平台窗口形态）** → 动机 → 条件 → 情景卡 → 覆盖矩阵 → 测试用例）+ 业务流转图.md（mermaid AS-IS+TO-BE 三层标注，跨通道的边必须标载体）；检查者重点撞边缘 case，出发点合并通道或情景覆盖不全=整链路不行。
 - title: T4 方案设计
   assign_role: 方案细化分析师
   after:
   - T3 深度业务分析
-  detail: 输入业务分析报告+客户答复，输出 shared/srs2/方案设计.md（业务步骤映射/业务链/agent 划分与边界/对象落地验证）。
+  detail: 输入业务分析报告+客户答复，输出 shared/srs2/方案设计.md（业务步骤映射/业务链/agent 划分与边界/对象落地验证）。每个触发写到字段级（从哪个通道来、消息必含字段、落到哪个 agent 的哪个 session、从哪出、失败怎么兜），跨 session 通信显式建模，sub-agent 还是 multi-agent 必须判。
 - title: T5 卡点B·方案确认
   assign_role: SRS 项目经理
   after:
