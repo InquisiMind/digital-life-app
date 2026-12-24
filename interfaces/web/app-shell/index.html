@@ -31,6 +31,13 @@
   --pri:#3c6658; /* 兼容历史引用（.ctab.sel/.or-dot/input focus）——配色方案结构不变，只换默认值 */
   --t1:#2a6f7c; --t2:#2f8578; /* 文字输入三态（青绿系；与语音区分的规矩不变） */
   --ok:#2f8f52; --warn:#a2761a; --danger:#cf4a3a;
+  /* ── 收音四态的语义色（2026-12-24 zhp：待机和聆听「颜色没区别」——
+     此前两档共用 sil 一类、同为紫色，浅深两套主题实测拿到的值一模一样。
+     四态各一色：对话=绿（在听）/ 聆听=紫（照常转写记录）/ 待机=灰蓝（省电、
+     只听唤醒词，配月亮）/ 静音=灰。语义色恒定，不随配色方案（同 --ok 的规矩）。 */
+  --st-run:#1f7a44;        /* 对话：在线、每句都接 */
+  --st-ear:#5b48d6;        /* 聆听：云端转写照常记录 */
+  --st-idle:#33637f;       /* 待机：本地只听唤醒词（灰蓝，冷、静） */
   --bubA:#f8f6f0;
   /* ── 光与深度（原型 studio 材质）── */
   --desk:#dfdcd5;          /* 桌面：纸外圈的底色 */
@@ -58,6 +65,7 @@ html[data-theme="dark"]{
   --bg:#242423; --surface:#2d2c2a; --surface2:#333330;
   --text:#eeede8; --muted:#aaa89e; --sub:#c5c3bb; --hairline:#444440; --edge:#4c4a46;
   --ok:#30D158; --warn:#E0B34D;
+  --st-run:#57cd86; --st-ear:#b3a4ff; --st-idle:#a3c4d8;
   --bubA:#242423;
   --acc:#a2c7b4; --acc2:#86b09c; --acc-deep:#b8d8c8; --u1:#a2c7b4; --u2:#86b09c;
   --pri:#a2c7b4;
@@ -74,6 +82,7 @@ html[data-theme="dark"][data-accent="sys"]{--acc:#8fb6f0;--acc2:color-mix(in srg
     --bg:#242423; --surface:#2d2c2a; --surface2:#333330;
     --text:#eeede8; --muted:#aaa89e; --sub:#c5c3bb; --hairline:#444440; --edge:#4c4a46;
     --ok:#30D158; --warn:#E0B34D;
+    --st-run:#57cd86; --st-ear:#b3a4ff; --st-idle:#a3c4d8;
     --bubA:#242423;
     --acc:#a2c7b4; --acc2:#86b09c; --acc-deep:#b8d8c8; --u1:#a2c7b4; --u2:#86b09c;
     --pri:#a2c7b4;
@@ -704,7 +713,9 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 #micBtn{--ve:0}
 #micBtn.run::before,#micBtn.run::after{content:"";position:absolute;inset:-4px;border-radius:50%;
   border:2px solid color-mix(in srgb,var(--acc) 70%,transparent);opacity:0;pointer-events:none}
-#micBtn.run.sil::before,#micBtn.run.sil::after{border-color:color-mix(in srgb,#b0a5ff 70%,transparent)}
+/* 静默两档的声浪描边（2026-12-24 zhp：待机/聆听要能一眼分开——两档各一色） */
+#micBtn.run.sil::before,#micBtn.run.sil::after{border-color:color-mix(in srgb,var(--st-idle) 62%,transparent)}
+#micBtn.run.ear::before,#micBtn.run.ear::after{border-color:color-mix(in srgb,var(--st-ear) 62%,transparent)}
 #micBtn.run::before{transform:scale(calc(1 + var(--ve)*0.85));opacity:calc(0.2 + var(--ve)*0.8)}
 #micBtn.run::after{transform:scale(calc(1 + var(--ve)*1.5));opacity:calc(var(--ve)*0.6);border-width:1.5px}
 #micBtn.run{position:relative;
@@ -712,14 +723,20 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
   box-shadow:0 3px 10px color-mix(in srgb,var(--acc) 40%,transparent),
              0 0 calc(var(--ve)*26px) color-mix(in srgb,var(--acc) calc(var(--ve)*70%),transparent)}
 #micBtn.run.sil{transform:scale(calc(1 + var(--ve)*0.1));
-  box-shadow:0 3px 10px color-mix(in srgb,#8b7cf8 35%,transparent),
-             0 0 calc(var(--ve)*20px) color-mix(in srgb,#b0a5ff calc(var(--ve)*55%),transparent)}
+  box-shadow:0 3px 10px color-mix(in srgb,var(--st-idle) 35%,transparent),
+             0 0 calc(var(--ve)*20px) color-mix(in srgb,var(--st-idle) calc(var(--ve)*55%),transparent)}
+#micBtn.run.ear{transform:scale(calc(1 + var(--ve)*0.1));
+  box-shadow:0 3px 10px color-mix(in srgb,var(--st-ear) 35%,transparent),
+             0 0 calc(var(--ve)*20px) color-mix(in srgb,var(--st-ear) calc(var(--ve)*55%),transparent)}
 @keyframes micBreath{0%,100%{translate:0 0}50%{translate:0 -2px}}   /* dl-r9：原来动 margin-top，整条输入框跟着 2px 一呼一吸、对话区被推着抖；改 translate 只动画面 */
 @keyframes halo{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--acc) 35%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
-/* 收音状态上拉菜单（zhp 2026-11-05：静默不是独立按钮，是收音的一种状态——点 micBtn 弹三选） */
-#micBtn.sil{background:color-mix(in srgb,#8b7cf8 20%,var(--surface));color:color-mix(in srgb,#5b48d6 72%,var(--text));box-shadow:none}
-/* 静默值守静态（2026-11-06 zhp：不录音不该有输入类动效——撤呼吸/流光） */
-#micBtn.run.sil{animation:none;background:color-mix(in srgb,#8b7cf8 26%,var(--surface));color:color-mix(in srgb,#5b48d6 75%,var(--text))}
+/* 收音状态上拉菜单（zhp 2026-11-05：静默不是独立按钮，是收音的一种状态——点 micBtn 弹三选）
+   待机=灰蓝 / 聆听=紫（2026-12-24 zhp：两档要能一眼分开，此前共用紫色） */
+#micBtn.sil{background:color-mix(in srgb,var(--st-idle) 20%,var(--surface));color:color-mix(in srgb,var(--st-idle) 82%,var(--text));box-shadow:none}
+#micBtn.ear{background:color-mix(in srgb,var(--st-ear) 20%,var(--surface));color:color-mix(in srgb,var(--st-ear) 82%,var(--text));box-shadow:none}
+/* 静默两档静态（2026-11-06 zhp：不录音不该有输入类动效——撤呼吸/流光） */
+#micBtn.run.sil{animation:none;background:color-mix(in srgb,var(--st-idle) 26%,var(--surface));color:color-mix(in srgb,var(--st-idle) 86%,var(--text))}
+#micBtn.run.ear{animation:none;background:color-mix(in srgb,var(--st-ear) 26%,var(--surface));color:color-mix(in srgb,var(--st-ear) 86%,var(--text))}
 /* 静音态（2026-12-11 zhp：静音=只关麦，会话留着、TA 照常出声）：麦+斜杠、
    灰球面描边；不收音=没有输入类动效（流光/呼吸/涟漪全停），区别于 off 的纯线条 */
 #micBtn.run.mute{animation:none;transform:none;background:var(--surface);color:var(--muted);
@@ -953,14 +970,17 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
   font-size:11px;font-weight:600;padding:1px 7px;border-radius:99px;cursor:default;
   background:color-mix(in srgb,var(--acc) 20%,#0e0e12);color:var(--acc);
   border:1px solid color-mix(in srgb,var(--acc) 45%,transparent)}
-#recBadge.sil{background:color-mix(in srgb,#8b7cf8 16%,var(--surface));color:color-mix(in srgb,#5b48d6 70%,var(--text));border-color:color-mix(in srgb,#8b7cf8 40%,transparent)}
-#recBadge.listen{background:color-mix(in srgb,#4caf7d 20%,var(--surface));color:color-mix(in srgb,#1f7a44 70%,var(--text));border-color:color-mix(in srgb,#4caf7d 50%,transparent);animation:pillPulse 1.8s ease-in-out infinite}
-#recBadge.on{background:color-mix(in srgb,#4caf7d 12%,var(--surface));color:color-mix(in srgb,#1f7a44 65%,var(--text));border-color:color-mix(in srgb,#4caf7d 28%,transparent)}
+/* 收音四态各一色（2026-12-24 zhp：待机和聆听「颜色没区别」——此前两档共用 .sil 一类、
+   同为紫色）。对话=绿、聆听=紫、待机=灰蓝、静音=灰；语义色恒定不随配色方案。 */
+#recBadge.sil{background:color-mix(in srgb,var(--st-idle) 16%,var(--surface));color:color-mix(in srgb,var(--st-idle) 88%,var(--text));border-color:color-mix(in srgb,var(--st-idle) 44%,transparent)}
+#recBadge.ear{background:color-mix(in srgb,var(--st-ear) 16%,var(--surface));color:color-mix(in srgb,var(--st-ear) 82%,var(--text));border-color:color-mix(in srgb,var(--st-ear) 42%,transparent)}
+#recBadge.listen{background:color-mix(in srgb,var(--st-run) 20%,var(--surface));color:color-mix(in srgb,var(--st-run) 72%,var(--text));border-color:color-mix(in srgb,var(--st-run) 50%,transparent);animation:pillPulse 1.8s ease-in-out infinite}
+#recBadge.on{background:color-mix(in srgb,var(--st-run) 12%,var(--surface));color:color-mix(in srgb,var(--st-run) 65%,var(--text));border-color:color-mix(in srgb,var(--st-run) 28%,transparent)}
 #recBadge.off{background:var(--surface2);color:var(--muted);border-color:var(--hairline);opacity:.6}
 #recBadge.mute{background:color-mix(in srgb,var(--muted) 14%,var(--surface));color:color-mix(in srgb,var(--muted) 85%,var(--text));border-color:var(--hairline)}   /* 静音：会话在、麦关（灰，不淡出——TA 还在出声） */
 #recBadge[hidden]{display:none}   /* display:inline-block 同样压过 UA hidden：群房隐藏收音 pill（recBadge 属当前实例语境，群房无实例） */
 
-@keyframes pillPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,#4caf7d 25%,transparent)}50%{box-shadow:0 0 0 4px color-mix(in srgb,#4caf7d 8%,transparent)}}
+@keyframes pillPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--st-run) 25%,transparent)}50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--st-run) 8%,transparent)}}
 /* agent 思考/调用中：头像呼吸光环 + 活动行转点（zhp 2026-11-05：活动明细放头像下方） */
 .cav.thinking{animation:halo 1.6s ease-out infinite}
 .cst.spin::before{content:"";display:inline-block;width:7px;height:7px;margin-right:5px;vertical-align:-1px;
@@ -976,7 +996,7 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 /* muteBtn 已删（2026-11-05 zhp：输入输出解耦后"关麦留会话"语义死亡——不收音走 micBtn 三态；
    "不让 TA 说话"是输出侧的事，走顶部喇叭开关）。
    2026-12-11 zhp 修订：收音菜单里的「静音」改为只关麦（会话留着、TA 照常出声）。
-   收音只有四态（对话/聆听/值守/静音），没有「结束」这一态——会话出口不单设
+   收音只有四态（对话/聆听/待机/静音），没有「结束」这一态——会话出口不单设
    （同日 zhp：此态不存在，撤掉我为保留关会话而加的「结束」项） */
 /* ZCode 范式（zhp 2026-11-06）：输入框=大圆角容器，辅助图标收进容器内底部一行，
    发送钮是唯一强调元素 */
@@ -2721,7 +2741,7 @@ async function refreshSysPanel(){   // 侧栏状态卡（面板内统计已移�
    弹出规则：有「未看过」的告警才弹（已读水位 localStorage.dlAlertSeen）；
    点头部展开明细，✕ 收起并记已读——同类持续发生时条不再反复打扰，
    新 kind 或新窗口出现会再弹。 */
-const AB_KINDS={tts_inflight_leak:"语音合成卡住",budget_exhausted:"预算",llm_call_failed:"大模型",llm_rate_limited:"模型限流",tts_failed:"语音合成",asr_broken:"语音识别",wake_homophone_off:"唤醒同音网",standby_wake_words_empty:"唤醒词表",standby_kws_off:"值守唤醒词",standby_kws_error:"值守唤醒词",standby_hotword_off:"值守热词",standby_local_asr_off:"值守转写"};
+const AB_KINDS={tts_inflight_leak:"语音合成卡住",budget_exhausted:"预算",llm_call_failed:"大模型",llm_rate_limited:"模型限流",tts_failed:"语音合成",asr_broken:"语音识别",wake_homophone_off:"唤醒同音网",standby_wake_words_empty:"唤醒词表",standby_kws_off:"待机唤醒词",standby_kws_error:"待机唤醒词",standby_hotword_off:"待机热词",standby_local_asr_off:"待机转写"};
 let _abOpen=false;
 function _abFmt(ts){const d=new Date(ts*1000);
   return `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;}
@@ -4685,7 +4705,7 @@ let mediaStream=null,audioCtx=null,workletNode=null;
    rAF 循环把能量平滑衰减后写入 CSS 变量 --ve，按钮双圆环/缩放随它动；静默态由 CSS 换紫调弱幅。 */
 let _anaNode=null,_ve=0,_veRaf=null,_veLastS=0;
 /* dl-r11：壳推来的真实音量（壳每 50ms 送一次 v-lvl）。壳模式页面不采集，此前只能靠转写活动顶一下——
-   值守不转写，声带就只剩一条跟声音无关的底噪动画。300ms 没再收到=壳没在推（旧壳/没在收音），退回老路。 */
+   待机不转写，声带就只剩一条跟声音无关的底噪动画。300ms 没再收到=壳没在推（旧壳/没在收音），退回老路。 */
 let _veLive=0,_veLiveAt=0;
 function setLiveLevel(v){_veLive=Math.max(0,Math.min(1,+v||0));_veLiveAt=performance.now();}
 function veKick(){_ve=Math.min(1,_ve+0.75);}            // 事件驱动（partial/sentence 到达=有声音）
@@ -4814,24 +4834,27 @@ function setVoiceStatePill(){
   if(bd.hidden)return;
   if(running&&micMuted){
     /* 静音（2026-12-11 zhp：只关麦，会话留着、TA 照常出声）。下面的对话/
-       聆听/值守态原样保留，恢复收音即回原态 */
+       聆听/待机态原样保留，恢复收音即回原态 */
     bd.classList.add("mute");
     bd.textContent="静音";
     bd.dataset.tip="麦克风已关 · TA 听不到你，但照常说话。双击麦克风按钮恢复收音并回对话（悬停可选「静音」恢复）";
   }else if(running&&_silentOn&&_silentPersist){
-    /* 值守（2026-12-11 zhp 四模式）：本地只听唤醒词，别的话不转写不记录；喊唤醒词进对话 */
+    /* 待机（2026-12-11 zhp 四模式）：本地只听唤醒词，别的话不转写不记录；喊唤醒词进对话。
+       徽标只写档位名（2026-12-24 zhp：上面显示「待机中」，调整为「待机」即可——
+       同一行里聆听/对话/静音都不带「中」，只有它多了个字） */
     bd.classList.add("sil");
-    bd.textContent="值守中";
-    bd.dataset.tip="值守中 · 本地只听唤醒词，别的话不转写不记录。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或聆听）";
+    bd.textContent="待机";
+    bd.dataset.tip="待机中 · 本地只听唤醒词，别的话不转写不记录。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或聆听）";
   }else if(running&&_silentOn){
-    /* 聆听：云端转写照常记录（不接话），喊唤醒词进对话；一阵子话很少会自动降为值守（引擎侧，toast 提示） */
-    bd.classList.add("sil");
+    /* 聆听：云端转写照常记录（不接话），喊唤醒词进对话；一阵子话很少会自动降为待机（引擎侧，toast 提示）。
+       类名 ear（2026-12-24）：和待机共用 sil 时两档颜色一模一样，分不出来 */
+    bd.classList.add("ear");
     bd.textContent="聆听";
-    bd.dataset.tip="聆听中 · 照常转写并记录你说的话，但不叫醒 TA。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或值守）";
+    bd.dataset.tip="聆听中 · 照常转写并记录你说的话，但不叫醒 TA。喊「"+silentKwText()+"」进对话。双击麦克风按钮切回对话（悬停可选对话或待机）";
   }else if(running){
     bd.classList.add("listen");
     bd.textContent="对话";
-    bd.dataset.tip="对话中 · 你说的话 TA 都会听到并回应。一阵子没对话会自动回到值守（或你选的聆听）。双击麦克风按钮切到值守";
+    bd.dataset.tip="对话中 · 你说的话 TA 都会听到并回应。一阵子没对话会自动回到待机（或你选的聆听）。双击麦克风按钮切到待机";
   }else if(inst.active===false){
     bd.classList.add("off");
     bd.textContent="离线";
@@ -4839,24 +4862,25 @@ function setVoiceStatePill(){
   }else{
     bd.classList.add("on");
     bd.textContent="在线";
-    bd.dataset.tip="在线待命 · 双击麦克风按钮直接开对话（悬停可选对话/值守/聆听）";
+    bd.dataset.tip="在线待命 · 双击麦克风按钮直接开对话（悬停可选对话/待机/聆听）";
   }
   document.body.classList.toggle("rec-amb",!!running&&!micMuted);   // 录音氛围层：收音中才浮现（2026-11-07 zhp）；静音=没在收，收起
 }
 function micBtnTitle(){
-  if(!running)return "开始对话（双击直接开；悬停可选：对话/值守/聆听）";
+  if(!running)return "开始对话（双击直接开；悬停可选：对话/待机/聆听）";
   if(micMuted)return "麦克风已关 · TA 照常说话（双击恢复收音并回对话；悬停按钮也可恢复）";
   return _silentOn
-    ?(_silentPersist?"值守中 · 本地只听唤醒词（双击切回对话；悬停按钮可切换收音状态）"
+    ?(_silentPersist?"待机中 · 本地只听唤醒词（双击切回对话；悬停按钮可切换收音状态）"
                      :"聆听中 · 照常转写记录、不接话（双击切回对话；悬停按钮可切换收音状态）")
-    :"对话中（双击切到值守；悬停按钮选择：对话/值守/聆听/静音）";
+    :"对话中（双击切到待机；悬停按钮选择：对话/待机/聆听/静音）";
 }
 function setSilentUI(on,kws,persist){
   _silentOn=!!on;if(kws&&kws.length)_silentKw=kws;
   if(persist!==undefined)_silentPersist=!!persist;
-  else if(!on)_silentPersist=false;   /* 退出静默=退出值守（11-09 双勾根因二：不清则留下 persist=true+silentOn=false 不可能组合，对话/值守双勾+按钮卡月亮） */
+  else if(!on)_silentPersist=false;   /* 退出静默=退出待机（11-09 双勾根因二：不清则留下 persist=true+silentOn=false 不可能组合，对话/待机双勾+按钮卡月亮） */
   const b=$("micBtn");
   b.classList.toggle("sil",_silentOn);
+  b.classList.toggle("ear",_silentOn&&!_silentPersist);   /* 聆听单独一类：两档各一色（2026-12-24 zhp） */
   renderMicIcon();
   b.title=micBtnTitle();
   setVoiceStatePill();
@@ -4869,7 +4893,7 @@ function setSilentUI(on,kws,persist){
    乐观置位后再读它方向就反了：点"静默"发出的是解除，状态来回跳）。
    UI 先行（点哪变哪，零等待），请求失败回滚；成功态由引擎下行校正。 */
 async function setSilent(on,opts){
-  const prevPersist=_silentPersist;   // 回滚要回到点击前的值守态（setSilentUI 已就地改写 _silentPersist）
+  const prevPersist=_silentPersist;   // 回滚要回到点击前的待机态（setSilentUI 已就地改写 _silentPersist）
   setSilentUI(on,_silentKw,opts&&opts.persist);
   const act=on?"set_silent_period":"end_silent_period";
   const params=on
@@ -4883,7 +4907,7 @@ async function setSilent(on,opts){
       vlog("setSilent fail",act+(d.code?" code="+d.code:"")+" "+(d.error||""));   /* 页面视角落引擎日志（2026-11-08：此前 POST 吃了什么码全靠猜） */
       setSilentUI(!on,_silentKw,prevPersist);
       if(d.code==="no_session"){
-        if(opts&&opts.quiet){return;}   /* 自动路径（值守恢复/就绪后进静默）不杀会话：no_session 可能只是撞上 start_session 线程化窗口（2026-11-08 秒死根因），下一 tick 自愈；僵尸自愈只留给显式用户点击 */
+        if(opts&&opts.quiet){return;}   /* 自动路径（待机恢复/就绪后进静默）不杀会话：no_session 可能只是撞上 start_session 线程化窗口（2026-11-08 秒死根因），下一 tick 自愈；僵尸自愈只留给显式用户点击 */
         endSession(false);if(!(opts&&opts.quiet))toast("收音状态已重置，请重新选择");
       }else if(!(opts&&opts.quiet))toast("设置失败："+(d.error||"未知"));
     }
@@ -4928,7 +4952,7 @@ function voiceEvForView(m){
    running 只在这里置真——投影靠它决定 out 行由谁画（tickHist），收音徽标/菜单勾选也看它。 */
 function onSessionAlive(){
   running=true;ttsFrames=0;_restSeen=false;setBusyAnim(false);setActLine(null,false);renderLivePill("");reconnN=0;setVoiceStatePill();veStart();   // 声浪生命体启动（壳模式无 Analyser，用转写活动驱动）
-  _pendingSilent=false;_pendingPersist=false;   /* 意图已随握手 mode= 交给引擎建立即生效（2026-11-09 根修）；此前 hello 后再发 set_silent 指令=引擎自动值守覆盖用户点击的两段式竞态 */
+  _pendingSilent=false;_pendingPersist=false;   /* 意图已随握手 mode= 交给引擎建立即生效（2026-11-09 根修）；此前 hello 后再发 set_silent 指令=引擎自动待机覆盖用户点击的两段式竞态 */
   setMicMuted(micMuted);setMic(true);
 }
 function dispatchVoiceEvent(m){
@@ -4967,14 +4991,14 @@ switch(m.type){
     renderRecDetail();setSilentUI(!!m.silent,m.silent_keywords,m.persist);break;}
   case "silent_enter":{   // 进入闲置档（人选/模型选/对话闲置自动回档/聆听自动降档）：只更新状态，不进对话流（zhp：小字多余）
     setSilentUI(true,m.keywords,!!m.persist);
-    if(m.downgraded)toast("聆听已自动切回值守：近一小时话很少");   // 模式切换必须面上可见（2026-12-08「已经聋了不知道」教训）
+    if(m.downgraded)toast("聆听已自动切回待机：近一小时话很少");   // 模式切换必须面上可见（2026-12-08「已经聋了不知道」教训）
     break;}
   case "silent_exit":{   // 命中关键词/到期/手动解除 → 自动回正常收音
     setSilentUI(false);
     recState={pending:"",silent:false,silent_n:0,silent_texts:[]};renderRecDetail();break;}
   case "evicted":   // 会话被新连接接管（2026-11-07 互踢事故：踢人必通知，输家收手——否则 UI 假装运行中、后续操作全报"设置失败"）
     vlog("evicted",(m.text||"").slice(0,120));wantSession=false;endSession(false,true);toast("语音会话已在另一个窗口开启，这边已断开");break;
-  case "stopped":   // 壳侧会话收尾广播（引擎退出/连接死亡等非页面发起的结束）：复位 UI 防"值守中"僵尸（2026-11-08 实测：master 换届杀会话，页面徽标卡值守）——endSession 幂等，用户已停的场景重复复位无害
+  case "stopped":   // 壳侧会话收尾广播（引擎退出/连接死亡等非页面发起的结束）：复位 UI 防"待机中"僵尸（2026-11-08 实测：master 换届杀会话，页面徽标卡待机）——endSession 幂等，用户已停的场景重复复位无害
     if(running||wantSession){vlog("stopped","page-running-reset");endSession(false,true);}break;
   case "agent_reply":_postStop=false;_restSeen=false;replySetText(m.text,m.format,m.attachments);histKick();setActLine("正在输入…",true);setActLine("说话中 · 随时打断",false);break;   // 007 切片A：事件可带 format/attachments（壳桥 emit_raw 整包转发）；histKick=催投影立刻对账（out 行单一事实：账本行先落库，投影一来就认领刚画的气泡，不等 3 秒轮询）
   case "turn_timing":{  // 链路七段耗时（后端每轮下发）：一眼看清慢在哪段
@@ -5092,9 +5116,9 @@ async function vpEnrollKick(p){
 }
 function connectWS(){
   if(ws){try{ws.onclose=null;ws.close();}catch(_){}}   // 旧连接先收（2026-11-07 互踢事故：重复 startSession 不关旧 WS=僵尸连接还占会话槽，新连接连环踢）
-  // 收音意图随握手走（2026-11-09 双勾+自动值守根修）：新开会话=待生效的
-  // _pending 意图；断线重连=当前活状态（否则重连一次值守悄悄掉成对话）。
-  // 用户点击是唯一事实源——引擎不再用"应用默认值守"覆盖。
+  // 收音意图随握手走（2026-11-09 双勾+自动待机根修）：新开会话=待生效的
+  // _pending 意图；断线重连=当前活状态（否则重连一次待机悄悄掉成对话）。
+  // 用户点击是唯一事实源——引擎不再用"应用默认待机"覆盖。
   const mode=running
     ?(_silentOn?(_silentPersist?"persist":"silent"):"dialog")
     :(_pendingSilent?(_pendingPersist?"persist":"silent"):"dialog");
@@ -5165,8 +5189,8 @@ function vlog(ev,detail){
 }
 /* 重新接上一个已经在跑的会话（dl-r10，2026-12-23 zhp「显示对话但说不了话——假的对话状态」）。
    场景：页面刷新/重开窗口，壳里的语音会话没断——壳对「已在会话中」直接回成功，引擎也不会再发
-   silent_enter/hello。此前补握手只恢复 running，顺手把刚读出来的收音意图清掉 → 引擎在值守、
-   页面显示对话，说的话不转写（当晚 19:37 页面刷新后实锤：19:37:58 手动切值守、19:38:00 切回
+   silent_enter/hello。此前补握手只恢复 running，顺手把刚读出来的收音意图清掉 → 引擎在待机、
+   页面显示对话，说的话不转写（当晚 19:37 页面刷新后实锤：19:37:58 手动切待机、19:38:00 切回
    对话才好）。收音态必须跟着会话走：引擎的会话实况给了 silent/persist 就以它为准；没给（旧
    引擎）就把这次开会的意图补上（上次记住的那一档），别的不动。 */
 function reattachSession(st){
@@ -5183,8 +5207,8 @@ async function startSession(){
     try{
       /* 开场意图随启动交给壳（壳拼握手 URL 带 mode=）——与浏览器路径 connectWS
          同一个式子：新开会话=待生效的 _pending（刚点的 / 上次记住的）。此前壳模式
-         不传，hello 一到就把意图清掉：壳重启后聆听/值守丢成对话，静音下直接选
-         聆听/值守也开成对话（2026-12-06 判案）。 */
+         不传，hello 一到就把意图清掉：壳重启后聆听/待机丢成对话，静音下直接选
+         聆听/待机也开成对话（2026-12-06 判案）。 */
       const mode=_pendingSilent?(_pendingPersist?"persist":"silent"):"dialog";
       const ack=await shellCall({cmd:"voice_start",instance:selId,mode});
       if(!ack){vlog("start bridge-timeout","instance="+selId);addSysLine("启动失败：壳未响应（事件桥超时），请重试");$("micBtn").disabled=false;return;}   /* 桥死假成功根治（2026-11-08）：此前 null 会跳过错误分支当作已启动 */
@@ -5212,7 +5236,7 @@ function endSession(sendStop,keepSilent){
      （重启/换届/被踢），不是用户停——保住 _silentOn/_silentPersist，重开
      收音或自动重连时 mode= 带回静默（对齐壳 1.5.23「用户主动停才清零」）。
      此前 endSession 无条件 setSilentUI(false) → 我重启一次引擎，浏览器
-     测试里的值守就被页面自己清掉=「重启后没保持静默」根因。 */
+     测试里的待机就被页面自己清掉=「重启后没保持静默」根因。 */
   wantSession=false;running=false;
   if(reconnT){clearTimeout(reconnT);reconnT=null;}
   if(!keepSilent){setSilentUI(false);_pendingSilent=false;_pendingPersist=false;}
@@ -5230,18 +5254,18 @@ function endSession(sendStop,keepSilent){
   setActLine(null,false);setVoiceStatePill();
 }
 /* 收音状态入口（zhp 2026-11-05 定稿）：micBtn=状态选择器，悬停弹上拉菜单——
-   对话 / 聆听 / 值守 / 静音。静默不是独立按钮，是收音的一种状态。
+   对话 / 聆听 / 待机 / 静音。静默不是独立按钮，是收音的一种状态。
    静音=只关麦（2026-12-11 zhp：点静音不该阻塞播报）：会话留着、TA 照常出声。
    没有「结束」这一态（同日 zhp：此态不存在——endSession 只留给引擎侧停/换实例等
    非用户路径，用户手里不设关会话出口）。 */
 let _pendingSilent=false,_pendingPersist=false;
 /* ── 收音状态图标族 v2（2026-11-07 zhp："四个都是麦克风没区分度"——
    改为每态一个主符号：对话=麦+双侧声波（双向说听）、聆听=耳朵（只听不答）、
-   值守=月亮+加号（夜里守着，月牙语义 zhp 2026-11-06 定）、静音=麦+斜杠。
+   待机=月亮+加号（挂机，月牙语义 zhp 2026-11-06 定）、静音=麦+斜杠。
    全族统一 viewBox 24 / stroke 1.8 / round，与输入区图标同一语言）── */
 const IC_LISTEN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><path d="M12 18v4"/><path d="M3 10a4.5 4.5 0 0 0 0 4"/><path d="M21 10a4.5 4.5 0 0 1 0 4"/></svg>';   /* 对话：麦+双侧声波 */
 const IC_SILENT='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a4 4 0 0 1-8 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></svg>';   /* 聆听：耳朵（只听不答的字面符号） */
-const IC_PERSIST='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/><path d="M17 3v4M15 5h4"/></svg>';   /* 值守：月亮+加号（长期守着） */
+const IC_PERSIST='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/><path d="M17 3v4M15 5h4"/></svg>';   /* 待机：月亮+加号（长期挂着） */
 const IC_STOP='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><path d="M12 18v4"/><path d="M4.5 4.5l15 15"/></svg>';   /* 静音：麦+斜杠 */
 function renderMicIcon(){
   const st=!running?"off":(micMuted?"muted":(_silentOn?(_silentPersist?"persist":"silent"):"listen"));
@@ -5253,11 +5277,11 @@ const IC_CHECK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strok
 function renderRecPop(){
   const pop=$("recPop");
   /* 静音中：只有「静音」打勾（收音态在底下留着，选任一收音态=恢复收音并切过去） */
-  /* 排序（2026-12-12 zhp）：值守与聆听互换——值守紧挨对话，和「双击=对话⇄值守」
+  /* 排序（2026-12-12 zhp）：待机与聆听互换——待机紧挨对话，和「双击=对话⇄待机」
      的两个主角在菜单里也挨着；聆听（会转写记录的档）排其后 */
   const items=[
     {id:"listen",ic:IC_LISTEN,label:"对话",tip:"你说一句 TA 答一句，随时打断（全双工）",cur:running&&!_silentOn&&!micMuted},
-    {id:"persist",ic:IC_PERSIST,label:"值守",tip:"省电待机：本地只听唤醒词，别的话不转写不记录；喊唤醒词才进对话",cur:running&&_silentOn&&_silentPersist&&!micMuted},
+    {id:"persist",ic:IC_PERSIST,label:"待机",tip:"省电待机：本地只听唤醒词，别的话不转写不记录；喊唤醒词才进对话",cur:running&&_silentOn&&_silentPersist&&!micMuted},
     {id:"silent",ic:IC_SILENT,label:"聆听",tip:"只听不答：照常转写记录，但不接话；喊唤醒词才进对话",cur:running&&_silentOn&&!_silentPersist&&!micMuted},
     {id:"stop",ic:IC_STOP,label:"静音",tip:micMuted?"麦克风已关：TA 听不到你，但照常说话。点一下恢复收音":(running?"只关麦克风：TA 听不到你，但照常说话（会话不结束）":"当前没有开启收音"),cur:running&&micMuted,dis:!running},
   ];
@@ -5282,7 +5306,7 @@ async function switchVoiceTo(){   // 跨实例切换确认（原 micBtn 逻辑�
 async function voiceSessionAlive(){   // 服务端实况对账（2026-11-07 zhp"点聆听提示已结束"根治：引擎重启/服务端清会话后页面僵尸 running，点聆听发的是静默指令→no_session→误导性 toast；先对账再决定走哪条路）
   const st=await voiceSessionState();return !!(st&&st.active);
 }
-async function voiceSessionState(){   /* dl-r10：引擎「会话实况」原样返回——active=有没有会话；新引擎另带 silent/persist=此刻在不在值守（旧引擎没有这两个键）；桩/旧网关没有 ok、只要 active 是布尔也认 */
+async function voiceSessionState(){   /* dl-r10：引擎「会话实况」原样返回——active=有没有会话；新引擎另带 silent/persist=此刻在不在待机（旧引擎没有这两个键）；桩/旧网关没有 ok、只要 active 是布尔也认 */
   try{const st=await fetch("/internal/voice/session_state?instance="+encodeURIComponent(selId)).then(r=>r.json());return st&&(st.ok||typeof st.active==="boolean")?st:null;}catch(_){return null;}
 }
 async function recPopPick(act){
@@ -5309,7 +5333,7 @@ async function recPopPick(act){
   if(act==="persist"){
     if(running){
       if(!(await voiceSessionAlive())){endSession(false);toast("收音状态已重置，正在重新开始…");}
-      else{return setSilent(true,{persist:true});}   // 聆听/静默 → 值守
+      else{return setSilent(true,{persist:true});}   // 聆听/静默 → 待机
     }
     if(!(await switchVoiceTo()))return;
     _pendingSilent=true;_pendingPersist=true;startSession();return;
@@ -5318,7 +5342,7 @@ async function recPopPick(act){
     if(running){
       if(!(await voiceSessionAlive())){endSession(false);toast("收音状态已重置，正在重新开始…");}
       else{
-        if(!_silentOn||_silentPersist)setSilent(true,{persist:false});   // 聆听中选静默=进入静默；值守→一次性静默（persist 显式置 false，否则按钮图标卡在值守直到引擎校正）
+        if(!_silentOn||_silentPersist)setSilent(true,{persist:false});   // 聆听中选静默=进入静默；待机→一次性静默（persist 显式置 false，否则按钮图标卡在待机直到引擎校正）
         return;
       }
     }
@@ -5467,21 +5491,21 @@ $("visionBtn").addEventListener("click",toggleVision);
    显隐 100% 由 CSS #micWrap:hover 驱动（渲染器原生状态机，不依赖 JS mouse 事件），
    JS 只在进入按钮区时刷新菜单内容（勾选随状态走）。 */
 $("micWrap").addEventListener("mouseenter",renderRecPop);
-/* 双击 micBtn（2026-12-12 zhp）：对话 ⇄ 值守一键互换；其余状态（聆听/静音/未开启）
+/* 双击 micBtn（2026-12-12 zhp）：对话 ⇄ 待机一键互换；其余状态（聆听/静音/未开启）
    双击一律回对话。单击照旧不做事——点选状态走悬停菜单。
    双击没有菜单项那种字面确认，切完 toast 一下（2026-12-08「已经聋了不知道」
    教训：模式切换必须面上可见）。 */
 function micBtnDblTarget(){
-  return (running&&!_silentOn&&!micMuted)?"persist":"listen";   // 只有「正在对话」翻到值守，其余都回对话
+  return (running&&!_silentOn&&!micMuted)?"persist":"listen";   // 只有「正在对话」翻到待机，其余都回对话
 }
 async function micBtnDoubleClick(){
   const act=micBtnDblTarget(),was=running,wasMuted=micMuted;
   await recPopPick(act);   // 未开启时这里只是发起开会话（不提示——同菜单选「对话」的既有表现）
   if(!was)return;
   if(act==="persist"){
-    if(_silentOn&&_silentPersist)toast("已切到值守 · 本地只听唤醒词，双击切回对话");
+    if(_silentOn&&_silentPersist)toast("已切到待机 · 本地只听唤醒词，双击切回对话");
   }else if(running&&!_silentOn&&!micMuted){
-    toast(wasMuted?"已恢复收音 · 对话中（双击切到值守）":"已切回对话 · 双击切到值守");
+    toast(wasMuted?"已恢复收音 · 对话中（双击切到待机）":"已切回对话 · 双击切到待机");
   }
 }
 $("micBtn").addEventListener("dblclick",e=>{e.preventDefault();micBtnDoubleClick();});
@@ -7211,7 +7235,7 @@ if(TAURI_MODE&&window.__TAURI__&&window.__TAURI__.app){
   window.__TAURI__.app.getVersion().then(v=>{const el=$("appVer");if(el)el.textContent="v"+v;}).catch(()=>{const el=$("appVer");if(el)el.textContent="";});
 }else{const el=$("appVer");if(el)el.textContent="web";}
 
-/* 收音状态恢复（2026-11-06 zhp"状态保留"）：上次是聆听/静默值守/对话，
+/* 收音状态恢复（2026-11-06 zhp"状态保留"）：上次是聆听/静默待机/对话，
    下次打开原样带进新会话；上次静音则保持静音（无隐私问题）。仅壳声明可自动开
    （VOICE_AUTOSTART）才自动开——壳原生语音链不受浏览器手势限制；壳内走 WebView
    链路的平台（Windows）等真机验过再放开，网页模式受浏览器手势限制照旧不自动开。
@@ -8466,7 +8490,7 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .cbox{position:relative}
 /* 趴在输入框边的小人（dl-r13，2026-12-23 深夜 zhp：「两条线一直在，不如趴在这」「挂在下面的输入框这边休息，有消息过来就跳起来」；
    dl-r14，12-24「没声音输入的时候，对话模式，也是立起来的状态……能不能更好」）：
-   整段语音会话里常驻的是小人，不是线。它趴在输入框左上角的沿上休息（呼吸 / 眨眼 / 值守时闭眼飘 z）；
+   整段语音会话里常驻的是小人，不是线。它趴在输入框左上角的沿上休息（呼吸 / 眨眼 / 待机时闭眼飘 z）；
    有输入才起来——先蹲一下再跳起（预备 → 腾空 → 落回沿上回弹），同时一条线从它嘴边沿着输入框上沿往右长出来、
    跟着声音起伏，字幕落在线上方；输入停一会儿，线先缩回它脚下、它再趴下。整条绝对定位、不占排版：
    消息流底部那 62px 垫高在会话里一直不变，出 / 收 / 起 / 趴都不动版面。
@@ -8513,25 +8537,25 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .dl-kid.blink .eye.open{transform:scaleY(.12)}                 /* 眨眼：脚本按随机间隔点发（趴着 / 坐着等的时候） */
 .dl-kid.twitch .tuft{animation:dlTwitch 320ms ease}            /* 抖一下头发 */
 .dl-kid .facegrp{transform-box:fill-box;transform-origin:50% 100%;animation:dlBreath 3.8s ease-in-out infinite}
-.dl-band[data-mode="值守"] .facegrp{animation-duration:5.4s}   /* 睡着了：呼吸更慢 */
-/* 眼睛：对话=睁眼看；聆听=眯眼等着被叫；值守=闭眼休息（被叫醒了，起来那下睁眼）；坐着等 = 往上看；打盹 = 眼皮搭下来 */
+.dl-band[data-mode="待机"] .facegrp{animation-duration:5.4s}   /* 睡着了：呼吸更慢 */
+/* 眼睛：对话=睁眼看；聆听=眯眼等着被叫；待机=闭眼休息（被叫醒了，起来那下睁眼）；坐着等 = 往上看；打盹 = 眼皮搭下来 */
 .dl-kid .eye.happy,.dl-kid .eye.shut{display:none}
-.dl-band[data-mode="聆听"] .eye.open,.dl-band[data-mode="值守"] .eye.open{display:none}
+.dl-band[data-mode="聆听"] .eye.open,.dl-band[data-mode="待机"] .eye.open{display:none}
 .dl-band[data-mode="聆听"] .eye.happy{display:block}
-.dl-band[data-mode="值守"] .dl-kid.down .eye.shut,.dl-band[data-mode="值守"] .dl-kid:not(.down) .eye.open{display:block}
+.dl-band[data-mode="待机"] .dl-kid.down .eye.shut,.dl-band[data-mode="待机"] .dl-kid:not(.down) .eye.open{display:block}
 .dl-kid .zz{stroke-width:1.2;opacity:0}
-.dl-band[data-mode="值守"] .dl-kid.down .zz{animation:dlZ 3.2s ease-out infinite}
-.dl-band[data-mode="值守"] .dl-kid.down .zz.z2{animation-delay:1.6s}
+.dl-band[data-mode="待机"] .dl-kid.down .zz{animation:dlZ 3.2s ease-out infinite}
+.dl-band[data-mode="待机"] .dl-kid.down .zz.z2{animation-delay:1.6s}
 @keyframes dlBreath{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.055) translateY(-.25px)}}
 @keyframes dlTwitch{0%,100%{transform:rotate(0)}30%{transform:rotate(-11deg)}65%{transform:rotate(7deg)}}
 @keyframes dlZ{0%{opacity:0;transform:translate(0,1px)}30%{opacity:.8}100%{opacity:0;transform:translate(2.5px,-3.5px)}}
-@media(prefers-reduced-motion:reduce){.dl-kid .facegrp,.dl-kid.twitch .tuft,.dl-band[data-mode="值守"] .zz{animation:none!important}
+@media(prefers-reduced-motion:reduce){.dl-kid .facegrp,.dl-kid.twitch .tuft,.dl-band[data-mode="待机"] .zz{animation:none!important}
   .dl-kid .body,.dl-kid .tuft,.dl-kid .paw{transform:none!important}.dl-kid .mouth{transform:scaleY(.185)!important}.dl-kid .eye.open circle{transition:none}.dl-cap{transition:none}}
 /* 收音态：声音交给声带，麦克风本体的双圆环涟漪/随声膨胀停掉（zhp 12-23：保留新设计，
    旧涟漪不好看）。按钮仍保留流光底与状态色——它表示「在收音」，声带表示「这一刻有声音」 */
 #micBtn.run::before,#micBtn.run::after{content:none}
 #micBtn.run{transform:none!important}
-#micBtn.run.sil{transform:none!important}
+#micBtn.run.sil,#micBtn.run.ear{transform:none!important}
 /* 原 #livePill 降级成纯字幕源：本体不显示（文字搬到 .dl-cap，由脚本同步） */
 #livePill{display:none!important}
 /* dl-r20（12-24 zhp：「……右侧的待机和他的下拉图标，我觉得是多余的。他就只显示图标即可，不需要显示文字」）：
@@ -8564,7 +8588,7 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
         壳画在三颗红绿灯（x 8~55、离顶 16）上的那一块永远碰不到；
      ③ 图标栏看着一起压暗，但照常能点（保住 zhp 2026-11-10「点具体对话应直接走过去，面板不该挡路」：
         浮层本体不接点击，压暗画在不接点击的 ::before 上，接「点外面」的是 ::after、左缘从侧栏右缘起）。 */
-#sysOverlay{position:fixed;inset:0;z-index:35;display:flex;align-items:center;justify-content:center;
+#sysOverlay{position:fixed;inset:0;z-index:41;display:flex;align-items:center;justify-content:center;
   background:none;pointer-events:none;padding:14px 0;animation:overlayIn .2s ease-out both}
 #sysOverlay::before{content:"";position:absolute;inset:0;background:rgb(10 10 14/.34)}   /* 压暗：整窗一层，同 #cfgBackdrop */
 :root[data-theme="dark"] #sysOverlay::before{background:rgb(8 8 7/.51)}
@@ -8745,7 +8769,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
       return;
     }
     const dt=last?Math.min(now-last,64):16;last=now;
-    const duty=band.dataset.mode==="值守";
+    const duty=band.dataset.mode==="待机";
     /* 「有输入」——全是页面自己的状态（来源见下面的监听），不看音量 */
     busy=document.body.classList.contains("agent-busy");
     if(busy&&!wasBusy&&now-actAt>400)actAt=now;                         // 她这一轮刚开始：打盹从这儿起算
@@ -8817,7 +8841,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     kid.style.setProperty("--sx",sx.toFixed(3));kid.style.setProperty("--sy",sy.toFixed(3));kid.style.setProperty("--tw",tw.toFixed(1)+"deg");
     kid.style.setProperty("--lid",dozeT.toFixed(3));
     const lift=herVoice?herLv*.8:0;                                      /* 她在念，身子轻轻一提——只认她的声音（你说话它只听着） */
-    kid.style.setProperty("--lv",(duty?lift*.35:lift).toFixed(3));      /* 值守=刚睡醒，只轻轻动 */
+    kid.style.setProperty("--lv",(duty?lift*.35:lift).toFixed(3));      /* 待机=刚睡醒，只轻轻动 */
     /* 嘴（dl-r18）：她出声才开合，开多大跟她声音的起伏走。响度按分贝算、跟她这一阵子的峰值比（低 16dB 算合上，
        低过 24dB 算没在出声）——不管她声音大小，音节之间的起伏都开合得到。起音快、收音慢半拍；她停了峰值很快忘掉，
        下一句轻一点也照样开。读不到她的音量（没有旁路表）时跟状态行的节拍走。你说话时它不跟着动嘴 */
@@ -8828,7 +8852,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     const moAim=mv>0?.3+.7*Math.pow(mv*mv*(3-2*mv),1.5):0;
     moT=reduced?0:clamp01(moT+(moAim-moT)*(1-Math.exp(-dt/(moAim>moT?28:62))));
     kid.style.setProperty("--mo",moT.toFixed(3));
-    /* 眨眼：趴着 / 坐着等的时候，间隔随机（值守闭眼休息、打盹时不眨）；趴着还会抖一下头发 */
+    /* 眨眼：趴着 / 坐着等的时候，间隔随机（待机闭眼休息、打盹时不眨）；趴着还会抖一下头发 */
     const awake=dozeT<.5&&!(duty&&down);
     if(!reduced&&awake&&(down||waiting)&&now>blinkAt){kid.classList.add("blink");blinkOff=now+150;blinkAt=now+(waiting?2200+Math.random()*2000:2600+Math.random()*3800);}
     if(blinkOff&&now>blinkOff){kid.classList.remove("blink");blinkOff=0;}
@@ -8842,7 +8866,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     if(rev<=0||span<40||!wantUp){if(lines[0].getAttribute("d"))lines.forEach(p=>p.setAttribute("d",""));}   /* 没人说话 = 没有线，只有小人；线只在它起着的时候有 */
     else{
       const listen=band.dataset.listen==="1";
-      const calm=duty?.34:listen?.57:1;                                 /* 对话全幅，聆听弱幅，值守=休息中：更小 */
+      const calm=duty?.34:listen?.57:1;                                 /* 对话全幅，聆听弱幅，待机=休息中：更小 */
       const ampH=tap?herLv:herPulse*.6;                                   /* 读得到她的音量就只用它；读不到才拿状态行的节拍顶 */
       const power=Math.pow(clamp01(capText?Math.max(level,ampH):ampH),.7);   /* 幅度里没有常数项：你的音量只在字幕有字时算，屋里的动静不算 */
       const amp=power*7.6*calm,t=reduced?0:now;
@@ -8856,7 +8880,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
           const cu=Math.sin(ph)*.73+Math.sin(ph*1.58+.7)*.27;
           d+=(i?" L":"M")+(x0+u*span).toFixed(1)+","+(19-lane*2.2-amp*envl*cu*(lane?.55:1)).toFixed(1);}
         path.setAttribute("d",d);
-        path.style.opacity=String(rev*(lane?.5:.9)*(duty?.6:1));   /* 值守线更淡 */
+        path.style.opacity=String(rev*(lane?.5:.9)*(duty?.6:1));   /* 待机线更淡 */
       });
     }
     cap.classList.toggle("on",!!capText);                                 /* 字幕只来自你正在说的话，有字就在，投递出去才清 */
@@ -8867,7 +8891,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
      ② 一轮开始了：抽屉时间线追加了新的一块（你打字发出去 / 她自己起了一轮）——坐着等她，最多等 SENT_WAIT；
      ③ 她在忙：body 上的 agent-busy（一轮里第一次转圈就亮，休息 / 打断才落）；她在念：播放器正出着声（currentSource）；
      ④ 她换了一步：顶部状态行（#cSt）「 · 」前面那段换了（思考中 → 调用 xx → 说话中 → 休息了）——等着的小人抬一下头，打盹的醒过去；
-     ⑤ 你在输入框里打着字（框里有没发出去的字）——只点进去、没打字不算：值守里点一下输入框，它能站一天 */
+     ⑤ 你在输入框里打着字（框里有没发出去的字）——只点进去、没打字不算：待机里点一下输入框，它能站一天 */
   const actEl=q("#cSt"),turnsEl=q("#turns");
   if(turnsEl)new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&n.classList.contains("turn"))sentAt=performance.now();}).observe(turnsEl,{childList:true});
   if(actEl){
@@ -8886,11 +8910,12 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     if(on!==bandOn){                       // 声带出/收时消息流会垫高/还原：贴底的跟着走、回看的不动，归对话区的滚动规矩管（尺寸观察）
       band.classList.toggle("show",on);bandOn=on;
     }
-    let mode="对话";const bt=badge?badge.textContent:"";   /* dl-r10：先读状态牌——聆听/值守都戴 sil，先看 sil 聆听就永远显示成值守 */
+    let mode="对话";const bt=badge?badge.textContent:"";   /* dl-r10：先读状态牌——聆听/待机都戴 sil，先看 sil 聆听就永远显示成待机 */
     if(mic.classList.contains("mute"))mode="静音";
-    else if(bt.includes("值守"))mode="值守";
+    else if(bt.includes("待机"))mode="待机";
     else if(bt.includes("聆"))mode="聆听";
-    else if(mic.classList.contains("sil"))mode="值守";
+    else if(mic.classList.contains("ear"))mode="聆听";   /* 2026-12-24：聆听有了自己的类，别再靠 sil 猜成待机 */
+    else if(mic.classList.contains("sil"))mode="待机";
     // 字幕只来自你正在说的话（zhp：「要知道它跟我说的字是不一样的」），落在线上方；模式交给小人——眼睛、呼吸跟着换
     band.dataset.mode=mode;rig.setCaption((pill.querySelector(".lvt")||{}).textContent||"");
     band.dataset.listen=mode==="聆听"?"1":"0";

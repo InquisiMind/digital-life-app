@@ -361,7 +361,7 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 @keyframes halo{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--acc) 35%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
 /* 收音状态上拉菜单（zhp 2026-11-05：静默不是独立按钮，是收音的一种状态——点 micBtn 弹三选） */
 #micBtn.sil{background:color-mix(in srgb,#8b7cf8 22%,transparent);color:var(--acc2);border:1.5px solid color-mix(in srgb,#8b7cf8 45%,transparent);box-shadow:none}
-/* 静默值守静态（2026-11-06 zhp：不录音不该有输入类动效——撤呼吸/流光） */
+/* 静默待机静态（2026-11-06 zhp：不录音不该有输入类动效——撤呼吸/流光） */
 #micBtn.run.sil{animation:none;background:color-mix(in srgb,#8b7cf8 30%,transparent);color:#c3baff}
 #micBtn svg.icoff{display:none!important}   /* 图标互斥显示：hidden 属性在此布局下不可靠，用 class 强制 */
 /* 收音上拉浮窗（zhp 2026-11-05 终稿）：竖排从按钮左缘向右展开（不堵侧栏）；
@@ -1019,7 +1019,7 @@ svg.ic{width:14px;height:14px}
           </div>
           <!-- 语音回复开关已收敛对话页右上角喇叭（2026-11-09 zhp：开关唯一入口） -->
         </div>
-        <!-- 静默值守卡已删（2026-11-10 zhp 二次裁决：静默唤醒词与实例「唤醒词」
+        <!-- 静默待机卡已删（2026-11-10 zhp 二次裁决：静默唤醒词与实例「唤醒词」
              合体，同一词表 perception.wake_words 在实例配置面板维护） -->
         <div class="card">
           <div class="cardtitle">打断<span class="ckey" style="margin-left:6px">系统级</span></div>

@@ -40,6 +40,22 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 
+# ── 静音钳（dl-mute-speaker，2026-12-24 实锤教训）──────────
+# Playwright 的 WebKit **即便 headless 也接 CoreAudio 输出**：量小人/声带的探针往页面里
+# 塞一段 220Hz 音串假装「她在说话」，Chromium 不出声、WebKit 就从 MacBook 喇叭漏出去
+# （值守录音抓到 216Hz 规律脉冲，主频/周期与探针参数逐项对上）。量测只需要分析器「看到」
+# 声音，不需要真的放出来，所以把 AudioContext 的输出端换成增益 0 的 GainNode：
+# 分析器照常读数、onended 照常按时触发，扬声器一片安静。
+# 只影响 Playwright 起的页面（init script），真机页面一个字节不动。
+MUTE_SPEAKER_JS = (
+    "/*dl-mute-speaker*/ (()=>{const A=window.AudioContext||window.webkitAudioContext;"
+    "if(!A)return;const P=function(...a){const c=new A(...a);"
+    "try{const m=c.createGain();m.gain.value=0;m.connect(c.destination);"
+    "Object.defineProperty(c,'destination',{get(){return m},configurable:true});}catch(_){}return c};"
+    "P.prototype=A.prototype;window.AudioContext=P;"
+    "if(window.webkitAudioContext)window.webkitAudioContext=P})();"
+)
+
 # ── 收集结果 ──────────────────────────────────────────────
 RESULTS: list[tuple[bool, str]] = []
 
@@ -171,7 +187,7 @@ def ui_smoke(page, base: str) -> None:
     # 收音菜单开合（不选状态=不开会话）
     page.locator("#micBtn").click()
     page.wait_for_timeout(400)
-    check(page.locator("#recPop").is_visible(), "③收音菜单弹出（对话/值守/聆听/静音）")
+    check(page.locator("#recPop").is_visible(), "③收音菜单弹出（对话/待机/聆听/静音）")
     page.screenshot(path=str(ARTIFACTS / "recpop.png"))
     page.mouse.click(600, 300)   # 点空白关菜单
     page.wait_for_timeout(300)
@@ -681,18 +697,18 @@ def drawer_gate(page, base: str, root: Path) -> None:
     page.locator("#drawerClose").click()
 
 
-# ── ⑦模式切换门（2026-12-12）：值守/聆听换位 + 双击对话⇄值守 ──────────────────
-MIC_ORDER = ["对话", "值守", "聆听", "静音"]
-# (running, _silentOn, _silentPersist, micMuted) → 双击去向；只有「正在对话」翻到值守
+# ── ⑦模式切换门（2026-12-12）：待机/聆听换位 + 双击对话⇄待机 ──────────────────
+MIC_ORDER = ["对话", "待机", "聆听", "静音"]
+# (running, _silentOn, _silentPersist, micMuted) → 双击去向；只有「正在对话」翻到待机
 MIC_DBL_TABLE = [
     ("对话", (True, False, False, False), "persist"),
-    ("值守", (True, True, True, False), "listen"),
+    ("待机", (True, True, True, False), "listen"),
     ("聆听", (True, True, False, False), "listen"),
     ("静音（底下是对话）", (True, False, False, True), "listen"),
-    ("静音（底下是值守）", (True, True, True, True), "listen"),
+    ("静音（底下是待机）", (True, True, True, True), "listen"),
     ("未开启", (False, False, False, False), "listen"),
 ]
-_MIC_MOON = '#micIco svg path[d^="M20.5 14.5"]'   # IC_PERSIST（值守=月亮）的首段路径
+_MIC_MOON = '#micIco svg path[d^="M20.5 14.5"]'   # IC_PERSIST（待机=月亮）的首段路径
 _MIC_MIC = '#micIco svg path[d="M5 10v1a7 7 0 0 0 14 0v-1"]'   # IC_LISTEN（对话=麦克风）
 
 
@@ -712,6 +728,8 @@ def _mic_view(page) -> dict:
         "()=>({silent:_silentOn,persist:_silentOn&&_silentPersist,muted:micMuted,"
         "cls:document.getElementById('micBtn').className,"
         "badge:document.getElementById('recBadge').textContent,"
+        "bcls:document.getElementById('recBadge').className,"
+        "bcolor:getComputedStyle(document.getElementById('recBadge')).backgroundColor,"
         "moon:!!document.querySelector('" + _MIC_MOON + "'),"
         "mic:!!document.querySelector('" + _MIC_MIC + "'),"
         "mode:localStorage.getItem('dl_voice_mode')})")
@@ -732,9 +750,9 @@ def _last_action(ctrl: list[dict]) -> object:
 
 
 def mode_gate(page, base: str) -> None:
-    """⑦模式切换门：菜单顺序（值守在聆听前）+ 双击 micBtn 的去向与真实切换链。
+    """⑦模式切换门：菜单顺序（待机在聆听前）+ 双击 micBtn 的去向与真实切换链。
 
-    2026-12-12 zhp 两问：①值守和聆听位置互换；②双击=对话⇄值守，其余状态回对话。
+    2026-12-12 zhp 两问：①待机和聆听位置互换；②双击=对话⇄待机，其余状态回对话。
     ⑦B 把 recPopPick 换成桩，只验「当前状态 → 去哪」的判定和双击事件真接上了
     （不开会话）；⑦C 还原真函数、拦两个 HTTP 端点，走真实 setSilent 链验徽标/
     图标/提示/记忆/发给引擎的指令。会话状态是页面内伪造的，不碰引擎的语音会话。
@@ -747,7 +765,7 @@ def mode_gate(page, base: str) -> None:
     labels = page.evaluate(
         "Array.from(document.querySelectorAll('#recPop .rpop .lb'))"
         ".map(el=>el.textContent.replace('✓ ','').trim())")
-    check(labels == MIC_ORDER, "⑦A 收音菜单顺序：对话/值守/聆听/静音", "/".join(labels))
+    check(labels == MIC_ORDER, "⑦A 收音菜单顺序：对话/待机/聆听/静音", "/".join(labels))
     page.screenshot(path=str(ARTIFACTS / "mode-menu.png"))
     page.mouse.move(600, 300)   # 移开鼠标收起悬停菜单（不点击——点到什么因页面内容而异）
     page.wait_for_timeout(300)
@@ -792,22 +810,37 @@ def mode_gate(page, base: str) -> None:
     v = _mic_view(page)
     check(_is_listen(v), "⑦C 起点=对话态", json.dumps(v, ensure_ascii=False))
 
-    _mic_dbl(page)   # 对话 → 值守
+    _mic_dbl(page)   # 对话 → 待机
     v = _mic_view(page)
-    check(v["persist"] and v["badge"] == "值守中" and "sil" in v["cls"] and v["moon"]
+    check(v["persist"] and v["badge"] == "待机" and "sil" in v["cls"] and v["moon"]
           and v["mode"] == "silent_persist",
-          "⑦C 对话 → 值守（徽标/月亮图标/记忆）", json.dumps(v, ensure_ascii=False))
+          "⑦C 对话 → 待机（徽标/月亮图标/记忆）", json.dumps(v, ensure_ascii=False))
+    check("ear" not in v["bcls"], "⑦C 待机的状态牌不戴聆听的类（两档各一色，2026-12-24）",
+          json.dumps(v, ensure_ascii=False))
+    idle_bg = v["bcolor"]
     last = ctrl[-1] if ctrl else {}
     check(last.get("action") == "set_silent_period"
           and (last.get("params") or {}).get("persist") is True,
-          "⑦C 发给引擎：进入值守（persist=true）", json.dumps(last, ensure_ascii=False))
-    check(_toast_seen(page, "已切到值守"), "⑦C 切换有面上提示")
+          "⑦C 发给引擎：进入待机（persist=true）", json.dumps(last, ensure_ascii=False))
+    check(_toast_seen(page, "已切到待机"), "⑦C 切换有面上提示")
     page.screenshot(path=str(ARTIFACTS / "mode-persist.png"))
 
-    _mic_dbl(page)   # 值守 → 对话
+    # ⑦D 待机 ≠ 聆听：状态牌必须是两种颜色（zhp 2026-12-24「似乎颜色没区别」——
+    # 此前两档共用 .sil，实测背景/前景/描边三项逐字节相同）
+    page.evaluate("()=>{setSilentUI(true,[],false);}")   # 聆听态
+    page.wait_for_timeout(150)
     v = _mic_view(page)
-    check(_is_listen(v), "⑦C 值守 → 对话", json.dumps(v, ensure_ascii=False))
-    check(_last_action(ctrl) == "end_silent_period", "⑦C 发给引擎：退出值守",
+    check(v["badge"] == "聆听" and "ear" in v["bcls"] and "ear" in v["cls"],
+          "⑦D 聆听态戴 ear 类（状态牌与麦克风）", json.dumps(v, ensure_ascii=False))
+    check(v["bcolor"] != idle_bg, "⑦D 待机和聆听的状态牌颜色不同",
+          f"待机 {idle_bg} / 聆听 {v['bcolor']}")
+    page.screenshot(path=str(ARTIFACTS / "mode-ear.png"))
+    page.evaluate("()=>{setSilentUI(true,[],true);}")   # 还原待机：下一步要验「待机 → 对话」
+
+    _mic_dbl(page)   # 待机 → 对话
+    v = _mic_view(page)
+    check(_is_listen(v), "⑦C 待机 → 对话", json.dumps(v, ensure_ascii=False))
+    check(_last_action(ctrl) == "end_silent_period", "⑦C 发给引擎：退出待机",
           json.dumps(ctrl[-1], ensure_ascii=False) if ctrl else "没发请求")
     check(_toast_seen(page, "已切回对话"), "⑦C 切回有面上提示")
 
@@ -816,7 +849,7 @@ def mode_gate(page, base: str) -> None:
     check(_is_listen(_mic_view(page)) and _last_action(ctrl) == "end_silent_period",
           "⑦C 聆听 → 对话")
 
-    page.evaluate("()=>{setSilentUI(true,[],true);setMicMuted(true);}")   # 静音（底下是值守）
+    page.evaluate("()=>{setSilentUI(true,[],true);setMicMuted(true);}")   # 静音（底下是待机）
     page.wait_for_timeout(100)
     _mic_dbl(page)   # 静音 → 恢复收音并回对话
     v = _mic_view(page)
@@ -1131,7 +1164,7 @@ def main() -> int:
     ap.add_argument("--voice", action="store_true", help="追加④语音链（网络+凭据）")
     ap.add_argument("--rich", action="store_true", help="追加⑤富消息门（007 切片A；需隔离引擎）")
     ap.add_argument("--drawer", action="store_true", help="追加⑥执行过程门（思考行+看旧内容不被拽走；需隔离引擎）")
-    ap.add_argument("--mode", action="store_true", help="追加⑦模式切换门（菜单顺序+双击对话⇄值守；需隔离引擎）")
+    ap.add_argument("--mode", action="store_true", help="追加⑦模式切换门（菜单顺序+双击对话⇄待机；需隔离引擎）")
     ap.add_argument("--dup", action="store_true", help="追加⑧单气泡门（TA 回复实时/投影两路只画一次；需隔离引擎）")
     ap.add_argument("--label", action="store_true", help="追加⑨话语标注门（是我/混/不是我：点了就存、重开还在；需隔离引擎）")
     ap.add_argument("--with-creds", action="store_true", help="注入真实 root 豆包凭据")
@@ -1179,6 +1212,8 @@ def main() -> int:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=chr_args)
             page = browser.new_page()
+            # 静音钳：--voice 会拿到真 TTS 音频，别让它真的从机器喇叭放出来
+            page.add_init_script(MUTE_SPEAKER_JS)
             # 模拟「老用户」档案：跳过首启向导（全新档案弹向导本身是正确行为，
             # 冒烟测的是主路径；向导可见性作为独立断言见 ui_smoke 首查）
             page.add_init_script("try{localStorage.setItem('dl_welcomed','1')}catch(_){}")
