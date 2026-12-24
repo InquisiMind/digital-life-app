@@ -407,3 +407,25 @@ def test_click_auto_falls_back_to_desktop_when_frontless():
     assert out["ok"] is True
     assert ex.shot_window_ids[0] is None   # 整桌画幅兜底（旧行为）
     assert "frame" not in out
+
+
+def test_front_window_returns_front_app_main_window():
+    ex = FakeExecutor([], wins=[
+        {"window_id": 244, "pid": 2, "owner": "微信", "title": "微信",
+         "bounds": {"x": 299, "y": 147, "width": 800, "height": 600}},
+        {"window_id": 3, "pid": 9, "owner": "别家", "title": "o",
+         "bounds": {"x": 0, "y": 0, "width": 2000, "height": 1000}},
+    ])
+    ctl = _ctl(ex, FakeGrounding([]))
+    ctl._frontmost_pid = lambda: 2
+    out = ctl.front_window({})
+    assert out["ok"] is True and out["window_id"] == 244 and out["owner"] == "微信"
+
+
+def test_front_window_errors_when_frontless():
+    ex = FakeExecutor([], wins=[{"window_id": 1, "pid": 99, "owner": "别家", "title": "w",
+                                 "bounds": {"x": 0, "y": 0, "width": 100, "height": 100}}])
+    ctl = _ctl(ex, FakeGrounding([]))
+    ctl._frontmost_pid = lambda: 2
+    out = ctl.front_window({})
+    assert out["ok"] is False and out["error"] == "no_front_window"

@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scroll.add_argument("--amount", type=int, default=3)
     p_scroll.add_argument("--window", type=int, default=None)
     sub.add_parser("windows", aliases=["list_windows"])   # 实例会猜 MCP 式名字（实战实锤）
+    sub.add_parser("front", help="前台应用主窗号（跟随 front 源取景用，只读）")
     p_act = sub.add_parser("activate", aliases=["activate_window"])
     p_act.add_argument("--window", type=int, required=True)
     p_axt = sub.add_parser("ax-tree", aliases=["ax_tree"])
@@ -243,6 +244,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "windows":
         print(json.dumps(ctl.list_windows({}), ensure_ascii=False))
+        return 0
+    if args.cmd == "front":
+        print(json.dumps(ctl.front_window({}), ensure_ascii=False))
         return 0
     if args.cmd == "activate":
         print(json.dumps(ctl.activate_window({"window_id": args.window}), ensure_ascii=False))

@@ -554,6 +554,20 @@ class Desktopctl:
                         elapsed_ms=int((time.monotonic() - t0) * 1000))
         return {"ok": True, **result, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
 
+    def front_window(self, args: dict[str, Any]) -> dict[str, Any]:
+        """前台应用主窗号（只读）。
+
+        跟随 front 源（模型操作哪个 app，跟随近景就是哪个 app）与脚本取景
+        共用一个事实源——判定与定位画幅自动收窄同款（前台 pid → 面积最大
+        在屏窗），不另造第二套「前台」判定。"""
+        t0 = time.monotonic()
+        wid, owner = self._auto_window()
+        if not wid:
+            return _err("no_front_window", "前台应用没有在屏窗口（或读不到前台 pid）",
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+        return {"ok": True, "window_id": int(wid), "owner": owner,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+
     # ── AX 层（辅助功能树：能点名的元素，不截图不定位）────────────────────────
     # 选路规矩（zhp 2026-12-22 统筹方案）：按钮/菜单/列表项/输入框先 ax_tree +
     # ax_click（快数倍、按元素寻址不会落错窗）；画布/自由图形这类 AX 树里没有
