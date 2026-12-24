@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import time
 import wave
 from pathlib import Path
@@ -20,7 +21,12 @@ from infrastructure.config import get_app_instance_id
 from interfaces.tools import registry
 from infrastructure.perception import run_pipeline
 from infrastructure.perception.config import load_config, media_dir
-from infrastructure.perception.frames import encode_image_file
+from infrastructure.perception.frames import encode_frame_images, encode_image_file
+from infrastructure.perception.video import (
+    DEFAULT_BATCH,
+    DEFAULT_FRAME_BUDGET,
+    VIDEO_SUFFIXES,
+)
 from infrastructure.perception.vision import call_vision
 
 logger = logging.getLogger(__name__)
@@ -125,7 +131,7 @@ def _handle_sense_media(args: Dict[str, Any], **kwargs) -> str:
             return registry.tool_error(f"处理失败: {exc}")
 
     # 音频：走 ASR
-    if p.suffix.lower() in {".wav", ".mp3", ".m4a"}:
+    if p.suffix.lower() in {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg"}:
         cfg = load_config(iid)
         from infrastructure.perception.asr import transcribe_file
 
@@ -134,13 +140,119 @@ def _handle_sense_media(args: Dict[str, Any], **kwargs) -> str:
             return json.dumps({"ok": True, "transcript": out.get("text", "")}, ensure_ascii=False)
         return registry.tool_error(f"ASR 失败: {out.get('error')}")
 
-    # 视频文件：提示用抽帧（本期 daemon 负责；这里直接回看不支持）
-    if p.suffix.lower() in {".mp4", ".mov", ".m4v"}:
-        return registry.tool_error(
-            "视频回看需要先抽帧。本期请用快捷键重新触发，或手动用 ffmpeg 抽帧后用 sense_media 看图片。"
-        )
+    # 视频：探针 → 按预算抽帧 → 批量视觉（累积叙事）→ 音轨转写 → 时间线 sidecar
+    if p.suffix.lower() in VIDEO_SUFFIXES:
+        return _handle_video(iid, p, question)
 
     return registry.tool_error(f"不支持的媒体类型: {p.suffix}")
+
+
+def _video_batch_prompt(*, index: int, total: int, start: float, end: float,
+                        duration: float, prior: str, question: str) -> str:
+    """视频分批视觉指令：只描述这一段、承接上一段、中文纯文本（不要求 JSON）。"""
+    from infrastructure.perception.video import fmt_ts
+
+    parts = [
+        "我在逐段看一段视频（不是屏幕截图流），下面这批画面按时间顺序排列，"
+        f"覆盖 {fmt_ts(start)}–{fmt_ts(end)}（全片 {fmt_ts(duration)}，第 {index}/{total} 批）。",
+    ]
+    if prior:
+        parts.append("上一段我看到的是：\n" + prior[-1200:])
+    if question.strip():
+        parts.append("我关心的是：" + question.strip())
+    parts.append(
+        "请只用中文纯文本（不要 JSON、不要 markdown 标题）写这一段发生了什么："
+        "场景与人物/物体、动作与变化、画面上的关键文字（字幕/标题/表格数值，逐字照抄）、"
+        "以及这一段相对上一段有没有转折。看不出就写看不出，不要编。150 字以内。"
+    )
+    return "\n\n".join(parts)
+
+
+def _handle_video(iid: str, p: Path, question: str) -> str:
+    """视频理解（zhp 2026-12-24：单独一个 sense 去做）。
+
+    口径（业界同法）：不整段塞模型。按**帧预算**反推 fps 抽稀疏帧，每批 8 帧
+    调一次视觉并在下一批带上一批的叙事（累积上下文），音轨单独转写后与画面
+    在时间线上对齐，落一份 markdown sidecar；返回摘要 + sidecar 路径。
+    """
+    from infrastructure.perception import video as vmod
+
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return registry.tool_error(
+            "视频理解需要 ffmpeg（本机未找到）。音频文件仍可直接用 ASR 转写。")
+
+    cfg = load_config(iid)
+    probe = vmod.probe_video(ff, p)
+    if not probe["ok"]:
+        return registry.tool_error(f"读不出视频（时长/流信息缺失）：{probe.get('error')}")
+
+    fps, stamps = vmod.plan_frame_timestamps(probe["duration"], budget=DEFAULT_FRAME_BUDGET)
+    # 抽帧/转码都落在实例媒体目录下，按文件名+时间戳建独立工作区（便于事后复查）
+    work = media_dir(iid) / f"{p.stem[:40]}_{int(time.time())}"
+    frames = vmod.extract_frames(ff, p, stamps, work, max_width=cfg.frame_max_width)
+    if not frames:
+        return registry.tool_error(
+            f"抽帧失败（时长 {probe['duration']:.1f}s / fps {fps}）：ffmpeg 无输出，"
+            "文件可能损坏或编码不支持。")
+
+    audio_path = work / "audio.wav"
+    has_audio = bool(probe.get("has_audio")) and vmod.extract_audio(ff, p, audio_path)
+
+    batches: list[dict[str, Any]] = []
+    narrative_so_far = ""
+    for bi in range(0, len(frames), DEFAULT_BATCH):
+        group = frames[bi:bi + DEFAULT_BATCH]
+        uris = encode_frame_images([f["path"] for f in group], max_width=cfg.frame_max_width)
+        prompt = _video_batch_prompt(
+            index=bi // DEFAULT_BATCH + 1,
+            total=(len(frames) + DEFAULT_BATCH - 1) // DEFAULT_BATCH,
+            start=group[0]["ts"],
+            end=group[-1]["ts"] + 1.0 / fps,
+            duration=probe["duration"],
+            prior=narrative_so_far,
+            question=question,
+        )
+        res = call_vision(image_data_uris=uris, config=cfg, instance_id=iid,
+                          question_prompt=prompt, timeout=180.0)
+        text = (res.get("raw") or "").strip() if res.get("ok") else ""
+        batches.append({
+            "start": group[0]["ts"],
+            "end": group[-1]["ts"] + 1.0 / fps,
+            "timestamps": [f["ts"] for f in group],
+            "narrative": text,
+            "error": "" if res.get("ok") else str(res.get("error") or "视觉调用失败"),
+        })
+        if text:
+            narrative_so_far = text
+
+    transcript, terr = "", ""
+    if has_audio:
+        from infrastructure.filesystem.materials import transcribe_audio_file
+        try:
+            transcript = transcribe_audio_file(audio_path, config=cfg, instance_id=iid)
+        except Exception as exc:  # noqa: BLE001 — 转写失败不毁整份 sidecar
+            terr = f"{type(exc).__name__}: {exc}"
+
+    sidecar = work / "视频理解.md"
+    sidecar.write_text(vmod.build_timeline_markdown(
+        source=p, probe=probe, fps=fps, frames=frames, batches=batches,
+        transcript=transcript, transcript_error=terr,
+    ), encoding="utf-8")
+
+    overall = "\n\n".join(b["narrative"] for b in batches if b["narrative"]).strip()
+    return json.dumps({
+        "ok": True,
+        "duration": round(probe["duration"], 1),
+        "resolution": f"{probe['width']}x{probe['height']}",
+        "fps": fps,
+        "frames": len(frames),
+        "batches": len(batches),
+        "transcript_chars": len(transcript),
+        "audio": bool(transcript),
+        "sidecar": str(sidecar),
+        "narrative": overall or "(视觉模型未返回内容，见 sidecar)",
+    }, ensure_ascii=False)
 
 
 # ── 注册面（已摘）─────────────────────────────────────────────────────────────

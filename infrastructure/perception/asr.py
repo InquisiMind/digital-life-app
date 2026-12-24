@@ -45,27 +45,52 @@ def split_audio_segments(duration_seconds: float, *, segment_seconds: float = AS
     return segs
 
 
+def _ffmpeg_duration(ff: str, path: str | Path) -> float:
+    """没有 ffprobe 时解析 `ffmpeg -i` banner 里的 Duration 行。
+
+    生产只有 ffmpeg 静态包（无 ffprobe，2026-12-24 实查），只认 ffprobe 会让
+    「按真实时长切段 / 按真实时长做抽帧预算」的逻辑静默退化成单段或 0。
+    """
+    import re
+    import subprocess
+
+    from infrastructure.platform_compat import hidden_console_kwargs
+
+    try:
+        proc = subprocess.run([ff, "-i", str(path)], capture_output=True, timeout=20,
+                              **hidden_console_kwargs())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ffmpeg banner probe failed: %s", exc)
+        return 0.0
+    text = proc.stderr.decode("utf-8", "replace")
+    m = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", text)
+    if not m:
+        return 0.0
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
 def probe_audio_duration(path: str | Path) -> float:
-    """探测音频时长（秒）。需要 ffmpeg；失败返回 0（调用方兜底为"单段"）。"""
+    """探测音频/视频时长（秒）。ffprobe 优先，没有就解析 ffmpeg banner；失败返回 0。"""
     import shutil
     import subprocess
 
     from infrastructure.platform_compat import hidden_console_kwargs
 
-    ff = shutil.which("ffprobe") or shutil.which("ffmpeg")
-    if not ff:
-        return 0.0
-    try:
-        cmd = [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-        ]
-        out = subprocess.check_output(
-            cmd, stderr=subprocess.DEVNULL, timeout=15, **hidden_console_kwargs()).decode().strip()
-        return float(out) if out else 0.0
-    except Exception as exc:
-        logger.debug("probe duration failed: %s", exc)
-        return 0.0
+    probe = shutil.which("ffprobe")
+    if probe:
+        try:
+            cmd = [
+                probe, "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            ]
+            out = subprocess.check_output(
+                cmd, stderr=subprocess.DEVNULL, timeout=15, **hidden_console_kwargs()).decode().strip()
+            if out:
+                return float(out)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("probe duration via ffprobe failed: %s", exc)
+    ff = shutil.which("ffmpeg")
+    return _ffmpeg_duration(ff, path) if ff else 0.0
 
 
 def _transcribe_segment(
