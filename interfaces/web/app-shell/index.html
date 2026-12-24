@@ -743,6 +743,13 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 .rpop .ic svg{width:17px;height:17px}
 .rpop .lb{font-size:11px;color:var(--muted);line-height:1}
 .rpop.cur .lb{color:var(--acc);font-weight:600}
+/* 对勾槽（dl-r21，2026-12-24 zhp：「这个对勾，他能放在后面么，这样切换选项不移动文字」）：
+   每一项文字后面都留一个同宽的槽、靠右，只有当前项的槽亮对勾——
+   原先把「✓ 」拼在文字里，当前项的字被顶偏一截，几行字站不到一条线上 */
+.rpop .ck{width:14px;height:14px;margin-left:auto;flex-shrink:0;display:flex;align-items:center;justify-content:center;
+  color:var(--acc);opacity:0}
+.rpop.cur .ck{opacity:1}
+.rpop .ck svg{width:14px;height:14px}
 .rpop.dis{opacity:.45}
 .rpop.dis:hover{background:none}
 /* 附件上传（2026-11-06 zhp：拖拽/选择文件，图片出缩略图、文档出芯片） */
@@ -5241,6 +5248,7 @@ function renderMicIcon(){
   el.innerHTML=(st==="muted"||st==="off")?IC_STOP:(st==="persist"?IC_PERSIST:(st==="listen"?IC_LISTEN:IC_SILENT));
 }
 renderMicIcon();   // 初始渲染（此前只在切状态时调——加载后 off 态按钮一直空图标；注意必须在 IC 常量之后，const 有 TDZ）
+const IC_CHECK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-6"/></svg>';   /* 当前项的对勾：放在文字后面的槽里（.rpop .ck）；14px 里 2.2 的线 = 四态图标 17px 里 1.8 的线 */
 function renderRecPop(){
   const pop=$("recPop");
   /* 静音中：只有「静音」打勾（收音态在底下留着，选任一收音态=恢复收音并切过去） */
@@ -5252,17 +5260,14 @@ function renderRecPop(){
     {id:"silent",ic:IC_SILENT,label:"聆听",tip:"只听不答：照常转写记录，但不接话；喊唤醒词才进对话",cur:running&&_silentOn&&!_silentPersist&&!micMuted},
     {id:"stop",ic:IC_STOP,label:"静音",tip:micMuted?"麦克风已关：TA 听不到你，但照常说话。点一下恢复收音":(running?"只关麦克风：TA 听不到你，但照常说话（会话不结束）":"当前没有开启收音"),cur:running&&micMuted,dis:!running},
   ];
-  pop.innerHTML=items.map(it=>`<button class="rpop${it.cur?" cur":""}${it.dis?" dis":""}" data-act="${it.id}" data-lb="${it.label}" title="${it.tip}"><span class="ic">${it.ic}</span><span class="lb">${it.cur?"✓ ":''}${it.label}</span></button>`).join("");
+  pop.innerHTML=items.map(it=>`<button class="rpop${it.cur?" cur":""}${it.dis?" dis":""}" data-act="${it.id}" title="${it.tip}"><span class="ic">${it.ic}</span><span class="lb">${it.label}</span><span class="ck" aria-hidden="true">${IC_CHECK}</span></button>`).join("");
   pop.querySelectorAll(".rpop").forEach(b=>b.addEventListener("click",e=>{e.stopPropagation();recPopPick(b.dataset.act);}));
 }
 function syncRecPopChecks(){   // 勾选态原地同步（2026-11-07 zhp"切换慢"：原 :hover 时跳过重建=点菜单 ✓ 永不跟手；innerHTML 重建在悬停下会闪，类切换不会）
   const pop=$("recPop");if(!pop)return;
   const curOf={listen:running&&!micMuted&&!_silentOn,silent:running&&!micMuted&&_silentOn&&!_silentPersist,persist:running&&!micMuted&&_silentOn&&_silentPersist,stop:running&&micMuted};
   pop.querySelectorAll(".rpop").forEach(b=>{
-    const cur=!!curOf[b.dataset.act];
-    b.classList.toggle("cur",cur);
-    const lb=b.querySelector(".lb");
-    if(lb)lb.textContent=(cur?"✓ ":"")+(b.dataset.lb||"");
+    b.classList.toggle("cur",!!curOf[b.dataset.act]);   // 对勾跟 .cur 走（.rpop .ck）：文字不重写、起点不动（dl-r21）
   });
 }
 async function switchVoiceTo(){   // 跨实例切换确认（原 micBtn 逻辑平移；confirm→dlConfirm 2026-11-10：壳 WKWebView confirm 恒 false）

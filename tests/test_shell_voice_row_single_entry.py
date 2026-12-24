@@ -679,3 +679,18 @@ def test_composer_row_is_four_icons_only():
     assert "#secPill svg{width:15px;height:15px;flex-shrink:0}" in html
     # 视觉跟随的两只眼：没开藏睁眼那只、开了藏划线那只
     assert "#visionBtn svg#visionBtnOn{display:none!important}" in html and "#visionBtn.on svg.icoff{display:none!important}" in html
+
+
+def test_rec_menu_check_sits_after_label():
+    """dl-r21：收音菜单当前项的对勾排在文字后面的固定槽里，文字里不再拼「✓ 」——
+    四行字站同一条线，切换只换对勾的显隐、不重写文字（zhp：「对勾能放在后面么，这样切换选项不移动文字」）。"""
+    html = _html()
+    assert '${it.cur?"✓ ":' not in html and 'lb.textContent=(cur?"✓ ":"")' not in html and "data-lb=" not in html
+    assert '<span class="lb">${it.label}</span><span class="ck" aria-hidden="true">${IC_CHECK}</span></button>' in html
+    assert 'class="rpop${it.cur?" cur":""}' in html      # 当前项的高亮底色照旧
+    assert ".rpop .ck{width:14px;height:14px;margin-left:auto;flex-shrink:0;display:flex;align-items:center;justify-content:center;" in html
+    assert ".rpop.cur .ck{opacity:1}" in html and ".rpop .ck svg{width:14px;height:14px}" in html
+    i = html.index("function syncRecPopChecks(){")
+    sync = html[i:html.index("\n}\n", i)]
+    assert 'b.classList.toggle("cur",!!curOf[b.dataset.act]);' in sync and "textContent" not in sync, \
+        "原地同步又去重写文字了（字会动）"
