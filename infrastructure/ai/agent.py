@@ -95,6 +95,7 @@ def _passive_recall_allowed(text: str, entities: list[str]) -> bool:
     from domain.memory.memory.recall.unified.fts import fts_search
     return bool(fts_search(text, limit=5))
 
+from domain.wake_envelope import INJECT_HEAD_PREFIX, INJECT_HEAD_TAG, NOW_LINE_PREFIX, SPOKEN_TIME_PREFIX
 from infrastructure.ai import tool_jobs as _tool_jobs
 from infrastructure.ai.toolcall_adapters import normalize_inbound_tool_calls
 from infrastructure.ai.tool_compaction import (
@@ -5680,7 +5681,7 @@ def _render_signal_message(ev: dict[str, Any],
         _mid_now = _clk_mid.beijing_now_dt().strftime("%Y-%m-%d %H:%M %A")
     except Exception:
         _mid_now = ""
-    _now_line = f"\n⏰ 当前时间：{_mid_now}\n" if _mid_now else ""
+    _now_line = f"\n{NOW_LINE_PREFIX}{_mid_now}\n" if _mid_now else ""
     # 发言时刻 vs 注入时刻对齐（2026-09-10 zhp 反馈）：消息可能在事件队列里
     # 积压（实例忙/停摆恢复后），注入头只写"当前时间"会让模型把几小时前的
     # 发言当成刚发生的（回"刚才你说的"是错的）。payload["at"] 是入站时刻，
@@ -5694,13 +5695,13 @@ def _render_signal_message(ev: dict[str, Any],
             _delay = (_clk_mid2.beijing_now_dt() - _parse_mid(_at)).total_seconds()
             if _delay > 120:
                 _spoken_line = (
-                    f"\n🕐 发言时间：{_parse_mid(_at).strftime('%Y-%m-%d %H:%M')}"
+                    f"\n{SPOKEN_TIME_PREFIX}{_parse_mid(_at).strftime('%Y-%m-%d %H:%M')}"
                     f"（距现在 {_int_delay(_delay)}，非刚发生）\n"
                 )
         except Exception:
             pass
     return (
-        f"[#{eid} · 新消息到达 - 会话中途注入]\n"
+        f"{INJECT_HEAD_PREFIX}{eid} · {INJECT_HEAD_TAG}]\n"
         f"{_now_line}"
         f"{_spoken_line}"
         f"{rendered_body}\n"

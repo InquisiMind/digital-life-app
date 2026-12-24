@@ -21,12 +21,14 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
+from domain.wake_envelope import SILENT_PREAMBLE
+
 logger = logging.getLogger(__name__)
 
 # 静默期汇总行的开头（voice/silent.compose_wake_summary）。这类行是「整段背景
 # +当前情况」的复合体，不是一句对话——它已随事件整块送达，再进流水就是把同一
-# 坨内容复述一遍。
-SILENT_SUMMARY_HEAD = "（你刚从静默期返回"
+# 坨内容复述一遍。字样与生成方同源：domain/wake_envelope.py（2026-12-24 收口）。
+SILENT_SUMMARY_HEAD = SILENT_PREAMBLE
 
 STREAM_LIMIT = 50
 """流水带几条（2026-12-24 zhp 定：12 → 50 条）。

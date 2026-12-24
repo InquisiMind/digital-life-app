@@ -93,11 +93,8 @@ _SEGMENT_WINDOW_S = 36 * 3600    # 参与渲染的段回看窗口（覆盖今天
 
 # 历史 wake prompt 尾部的行为指令（从 scheduler 收编）：出现在几小时后的
 # 上下文里会误导模型对旧消息再次响应，原文回放前必须剥离。
-_WAKE_DIRECTIVE_MARKERS = (
-    "如需回应，必须用",
-    "── /当下事件 ──",
-    "如果上文中出现 `[图片",
-)
+# 字样与「读侧」同源：domain/wake_envelope.py（2026-12-24 收口，别处不再抄）。
+from domain.wake_envelope import LEGACY_DIRECTIVE_MARKERS as _WAKE_DIRECTIVE_MARKERS  # noqa: E402
 
 
 def slot_of_hour(hour: int) -> Optional[Tuple[str, int, int]]:

@@ -376,8 +376,12 @@ def render_event_facts(reason: str, pending_events: list | None = None,
         # 事件类型未注册或无模板——给诚实的中性唤醒。不再借 birth 模板：
         # "第一次醒来"会让任务/治理类唤醒的模型完全误判处境
         # （2026-10-08 实测：todo_assigned 唤醒显示"第一次醒来"）。
+        # 头一句是「兜底唤醒」的判据（tool_jobs 靠它分辨模板有没有渲染出来），
+        # 字样只在 domain/wake_envelope.py 写一次。
+        from domain.wake_envelope import FALLBACK_WAKE_HEAD
+
         return (
-            f"我醒了（唤醒原因：{reason}。先 sense_status 看时间，"
+            f"{FALLBACK_WAKE_HEAD}{reason}。先 sense_status 看时间，"
             "sense_todos 看待办，然后继续推进。"
         )
     ev = _pick_event(reason, pending_events)
@@ -590,12 +594,15 @@ def build_wake_prompt(
     except Exception:
         _now_str = ""
 
-    action_parts.append("## \u2500\u2500 \u2193 \u5f53\u4e0b\u4e8b\u4ef6 \u2193 \u2500\u2500")
+    # 壳的固定字样只在 domain/wake_envelope.py 写一次（读侧同源，别处不许再抄）
+    from domain.wake_envelope import NOW_LINE_PREFIX, WAKE_HEADER, WAKE_REASON_HEAD, WAKE_TRAILER
+
+    action_parts.append(WAKE_HEADER)
 
     if _now_str:
-        action_parts.append(f"\u23f0 \u5f53\u524d\u65f6\u95f4\uff1a{_now_str}")
+        action_parts.append(f"{NOW_LINE_PREFIX}{_now_str}")
 
-    action_parts.append(f"\n### \u5524\u9192\u539f\u56e0\n\n{base}")
+    action_parts.append(f"\n{WAKE_REASON_HEAD}\n\n{base}")
 
     # ── Build ref_parts: reference materials ──────────────────
 
@@ -636,7 +643,9 @@ def build_wake_prompt(
     if extra:
         ref_parts.append(f"\n\n{extra}")
 
-    action_parts.append("\n\u2500\u2500 /\u5f53\u4e0b\u4e8b\u4ef6 \u2500\u2500")
+    from domain.wake_envelope import WAKE_TRAILER
+
+    action_parts.append(f"\n{WAKE_TRAILER}")
 
     # 计算 prompt 内联覆盖了哪些事件：
     # - 真正的单事件 wake → 完整内容已 inline,直接消费

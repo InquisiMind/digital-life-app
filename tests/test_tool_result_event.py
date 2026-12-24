@@ -228,8 +228,10 @@ def test_timeout_and_interrupted_keep_the_same_shape():
 def test_fallback_text_has_the_same_shape_when_the_type_is_unregistered(monkeypatch):
     """注册表给不出这份模板时（没登记 / 只会给通用的「我醒了」），用模块自己的兜底，格式不变。"""
     import domain.lifecycle.heartbeat as hb
+    from domain.wake_envelope import FALLBACK_WAKE_HEAD
 
-    monkeypatch.setattr(hb, "render_event_facts", lambda *a, **k: "我醒了（唤醒原因：tool_result。先 sense_status 看时间）")
+    monkeypatch.setattr(hb, "render_event_facts",
+                        lambda *a, **k: f"{FALLBACK_WAKE_HEAD}tool_result。先 sense_status 看时间）")
     text = tool_jobs.render_result_text(_payload(arguments="command: sleep 5"))
     assert text.split("\n")[1:4] == [
         f"调用时间：{_payload()['started_at']}", "调用入参：", "command: sleep 5",

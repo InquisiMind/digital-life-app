@@ -9,6 +9,15 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+# 静默期汇总的固定字样。**这里是生成方，所以字样写在这里**；与之同源的
+# 读侧常量在 domain/wake_envelope.py（voice/ 包不许 import domain 层——
+# tests/test_voice_ports.py 的分层守卫）。两边不许各自漂：
+# tests/test_event_envelope_single_source.py 有一条测试逐字比对这两处。
+SILENT_PREAMBLE = "（你刚从静默期返回"
+SILENT_BG_SECTION = "[背景]"
+SILENT_NOW_SECTION = "[当前情况]"
+SILENT_TRIGGER_TAIL = "（←触发句）"
+
 
 def split_entries(entries: list[tuple[float, str]], now_ts: float,
                  gap_s: float = 3.0) -> tuple[list, list]:
@@ -91,15 +100,15 @@ def compose_wake_summary(entries: list[tuple[float, str]], trigger_sentence: str
         head = (f"……更早内容已省略（本次共 {len(background)} 条，"
                 f"调 get_silent_log 查看全部）")
         bg_lines = kept
-    parts = ["（你刚从静默期返回——以下是你静默期间安静收集的背景，"
+    parts = [SILENT_PREAMBLE + "——以下是你静默期间安静收集的背景，"
              "以及紧接触发句的当前情况。）"]
     if bg_lines or head:
-        parts.append("[背景]" + ("\n" + head if head else "")
+        parts.append(SILENT_BG_SECTION + ("\n" + head if head else "")
                      + "\n" + "\n".join(bg_lines))
-    parts.append("[当前情况]")
+    parts.append(SILENT_NOW_SECTION)
     if recent_lines:
         parts.append("\n".join(recent_lines))
-    parts.append(f"[{time.strftime('%H:%M', time.localtime(now))}] {trigger_sentence}（←触发句）")
+    parts.append(f"[{time.strftime('%H:%M', time.localtime(now))}] {trigger_sentence}{SILENT_TRIGGER_TAIL}")
     if head:
         parts.append("（以上是静默期全部收集，可调 get_silent_log 查看更多/全部）")
     return WakeSummary(text="\n".join(parts), background=bg_lines,

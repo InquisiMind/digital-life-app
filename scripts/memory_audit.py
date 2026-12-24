@@ -26,20 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # ────────── 噪音识别规则 ──────────
 # 每条规则: (name, predicate(text) → bool, severity, reason_template)
 #
-# v2 收紧(2026-07-17): v1 单 keyword 命中误伤
-# 例：「辩论收束产出六项优先级表 P1 wake_brief」 → 真 lesson, 被 'wake_brief'
-# 误命。v2 用 multi-feature: 必须 2+ 个 wake 模板特征同时出现才认。
+# 「是不是事件壳」不抄句子（2026-12-24 收口）：这里原来有 8 条手抄模板特征、
+# 要求 2+ 命中，实测已漂（`⏰ 你设的闹钟响了` 模板早改成「我设」，这条永久
+# 失效；另两条抄的句子早就不生成）。现与源头过滤（consolidation）用同一判据：
+# 拿现役/历史事件模板去比，模板改了自动跟。
 
-_WAKE_TEMPLATE_FEATURES = [
-    re.compile(r"── ↓ 当下事件 ↓ ──"),
-    re.compile(r"### 唤醒原因"),
-    re.compile(r"## 记忆体检"),
-    re.compile(r"⏰ 当前时间：\d"),
-    re.compile(r"按优先级排列（仅标题"),
-    re.compile(r"⏰ 你设的闹钟响了"),
-    re.compile(r"上一轮留下的备注："),
-    re.compile(r"^\[user\] ## ── ↓ 当下事件 ↓ ──", re.MULTILINE),
-]
 _TOOL_RESULT = re.compile(
     r"^\s*\[\s*\{.*\}\s*\]|^\s*\{.*\"id\".*\}$|tool_result|"
     r"\"memory_id\".*\"memory_type\"|sense_event_detail 返回"
@@ -53,13 +44,15 @@ _PLACEHOLDER_OK = re.compile(r"^(好的|明白|收到|嗯|了解|ok|OK|好的！
 
 
 def is_wake_template(text: str) -> bool:
-    """v2 严格: wake prompt 模板特征必须 2+ 个同时命中才算。
-    单出现 'wake_brief' / 'wake_reason' 这种字面词不算(故意)。
+    """这一条是不是事件壳（与源头过滤 consolidation 同一实现）。
+
+    单出现 'wake_brief' / 'wake_reason' 这种字面词不算（故意的）。
     """
     if not text:
         return False
-    hits = sum(1 for p in _WAKE_TEMPLATE_FEATURES if p.search(text))
-    return hits >= 2
+    from domain.memory.memory.recall.unified.signal import is_wake_envelope
+
+    return is_wake_envelope(text)
 
 
 # v3 新增: 4 类已被抽样证实的垃圾识别规则 (2026-07-17)

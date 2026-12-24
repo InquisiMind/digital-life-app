@@ -35,6 +35,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
 from interfaces.tools.registry import registry
+from domain.wake_envelope import FALLBACK_WAKE_HEAD
 
 if TYPE_CHECKING:
     from domain.lifecycle.response_policy import ToolYieldPolicy
@@ -399,7 +400,7 @@ def render_result_text(payload: dict[str, Any]) -> str:
     except Exception:
         logger.debug("tool_result template render failed", exc_info=True)
         text = ""
-    if text and not text.startswith("我醒了（唤醒原因"):
+    if text and not text.startswith(FALLBACK_WAKE_HEAD):
         return text
     return "\n".join((
         "后台工具调用结果返回了",

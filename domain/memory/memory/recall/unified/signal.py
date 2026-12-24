@@ -39,6 +39,7 @@ logger = logging.getLogger("domain.memory.recall.unified.signal")
 
 __all__ = [
     "strip_envelope",
+    "is_wake_envelope",
     "register_template",
     "render_tool_intent",
     "sanitize_tool_result",
@@ -53,15 +54,27 @@ __all__ = [
 # （纯元数据信封如 initiative/birth 的净文本≈空，正好被调用方的长度闸滤掉）
 _CONTENT_FIELDS = ("text", "transcript", "content", "reason", "last_sent_text", "description")
 
-# 净文本捕获后的行级样板：wrapper 头尾与行为指令尾（与 consolidation
-# _WAKE_TEMPLATE_FEATURES、experience/renderer._WAKE_DIRECTIVE_MARKERS 同源）
-_WRAPPER_MARKERS = (
-    "── /当下事件 ──",
-    "## ── ↓ 当下事件 ↓ ──",
-    "### 唤醒原因",
-    "⏰ 当前时间：",
-    "如需回应，必须用",
+# 净文本捕获后的行级样板：唤醒壳的固定行 + 存量历史里的行为指令尾。
+# 字样只在 domain/wake_envelope.py 定义一次（生成侧与读侧同源）；本模块不再抄。
+from domain.wake_envelope import (  # noqa: E402
+    INJECT_HEAD_PREFIX,
+    INJECT_HEAD_TAG,
+    LEGACY_INSTRUCTION_TAIL,
+    NOW_LINE_PREFIX,
+    SCAFFOLD_LINE_PREFIXES,
+    SCAFFOLD_LINE_TOKENS,
+    SILENT_PREAMBLE,
+    SILENT_SECTION_LINES,
+    SILENT_TRIGGER_TAIL,
+    SPOKEN_TIME_PREFIX,
+    WAKE_HEADER,
+    WAKE_REASON_HEAD,
+    WAKE_TRAILER,
 )
+
+# 与 2026-12-11 版逐项相同（行为不变），只是字样改为引用同源常量
+_WRAPPER_MARKERS = (WAKE_TRAILER, WAKE_HEADER, WAKE_REASON_HEAD, NOW_LINE_PREFIX,
+                    LEGACY_INSTRUCTION_TAIL)
 
 # 模板 → type_id 注册表（插入序 = 匹配序）；registry 出厂模板启动时灌入，
 # 退役模板排在其后，heartbeat 实例覆写经 register_template 运行时追加
@@ -216,13 +229,12 @@ def _strip_message_anchor(text: str) -> str | None:
 # （infrastructure/perception/voice/silent.py WakeSummary）与会话中途注入
 # 提示（infrastructure/ai/agent.py _inject_due_db_events）。按固定锚点剥
 # scaffolding 留净内容；锚点若再漂移则静默失配回退原文（永不抛）。
-_SILENT_PREAMBLE = "（你刚从静默期返回"
+# 锚点字样与生成方同源：domain/wake_envelope.py（2026-12-24 收口）。
 _SILENT_DROP_MARKERS = ("调 get_silent_log",)
-_SILENT_SECTION_LINES = ("[背景]", "[当前情况]")
-_TRIGGER_TAIL = "（←触发句）"
 _TRIGGER_TIME = re.compile(r"^\[\d{2}:\d{2}\]\s*")
-_INJECT_HEAD = re.compile(r"^\[#\d+ · 新消息到达 - 会话中途注入\]\s*\n?")
-_INJECT_META_PREFIXES = ("⏰ 当前时间：", "🕐 发言时间：", "> 注：")
+_INJECT_HEAD = re.compile(
+    rf"^\[#\d+ · {re.escape(INJECT_HEAD_TAG)}\]\s*\n?")
+_INJECT_META_PREFIXES = (NOW_LINE_PREFIX, SPOKEN_TIME_PREFIX, "> 注：")
 
 
 def _strip_anchored(text: str) -> str | None:
@@ -232,18 +244,18 @@ def _strip_anchored(text: str) -> str | None:
     （注入体的 body 可能还套注册表模板，剥后仍需过模板循环）。永不抛。
     """
     try:
-        if text.startswith(_SILENT_PREAMBLE):
+        if text.startswith(SILENT_PREAMBLE):
             out: list[str] = []
             for ln in text.split("\n"):
                 s = ln.strip()
-                if s.startswith(_SILENT_PREAMBLE) or not s:
+                if s.startswith(SILENT_PREAMBLE) or not s:
                     continue
                 if any(mk in ln for mk in _SILENT_DROP_MARKERS):
                     continue
-                if s in _SILENT_SECTION_LINES:
+                if s in SILENT_SECTION_LINES:
                     continue
-                if s.endswith(_TRIGGER_TAIL):
-                    s = s[: -len(_TRIGGER_TAIL)].rstrip()
+                if s.endswith(SILENT_TRIGGER_TAIL):
+                    s = s[: -len(SILENT_TRIGGER_TAIL)].rstrip()
                 s = _TRIGGER_TIME.sub("", s)
                 if s:
                     out.append(s)
@@ -446,6 +458,38 @@ def strip_envelope(text: str) -> tuple[str, str | None]:
     return (text, None)
 
 
+# ── 判「这一行是不是事件壳」（2026-12-24 zhp：模板改了代码就得跟着改=风险）──
+# 判据只有两种，都不抄句子：
+#   ① 以代码拼的固定行开头（domain/wake_envelope.py，生成侧同源）；
+#   ② 以某份现役/历史事件模板的字面开头命中（_build_regex 的前缀锚）。
+# 用户改模板（改头行、改字段名、加句尾）不需要动这里——模板一变，判据跟着变。
+# 反面教材（2026-12-24 实测）：`consolidation_runtime` 与 `scripts/memory_audit`
+# 各抄了一张 8 条句子特征表，抄的是「⏰ 你设的闹钟响了」而模板早改成「我设」，
+# 这条永久失效；另两条抄的老句子早就不生成，等于三条死规则。
+def is_wake_envelope(text: str) -> bool:
+    """这一行是不是系统拼出来的事件壳（不是人的话）。永不抛。"""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    s = text.lstrip()
+    if s.startswith((WAKE_HEADER, INJECT_HEAD_PREFIX, SILENT_PREAMBLE)):
+        return True
+    # 注入了「[#N · …]」头的行，先摘掉头再比模板
+    bare = _INJECT_HEAD.sub("", s)
+    for template in _known_templates():
+        entry = _REGEX_CACHE.get(template)
+        if entry is None:
+            entry = _build_regex(template)
+            _REGEX_CACHE[template] = entry
+        if entry is False:
+            continue
+        try:
+            if entry[0].match(bare) or entry[0].match(s):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 # ───────────────── 用户净发言提取（订阅钩子共用，2026-12-10 晚）─────────────────
 
 # 线上实测（refiner 今日 69 次 spawned 里 30 次 context=62 字符）：钩子原来只按
@@ -463,12 +507,12 @@ _BOILERPLATE_HINTS = (
 )
 # 剥壳后仍残留的系统脚手架（routine/timer 事件块没有模板可剥，原样返回）：
 # 这些行是系统事件描述（"到了晚间例行时间"），不是用户发言，必须整行淘汰。
-_SCAFFOLD_TOKENS = (
-    "## ──", "### 唤醒原因", "当前时间：", "发言时间：", "新消息到达",
-    "←触发句",
+# 字样由 domain/wake_envelope.py 派生（2026-12-24 收口，别处不再手抄）；
+# 只在下面这一段加「壳以外」的本地标记（状态/整理类系统行）。
+_SCAFFOLD_TOKENS = SCAFFOLD_LINE_TOKENS
+_SCAFFOLD_PREFIXES = tuple(SCAFFOLD_LINE_PREFIXES) + (
+    "✅ 事件", "> 注：", "⚠️", "🧠", "[自动联想",
 )
-_SCAFFOLD_PREFIXES = ("⏰", "🕐", "✅ 事件", "> 注：", "⚠️", "🧠", "[自动联想",
-                      "###", "──")
 _NET_LINE_MIN = 4  # "说话人：哼" 剥到只剩 3 字噪声不值得进记忆上下文
 # 说话人包装："说话人：小满" / "对方（zhp）：你先休息" / "窗口：浩普"——
 # 只剥"xxx："前缀拿发言正文；正文为空（纯说话人标记）即丢。

@@ -30,7 +30,7 @@ from domain.lifecycle.clock import now_dt as _default_now_dt
 from infrastructure.config import get_runtime_memories_dir, get_runtime_state_db_path
 from infrastructure.persistence import sqlite
 # P1 信封剥离（2026-12-09）：signal 模块级只依赖 stdlib，顶层 import 无环
-from domain.memory.memory.recall.unified.signal import strip_envelope
+from domain.memory.memory.recall.unified.signal import is_wake_envelope, strip_envelope
 from domain.memory.memory.summaries import (  # noqa: E402
     IGNORE_TOOLS,
     dedup_tool_summaries,
@@ -50,33 +50,25 @@ _ASSESS_LLM_TIMEOUT_S = 30.0
 _EMBED_BACKFILL_MAX_BATCHES = 8
 
 
-# B 治源 (用户 2026-07-17 指引): 前置过滤 conversation 索引阶段的垃圾内容。
-# 与 scripts/memory_audit.py 的规则同源, 在源头拦截, 比事后清效率高得多。
-# 命中 → return True → 调用者跳过该条消息, 不进 chunks 表。
-_WAKE_TEMPLATE_FEATURES = [
-    re.compile(p) for p in [
-        r"── ↓ 当下事件 ↓ ──",
-        r"### 唤醒原因",
-        r"## 记忆体检",
-        r"⏰ 当前时间：\d",
-        r"按优先级排列（仅标题",
-        r"⏰ 你设的闹钟响了",
-        r"上一轮留下的备注：",
-        r"^\[user\] ## ── ↓ 当下事件 ↓ ──",
-    ]
-]
-
-
+# B 治源 (用户 2026-07-17 指引): 前置过滤 conversation 索引阶段的垃圾内容,
+# 在源头拦截, 比事后清效率高得多。命中 → return True → 跳过该条，不进 chunks 表。
+#
+# 判「是不是事件壳」不再抄句子（2026-12-24 zhp：模板换了代码就得跟着改=风险）：
+# 拿现役/历史事件模板去比（signal.is_wake_envelope，模板改了它自动跟）。
+# 老实现是 8 条手抄句子、要求同时命中 2 条——实测已漂：`⏰ 你设的闹钟响了`
+# 在模板改成「我设」后永久失效，另两条抄的句子早就不生成；而它的队友
+# scripts/memory_audit.py 只是同一个 bug 的第二份拷贝，一并改掉。
 def _is_noise_content(text: str) -> bool:
     """检 conversation content 是否是已知垃圾模式。
     返回 True 表示该条不应进检索池。
-   保守起见: 只过滤有把握的 wake_template (≥2 特征同时命中) 和 tool_result。
-    过渡句等 client-side 已经够用, 不在这里跳过(避免误伤真实对话)。
+
+    两类：① 事件壳（按模板判，见 signal.is_wake_envelope）；
+         ② 纯 JSON / 工具返回值（开头是 { 或 [）。
+    过渡句等 client-side 已经够用，不在这里跳过（避免误伤真实对话）。
     """
     if not text:
         return False
-    # wake_prompt 系统注入: ≥2 个特征同命中才算
-    if sum(1 for p in _WAKE_TEMPLATE_FEATURES if p.search(text)) >= 2:
+    if is_wake_envelope(text):
         return True
     # 纯 JSON / 工具返回值 (开头是 { 或 [)
     s = text.strip()
