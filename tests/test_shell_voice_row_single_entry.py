@@ -694,3 +694,13 @@ def test_rec_menu_check_sits_after_label():
     sync = html[i:html.index("\n}\n", i)]
     assert 'b.classList.toggle("cur",!!curOf[b.dataset.act]);' in sync and "textContent" not in sync, \
         "原地同步又去重写文字了（字会动）"
+
+
+def test_composer_row_order_is_mic_vision_sec_attach():
+    """dl-r22：输入框底行四个图标的顺序 = 收音状态 → 视觉状态 → 安全状态 → 添加文件，发送键在最右（zhp：「文件添加放到最右侧」）。"""
+    html = _html()
+    assert html.count('<div class="crow">') == 1
+    row = html[html.index('<div class="crow">'):]
+    row = row[:row.index('<button id="sendBtn"')]
+    order = [row.index(x) for x in ('<div id="micWrap"', '<button id="visionBtn" ', '<div id="secWrap"', '<button id="attBtn" ', '<input id="attInput"')]
+    assert order == sorted(order), "底行顺序变了：%s" % order

@@ -1335,8 +1335,6 @@ svg.ic{width:14px;height:14px}
           <button id="micBtn" title="收音状态"><span id="micIco"></span></button>
           <div id="recPop"></div>
         </div>
-        <button id="attBtn" title="上传文件/图片（也可直接拖进来）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
-        <input id="attInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4,.mov,.webm,.m4v,.avi,.mkv,.pdf,.md,.txt,.docx,.xlsx,.csv,.json,.py,.js,.ts,.html,.css,.yaml,.yml,.toml">
         <button id="visionBtn" title="视觉跟随已关：需要 TA 持续盯屏干活时开启（点此开启）"><svg id="visionBtnOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg id="visionBtnOff" class="icoff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line x1="22" y1="2" x2="2" y2="22"/></svg></button>
         <div id="secWrap">
           <button id="secPill" title="安全档位：助手能自动做什么，由你定">
@@ -1350,6 +1348,9 @@ svg.ic{width:14px;height:14px}
             <div class="spfoot">高危命令任何档位都拦 · 已授权目录在系统设置管理</div>
           </div>
         </div>
+        <!-- 底行顺序（dl-r22，2026-12-24 zhp）：收音状态 → 视觉状态 → 安全状态 → 添加文件；发送键在最右 -->
+        <button id="attBtn" title="上传文件/图片（也可直接拖进来）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+        <input id="attInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4,.mov,.webm,.m4v,.avi,.mkv,.pdf,.md,.txt,.docx,.xlsx,.csv,.json,.py,.js,.ts,.html,.css,.yaml,.yml,.toml">
         <span class="csp"></span>
           <button id="sendBtn" title="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>
           </div>
