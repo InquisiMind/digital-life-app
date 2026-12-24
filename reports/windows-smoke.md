@@ -1,8 +1,19 @@
-# windows-smoke @ b113693 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51613404252
+# windows-smoke @ a097827 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51614862125
 
 ## job/step 结论
 ```
+job: engine-windows-test -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run actions/setup-python@v5 -> success
+  step: Install engine + capabilities + dev -> success
+  step: Run engine test suite -> in_progress
+  step: Engine smoke (/health) -> pending
+  step: Upload test log -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -25,18 +36,6 @@ job: windows-build -> in_progress
   step: Post Run actions/setup-node@v4 -> pending
   step: Post Run astral-sh/setup-uv@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
-job: engine-windows-test -> failure
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run actions/setup-python@v5 -> success
-  step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> failure
-  step: Engine smoke (/health) -> success
-  step: Upload test log -> success
-  step: Publish report to ci-report branch -> success
-  step: Post Run actions/setup-python@v5 -> skipped
-  step: Post Run actions/checkout@v4 -> success
-  step: Complete job -> success
 ```
 ## 日志尾部（smoke-combined.md，最后 400 行）
 ```
@@ -49,10 +48,10 @@ job: engine-windows-test -> failure
 
 ## 基本信息
 
-- 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
+- 安装包：Digital Life_1.5.32_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\plain
 - 数据根：C:\Users\runneradmin\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-24 15:31:50
+- 运行时间：2026-12-24 15:35:41
 - 安装目录：19,258 个文件，310 MB
 
 ## 逐项
@@ -61,25 +60,25 @@ job: engine-windows-test -> failure
 | --- | --- | --- |
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\plain\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
-| ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
+| ✅ | 出厂预置已建（小满 + 小力） | 小力、小满（第 1 次询问） |
 | ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 74 MB |
 | ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 982 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤 | 52 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤 | 51 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 20 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 21 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
-| ✅ | 再次启动：引擎恢复 | ok（第 2 次询问） |
+| ✅ | 再次启动：引擎恢复 | ok（第 1 次询问） |
 | ✅ | 单实例：开第二份自己退出、第一份不受影响 | 第二份退出码 0；第一份健在 |
 | ✅ | 收尾：引擎树全部退出 | 一个进程都不剩（第 1 次询问） |
 | ✅ | 收尾：浏览器内核进程（WebView2）也退出 | 浏览器内核进程也都退了（第 1 次询问） |
-| ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 129 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤· 含再次启动 | 127 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 23 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 10 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 93 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤· 含再次启动 | 91 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 71 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
@@ -94,10 +93,10 @@ job: engine-windows-test -> failure
 
 ## 基本信息
 
-- 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
+- 安装包：Digital Life_1.5.32_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life
 - 数据根：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-24 15:32:41
+- 运行时间：2026-12-24 15:36:22
 - 安装目录：19,258 个文件，310 MB
 
 ## 逐项
@@ -105,7 +104,7 @@ job: engine-windows-test -> failure
 | 结果 | 检查项 | 说明 |
 | --- | --- | --- |
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life\digital-life.exe（第 1 次询问） |
-| ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
+| ✅ | 引擎健康（/health） | status=ok（第 1 次询问） |
 | ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
 | ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 73 MB |
@@ -113,18 +112,18 @@ job: engine-windows-test -> failure
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤 | 70 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤 | 69 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 8 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 4 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
-| ✅ | 再次启动：引擎恢复 | ok（第 2 次询问） |
+| ✅ | 再次启动：引擎恢复 | ok（第 1 次询问） |
 | ✅ | 单实例：开第二份自己退出、第一份不受影响 | 第二份退出码 0；第一份健在 |
 | ✅ | 收尾：引擎树全部退出 | 一个进程都不剩（第 1 次询问） |
 | ✅ | 收尾：浏览器内核进程（WebView2）也退出 | 浏览器内核进程也都退了（第 1 次询问） |
-| ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 134 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤· 含再次启动 | 132 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 12 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 10 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 94 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤· 含再次启动 | 92 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 26 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
