@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -17,28 +16,21 @@ from typing import Any, Mapping
 import httpx
 import hashlib
 
+from infrastructure.ai.llm_call_guard import PreemptGuard, shutdown_inflight_sockets
+
 
 def _force_close_client(client: "httpx.Client") -> None:
-    """看门狗回调：墙钟预算耗尽时从旁路线程强制断开在飞请求。
+    """墙钟看门狗回调：预算耗尽时从旁路线程强制断开在飞请求（最后一道出口）。
 
     httpcore 的 pool.close() 只回收空闲连接、跳过 active 连接——挂死中的
-    请求恰恰是 active，光 close 打不断它。所以先沿私有链摸到每条连接的
-    裸 socket 做 shutdown（blocked recv 立即抛错，实测 httpcore 1.0.9 链路
-    ``client._transport._pool._connections[*]._connection._network_stream._sock``；
-    任一环节缺失/版本漂移都逐跳静默降级），再 client.close() 做常规回收。
+    请求恰恰是 active，光 close 打不断它。所以先掐连接（裸 socket shutdown，
+    blocked recv 立即抛错；做法与「够不着」的含义见
+    ``llm_call_guard.shutdown_inflight_sockets``），再 client.close() 连池
+    一起收——预算都耗光了，这条调用不再需要找得回来。
     回调必须幂等吞异常——与请求完成存在竞窗（后到打在已退出 client 上是
     no-op），绝不能让回调异常逃进 Timer 线程。
     """
-    try:
-        pool = client._transport._pool  # type: ignore[attr-defined]
-        for conn in getattr(pool, "_connections", []) or []:
-            try:
-                sock = conn._connection._network_stream._sock
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-    except Exception:
-        pass
+    shutdown_inflight_sockets(client)
     try:
         client.close()
     except Exception:
@@ -2228,8 +2220,7 @@ class AIAgent:
         except Exception:
             _inflight_marker = None
         while True:
-            _call_done = threading.Event()
-            _preempt_abort = False
+            guard: PreemptGuard | None = None
             try:
                 with httpx.Client(timeout=http_timeout) as client:
                     # 墙钟预算强制执行看门狗（2026-11-12 61s 卡顿案根修）：
@@ -2250,13 +2241,11 @@ class AIAgent:
                     _wd.daemon = True
                     _wd.start()
                     # LLM 节点抢占（response_policy.preempt_kinds，zhp 2026-11-16
-                    # 定模型）与墙钟看门狗共用同一条「强制断流」出口：清单内新
-                    # 事件到达时同样 _force_close_client 掐断在飞读，网络异常
-                    # 分支据 _preempt_abort 抛 ChatCancelled，外层工具循环
-                    # catch 后 continue 重拼重请求。看护线程等到达门铃（到达
-                    # 即醒，0.2s 只作丢铃兜底），正常完成（_call_done）或预算
-                    # 到点自然退出，不杀线程。
-                    _pc = None
+                    # 定模型）：清单内有模型没见过的新事件在等，这次在飞调用就
+                    # 必须结束——外层工具循环 catch ChatCancelled 后重拼重请求。
+                    # 看护的契约见 llm_call_guard.PreemptGuard：守到调用真结束
+                    # （够不着连接就等它建好再掐，不关连接池），发包前主人再看
+                    # 一眼队列。上面的墙钟 Timer 是另一条出口，互不相干。
                     if (self._cancel_event is not None
                             and not getattr(self, "_preempt_disabled", False)):
                         if self._cancel_event.is_set():
@@ -2265,45 +2254,23 @@ class AIAgent:
                             # 调用（否则已 set 的事件把后续每轮空烧到自禁）。
                             self._cancel_event.clear()
                         else:
-                            # 门铃（2026-12-21 zhp「门铃化」）：knock / 进程内
-                            # fire_cancel 都广播到到达门铃表——到达即醒，超时
-                            # 只作丢铃兜底。醒后看什么由队列定（队列即事实）。
-                            from domain.lifecycle.session_events import (
-                                register_arrival_event as _reg_arrival,
-                                unregister_arrival_event as _unreg_arrival,
-                            )
-
-                            _bell: threading.Event = threading.Event()
-                            _reg_arrival(self.instance_id, _bell)
                             _watch_kinds = frozenset(
                                 str(k) for k in (self.preempt_kinds or []) if str(k).strip()
                             )
-
-                            def _preempt_watch() -> None:
-                                nonlocal _preempt_abort
-                                try:
-                                    while True:
-                                        _bell.clear()
-                                        if self._cancel_event is not None and self._cancel_event.is_set():
-                                            break   # 进程内 fire：立即断流
-                                        if _call_done.is_set():
-                                            return
-                                        # 队列即事实（zhp 2026-12-21）：查「未消费、
-                                        # 从未展示过的清单内事件」——有 = 模型没见过
-                                        # = 断流重拼。不再拿标记 mtime 对调用起点猜：
-                                        # 拼上下文的零点几秒缝会把事件夹漏（2026-12-21
-                                        # 11:54 实弹：事件插在扫描后、起点前，扫描没
-                                        # 带上、打断判定又当旧账，两头不认躺了 9 秒）。
-                                        if self._oldest_unseen_preempt_event(_watch_kinds) is not None:
-                                            break
-                                        _bell.wait(0.2)
-                                finally:
-                                    _unreg_arrival(self.instance_id, _bell)
-                                _preempt_abort = True
-                                _force_close_client(client)
-                            _pc = threading.Thread(target=_preempt_watch, daemon=True)
-                            _pc.start()
+                            guard = PreemptGuard(
+                                instance_id=self.instance_id,
+                                cancelled=self._cancel_event.is_set,
+                                has_new_event=lambda: self._oldest_unseen_preempt_event(
+                                    _watch_kinds
+                                ),
+                            )
+                            guard.start(client)
                     try:
+                        if guard is not None and guard.stale_before_send():
+                            logger.info("LLM preempt cut: dropped before send")
+                            raise ChatCancelled(
+                                "preempt: preempt_kinds 内新事件在等，发包前放弃本次调用重拼"
+                            )
                         # 唤醒毫秒账：真发请求（同名只留第一个——重试不重复记）
                         try:
                             from domain.lifecycle import wake_legs as _wl
@@ -2320,7 +2287,8 @@ class AIAgent:
                             data = self._protocol.parse_response(response.json())
                     finally:
                         _wd.cancel()
-                        _call_done.set()
+                        if guard is not None:
+                            guard.finish()
                     choice = (data.get("choices") or [{}])[0]
                     _msg = choice.get("message") or {}
                     # Layer 1（存）：provider 提取 reasoning 文本，挂回 message dict。
@@ -2431,10 +2399,10 @@ class AIAgent:
                 # 非 429 的 HTTPStatusError（5xx / 4xx）直接抛出，保持原行为。
                 raise
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
-                if _preempt_abort:
-                    # 抢占断流（见 _preempt_watch）：在飞调用被弃，外层工具循环
-                    # catch ChatCancelled 后重拼新事件重新请求。
-                    _preempt_abort = False
+                if guard is not None and guard.abort:
+                    # 抢占断流（见 llm_call_guard.PreemptGuard）：在飞调用被看护
+                    # 掐断，外层工具循环 catch ChatCancelled 后重拼新事件重新请求。
+                    logger.info("LLM preempt cut: in-flight call ended by %s", type(e).__name__)
                     raise ChatCancelled(
                         "preempt: preempt_kinds 内新事件到达，放弃在飞调用重拼"
                     ) from e
