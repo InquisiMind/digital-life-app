@@ -7,6 +7,11 @@ the front-end can reconstruct any LLM call's input without redundancy.
 The ``wake`` table is intentionally lean. Variable fields (trigger type,
 tokens, model id, end reason, etc.) live in ``meta_json`` — schema stays
 stable while the audit surface grows.
+
+保留期（2026-12-24 zhp「运行审计 30 天也没必要，7 天就够了」）：三表各按
+自己的写时间列（wake.started_at / turn.timestamp / injection.injected_at）
+过期删行、只留 7 天，并由 scheduler/retention_gc 定期把删出来的空闲页还给
+盘——本库是排查用的旁路账本，此前 49 天没清过（真机 670MB）。
 """
 
 from __future__ import annotations

@@ -17,8 +17,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
+from domain.lifecycle.clock import parse_iso
 from infrastructure.config import get_app_instance_id, get_instance_data_dir
 from infrastructure.persistence.instance.base import InstanceDB
 
@@ -318,6 +319,163 @@ def list_recent_attachments(instance_id: str, limit: int = 20) -> list[Attachmen
     return [_row_to_attachment(r) for r in rows]
 
 
+# ── 回收（2026-12-24 zhp「画面只有实时有用，没有视觉残留；用久了别把存储占满」）──
+# 附件按来源分两类，回收只认这一条线：
+#   · 人给的（upload / feishu / wechat…）——主人的东西，永不清；
+#   · 本机产生的（RECLAIMABLE_SOURCES）且字节归附件目录所有——她为了「看一眼」
+#     截的/登记的图，看过了就该走。时间 + 体量双维度（与 dump_gc 同一套口径）。
+# 只登记了路径、文件在别处的行（工作区文件、desktopctl/shots…）不碰：那不是
+# 附件目录的字节，各有各的生命周期。
+RECLAIMABLE_SOURCES: tuple[str, ...] = ("local",)
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """prune_attachments 的账：删了几行、释放多少字节、还留着几个可回收文件。"""
+
+    removed: int = 0
+    freed_bytes: int = 0
+    kept: int = 0
+
+
+def _owned_by_attachments_dir(path: Path, root: Path) -> bool:
+    """文件字节是不是附件目录自己的（解析软链后仍落在目录内才算）。"""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _row_ts(created_at: object) -> float | None:
+    """账本行的时间戳（epoch 秒）；解析不了返回 None（只认文件修改时间）。"""
+    try:
+        return parse_iso(str(created_at or "")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
+class PrunePlan:
+    """一份「谁走谁留」的清单（只读、不碰盘上的任何东西）。
+
+    expired / survivors 的每一项是 (最后活跃 epoch 秒, 字节数, 文件, 行 id 们)。
+    """
+
+    dead_rows: tuple[str, ...]
+    expired: tuple[tuple[float, int, Path, tuple[str, ...]], ...]
+    survivors: tuple[tuple[float, int, Path, tuple[str, ...]], ...]
+
+
+def plan_attachment_prune(
+    rows: Iterable[Any], root: Path, *, max_age_s: float, max_mb: int,
+    now: float | None = None,
+) -> PrunePlan:
+    """按回收口径算出「谁走谁留」——纯读，可以先看清单再动手。
+
+    rows 是账本行（attachment_id / source / local_path / created_at 四列）。
+    只看「可回收来源 + 字节归 root 所有」的文件，两条线任一命中就走：
+      · 时间：最后活跃早于 now - max_age_s。最后活跃 = 登记时间与文件修改
+        时间取晚者（副本被重新拷出来算又一次活跃，md 内联图看着看着不会走）；
+      · 体量：过了时间线的文件合计超过 max_mb，从最久没动的删起。
+    同一份字节只要还有一行「人给的」在引用，整份不动。文件已经不在的行是
+    死账（dead_rows）。
+    """
+    now_ts = time.time() if now is None else float(now)
+
+    # 1) 归属判定：受保护来源的文件一律进保护集；可回收来源只收目录内的行
+    protected: set[Path] = set()
+    owned: dict[Path, list[tuple[str, float | None]]] = {}    # 文件 → [(行 id, 行时间)]
+    for r in rows:
+        try:
+            path = Path(r["local_path"] or "")
+        except (TypeError, ValueError):
+            continue
+        if r["source"] not in RECLAIMABLE_SOURCES:
+            protected.add(path)
+            continue
+        if _owned_by_attachments_dir(path, root):
+            owned.setdefault(path, []).append(
+                (r["attachment_id"], _row_ts(r["created_at"])))
+
+    # 2) 逐文件定「最后活跃」；字节已不在的先记成死账
+    dead_rows: list[str] = []
+    alive: list[tuple[float, int, Path, list[str]]] = []       # (最后活跃, 字节, 文件, 行 id)
+    for path, refs in owned.items():
+        if path in protected:
+            continue                      # 同一份字节还有「人给的」行在用——整份不动
+        try:
+            st = path.stat()
+        except OSError:
+            dead_rows.extend(aid for aid, _ts in refs)
+            continue
+        stamps = [ts for _aid, ts in refs if ts is not None]
+        # 行时间解析不了（脏数据）就只认文件修改时间；两者都没有才是不删
+        last_touch = max([st.st_mtime, *stamps]) if stamps else st.st_mtime
+        if last_touch <= 0:
+            continue                      # 说不清多久没动——不删
+        alive.append((last_touch, st.st_size, path, [aid for aid, _ts in refs]))
+
+    # 3) 时间线，再按最久没动排序走体量线
+    survivors = [a for a in alive if now_ts - a[0] <= max_age_s]
+    expired = [a for a in alive if now_ts - a[0] > max_age_s]
+    survivors.sort(key=lambda a: a[0])
+    total = sum(a[1] for a in survivors)
+    limit = max(0, int(max_mb)) * 1024 * 1024
+    while total > limit and survivors:
+        oldest = survivors.pop(0)
+        total -= oldest[1]
+        expired.append(oldest)
+
+    def _frozen(items: list) -> tuple:
+        return tuple((ts, size, path, tuple(ids)) for ts, size, path, ids in items)
+
+    return PrunePlan(dead_rows=tuple(dead_rows), expired=_frozen(expired),
+                     survivors=_frozen(survivors))
+
+
+def prune_attachments(
+    instance_id: str,
+    *,
+    max_age_s: float,
+    max_mb: int,
+    now: float | None = None,
+) -> PruneResult:
+    """回收一个实例的本机画面（时间 + 体量双维度），返回账。
+
+    口径在 plan_attachment_prune（纯读，可以先看清单）。这里只管执行：
+    文件删掉了才删行；删不掉的（被占用等）留行下轮再试——账本永远说实话：
+    行在、文件就该在。返回值只报真正删掉的。
+    """
+    db = _get_db(instance_id)
+    root = attachments_dir(instance_id)
+    with db._lock:
+        rows = db._conn.execute(
+            "SELECT attachment_id, source, local_path, created_at FROM attachments "
+            "WHERE instance_id = ?",
+            (instance_id,),
+        ).fetchall()
+    plan = plan_attachment_prune(
+        rows, root, max_age_s=max_age_s, max_mb=max_mb, now=now)
+
+    removed: list[str] = list(plan.dead_rows)
+    freed = 0
+    for _ts, size, path, ids in plan.expired:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue                      # 删不掉：行留着，下轮再试
+        removed.extend(ids)
+        freed += size
+    if removed:
+        with db._lock:
+            db._conn.executemany(
+                "DELETE FROM attachments WHERE attachment_id = ?", [(a,) for a in removed])
+            db._conn.commit()
+    return PruneResult(removed=len(removed), freed_bytes=freed, kept=len(plan.survivors))
+
+
 def save_bytes_as_attachment(
     *,
     instance_id: str,
@@ -353,6 +511,11 @@ __all__ = [
     "register_attachment",
     "get_attachment",
     "list_recent_attachments",
+    "PrunePlan",
+    "PruneResult",
+    "RECLAIMABLE_SOURCES",
+    "plan_attachment_prune",
+    "prune_attachments",
     "save_bytes_as_attachment",
     "ext_from_mime",
     "mime_from_ext",
