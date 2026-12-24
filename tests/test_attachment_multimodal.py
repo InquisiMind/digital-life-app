@@ -210,11 +210,13 @@ def test_sense_image_returns_vision_description(vision_test_instance, monkeypatc
         data=fake_png, mime="image/png",
     )
 
-    # mock httpx.post + API key（不读真 secrets.env）
+    # mock 解析器 + httpx.post（不读真配置/真 secrets.env；2026-12-24 起视觉
+    # 后端统一走 vision_backend 解析器，补丁点从三个读配置函数挪到 _resolve_backend）
     import interfaces.tools.vision_tool as vt
-    monkeypatch.setattr(vt, "_get_llm_api_key", lambda: "fake_api_key_for_test")
-    monkeypatch.setattr(vt, "_get_vision_model", lambda: "glm-4.6v")
-    monkeypatch.setattr(vt, "_get_llm_base_url", lambda: "https://api.example.test/v1")
+    from infrastructure.ai.vision_backend import VisionBackend
+    monkeypatch.setattr(vt, "_resolve_backend", lambda: VisionBackend(
+        ok=True, model="glm-4.6v", base_url="https://api.example.test/v1",
+        api_key="fake_api_key_for_test", followed_main=True))
 
     def fake_post(url, json=None, headers=None, timeout=None):
         # 验证 payload 是 OpenAI 兼容的多模态格式
@@ -262,6 +264,26 @@ def test_sense_image_handles_missing_attachment(vision_test_instance):
     from interfaces.tools.vision_tool import _handle_sense_image
     result = _handle_sense_image({"attachment_id": "feishu:not_exists_xxx"})
     assert "不存在" in result or "error" in result.lower()
+
+
+def test_sense_image_backend_unresolved_returns_human_error(
+        vision_test_instance, monkeypatch):
+    """视觉后端没配好（四情况表④）→ 人话 tool_error，不发起注定失败的请求
+    （2026-12-24 起后端统一走 vision_backend 解析器）。"""
+    from infrastructure.persistence.instance.attachments import save_bytes_as_attachment
+    iid = vision_test_instance
+    save_bytes_as_attachment(
+        instance_id=iid, source="feishu", source_key="img_backend_err",
+        data=b"\x89PNG\r\n\x1a\n fake", mime="image/png",
+    )
+    import interfaces.tools.vision_tool as vt
+    monkeypatch.setattr(vt, "_resolve_backend", lambda: type(
+        "B", (), {"ok": False, "model": "", "base_url": "", "api_key": "",
+                  "followed_main": False,
+                  "message": "主力模型 text-only 不带视觉，视觉卡没配齐（缺 端点、Key）"})())
+    out = vt._handle_sense_image({"attachment_id": "feishu:img_backend_err"})
+    assert "视觉后端没配好" in out
+    assert "缺 端点、Key" in out
 
 
 # ─────────────────────────────────────────────────────────────────────

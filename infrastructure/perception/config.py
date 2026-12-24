@@ -120,8 +120,9 @@ def _read_api_key(iid: str) -> str:
 
     2026-11-10 实测：base_url 经 merged_model 从主模型链拿到 newapi 网关，
     key 却只读 secrets/env——服务型实例无 secrets.env → 空 key 打 newapi
-    → 401。现在与 vision_tool._get_llm_api_key 真正同源：主模型解析链
-    （席位/runtime provider）优先，secrets/env 退为显式覆盖。
+    → 401。现在与主模型解析链真正同源（sense_image 侧 2026-12-24 起由
+    infrastructure/ai/vision_backend.py 统一解析；本函数保留感知自己的链，
+    端点/Key 对齐主力），secrets/env 退为显式覆盖。
     """
     try:
         from infrastructure.ai.config import load_runtime_config, resolve_runtime_provider

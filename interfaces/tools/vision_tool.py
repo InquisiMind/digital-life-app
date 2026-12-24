@@ -4,7 +4,9 @@
   - sense_image(attachment_id, question): 拉 attachment 字节 → base64 → 调 vision 模型 → 返回中文描述
   - register_attachment(path, description?): 把本地图片登记为 attachment，便于 sense_image 查看
 
-vision 模型可配置（app.yaml model.vision，默认 glm-4.6v）。
+视觉后端由 infrastructure/ai/vision_backend.py 统一解析（2026-12-24 zhp：
+「基于沿用的主力模型是啥来决定」——主力带视觉就整套跟主力，不再三个槽位
+各解各的；主力不带视觉才用视觉卡，卡没配齐报人话不裸 404）。
 """
 from __future__ import annotations
 
@@ -12,7 +14,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import re
 import shutil
 import time
@@ -27,107 +28,14 @@ from infrastructure.config import get_app_instance_id
 logger = logging.getLogger(__name__)
 
 
-# ── vision 模型配置读取 ───────────────────────────────────────────────────────
+# ── vision 模型配置读取（统一走 vision_backend 解析器）────────────────────────
 
 
-def _get_vision_model() -> str:
-    """读取配置的 vision 模型，default glm-4.6v。
+def _resolve_backend():
+    """当前实例的视觉后端（VisionBackend；ok=False 时 message 是人话原因）。"""
+    from infrastructure.ai.vision_backend import resolve_vision_backend
 
-    三层合并（全局 default.yaml → local.yaml → 实例 app.yaml）——
-    默认 glm-5.3-flash（与对话模型同端点同 Key，实测具备视觉能力）；
-    模型配置页的「视觉模型」可覆盖。
-    """
-    try:
-        from infrastructure.ai.config import load_runtime_config
-
-        cfg = load_runtime_config()
-        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-        return str(model_cfg.get("vision") or "").strip() or "glm-5.3-flash"
-    except Exception:
-        return "glm-5.3-flash"
-
-
-def _get_llm_base_url() -> str:
-    """vision 端点：跟随对话模型（glm-5.3-flash 在 coding 端点，实测有视觉）。
-
-    model.vision_base_url 可显式覆盖（第三方视觉服务用）。
-    历史：曾默认开放平台 paas/v4（glm-4.6v 时代），2026-10-09 视觉模型
-    切 glm-5.3-flash 后改为跟随主模型端点。
-    """
-    try:
-        from infrastructure.ai.config import load_runtime_config, resolve_runtime_provider
-
-        rt = resolve_runtime_provider(config=load_runtime_config())
-        if rt.get("base_url"):
-            return str(rt["base_url"]).rstrip("/")
-    except Exception:
-        pass
-    try:
-        from infrastructure.ai.config import load_runtime_config
-
-        cfg = load_runtime_config()
-        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-        explicit = str(model_cfg.get("vision_base_url") or "").strip()
-        if explicit:
-            return explicit.rstrip("/")
-    except Exception:
-        pass
-    # 旧路径兜底：实例 app.yaml 的 model.base_url
-    try:
-        iid = get_app_instance_id() or ""
-        if iid:
-            from infrastructure.config import get_project_root
-            import yaml as _yaml
-            cfg_path = get_project_root() / "apps" / iid / "config" / "app.yaml"
-            if cfg_path.exists():
-                cfg = _yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-                model_cfg = cfg.get("model") or {}
-                url = (model_cfg.get("base_url") or "").strip()
-                if url:
-                    return url.rstrip("/")
-    except Exception:
-        pass
-    return "https://open.bigmodel.cn/api/paas/v4"
-
-
-def _get_llm_api_key() -> str:
-    """复用主模型的 API key——走主模型同一条解析链（含服务→定义层二跳）。
-
-    2026-11-10 供应商卡：视觉模型配置关态可独立配 Key（model.vision_api_key
-    在 local.yaml model 段），配了优先用——image_view 的视觉后端不再强制
-    跟主模型共钥。"""
-    try:
-        from infrastructure.ai.config import load_runtime_config
-
-        m = load_runtime_config().get("model")
-        vk = str((m or {}).get("vision_api_key") or "").strip() if isinstance(m, dict) else ""
-        if vk:
-            return vk
-    except Exception:
-        pass
-    try:
-        from infrastructure.ai.config import load_runtime_config, resolve_runtime_provider
-
-        rt = resolve_runtime_provider(config=load_runtime_config())
-        if rt.get("api_key"):
-            return str(rt["api_key"])
-    except Exception:
-        pass
-    # 旧路径兜底：实例 secrets.env（get_instance_env_path 含服务→def 层二跳）
-    try:
-        iid = get_app_instance_id() or ""
-        if iid:
-            from infrastructure.config import get_instance_env_path
-
-            secrets_path = get_instance_env_path(iid)
-            if secrets_path.exists():
-                for line in secrets_path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line.startswith("LLM_API_KEY=") or line.startswith("GLM_API_KEY="):
-                        return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return os.getenv("LLM_API_KEY", "") or os.getenv("GLM_API_KEY", "")
+    return resolve_vision_backend(get_app_instance_id())
 
 
 # ── MIME 探测 ─────────────────────────────────────────────────────────────────
@@ -152,12 +60,12 @@ def _probe_mime(path: Path) -> str:
 
 
 def _call_vision_llm(
-    model: str, data_uri: str, question: str, *, timeout: float = 120.0,
+    backend, data_uri: str, question: str, *, timeout: float = 120.0,
 ) -> str:
-    """调 GLM vision 模型，OpenAI 兼容协议。
+    """调视觉模型（VisionBackend 整套：模型名+端点+Key 同源），OpenAI 兼容协议。
 
     Args:
-        model: 模型名（glm-4.6v / glm-5v-turbo 等）
+        backend: vision_backend.VisionBackend（ok=True 的解析结果）
         data_uri: `data:image/jpeg;base64,/9j/...`
         question: 用户提问
 
@@ -165,23 +73,21 @@ def _call_vision_llm(
         vision 模型的中文描述（str）。
     """
     payload = {
-        "model": model,
+        "model": backend.model,
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": data_uri}},
             {"type": "text", "text": question},
         ]}],
         "max_tokens": 800,
     }
-    base_url = _get_llm_base_url()
-    api_key = _get_llm_api_key()
-    if not api_key:
-        raise RuntimeError("LLM_API_KEY 未配置（vision 工具需要和主模型同一个 API key）")
+    if not backend.api_key:
+        raise RuntimeError("视觉后端没有 Key（vision_backend 解析结果不完整）")
 
     r = httpx.post(
-        f"{base_url}/chat/completions",
+        f"{backend.base_url}/chat/completions",
         json=payload,
         headers={
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {backend.api_key}",
             "Content-Type": "application/json",
         },
         timeout=timeout,
@@ -282,19 +188,22 @@ def _handle_sense_image(args: Dict[str, Any], **kwargs) -> str:
     if eff_bytes is not img_bytes:
         data_uri = f"data:{eff_mime};base64,{base64.b64encode(eff_bytes).decode()}"
 
-    # 4. 调 vision 模型（失败自动重试一次：newapi 转发上游偶发排队，22KB
-    # 小图也会读超时；间隔重试常直接过，避免 agent 拿报错无限空转）
-    vision_model = _get_vision_model()
+    # 4. 解析视觉后端（2026-12-24 起统一走 vision_backend：主力带视觉整套跟
+    # 主力；没配齐报人话，不发起注定 404 的请求）再调模型（失败自动重试一次：
+    # newapi 转发上游偶发排队，22KB 小图也会读超时；间隔重试常直接过）
+    backend = _resolve_backend()
+    if not backend.ok:
+        return registry.tool_error(f"视觉后端没配好，图片暂时看不了：{backend.message}")
     last_exc: Exception | None = None
     for attempt in (1, 2):
         try:
-            return _call_vision_llm(vision_model, data_uri, question)
+            return _call_vision_llm(backend, data_uri, question)
         except Exception as exc:
             last_exc = exc
             if attempt == 1:
                 time.sleep(2)
     return registry.tool_error(
-        f"vision 调用失败（model={vision_model}, size={len(img_bytes)}B，已自动重试 1 次仍失败）: {last_exc}"
+        f"vision 调用失败（model={backend.model}, size={len(img_bytes)}B，已自动重试 1 次仍失败）: {last_exc}"
         f"。端点慢/排队所致，建议：改用更小的局部截图，或稍后再试；同一问题重试 2 次即止，记录卡点换思路。"
     )
 
