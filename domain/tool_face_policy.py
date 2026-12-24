@@ -71,6 +71,10 @@ DEFAULT_CORE_TOOLS = frozenset(
         "execute_code",
         # 方法论复用
         "skill_view",
+        # 视觉跟随开关（2026-12-24 zhp「把视觉跟随当常驻工具放到上面来」：
+        # 一说要就能开，不许藏在低频索引里对照半天；描述首词即「视觉跟随」，
+        # 口语关键词直接对得上）
+        "vision_follow",
         # 低频索引的门口
         "tool_more",
     }
