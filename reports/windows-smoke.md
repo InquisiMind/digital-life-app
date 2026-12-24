@@ -1,5 +1,5 @@
-# windows-smoke @ 1e7ff23 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51541182773
+# windows-smoke @ b113693 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51613404252
 
 ## job/step 结论
 ```
@@ -52,8 +52,8 @@ job: engine-windows-test -> failure
 - 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\plain
 - 数据根：C:\Users\runneradmin\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-24 08:13:31
-- 安装目录：19,253 个文件，310 MB
+- 运行时间：2026-12-24 15:31:50
+- 安装目录：19,258 个文件，310 MB
 
 ## 逐项
 
@@ -62,13 +62,13 @@ job: engine-windows-test -> failure
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\plain\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
 | ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
-| ✅ | 主页面能取（/app） | 状态 200，619,478 字符 |
+| ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 74 MB |
-| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 1000 字，截图 smoke-app.png |
+| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 982 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤 | 52 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤 | 51 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 23 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 20 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
@@ -77,9 +77,9 @@ job: engine-windows-test -> failure
 | ✅ | 收尾：引擎树全部退出 | 一个进程都不剩（第 1 次询问） |
 | ✅ | 收尾：浏览器内核进程（WebView2）也退出 | 浏览器内核进程也都退了（第 1 次询问） |
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 118 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤· 含再次启动 | 116 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 26 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 129 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤· 含再次启动 | 127 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 23 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
@@ -97,8 +97,8 @@ job: engine-windows-test -> failure
 - 安装包：Digital Life_1.5.31_x64-setup.exe（64 MB）
 - 安装路径：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life
 - 数据根：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-24 08:14:21
-- 安装目录：19,253 个文件，310 MB
+- 运行时间：2026-12-24 15:32:41
+- 安装目录：19,258 个文件，310 MB
 
 ## 逐项
 
@@ -107,13 +107,13 @@ job: engine-windows-test -> failure
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
 | ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
-| ✅ | 主页面能取（/app） | 状态 200，619,478 字符 |
-| ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 78 MB |
+| ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
+| ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 73 MB |
 | ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 608 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 6 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤 | 70 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤 | 69 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 4 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 8 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
@@ -124,7 +124,7 @@ job: engine-windows-test -> failure
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤· 含再次启动 | 134 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤· 含再次启动 | 132 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 8 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 12 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
