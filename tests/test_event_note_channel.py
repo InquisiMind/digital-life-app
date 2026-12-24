@@ -45,9 +45,9 @@ def test_named_voice_facts_and_note():
     ev = _ev("perception_signal", payload={"transcript": "小满，几点了"})
     facts = render_event_facts("perception_signal", [ev])
     assert "小满，几点了" in facts
-    assert "大概率在等我回应" not in facts
+    assert "如果对方是和我说话" not in facts
     note = render_event_note("perception_signal", [ev])
-    assert "大概率在等我回应" in note
+    assert "如果对方是和我说话" in note
 
 
 def test_message_facts_and_note():

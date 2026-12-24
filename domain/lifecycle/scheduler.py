@@ -258,75 +258,50 @@ def _patch_dangling_tool_calls(messages: list[dict]) -> list[dict]:
     return patched
 
 
-def _fetch_stream_msgs(chat_id: str, *, limit: int = 10,
-                       created_before: float = 0.0) -> list[dict]:
-    """读一条对话流的近期消息（单一来源：messages.db 统一通道账本）。
+# 静默期汇总行的开头（voice/silent.compose_wake_summary）。这类行是「整段背景
+# +当前情况」的复合体，不是一句对话——它已随事件整块送达，再进流水就是把同一
+# 坨内容复述一遍。
+# 2026-12-24：读账本 + 渲染这套（读口/去重键/边界/显示名/正文渲染）搬到中立
+# 模块 `domain.lifecycle.chat_stream`——agent 在**会话中途投递**事件时也要
+# 刷新流水，反向 import scheduler 会绕出环。这里保留同名薄壳，调用点与测试
+# 不用改；测试 monkeypatch 本模块的 `_fetch_stream_msgs` 仍会生效（下面的
+# `_render_chat_stream_text` 显式把它当 `fetch` 传下去）。
+from domain.lifecycle.chat_stream import (  # noqa: E402
+    CARRIED_KEY_CHARS as _CARRIED_KEY_CHARS,
+    SILENT_SUMMARY_HEAD as _SILENT_SUMMARY_HEAD,
+    STREAM_LIMIT as _STREAM_LIMIT,
+    carried_hit as _carried_hit,
+    event_carried_texts as _event_carried_texts,
+    fetch_stream_msgs as _fetch_stream_msgs_core,
+    filter_before as _filter_before,
+    is_voice_chat as _is_voice_chat,
+    render_stream_text as _render_stream_text_core,
+    strip_speaker_prefix as _strip_speaker_prefix,
+    stream_display_name as _stream_display_name,
+)
+
+
+def _fetch_stream_msgs(chat_id: str, *, limit: int = _STREAM_LIMIT,
+                       created_before: float = 0.0,
+                       exclude_texts: set | None = None) -> list[dict]:
+    """读一条对话流的近期消息（薄壳 → chat_stream.fetch_stream_msgs）。
 
     2026-12-08 账本归一（zhp 拍板）：conversation_log 并入 messages.db，
     一张账本=签收+对话正文+渲染元数据。本读口的历史（12-02 双库缝合→
     12-08 读口倒置→归一）到此收口：只有一个源，「优先谁/兜底谁」的问题
     随单一来源消失。
 
-    返回 dict 含 sender_name / text / created_at。
-
-    created_before（epoch 秒，0=不限）：会话边界过滤（2026-12-02 zhp 收口
-    改制）——只取会话开始前的消息，会话内流水由 T0 原始带承载，续轮重带
-    =纯重复。另叠加语音投递水位（2026-12-03 zhp：流水不含当前——静默期
-    收集随唤醒事件整块送达，同批行不由流水重复携带）。过滤后回填取满
-    limit（多取 3 倍再裁尾）。
+    **2026-12-24 改**（zhp：「流水要随唤醒事件一起注入，必须包含 T0 之后双方
+    的话，投递水位不得当流水边界」）：原来这里两把刀都把会话内的行切掉了——
+    ① `created_before` 传会话开始时刻（T0）：只留 T0 **之前**的行，本次会话说的
+    一句都不带；② 再叠语音投递水位：把水位之后的行整段排除。两者叠加 =
+    「续接会话永远看不到自己刚说过什么」，于是同一结论说两遍、试听连放。
+    现在水位不再进入本函数（水位语义只服务"这批已随事件送达"的去重，改由
+    `exclude_texts` 精确排），`created_before` 降级为字面时间过滤。
     """
-    try:
-        from domain.lifecycle.voice_channel import pop_stream_delivered
-        _wm = pop_stream_delivered(chat_id)
-        if _wm > created_before:
-            created_before = _wm
-    except Exception:
-        logger.debug("stream delivered watermark lookup failed", exc_info=True)
-
-    try:
-        import sqlite3 as _sql
-
-        from domain.messages import _ensure_schema, messages_db_path
-
-        _ensure_schema()  # 咽喉点：首触触发旧 conversation_log 存量回填
-        conn = _sql.connect(str(messages_db_path()))
-        conn.row_factory = _sql.Row
-        rows = conn.execute(
-            """SELECT platform, direction, sender_name, text, ts AS created_at
-               FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?""",
-            (chat_id, limit * 3 if created_before else limit),
-        ).fetchall()
-        conn.close()
-        # 倒序取出 → 反转成时间正序；007 切片A（FR-018/019）：写入侧存全文，
-        # 模型回看的 2000 裁剪在本读取侧——只对 voice/app 行截（飞书等外部
-        # 平台从未截过），字数与旧行为持平。
-        return _filter_before(
-            [{"sender_name": r["sender_name"],
-              "text": (r["text"][:2000]
-                       if (r["platform"] or "") in ("voice", "app") else r["text"]),
-              "created_at": r["created_at"]} for r in reversed(rows)],
-            created_before, limit)
-    except Exception:
-        logger.debug("stream msgs from channel ledger failed", exc_info=True)
-    return []
-
-
-def _filter_before(msgs: list[dict], created_before: float,
-                   limit: int) -> list[dict]:
-    """会话边界过滤：只留 created_at < created_before 的消息（epoch 秒比较，
-    ISO 串先 parse_iso；解析失败按会话前保留——宁带勿丢）。裁尾 limit。"""
-    if not created_before:
-        return msgs[-limit:] if limit else msgs
-    from domain.lifecycle.clock import parse_iso
-    kept = []
-    for m in msgs:
-        try:
-            ts = parse_iso(str(m.get("created_at") or "")).timestamp()
-        except Exception:
-            ts = 0.0
-        if not ts or ts < created_before:
-            kept.append(m)
-    return kept[-limit:] if limit else kept
+    return _fetch_stream_msgs_core(
+        chat_id, limit=limit, created_before=created_before,
+        exclude_texts=exclude_texts)
 
 
 def _session_started_at(session_id: str) -> float:
@@ -416,92 +391,61 @@ def _inject_recent_traffic_chats(reason: str, session_id: str,
                          chat[:16], exc)
 
 
-def _inject_chat_stream_block(chat_id: str, session_id: str,
-                              history: list, *, limit: int = 10) -> bool:
-    """注入单通道近期流水 sys 块（会话域一次性，2026-12-02 zhp 收口改制）。
+def _render_chat_stream_text(chat_id: str, session_id: str, *,
+                             limit: int = _STREAM_LIMIT,
+                             exclude_texts: set | None = None) -> str:
+    """渲染单通道流水块的正文（**纯读、无副作用**，供并行池取料）。
 
-    流水载体唯一化：事件体内 {recent_context} 窗口块退役，chat_stream sys
-    块成为唯一载体，加两道会话域语义：
-      1. 会话边界：只带会话开始前的消息——会话内流水 T0 原始带本就是完整
-         流，续轮重带=纯重复（18:55 真机「这不还在嘛」实锤：窗口块缩到
-         2 行仍回声刚答完的一轮）
-      2. 注入账本：同一 session 同通道只引导一次（复用心跳层统一会话域
-         账本 _window_memo_seen），见过的行不重注
-    新会话首轮 → 全量引导；续轮 → 账本已见/会话边界滤尽 → 整块跳过。
+    薄壳 → `chat_stream.render_stream_text`；把本模块的 `_fetch_stream_msgs`
+    显式当 fetch 传下去——测试/调用方 monkeypatch 本模块的同名函数仍然生效。
+
+    2026-12-24：**不再按 session 一次性去重**。旧实现在这里查 _window_memo_seen，
+    同一 session 第二次唤醒「全见过 → 整块跳过」——正是「她不知道自己刚说过
+    什么」的另一半原因。zhp 定的验收：每次唤醒都刷新本通道流水。
+    """
+    return _render_stream_text_core(
+        chat_id, session_id, limit=limit, exclude_texts=exclude_texts,
+        fetch=_fetch_stream_msgs)
+
+
+def _inject_chat_stream_block(chat_id: str, session_id: str,
+                              history: list, *, limit: int = _STREAM_LIMIT,
+                              exclude_texts: set | None = None) -> bool:
+    """注入单通道近期流水 sys 块（**2026-12-24 重定语义**）。
+
+    载体唯一化不变：事件体内 {recent_context} 窗口块退役后，chat_stream sys
+    块是流水的唯一载体。
+
+    旧语义（2026-12-02 收口改制）已经废掉：那时假设「会话内的流水由 T0 原始
+    带承载」，于是这里只带**会话开始之前**的消息、且同一 session 只引导一次。
+    但 T0 原始带是会话库里的 tool_calls 形态（60 分钟窗、还会被折叠/保尾截断），
+    语音通道的出站行落在 messages.db 另一本账上——两个假设都不成立，结果就是
+    zhp 2026-12-23 半夜实测的「她不知道刚才说过什么，同一结论说两遍」。
+
+    现在的语义（zhp 2026-12-24 五条验收）：
+      1. **每次唤醒都刷新**：流水就是这条通道最近 N 条，含本次会话内双方的话；
+      2. **不按会话时间点切**：`created_before` 不再传 T0（会话边界不是流水边界）；
+      3. **与事件不重复**：事件自己带进来的那几句用 `exclude_texts` 精确排掉；
+      4. **去重仍按通道维度**：账本 key 是 `chat-stream:{chat_id}`（沿用）；
+      5. 贴在新事件上方：块 append 到 prev_history 尾部（事件是 run_conversation
+         里最后拼的 user 消息，所以在事件正上方）。
+
     返回是否注入（调用方据此登记 channel_views 已看账本）。
     """
-    start = _session_started_at(session_id)
-    msgs = _fetch_stream_msgs(chat_id, limit=limit, created_before=start)
-    if not msgs:
+    text = _render_chat_stream_text(chat_id, session_id, limit=limit,
+                                    exclude_texts=exclude_texts)
+    if not text:
         return False
-    # 增量锚点：本实例在流里最后一次发言的位置（引导块标注用）
-    from infrastructure.config import get_instance_display_name
-    _me_name = (get_instance_display_name() or "").strip()
-    anchor_idx = -1
-    if _me_name:
-        for i in range(len(msgs) - 1, -1, -1):
-            if (msgs[i].get("sender_name") or "").strip() == _me_name:
-                anchor_idx = i
-                break
-    lines = []
-    for i, m in enumerate(msgs):
-        text = (m.get("text") or "").strip()
-        if not text:
-            continue
-        sender = (m.get("sender_name") or "").strip() or "未知"
-        marker = " ▶" if i == anchor_idx else ""
-        lines.append(f"{sender}{marker}：{text}")
-    if not lines:
-        return False
-    from domain.lifecycle.heartbeat import _window_memo_seen
-    novel = _window_memo_seen(f"chat-stream:{chat_id}", lines,
-                              session_id=session_id)
-    if not novel:
-        return False
-
-    snippet_lines = ["## ── 当前对话近期流水 ──",
-                     f"（{_stream_display_name(chat_id)}）"]
-    if anchor_idx >= 0:
-        new_after = len(msgs) - 1 - anchor_idx
-        if new_after > 0:
-            snippet_lines.append(
-                f"↓ 我（{_me_name}）上次的发言在下面 ↓（其后有 {new_after} 条新消息，从那里接着看）")
-        else:
-            snippet_lines.append(
-                f"↓ 我（{_me_name}）上次的发言是这条流里最新的一条 —— 之后没有任何新消息。")
-    snippet_lines.extend(lines)
-    snippet_lines.append("## ── /当前对话近期流水 ──")
     history.append({
         "role": "user",
-        "content": "\n".join(snippet_lines),
+        "content": text,
         "_sys_tool": "chat_stream",
     })
     return True
 
 
-def _stream_display_name(chat_id: str) -> str:
-    """对话流的人类可读名（注入块的标注）。私聊/语音有语义名，群回退短 id。"""
-    if chat_id == "voice_local_speaker":
-        return "语音对话"
-    if chat_id.startswith("ou_"):
-        return "私聊"
-    try:
-        import sqlite3 as _sql
-
-        from domain.messages import _ensure_schema, messages_db_path
-
-        _ensure_schema()
-        conn = _sql.connect(str(messages_db_path()))
-        row = conn.execute(
-            "SELECT chat_type FROM messages WHERE chat_id = ? LIMIT 1",
-            (chat_id,),
-        ).fetchone()
-        conn.close()
-        if row and row["chat_type"] == "dm":
-            return "私聊"
-    except Exception:
-        pass
-    return chat_id[:16]
+# `_stream_display_name` 已随读口/渲染一起搬到 domain.lifecycle.chat_stream，
+# 这里直接 import 成同名（见文件上方 import 段）。
 
 
 def _redrive_or_backoff_after_failure(instance_id: str, affair_id: str) -> None:
@@ -918,7 +862,7 @@ def _wake_digital_life_inner_safe(
         for ev in pending_events:
             payload = ev.get("payload") or {}
             cid = payload.get("chat_id") or ""
-            # Fallback: awaiting_reply 类无 chat_id 但有 channel
+            # Fallback ①: awaiting_reply 类无 chat_id 但有 channel
             # 形如 "feishu:dm:oc_xxx" / "lark:group:oc_xxx" → 抽尾部 oc_xxx
             # （同时认现用 feishu: 与历史存量 lark: 前缀）
             if not cid:
@@ -927,6 +871,16 @@ def _wake_digital_life_inner_safe(
                     parts = chan.split(":", 2)
                     if len(parts) >= 3 and parts[2].startswith("oc_"):
                         cid = parts[2]
+                elif _is_voice_chat(chan):
+                    # 2026-12-24：语音通道（customer:*_voice / voice_local_speaker）
+                    # 的 awaiting_reply 只带 channel、不带 chat_id——不认这一支，
+                    # 语音唤醒就一条流水都不注入（12-23 半夜实测半因在此）。
+                    cid = chan
+            # Fallback ②: 快捷键/感知直传的 perception_signal 只有 reply_channel
+            if not cid:
+                rc = payload.get("reply_channel") or ""
+                if _is_voice_chat(rc):
+                    cid = rc
             if cid and cid not in _seen_chat_ids:
                 _seen_chat_ids.add(cid)
                 _wake_chat_ids.append(cid)
@@ -1313,6 +1267,25 @@ def _wake_digital_life_inner_safe(
             from infrastructure import extension as _extension
             return list(_extension.run_wake_context_providers(instance_id, reason))
 
+        # 本通道近期流水（2026-12-24）：取料也在池里扇出——它是一次账本读，
+        # 没理由串行等在前面。渲染成 {chat_id: 正文}，拼装期按 _wake_chat_ids
+        # 顺序 append（顺序=事件源顺序，事件在最后）。
+        _carried_texts = _event_carried_texts(pending_events)
+
+        def _chat_streams(_ctx) -> dict:
+            out: dict = {}
+            for _cid in _wake_chat_ids:
+                try:
+                    body = _render_chat_stream_text(
+                        _cid, session_id, limit=_STREAM_LIMIT,
+                        exclude_texts=_carried_texts)
+                    if body:
+                        out[_cid] = body
+                except Exception as exc:
+                    logger.debug("chat_stream render failed for %s: %s",
+                                 _cid[:16], exc)
+            return out
+
         _block_specs = [
             # (tag, 取料函数)；tag 空 = 只取料不注入（经历流的结果要拼进 T0 前）
             _wb.Block(note="experience_stream", render=_exp_stream),
@@ -1326,6 +1299,7 @@ def _wake_digital_life_inner_safe(
             _wb.Block(note="ext_context", render=_ext_blocks),
             _wb.Block(tag="my_context",
                       render=lambda c: _render_my_board_block(c.instance_id)),
+            _wb.Block(note="chat_stream", render=_chat_streams),
         ]
         with (_cur_ledger.leg("assemble") if _cur_ledger is not None
               else _legs.leg("assemble")):
@@ -1421,7 +1395,7 @@ def _wake_digital_life_inner_safe(
         #     "当前对话"，反而绕过了 viewed 校验，已废）。
         #   - 数据源统一：messages.db（群）+ conversation_log（私聊/语音，
         #     旧实现只读 messages.db，私聊在数据源里为 0——已修复）
-        # chat_stream：注入**全部事件源对话**的近期流水（去重）。
+        # chat_stream：注入**全部事件源对话**的近期流水。
         #
         # 设计原则（2026-08-18 定稿）：注入跟随事件源，发送靠拦截兜底。
         #   - 消息类事件（message/group_message/perception_signal）唤醒：
@@ -1429,21 +1403,9 @@ def _wake_digital_life_inner_safe(
         #   - awaiting_reply 唤醒：回复目标通道明确 → 注入该通道
         #   - timer/routine/initiative 唤醒：**无事件源 chat → 不注入**。
         #     （拦截机制 check_before_send 关卡二兜底，注入侧不越权不猜测）
-        #   2026-12-02 zhp 收口改制：载体唯一化+会话域一次性+会话边界
-        #   （会话内流水 T0 本就是完整流；实现与账本见
-        #   _inject_chat_stream_block / _fetch_stream_msgs）。
-        for _stream_chat_id in _wake_chat_ids:
-            try:
-                if _inject_chat_stream_block(_stream_chat_id, session_id, prev_history):
-                    # 展示过 → 登记「本 session 已查看」（关卡二的 viewed 账本；
-                    # session 续接继承桶，跳过注入的续轮无需重登）
-                    try:
-                        from domain.lifecycle.channel_views import mark_channel_viewed
-                        mark_channel_viewed(_stream_chat_id)
-                    except Exception:
-                        logger.debug("channel_views mark failed for chat %s", _stream_chat_id[:16], exc_info=True)
-            except Exception as exc:
-                logger.debug("chat_stream injection failed for %s: %s", _stream_chat_id[:16], exc)
+        # 2026-12-24 位置调整：注入点移到 social_feed 之后（见下面"本通道近期
+        # 对话流水"一段）——zhp 要求流水贴在最新一条唤醒事件正上方，而事件是
+        # run_conversation 里最后拼的那条 user 消息。这里只留注释，注入在下面做。
 
         # 无事件源 chat 的唤醒（timer/routine/initiative）：装配时注入本实例
         # 近期有真实往来的通道流水（2026-12-14 施工单二，zhp 拍板变体 A，
@@ -1469,6 +1431,30 @@ def _wake_digital_life_inner_safe(
                 })
         except Exception as exc:
             logger.debug("social_feed injection failed: %s", exc)
+
+        # ── 本通道近期对话流水（2026-12-24 放回"贴事件上方"的最后一个位置）──
+        # zhp 2026-12-24：「语音通道每有唤醒事件进来，上文必须带上这条通道最近的
+        # 对话流水，并贴在最新一条唤醒事件上方」。所以顺序是：前缀带 → T0/T1 经历
+        # → social_feed → **流水** → 事件（事件由 run_conversation 最后拼）。
+        # 取料已在并行池里做完（note="chat_stream"），这里只按事件源顺序 append。
+        # 事件自己带进来的那几句在取料时就被排掉了，不靠时间水位。
+        _cs = _blk_by_note.get("chat_stream")
+        _cs_bodies = _cs.body if _cs is not None and isinstance(_cs.body, dict) else {}
+        for _stream_chat_id in _wake_chat_ids:
+            _body = _cs_bodies.get(_stream_chat_id)
+            if not _body:
+                continue
+            prev_history.append({
+                "role": "user",
+                "content": _body,
+                "_sys_tool": "chat_stream",
+            })
+            try:
+                from domain.lifecycle.channel_views import mark_channel_viewed
+                mark_channel_viewed(_stream_chat_id)
+            except Exception:
+                logger.debug("channel_views mark failed for chat %s",
+                             _stream_chat_id[:16], exc_info=True)
 
         # Persist continuation history to audit (real prior turns, only those
         # not tagged with _sys_tool — those are captured separately as

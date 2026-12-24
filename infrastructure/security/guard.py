@@ -91,6 +91,16 @@ _TOOL_RISK: dict[str, int] = {
 # 工具 args 里承载"本地路径"的字段名（带这些参数的工具过路径守卫）
 _PATH_ARG_KEYS = ("path", "file_path", "output_path", "save_path", "download_path")
 
+# 自解析路径工具：path 参数是**业务逻辑路径**（如 shared/srs/02-gate1.json、
+# 需求附件/x.mp3），由业务层 resolve_workspace_path 按项目/个人区解析并自带
+# 越界拒绝（PermissionError）。基座守卫若按裸 FS 路径 resolve（相对 CWD），
+# 必判「工作区外」——2026-12-23 实锤：v2 PM 读材料、v1 撰稿人读骨架全被拦
+# （67 次），流水线整条卡死。这类工具跳过基座路径检查，信任其内部解析。
+_SELF_RESOLVED_PATH_TOOLS = {
+    "project_file_read", "project_file_write",
+    "deliver_to_shared", "transcribe_audio",
+}
+
 # 发言豁免：send_message 是 TA 的嘴——被拦就连"开口请求授权"都做不到，
 # 全档位放行；send_chat_message（群发/跨房）有真实外发属性，strict 下仍拦
 # （锁紧=对外动作都要确认），ask 下豁免。
@@ -407,7 +417,7 @@ def guard_tool_call(name: str, args: dict[str, Any] | None,
                 _props = _params.get("properties") or {}
             except Exception:
                 _props = {}
-        for key in _PATH_ARG_KEYS:
+        for key in (() if name in _SELF_RESOLVED_PATH_TOOLS else _PATH_ARG_KEYS):
             v = args.get(key)
             if not v:
                 continue

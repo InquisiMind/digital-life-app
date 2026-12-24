@@ -24,10 +24,18 @@ def test_perception_signal_registered():
     assert et.display_name == "语音消息"
     assert et.priority == 10
     assert et.consumption_policy == "on_trigger"
-    # 2026-11-18 zhp 合批退役：8s 窗口把每句话轮唤醒拖 8s，与「每说一句
-    # 就回应」冲突——归零/latest，连续句合并交给 mid-session 注入。
-    assert et.debounce_window_s == (0, 0)  # registry 解析为 (min, max) 元组
-    assert et.merge_policy == "latest"
+    # 2026-10-30 语音合批 8s 窗口 → 2026-11-18 zhp 退役（窗口把每句话轮唤醒
+    # 拖到窗口到期，与「每说一句就回应」冲突）→ 2026-12-23 zhp「在队列已有的
+    # 情况下合并为一条」：窗口只用来并进队列里还没被取走的同类事件（取走了
+    # 就各成一条、照常即时唤醒），storm_defer=false = 绝不为了攒批延后叫醒
+    # ——11-18 退役的正是那个「干等窗口」。见 tests/test_voice_event_merge.py。
+    assert et.debounce_window_s == (120, 120)  # registry 解析为 (min, max) 元组
+    assert et.merge_policy == "accumulate"
+    assert et.storm_defer is False
+    # 环境语音（普通道）同款：不打断手头工作、几句常一起在队列里等
+    vn = get_event_type("voice_note")
+    assert vn is not None and vn.debounce_window_s == (120, 120)
+    assert vn.merge_policy == "accumulate" and vn.storm_defer is False
     # allowed_tools 应含回看工具
     assert "sense_media" in et.allowed_tools
     assert "send_message" in et.allowed_tools

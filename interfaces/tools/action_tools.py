@@ -1844,107 +1844,10 @@ registry.register(
 
 # ──────────────────────────────── manage_plan ────────────────────────────────
 
-
-def _create_plan_item_alarms(text: str) -> list[dict]:
-    """解析 plan text 中的 HH:MM 时间项，给每个到点项注册一个 timer 闹钟。
-
-    产品语义: manage_daily plan 写的计划项应当走通用闹钟事件(timer),
-    不再独立成 daily_item 类型——timer 一律是"到点了告诉模型该做某事",
-    与来源(rest/timer/daily plan)无关。
-
-    修复: 创建前检查是否已有相同时间的闹钟,避免重复。
-    """
-    import re
-    from datetime import datetime, timedelta
-    from domain.lifecycle.alarms import set_alarm, list_pending_alarms
-    from domain.lifecycle import clock as _clock
-
-    created = []
-    # 北京作息：HH:MM 解析按北京日历；fire_at 写库时再 astimezone(UTC) 保证存储统一。
-    now_bj = _clock.beijing_now_dt()
-
-    # 查询现有未触发的闹钟，按 fire_at 分组
-    try:
-        pending_alarms = list_pending_alarms(kind=None)  # 不限制类型，查所有
-        existing_times = set()
-        for alarm in pending_alarms:
-            fire_at = alarm.get("fire_at", "")
-            if fire_at:
-                # 提取 HH:MM 部分（解析为 UTC 后转回北京小时数）
-                try:
-                    fire_dt = _clock.parse_iso(fire_at)
-                    existing_times.add(fire_dt.astimezone(_clock.BEIJING).strftime("%H:%M"))
-                except Exception:
-                    pass
-    except Exception as exc:
-        logger.warning("Failed to check existing alarms, proceeding without dedup: %s", exc)
-        existing_times = set()
-
-    for line in text.strip().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r"(\d{1,2}:\d{2})\s+(.+)", line)
-        if not m:
-            continue
-        time_str = m.group(1)
-        item_text = m.group(2).strip()
-
-        # 去重检查：如果该时间已有闹钟，跳过
-        if time_str in existing_times:
-            logger.info("Skipping duplicate alarm for %s: already exists", time_str)
-            continue
-
-        try:
-            h, m_min = map(int, time_str.split(":"))
-            fire_dt = now_bj.replace(hour=h, minute=m_min, second=0, microsecond=0)
-            # 如果时间已过今天，设到明天
-            if fire_dt <= now_bj:
-                fire_dt += timedelta(days=1)
-            alarm_id = set_alarm(
-                event_kind="timer",
-                fire_at=_clock.to_storage_iso(fire_dt),
-                # timer 类型的 payload 字段: reason(简短描述) + mental_context(留空,
-                # 让模型调 sense_event_detail 时只看 reason 一行) + source(来源标记)
-                payload={
-                    "reason": f"📋 {item_text}",
-                    "mental_context": "",
-                    "source": "manage_daily",
-                },
-            )
-            created.append({"time": time_str, "text": item_text, "alarm_id": alarm_id})
-            existing_times.add(time_str)  # 防止同一次调用中重复
-        except Exception as exc:
-            logger.debug("Failed to create plan-item timer for %s: %s", line, exc)
-
-    return created
-
 # ──────────────────────────────── manage_daily ────────────────────────────────
 
 
 # ──────────────────────────────── update_rules ────────────────────────────────
-
-
-def _build_rule_payload(args: Dict[str, Any], entities: Any) -> dict | None:
-    """V2: 从 update_rules 入参构造认知 payload (cog_key + value)。
-
-    规则类认知大多有清晰的 subject:predicate 形态, 把 entities[0] 当 subject,
-    并用模糊 predicate 推断(如"止损"→ stop_loss_line, "仓位"→ position_size)。
-
-    若无法推 cog_key → 返回 None, 走 V1 兜底。
-    """
-    p = args.get("payload")
-    if isinstance(p, dict) and p.get("key"):
-        # 模型直接给了完整 payload — 优先用
-        return p
-    # 简单启发式: 用第一个 entity + 文本提取一个粗粒度 predicate
-    if not isinstance(entities, list) or not entities:
-        return None
-    subject = str(entities[0]).strip()
-    if not subject or len(subject) > 20:
-        return None
-    # 不强行造 predicate(会乱); 让模型有需要时自己手动写 payload
-    return None
 
 
 # ──────────────────────────────── update_context ────────────────────────────────

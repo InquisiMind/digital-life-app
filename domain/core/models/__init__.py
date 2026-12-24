@@ -109,6 +109,12 @@ class EventTypeDefinition:
     # "base" = 基座自有类型；其余为归属模块 id。归属是元数据不是约束：
     # 管理面板按此过滤展示，事件到达校验仍走授权书（token→events）。
     module: str = "base"
+    # ── 风暴延后攒批开关（2026-12-23 zhp「队列已有的情况下合并为一条」）──
+    # True（缺省，老做法）：开了防抖窗口的 kind，同 kind 在窗口内刚消费过一醒，
+    # 新到的单条事件推后 window 秒攒同伴（群聊风暴合批）。False：防抖窗口只
+    # 用来「并进队列里还没被取走的同类事件」，绝不为此延后叫醒——人叫语音用：
+    # 即时响应压倒一切，只并已经在等的那条。
+    storm_defer: bool = True
 
 
 @dataclass

@@ -368,7 +368,10 @@ def _apply_debounce(kind: str, payload: Dict, fire_at: Optional[str]) -> Optiona
                 merged["_merged_texts"] = texts
                 # 保留最新发送者信息(main 字段仍指最新的一条,
                 # wake_prompt 主行用最新那条,真正 batch 历史走 _merged_texts)
-                for fld in ("sender_name", "text", "transcript", "summary", "at"):
+                # 语音（2026-12-23）：speaker/speaker_label 跟着最新那句走——
+                # 主行 transcript 是最新一句，标着谁说的不能还是第一句的。
+                for fld in ("sender_name", "text", "transcript", "summary", "at",
+                            "speaker_label", "speaker"):
                     if fld in payload:
                         merged[fld] = payload[fld]
 
@@ -817,6 +820,13 @@ def _storm_should_defer(event: Dict, instance_channel: str) -> bool:
     window = _debounce_window_s(kind)
     if window <= 0:
         return False
+    try:
+        from .event_registry import resolve_event_config
+
+        if resolve_event_config(kind).get("storm_defer") is False:
+            return False   # 只并队列里已有的，不延后（配置 storm_defer: false）
+    except Exception:
+        pass
     try:
         cutoff = (now_dt() - timedelta(seconds=window)).isoformat(timespec="seconds")
         with _conn() as conn:

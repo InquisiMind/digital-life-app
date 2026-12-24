@@ -1046,6 +1046,17 @@ async def run_master_gateway() -> None:
     except Exception as exc:
         logger.warning("Event GC daemon failed to start: %s", exc)
 
+    # 附件回收守护（2026-12-24 zhp「画面只有实时有用，没有视觉残留」）：附件
+    # 账本此前只增不删（小满 18 天 487MB，99% 是她截的本机画面）。人给的不清，
+    # 本机产生的按时间 + 体量回收（缺省 7 天 / 300MB）。同族节奏。
+    try:
+        from infrastructure.scheduler.attachment_gc import start_attachment_gc_daemon
+
+        start_attachment_gc_daemon()
+        logger.info("Attachment GC daemon started")
+    except Exception as exc:
+        logger.warning("Attachment GC daemon failed to start: %s", exc)
+
     # 日志按时间清理守护（2026-12-17 zhp「日志按时间清理即可」）：digital-life.log
     # 的保留窗此前从未生效（extMatch 与 suffix 不配），只追加的捕获日志则从不清——
     # 这里按天切、超保留窗（缺省 7 天，env LOG_RETENTION_DAYS）删。同族节奏。
@@ -1056,6 +1067,17 @@ async def run_master_gateway() -> None:
         logger.info("Log GC daemon started")
     except Exception as exc:
         logger.warning("Log GC daemon failed to start: %s", exc)
+
+    # 保留期清扫守护（2026-12-24 zhp 逐条定）：识别前音频留底留 2 天、话语存档
+    # 未标注音频留 1 天（标注过的/被说话人标注当参考样本的永留）、运行审计
+    # runtime_log.db 只留 7 天并顺带缩文件。同族节奏（6h 一扫，首扫延迟 10 分钟）。
+    try:
+        from infrastructure.scheduler.retention_gc import start_retention_gc_daemon
+
+        start_retention_gc_daemon()
+        logger.info("Retention GC daemon started")
+    except Exception as exc:
+        logger.warning("Retention GC daemon failed to start: %s", exc)
 
     # 话语存档成绩单守护（2026-12-17）：定时把各实例的人工标注算成一张「按声音
     # 分不分得开」的成绩单——只给人看，不改线上任何判断。有新标注才算。同族节奏。

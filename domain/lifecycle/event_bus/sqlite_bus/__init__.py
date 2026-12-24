@@ -359,35 +359,6 @@ class SqliteEventBus:
                 )
             return events
 
-    def count_pending_by_payload_key(
-        self,
-        kind: str,
-        payload_key: str,
-        payload_value: str,
-        *,
-        channel_prefix: str | None = None,
-    ) -> int:
-        """统计未消费的同源事件数。
-
-        用于"emit 前去重"：如果队列里已经有一个同 kind + 同 payload_key=value
-        的未消费事件，就不该再 emit。例如 task_reminder 按 task_id 作 key
-        去重——同一待办的提醒只要队列里有 1 个没处理完，就不该再发第 2 个。
-
-        payload 用 json_extract 操作（payload 列 JSON 文本）：
-          json_extract(payload, '$.task_id') = ?
-        """
-        self.ensure_columns()
-        clause, params = _channel_clause(channel_prefix)
-        with self._connection_factory() as connection:
-            row = connection.execute(
-                f"SELECT COUNT(*) as n FROM events "
-                f"WHERE consumed_at IS NULL AND kind = ? "
-                f"AND json_extract(payload, ?) = ? "
-                f"AND {clause}",
-                [kind, f"$.{payload_key}", payload_value] + params,
-            ).fetchone()
-            return int(row["n"]) if row else 0
-
     def cancel_pending_events(self, kind: Optional[str] = None, payload_filter: Optional[Dict] = None, channel_prefix: str | None = None) -> int:
         """取消未来的定时事件，可选地按 payload_filter 恢复不匹配的行。"""
         self.ensure_columns()

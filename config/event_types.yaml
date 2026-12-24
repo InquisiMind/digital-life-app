@@ -27,7 +27,6 @@ event_types:
       {attachments_block}
     note: |-
       回复：send_message 的 channel 填事件里的「窗口」值（必填，留空会被拦截）。@ 人直接在文本里写 @名字。
-      如果事件里出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
       {notes_block}
     allowed_tools:
     - send_message
@@ -80,8 +79,6 @@ event_types:
       {attachments_block}
     note: |-
       回复：send_message 的 channel 填事件里的「窗口」值（必填，留空会被拦截）。@ 人直接写 @名字。
-      多条消息合并送达时，读后决定是否一并发声，沉默也合理。
-      如果事件里出现 `[图片 xxx]` / `[文件 xxx]`，可调 `sense_image(attachment_id)` 看图。
       {notes_block}
     allowed_tools:
     - send_message
@@ -309,7 +306,7 @@ event_types:
       原因：{reason}
       上一轮留下的备注：{mental_context}
     note: |-
-      按「原因 + 备注」接上之前的事，不要从零开始。做完 `write_file(name="scratchpad")` 留进度。
+      按「原因 + 备注」接上之前的事。做完 `write_file(name="scratchpad")` 留进度。
     allowed_tools:
     - sense_file
     - todo
@@ -407,17 +404,28 @@ event_types:
     description: 你的语音消息（每说一句，TA 就收到一条并回应）
     # 8s 合批退役（2026-11-16 zhp「每句话即时回应」→ 11-18 小满壳同病同修）：
     # 语音对话每句=一个即时事件，合批让每句话干等窗口到期才唤醒。
-    debounce_window_s: 0
-    merge_policy: latest
+    # 2026-12-23 zhp「队列已有的情况下合并为一条」：只并队里已经在等的那条——
+    # 上一句还没被取走时来的新话并进它（_merged_texts 逐句带时间），取走了
+    # 就各成一条；storm_defer: false = 绝不为了攒批延后叫醒（11-18 退役的
+    # 正是那个「干等窗口」）。
+    debounce_window_s: 120
+    merge_policy: accumulate
+    storm_defer: false
     consumption_policy: on_trigger
     # 双通道（2026-12-03 zhp）：转写事实落历史；点名应答纪律与打断三件套
     # （payload.notes 随带）只进提示层，不逐字留存。
     wake_prompt: |-
-      👁️ 语音消息（点名/对话延续）。
+      👁️ 语音消息。
       我的听觉信号：{transcript}
       {_merged_texts_block}
     note: |-
-      大概率在等我回应，先应一声再干活；唯一例外：明显是 TA 和旁人聊天顺带提到我。
+      先判断一下刚刚的语音事件，如果对方是和我说话
+      - 我需要第一时间调用send_message方法回应，表示自己收到了。（如果不响应一嘴，对方会以为我没反馈有延迟）；
+      - 对复杂的问题，也可以先应答，比如"稍等"、"我去看一下"等等，让对方知道你在响应
+      - 回复时口语简短，一次说完；内容长就用 Markdown 输出。
+      如果明显不是在跟我说话（在跟旁人聊、或只是背景音）。
+      - 那就不一定需要回，继续干自己的活。
+
       {notes_block}
     allowed_tools:
     - send_message
@@ -461,15 +469,18 @@ event_types:
     # 语音走这里——不在任何实例 preempt_kinds 清单内=agent 在飞时不抢占
     # （软注入，当前会话循环下一个 LLM 节点自动拾取）；agent 空闲时照常
     # 即时唤醒（两条道在空闲时没有差异）。
-    debounce_window_s: 0
-    merge_policy: latest
+    # 普通道不打断手头工作，几句常常一起在队列里等 → 并成一条一次注入
+    # （2026-12-23，同 perception_signal：只并队里已有的，不延后叫醒）。
+    debounce_window_s: 120
+    merge_policy: accumulate
+    storm_defer: false
     consumption_policy: on_trigger
     wake_prompt: |-
       👂 环境语音。
       我的听觉信号：{transcript}
       {_merged_texts_block}
     note: |-
-      看内容判断：在对我说话就自然回应；只是旁人聊天就不必出声。手头有活在干可以继续干，这句话留在事件清单里。
+      看内容判断：在对我说话就自然回应；只是旁人聊天就不必出声。手头有活在干可以继续干
       {notes_block}
     allowed_tools:
     - send_message
@@ -554,7 +565,7 @@ event_types:
     merge_policy: latest
     consumption_policy: on_trigger
     wake_prompt: |-
-      ⏸️→▶️ 系统重启打断了我上一个工作段（不是我的错误）。原对话历史已接续加载。
+      ⏸️→▶️ 系统重启打断了我上一个工作段。
       打断时距最后一次动作：{turn_age_s} 秒（中断时刻：{interrupted_at}）
     note: |-
       从中断处继续未完成的事——已完成的不重做，做完正常收尾。若发现无事可续，说明中断前刚好收尾完成，正常 rest 即可。

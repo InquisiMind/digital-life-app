@@ -13,6 +13,8 @@
   trigger_type: 触发类型（external/cron/system）
   debounce_window_s: 防抖窗口（秒）
   merge_policy: 合并策略（latest/accumulate/count）
+  storm_defer: 防抖窗口要不要带「风暴延后攒批」（缺省 True；False=只并队列里
+               还没被取走的同类事件，绝不延后叫醒——人叫语音用）
 """
 
 from __future__ import annotations
@@ -136,6 +138,8 @@ def _entry_from_cfg(type_id: str, cfg: dict):
         consumption_policy=cfg.get("consumption_policy", "on_detail"),
         trigger_description=cfg.get("trigger_description", ""),
         module=cfg.get("module", "base"),
+        storm_defer=str(cfg.get("storm_defer", True)).strip().lower()
+        not in ("false", "0", "no", "off"),
     )
 
 
@@ -477,11 +481,21 @@ def _factory_types() -> dict[str, dict]:
 
 
 def get_factory_prompt(type_id: str, layer: str = "wake_prompt") -> str:
-    """出厂（bundle/event_types.yaml 原始）模板值——overlay/实例覆写的对照基线。
+    """出厂模板值——overlay/实例覆写的对照基线，也是「恢复出厂」的落点。
 
     layer = "wake_prompt"（事件层）| "note"（提示层），双通道同构。
+
+    基座类型在 config/event_types.yaml；模块/业务登记的类型（deskop.*、
+    town.event…）不在基座里，它们的出厂=登记时那份（module_event_types.yaml）。
+    只认基座的话，模板编辑页对这两类显示空白，清空覆写还会把模板抹成空串
+    （2026-12-24 zhp「有两个事件里面没内容」的现场）。
     """
-    return str(_factory_types().get(type_id, {}).get(layer) or "")
+    base = _factory_types().get(type_id) or {}
+    value = str(base.get(layer) or "")
+    if value:
+        return value
+    module_layer = (_read_types_file(_module_types_path()) or {}).get(type_id) or {}
+    return str(module_layer.get(layer) or "")
 
 
 def get_instance_template_override(instance_id: str | None, type_id: str) -> str:
@@ -573,7 +587,7 @@ def resolve_allowed_tools(type_id: str) -> tuple[str, ...]:
 
 
 def resolve_event_config(type_id: str) -> dict:
-    """返回 type_id 的完整事件配置（priority, debounce_window_s, merge_policy, consumption_policy）。"""
+    """返回 type_id 的完整事件配置（priority, debounce_window_s, merge_policy, consumption_policy, storm_defer）。"""
     definition = _registry.get(type_id)
     if not definition:
         return {}
@@ -582,6 +596,8 @@ def resolve_event_config(type_id: str) -> dict:
         "debounce_window_s": definition.debounce_window_s,
         "merge_policy": definition.merge_policy,
         "consumption_policy": definition.consumption_policy,
+        # 防抖窗口要不要带「风暴延后攒批」（False=只并队列里已有的，不延后）
+        "storm_defer": getattr(definition, "storm_defer", True),
     }
 
 

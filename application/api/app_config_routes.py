@@ -90,23 +90,31 @@ async def put_meta(request: web.Request) -> web.Response:
 
 
 async def get_vision_follow(request: web.Request) -> web.Response:
-    """GET /api/app/instances/{id}/vision-follow —— 视觉跟随现状。"""
-    from infrastructure.ai.vision_inline import follow_mode
+    """GET /api/app/instances/{id}/vision-follow —— 视觉跟随现状。
+
+    frames=1 是单图（每轮带最新一张）；>1 是带最近几帧（按时间先后，源得会滚动
+    采集，不会就自动退回单图）。"""
+    from infrastructure.ai.vision_inline import follow_frames_config, follow_mode
 
     iid = request.match_info["instance_id"]
     enabled, source = follow_mode(iid)
-    return web.json_response({"ok": True, "enabled": enabled, "source": source})
+    frames, fps = follow_frames_config(iid)
+    return web.json_response({"ok": True, "enabled": enabled, "source": source,
+                              "frames": frames, "fps": fps})
 
 
 async def put_vision_follow(request: web.Request) -> web.Response:
-    """PUT /api/app/instances/{id}/vision-follow —— 前端开关（与 agent 工具同一写口）。"""
+    """PUT /api/app/instances/{id}/vision-follow —— 前端开关（与 agent 工具同一写口）。
+
+    body: {enabled, source?, frames?, fps?}——frames/fps 不传不动原值。"""
     from infrastructure.ai.vision_inline import set_follow_mode
 
     data = await request.json()
     iid = request.match_info["instance_id"]
     enabled = bool(data.get("enabled"))
     source = str(data.get("source") or "").strip() or None
-    ok, msg = set_follow_mode(iid, enabled, source)
+    ok, msg = set_follow_mode(iid, enabled, source,
+                              frames=data.get("frames"), fps=data.get("fps"))
     return web.json_response({"ok": ok, "enabled": enabled, "hint": msg},
                              status=200 if ok else 400)
 
@@ -983,7 +991,7 @@ async def get_attachment_raw(request: web.Request) -> web.Response:
     if att is None:
         return web.json_response({"ok": False, "reason": f"附件未登记: {aid[:40]}"}, status=404)
     path = Path(att.local_path)
-    if not path.is_file():
+    if not path.is_file() and not _revive_attachment_copy(att):
         return web.json_response({"ok": False, "reason": "附件文件已不在本地（可能被清理）"}, status=404)
     web.FileResponse(path, headers={
         "Content-Type": att.mime or "application/octet-stream",
@@ -996,6 +1004,38 @@ async def get_attachment_raw(request: web.Request) -> web.Response:
 
 
 _IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+
+
+def _revive_attachment_copy(att) -> bool:
+    """附件副本被回收、原图还在 → 重新拷一份（副本只是缓存，原图才是正文）。
+
+    附件回收（2026-12-24）会把本机产生的画面按保留期清掉；md 内联图登记时
+    source_key 记的就是工作区原图的绝对路径（见 post_attachment_resolve），
+    原图还在就能把副本拷回来——老对话里的图不至于因为副本到期而裂开。
+    只认这一类：路径仍走 _resolve_workspace_image 三关白名单；内容按 sha256
+    对账——原图已经换过的（同名不同图）不复活，宁可 404 也不给错图。
+    用 copyfile 不用 copy2：新副本的修改时间就是「又一次活跃」，回收按它算。
+    """
+    from infrastructure.persistence.instance.attachments import RECLAIMABLE_SOURCES
+
+    if att.source not in RECLAIMABLE_SOURCES:
+        return False
+    key = str(att.source_key or "")
+    if not key.startswith("/"):
+        return False
+    try:
+        target = _resolve_workspace_image(key)
+        if not att.sha256 or _att_sha256(target) != att.sha256:
+            return False
+        dest = Path(att.local_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        import shutil as _sh
+
+        _sh.copyfile(target, dest)
+        return True
+    except Exception:
+        logger.info("attachment revive skipped: id=%s", att.attachment_id[:40])
+        return False
 
 
 def _resolve_workspace_image(path: str) -> Path:

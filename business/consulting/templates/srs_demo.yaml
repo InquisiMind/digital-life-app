@@ -1,7 +1,7 @@
-name: SRS编制demo
+name: SRS编制 v1.0（引擎线）
 group: p1a29ce2fe7d
 watchdog: true
-description: srs-pilot 流水线 demo｜四岗编译：证据抽取→骨架卡点①→整稿→47码质检卡点②，确定性引擎判定。
+description: SRS 编制 v1.0｜引擎线：PM + 证据抽取/骨架架构师/整稿撰稿人/红队审计员。卡点①定骨架、卡点②出整稿、47 码机检判定。仅作历史对照，新项目请用 v2.0。
 roles:
 - def: srs-pm-def
   name: SRS 项目经理
@@ -36,6 +36,8 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
+  - send_chat_message
   - sense_image
   - transcribe_audio
   - terminal
@@ -49,6 +51,8 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
+  - send_chat_message
   - terminal
   - skill_view
   - rest
@@ -60,6 +64,8 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
+  - send_chat_message
   - terminal
   - skill_view
   - rest
@@ -71,6 +77,8 @@ roles:
   - project_file_list
   - project_file_read
   - project_file_write
+  - deliver_to_shared
+  - send_chat_message
   - terminal
   - skill_view
   - rest

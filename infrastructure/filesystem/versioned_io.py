@@ -101,25 +101,6 @@ def _append_meta(d: Path, vid: str, path: Path, note: str) -> None:
                            ensure_ascii=False) + "\n")
 
 
-def _read_meta(d: Path) -> dict:
-    import json
-
-    meta: dict = {}
-    f = _meta_file(d)
-    if not f.exists():
-        return meta
-    try:
-        for line in f.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-                meta[row.get("v", "")] = str(row.get("note") or "")
-            except Exception:  # noqa: BLE001
-                continue
-    except Exception:  # noqa: BLE001
-        return meta
-    return meta
-
-
 def _prune(d: Path) -> None:
     backs = sorted(d.glob("v*.bak"))
     if len(backs) <= _KEEP:

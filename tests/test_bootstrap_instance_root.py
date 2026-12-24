@@ -79,3 +79,19 @@ def test_factory_presets_on_a_fresh_data_root_are_both_listed(fresh_root):
     assert set(group["members"]) == {owner, minion}
     assert seed_factory_presets() is None    # 闩已写：下次启动不重建
     assert _code_root_apps() == before, "出厂预置被建到了引擎代码目录下"
+
+
+def test_owner_preset_persona_is_the_factory_standard(fresh_root):
+    """出厂人设 = zhp 2026-12-24 定的那一版（他改完小满的人设后说「后续都采用我这一版本」）。
+
+    锁四段的标题字：换措辞是产品决定，得连这条测试一起改，不能悄悄退回旧模板。
+    """
+    from infrastructure.bootstrap.instance import OWNER_PRESET_PERSONA, seed_factory_presets
+
+    for section in ("## 唤醒", "## 回应", "## 开口的时候", "## 干活的方式：我是响应者，不是苦工"):
+        assert section in OWNER_PRESET_PERSONA
+
+    seeded = seed_factory_presets()
+    assert seeded
+    written = (fresh_root / "apps" / seeded["owner_iid"] / "persona" / "LIFE_PERSONA.md").read_text(encoding="utf-8")
+    assert written == OWNER_PRESET_PERSONA

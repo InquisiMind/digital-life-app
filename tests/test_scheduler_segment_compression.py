@@ -161,10 +161,14 @@ def test_all_historical_segments_get_representation():
 
 
 def test_chinese_token_estimation_is_calibrated():
-    """A1: 中文 token 估算用 /1.8（旧 /3 会严重低估触发率）。"""
+    """A1: 中文 token 估算用 /1.8（旧 /3 会严重低估触发率）。
+
+    数字跟着阈值走（2026-12-24 阈值 76800 → 180000）：取一段「按 /1.8 该
+    触发、按 /3 不该触发」的正文，锁住「保守口径」这件事本身，别锁死常量。
+    """
     agent = _agent()
     threshold = agent._get_compression_threshold()
-    total_chars = 140_000
+    total_chars = int(threshold * 1.8 * 1.4)   # 按 /1.8 口径比阈值高 40%
     new_est = int(total_chars / 1.8)
     old_est = int(total_chars / 3)
     assert new_est > threshold, "新估算下该触发压缩"

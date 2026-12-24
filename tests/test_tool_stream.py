@@ -485,7 +485,9 @@ def test_sentence_gate_coverage_based():
         sess._on_sentence("喂小满这边打断一下")
         sess._flush_pending(force=True)
         assert mock_emit.call_count == 1
-        assert stopped == [1]
+        # 两次停播：成句时打断门一次，投出时「投出即停」再作废旧内容一次
+        # （2026-12-23 zhp「我说了新的一句话之后，之前投递的内容都不该再播」）
+        assert stopped == [1, 1]
     args, _ = mock_emit.call_args
     assert args[1].endswith("喂小满这边打断一下")  # 声纹不可用=未知说话人 utterance 级前缀
 

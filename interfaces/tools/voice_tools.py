@@ -137,7 +137,7 @@ def _remote_session_control(action: str, params: Dict[str, Any]):
 
 
 def _handle_set_silent_period(args, **kwargs):
-    """进入闲置档（2026-11-02 zhp 设计；12-11 四模式定两档：值守/聆听）。
+    """进入闲置档（2026-11-02 zhp 设计；12-11 四模式定两档：待机/聆听）。
 
     进程内有会话直调；worker 进程内无会话 → HTTP 回环 master
     （2026-11-05 修复跨进程误报"当前没有活跃的语音会话"）。
@@ -149,9 +149,9 @@ def _handle_set_silent_period(args, **kwargs):
         minutes = float(args.get("minutes") or 0)          # 0=无限期
         # keywords 已废除（2026-11-10 zhp：静默唤醒词与实例「唤醒词」合体，
         # 同一词表 perception.wake_words，模型不得自定义）——args 一律忽略。
-        # 档位（2026-12-11 zhp）：缺省值守（本地只听唤醒词，别的话不转写不
+        # 档位（2026-12-11 zhp）：缺省待机（本地只听唤醒词，别的话不转写不
         # 记录），listen=true 聆听（云端转写照常记录）。11-11 曾定「模型进
-        # 的永远是聆听」（当时值守=进去出不来的长期档）；12-11 起值守是缺省
+        # 的永远是聆听」（当时待机=进去出不来的长期档）；12-11 起待机是缺省
         # 闲置档、喊唤醒词即回对话，所以缺省跟着缺省闲置档走。
         persist = not bool(args.get("listen"))
         session = _voice_session()
@@ -174,7 +174,7 @@ def _handle_set_silent_period(args, **kwargs):
         kw = "、".join(keywords) if keywords else "无"
         if persist:
             note = (
-                f"已进入值守（{dur}）：本地只听唤醒词「{kw}」，别的话不转写不记录；"
+                f"已进入待机（{dur}）：本地只听唤醒词「{kw}」，别的话不转写不记录；"
                 f"喊「{kw}」会叫醒我并回到对话。"
             )
         else:
@@ -273,9 +273,9 @@ registry.register(
         "name": "set_silent_period",
         "description": (
             "把语音收音切到闲置档：我不被语音打扰，对方喊唤醒词才叫醒我。"
-            "两个档——缺省是值守：本地只听唤醒词，别的话不转写、不记录；"
+            "两个档——缺省是待机：本地只听唤醒词，别的话不转写、不记录；"
             "listen=true 是聆听：照常转写并记录期间的话，但不叫我。"
-            "对方明确让我先静一静/去值守/别插话时用；对方正在跟我对话、没让我"
+            "对方明确让我先静一静/去待机/别插话时用；对方正在跟我对话、没让我"
             "退时不要用。选定的档会被记住，之后每轮对话闲置都回到这一档；"
             "回对话=对方喊唤醒词，或我调 end_silent_period。"
             "唤醒词由实例配置统一配置，不随本调用变化——需要调整唤醒词请告诉对方"
@@ -292,7 +292,7 @@ registry.register(
                     "type": "boolean",
                     "description": (
                         "true=聆听档：照常转写并记录期间的话，含唤醒词的那句才叫醒我；"
-                        "false 或不填=值守档：本地只听唤醒词，别的话不转写、不记录"
+                        "false 或不填=待机档：本地只听唤醒词，别的话不转写、不记录"
                     ),
                 },
             },
@@ -327,7 +327,7 @@ registry.register(
         "name": "get_silent_log",
         "description": (
             "查看聆听档收集的转写记录（汇总事件里被省略的前序内容在这里；"
-            "值守档不转写，没有记录）。last_n 默认 100 条。"
+            "待机档不转写，没有记录）。last_n 默认 100 条。"
         ),
         "parameters": {
             "type": "object",

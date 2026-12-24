@@ -87,7 +87,7 @@ def test_budget_bypass_does_not_report(alert_db, monkeypatch):
 
 def test_test_run_never_writes_the_real_ledger(tmp_path, monkeypatch):
     """在真机数据根里跑测试（cwd = 真机根）时，假实例的告警不许进真实账本
-    （2026-12-18 17:26：值守三类 16 条上了真机的告警条）。pytest 跑测试时
+    （2026-12-18 17:26：待机三类 16 条上了真机的告警条）。pytest 跑测试时
     自带 PYTEST_CURRENT_TEST，没指定 L4_HOME 就落临时目录。"""
     import os
     import sqlite3

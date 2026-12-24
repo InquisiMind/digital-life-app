@@ -51,7 +51,7 @@ def _db_path() -> Path:
         # 测试进程、又没指定账本位置：落临时目录，绝不写进真实账本。把工作目录
         # 切到真机数据根跑测试时 cwd 就是真机根，假实例（iid-x / test）的告警
         # 会写进真机的 data/alerts.db、上真机的告警条（2026-12-18 17:26 实发：
-        # 值守三类共 16 条，全是测试造的）。
+        # 待机三类共 16 条，全是测试造的）。
         root = Path(tempfile.gettempdir()) / "digital-life-test-alerts"
     else:
         root = Path.cwd().resolve()

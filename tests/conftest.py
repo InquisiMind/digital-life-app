@@ -19,7 +19,7 @@ if sys.platform == "win32":
 
 @pytest.fixture(autouse=True)
 def _pin_standby_detector(monkeypatch):
-    """值守探测器选型钉在 hotword（2026-12-11 四模式）：缺省档 kws 要装唤醒词
+    """待机探测器选型钉在 hotword（2026-12-11 四模式）：缺省档 kws 要装唤醒词
     模型，单测不该依赖跑测试的机器有没有——kws 档的用例自己显式选 kws 并
     打桩构建（tests/test_standby_kws.py）。"""
     monkeypatch.setenv("DIGITAL_LIFE_STANDBY_DETECTOR", "hotword")

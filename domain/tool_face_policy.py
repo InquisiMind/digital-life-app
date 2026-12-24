@@ -61,7 +61,7 @@ DEFAULT_CORE_TOOLS = frozenset(
         # cli_index 进场，不占常驻面）
         # 查资料（2026-12-23 web_search/mcp_ddg_* 退役 → web-search CLI，
         # cli_index 进场；SearXNG 三引擎全哑、ddg 后端活的结论见 ddg_search.py 头注）
-        # 静默值守（62 次）与附件登记（50 次）
+        # 静默待机（62 次）与附件登记（50 次）
         "set_silent_period",
         "register_attachment",
         # 产出与执行（terminal 3245 次=全工具第一，干活的手脚必须常驻——
