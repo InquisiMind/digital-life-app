@@ -29,7 +29,7 @@ delivered；fragment 兜底投出后条目**保留为活动**（delivered 记账
 区间起点变化（ASR 开新句）：旧条目按未投增量去向归位——投讫进滚动账、
 有剩入队（FIFO 顺位），迟到 definite 对它做区间/前缀对账归位确认。
 
-无区间路径（bg=None：本地 ASR / 值守交棒投递）：同一时刻唯一写者，没有
+无区间路径（bg=None：本地 ASR / 待机交棒投递）：同一时刻唯一写者，没有
 "另一份结果来对账"，退化为纯精确前缀（不猜相似度）。
 """
 from __future__ import annotations
@@ -46,15 +46,17 @@ logger = logging.getLogger(__name__)
 class _Entry:
     """队列条目：一句转写（进行中或已定稿）+ 已投记账 + 音频区间身份。"""
 
-    __slots__ = ("text", "confirmed", "delivered", "bg", "ed")
+    __slots__ = ("text", "confirmed", "delivered", "bg", "ed", "gen")
 
     def __init__(self, text: str, confirmed: bool,
-                 bg: int | None = None, ed: int | None = None) -> None:
+                 bg: int | None = None, ed: int | None = None,
+                 gen: int = 0) -> None:
         self.text = text            # 最新全文（partial=句头起算全量；definite=权威）
         self.confirmed = confirmed  # definite 关闭；partial 进行中
         self.delivered = ""         # 已投原文前缀（""=未投过）
         self.bg = bg                # 区间起点（环绝对字节；None=无区间路径）
         self.ed = ed                # 区间终点（环绝对字节）
+        self.gen = gen              # 云端连接代（2026-12-23）：跨代坐标不通用
 
     def overlaps(self, bg: int | None, ed: int | None) -> bool:
         """本条目区间与 [bg, ed) 是否有重叠（任一侧无区间=不判重叠）。"""
@@ -71,7 +73,7 @@ class UtteranceBuffer:
 
     __slots__ = ("_done", "_live", "_delivered_book",
                  "_live_view", "_live_bg", "first_pending_at", "_muted",
-                 "_mute_drop_ed", "_mute_drop_until")
+                 "_mute_drop_ed", "_mute_drop_until", "_gen")
 
     def __init__(self) -> None:
         self._done: deque = deque()            # 待投条目（FIFO，consume 只从这弹）
@@ -83,6 +85,16 @@ class UtteranceBuffer:
         self._muted = False                    # 只读预演的副本：不留 [buf-trace] 痕
         self._mute_drop_ed: int | None = None  # 静音丢弃水位（arm_mute_discard）
         self._mute_drop_until = 0.0            # 水位窗口截止时刻
+        self._gen = 0                          # 云端连接代（重连 +1）
+
+    def set_generation(self, gen: int | None) -> None:
+        """云端换了一条连接（内部重连/换对象）：坐标从 0 重算，旧账的区间不再
+        可比。2026-12-23 zhp「我明显是新说的一句话，不可能会有坐标差」——跨代
+        的两条即使坐标相同也绝不当成同一句。"""
+        if gen is None or gen == self._gen:
+            return
+        self._gen = int(gen)
+        logger.info("[buf-trace] generation -> %s（旧账区间自此不再参与重叠对账）", gen)
 
     # ── 基础 ────────────────────────────────────────────────────────────
     def _trace(self, msg: str, *args: object) -> None:
@@ -104,6 +116,21 @@ class UtteranceBuffer:
                 if n == stripped_len:
                     return i + 1
         return len(text)
+
+    # 两段话「像同一句」的线：服务端小改字/补标点的真实修订落在 0.8 以上
+    # （2026-12-23 拿真机日志量过：哎→买 0.87、补两个字 0.92），完全另一段话
+    # 在 0.3 以下。取 0.6 留足两侧余量。
+    _SAME_UTTERANCE_RATIO = 0.6
+
+    @classmethod
+    def _same_utterance(cls, a: str, b: str) -> bool:
+        """去标点后两段话有多像（0~1）——用来区分「同一句被服务端改写」和
+        「根本是另一段话撞了坐标」。任一为空 → 不判（保守当不同）。"""
+        import difflib
+
+        if not a or not b:
+            return False
+        return difflib.SequenceMatcher(None, a, b).ratio() >= cls._SAME_UTTERANCE_RATIO
 
     def _touch(self) -> None:
         if not self.first_pending_at and self.pending_content():
@@ -195,7 +222,7 @@ class UtteranceBuffer:
         if self._mute_drop_check(bg):
             self._trace(
                 "[buf-trace] partial in=%r bg=%s -> mute-drop（静音前区间）",
-                t[:24], bg,
+                t, bg,
             )
             return
         cur = self._live
@@ -215,11 +242,11 @@ class UtteranceBuffer:
             # 不建活动句（否则后续同区间定稿会把改写内容当"新尾巴"投出去）
             self._trace(
                 "[buf-trace] partial in=%r bg=%s -> interval-drop（已投区间重识别）",
-                t[:24], bg,
+                t, bg,
             )
             return
         if cur is None:
-            cur = _Entry(t, confirmed=False, bg=bg)
+            cur = _Entry(t, confirmed=False, bg=bg, gen=self._gen)
             self._live = cur
         elif bg is not None:
             cur.bg = bg
@@ -272,7 +299,7 @@ class UtteranceBuffer:
         if self._mute_drop_check(bg):
             self._trace(
                 "[buf-trace] definite in=%r bg=%s ed=%s -> mute-drop（静音前区间）",
-                s[:24], bg, ed,
+                s, bg, ed,
             )
             return
         ss = self._strip(s)
@@ -293,6 +320,8 @@ class UtteranceBuffer:
         hit = None
         if bg is not None:
             for e in reversed(self._delivered_book):
+                if getattr(e, "gen", 0) != self._gen:
+                    continue          # 上一代连接的话：坐标不通用，永不判重复
                 if (e.bg is not None and e.bg == bg) or e.overlaps(bg, ed):
                     hit = e
                     break
@@ -302,20 +331,39 @@ class UtteranceBuffer:
                     and (hit.ed is None or (ed is not None and ed > hit.ed))):
                 extra = s[self._offset_of(s, len(_hit_s)):]
                 if self._strip(extra):
-                    self._done.append(_Entry(extra, confirmed=True, bg=bg, ed=ed))
+                    self._done.append(_Entry(extra, confirmed=True, bg=bg, ed=ed, gen=self._gen))
                     if ed is not None and hit.ed is not None:
                         hit.ed = ed
                     self._touch()
                     self._trace(
                         "[buf-trace] definite in=%r -> book-tail-extra（同起点变长）",
-                        s[:24],
+                        s,
                     )
                     return "book-tail-extra"
                 self._touch()
                 return "book-drop"
+            # 坐标撞了、但文字是另一段话 → 不许当成重复丢掉（2026-12-23 zhp「它
+            # 重复个毛啊，一点都没重复」）：坐标只用来「找对照」，是否重复由文字
+            # 定。对照对象=所有与这条区间重叠的已投条目的并集（跨句修订重发的
+            # 真实形状：一条定稿覆盖前面好几句，和并集高度相似 → 丢）；完全另一
+            # 段话相似度很低 → 照常投。重连后云端坐标从 0 重算撞上旧账，就是靠
+            # 这一条救回来。
+            _cov = "".join(
+                self._strip(e.text) for e in self._delivered_book
+                if e.overlaps(bg, ed)
+            )
+            if not self._same_utterance(_cov or _hit_s, ss):
+                self._trace(
+                    "[buf-trace] definite in=%r -> interval-overlap-new（坐标撞了、"
+                    "文字对不上，按新句投）bg=%s ed=%s book_bg=%s book_ed=%s 已投=%r",
+                    s, bg, ed, hit.bg, hit.ed, hit.text,
+                )
+                self._done.append(_Entry(s, confirmed=True, bg=bg, ed=ed, gen=self._gen))
+                self._touch()
+                return "interval-overlap-new"
             self._trace(
                 "[buf-trace] definite in=%r -> interval-drop（与已投区间重叠 "
-                "bg=%s ed=%s book_bg=%s book_ed=%s）", s[:24], bg, ed, hit.bg, hit.ed,
+                "bg=%s ed=%s book_bg=%s book_ed=%s）已投=%r", s, bg, ed, hit.bg, hit.ed, hit.text,
             )
             self._close_live_if_covered(bg, ed)
             self._touch()
@@ -330,7 +378,7 @@ class UtteranceBuffer:
             # 与活动句区间重叠但起点不同（ASR 重切/重发）：丢弃
             self._trace(
                 "[buf-trace] definite in=%r -> interval-drop-active（bg=%s ed=%s "
-                "live_bg=%s live_ed=%s）", s[:24], bg, ed, cur.bg, cur.ed,
+                "live_bg=%s live_ed=%s）活动句=%r", s, bg, ed, cur.bg, cur.ed, cur.text,
             )
             self._touch()
             return
@@ -358,7 +406,7 @@ class UtteranceBuffer:
                         self._done.append(cur) if self._strip(
                             self._entry_pending(cur)) else self._book_append(cur)
                         self._close_live()
-                        self._done.append(_Entry(s, confirmed=True, bg=bg, ed=ed))
+                        self._done.append(_Entry(s, confirmed=True, bg=bg, ed=ed, gen=self._gen))
                         br = "enqueue-overlap-rewrite"
                     else:
                         cur.text = s
@@ -407,7 +455,7 @@ class UtteranceBuffer:
             br = self._reconcile(s, ss, bg, ed)
         self._trace(
             "[buf-trace] definite in=%r bg=%s ed=%s -> %s queue=%r done=%d",
-            s[:24], bg, ed, br, self.pending_preview()[-40:], len(self._done),
+            s, bg, ed, br, self.pending_preview(), len(self._done),
         )
         self._touch()
 
@@ -421,6 +469,7 @@ class UtteranceBuffer:
         drop = [
             e for e in self._done
             if not e.confirmed and not self._strip(e.delivered)
+            and getattr(e, "gen", 0) == self._gen
             and e.bg is not None and bg <= e.bg < ed
         ]
         cur = self._live
@@ -505,7 +554,7 @@ class UtteranceBuffer:
                 e.bg = bg if bg is not None else e.bg
                 e.ed = ed if ed is not None else e.ed
                 if self._strip(extra):
-                    self._done.append(_Entry(extra, confirmed=True, bg=bg, ed=ed))
+                    self._done.append(_Entry(extra, confirmed=True, bg=bg, ed=ed, gen=self._gen))
                     return "confirm-pending-tail"
                 return "confirm-pending-fully-delivered"
         if bg is None and ed is None:
@@ -516,7 +565,7 @@ class UtteranceBuffer:
                 if self._strip(e.delivered or e.text) == ss:
                     return "duplicate-drop"
         # ⑤ 真实新句入队
-        self._done.append(_Entry(s, confirmed=True, bg=bg, ed=ed))
+        self._done.append(_Entry(s, confirmed=True, bg=bg, ed=ed, gen=self._gen))
         return "enqueue"
 
     def _close_live(self) -> None:
@@ -596,6 +645,17 @@ class UtteranceBuffer:
             self._trace("[buf-trace] discard cleared=%d done=0", n)
         self._close_live()
         self.first_pending_at = 0.0
+
+    def pending_bg(self) -> int | None:
+        """在等的这几句里最早一句的区间起点（环绝对字节）；无区间路径=None。
+
+        给「投出去那一刻判是谁」切这段音频、认结果是不是同一句的（2026-12-23
+        草稿路补声纹标注）：起点相同=同一段在等的话。
+        """
+        starts = [e.bg for e in self._done if e.bg is not None]
+        if self._live is not None and self._live_bg is not None:
+            starts.append(self._live_bg)
+        return min(starts) if starts else None
 
     # ── 静音丢弃水位（2026-12-14 zhp 拍板：静音时在途半句直接丢弃）────────
 

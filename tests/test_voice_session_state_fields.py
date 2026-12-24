@@ -1,7 +1,7 @@
 """GET /internal/voice/session_state 的收音态字段（2026-12-23 zhp「假的对话状态」）。
 
 页面刷新/重开窗口后重新接上一个没断的语音会话时，壳对「已在会话中」直接回成功、引擎也
-不再发 silent_enter/hello——页面只能从这个接口问「此刻在不在值守」，所以除了 active 还要
+不再发 silent_enter/hello——页面只能从这个接口问「此刻在不在待机」，所以除了 active 还要
 带回 silent / persist。只读：不许走会话自己的 `_in_silent()`（会把到期的静默期顺手关掉
 并推一条 silent_exit，GET 不该有副作用）。
 """
@@ -44,7 +44,7 @@ async def _get(monkeypatch, session: object, instance: str = "i1") -> dict:
 
 
 @pytest.mark.parametrize(("until", "persist", "want"), [
-    (INF, True, (True, True)),    # 值守：无限期 + persist
+    (INF, True, (True, True)),    # 待机：无限期 + persist
     (INF, False, (True, False)),  # 聆听：无限期、不 persist
     (NOW + 30, False, (True, False)),   # 有限时长：没到期
     (NOW - 1, True, (False, False)),    # 到期了=不在静默期

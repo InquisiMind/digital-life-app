@@ -1216,7 +1216,7 @@ def test_silent_period_lifecycle(cfg, marker):
         assert "触发了结束" not in summary           # 头部触发说明已删（2026-11-03 zhp：与尾部标注重复）
         k = mock_emit.call_args.kwargs
         _ack = k["extra_payload"]["notes"].get("ack", "")
-        assert "叫我做事" in _ack and "不必出声" in _ack      # 条件式 ack（2026-11-03 zhp：
+        assert "叫我做事" in _ack and "不出声" in _ack      # 条件式 ack（2026-11-03 zhp：
         # 叫做事/问题完整→应；仅提到关键词→安静判断；76dd0ec 提示词改第一人称）
         assert not session._in_silent()             # 静默期已结束
         # ④ 结束后恢复正常发射
@@ -1268,7 +1268,7 @@ def test_silent_owner_voice_collects_without_exit(cfg, marker):
 
 
 def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
-    """值守模式本人开口不退静默：与聆听同口径熔断收集（2026-11-12 语义
+    """待机模式本人开口不退静默：与聆听同口径熔断收集（2026-11-12 语义
     统一：静默期收集不分人，退出仅唤醒词/模型开口/手动切换）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
@@ -1278,8 +1278,8 @@ def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
         return_value=74,
     ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
         session._silent_keywords = ["小满"]
-        session.enter_silent_period(minutes=0, reason="值守", persist=True)
-        session._on_sentence("值守期间我说话了。")     # 本人开口：静默期一律收集不退出
+        session.enter_silent_period(minutes=0, reason="待机", persist=True)
+        session._on_sentence("待机期间我说话了。")     # 本人开口：静默期一律收集不退出
         assert mock_emit.call_count == 0             # 不汇总、不退静默
         assert session._in_silent() and session._silent_persist
         # 断句窗走完 → flush → 事件出口熔断收集（转写链路照常）
@@ -1297,7 +1297,7 @@ def test_silent_persist_owner_voice_keeps_collecting(cfg, marker):
 def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog, monkeypatch, tmp_path):
     """模型超过阈值未说话 → _flush_tick 周期检查自动进入（原实现只在用户
     说话投递时顺带查，闲置永不触发="没生效"根因）。
-    2026-12-11 zhp 四模式：对话闲置回「选定的闲置档」，没选过=缺省值守
+    2026-12-11 zhp 四模式：对话闲置回「选定的闲置档」，没选过=缺省待机
     （此前一律回聆听档）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
@@ -1315,7 +1315,7 @@ def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog, monkeypat
     with caplog.at_level(logging.INFO):
         session._flush_tick()
     assert session._in_silent()
-    assert session._silent_persist is True         # 回选定闲置档：缺省值守
+    assert session._silent_persist is True         # 回选定闲置档：缺省待机
     note = [m for m in pushed if isinstance(m, dict) and m.get("type") == "silent_enter"][-1]
     assert "自动静默" in note["note"]              # 前端提示 + 日志观测点（zhp）
     assert "自动静默" in caplog.text
@@ -1323,7 +1323,7 @@ def test_auto_silent_after_timeout_via_flush_tick(cfg, marker, caplog, monkeypat
 
 def test_auto_silent_returns_to_selected_rest_mode(cfg, marker, monkeypatch, tmp_path):
     """人选过聆听 → 对话闲置回聆听（闲置档选一次记住，2026-12-11 zhp）；
-    自动回档不算「选」——不改动记住的那一档（值守→聆听只能人选/模型选）。"""
+    自动回档不算「选」——不改动记住的那一档（待机→聆听只能人选/模型选）。"""
     session = _make_session(cfg, [])
     monkeypatch.setattr(type(session), "_rest_mode_path",
                         lambda self: tmp_path / "voice_rest.json")
@@ -1507,30 +1507,34 @@ def test_chitchat_does_not_interrupt(cfg, marker):
 
 
 def test_partial_tail_rescued_on_final(cfg, marker):
-    """确认句缺席（吵闹环境）新链路（2026-11-02 两原则）：浅停顿 0.9s
-    **不触发投递**（字数远低于分段门槛，静默未到终断窗——"还在说"必须由
-    切点后活跃内容支撑，末尾浅切不投递）；静默涨过终断窗 → 一次终断，
-    ASR 静默 ≥3s 未确认兜底带上 partial 尾巴（终版全文零丢失）。"""
+    """说完了就投 + 尾差对账（2026-12-23 zhp「两件事并行、两个取最大值」；接
+    2026-11-02「末尾浅切不投递」——那条在 12-23 改成：人没声音且云没吐字各满
+    0.5s = 说完了）：停 0.9s → 草稿先投；接着说完 → 静默涨过终断窗 → 只补尾差。
+    两笔合起来全文零丢失，投过的内容绝不重推（队列权威化对账）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._vad = _FakeVAD()
     now = time.time()
     session._vad_speech_started_at = now - 20.0
     session._last_speech_at = now
+    _strip = lambda s: "".join(c for c in s if c not in "，。？！!?；、：: ")
 
     with patch(
         "infrastructure.perception.voice_router.emit_segment_to_instance",
         return_value=31,
     ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
-        # 说一半停 0.9s（换气）——字数不足、静音未过窗 → 不投递
+        # 说一半停 0.9s——人没声音、字没变都满 0.5s → 草稿先投
         session._on_partial("你回的太慢了。")
         session._last_partial_new_at = now - 0.9
         session._last_vad_speech_at = now - 0.9
         session._last_speech_at = now - 0.9
         session._last_asr_activity_at = now - 0.9
+        session._last_text_change_at = now - 0.9
         session._flush_pending(force=False)
-        mock_emit.assert_not_called()
-        # 继续说完（partial 终版）→ 静默涨过终断窗 + ASR 静默 ≥3s → 一次终断
+        assert mock_emit.call_count == 1
+        a1, _k1 = mock_emit.call_args_list[0]
+        assert _strip(a1[1].replace("说话人：", "", 1)) == "你回的太慢了"
+        # 接着说完（partial 终版）→ 静默涨过终断窗 → 只投尾差（已投的头绝不重推）
         session._on_partial("你回的太慢了，我只说了一次啊。")
         # 静默 4.0s：超终断窗(1.6)+未定稿宽限(1.2)=2.8 → 终断（带上尾巴）
         session._last_partial_new_at = now - 4.0
@@ -1538,12 +1542,34 @@ def test_partial_tail_rescued_on_final(cfg, marker):
         session._last_speech_at = now - 4.0
         session._last_asr_activity_at = now - 4.5
         session._flush_pending(force=False)
-        assert mock_emit.call_count == 1
-        a1, k1 = mock_emit.call_args_list[0]
-        _strip = lambda s: "".join(c for c in s if c not in "，。？！!?；、：: ")
-        assert _strip(a1[1].replace("说话人：", "", 1)) == "你回的太慢了我只说了一次啊"
-        assert k1["extra_payload"]["voice_in_progress"] is False   # 终断=说完了
+        assert mock_emit.call_count == 2
+        a2, k2 = mock_emit.call_args_list[1]
+        assert _strip(a2[1].replace("说话人：", "", 1)) == "我只说了一次啊"
+        assert k2["extra_payload"]["voice_in_progress"] is False   # 终断=说完了
         assert session._utterance_open is False
+
+
+def test_cloud_gap_mid_speech_does_not_split(cfg, marker):
+    """人还在说、云有空档：不切（2026-12-23 碎片事故的锁，走真实的成句→出队
+    路径）：VAD 0.2s 前还在响、云 0.9s 没吐新字 → 不投；满 1.5s 云字停兜底才投。"""
+    pushed: list[dict] = []
+    session = _make_session(cfg, pushed)
+    session._vad = _FakeVAD()
+    now = time.time()
+    session._vad_speech_started_at = now - 20.0
+    session._last_speech_at = now
+    with patch(
+        "infrastructure.perception.voice_router.emit_segment_to_instance",
+        return_value=31,
+    ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
+        session._on_partial("我还在一口气往下说呢。")
+        session._last_asr_activity_at = now - 0.9
+        session._last_vad_speech_at = now - 0.2     # VAD：还在说
+        session._flush_pending(force=False)
+        mock_emit.assert_not_called()
+        session._last_asr_activity_at = now - 1.6   # 云字停兜底
+        session._flush_pending(force=False)
+        assert mock_emit.call_count == 1
 
 
 
@@ -1679,7 +1705,8 @@ def test_ack_note_on_name_call(cfg, marker):
     ) as mock_emit, patch.object(web_voice, "is_tts_active", return_value=False):
         session._emit_to_instance("小满，帮我查个东西")
         ep1 = mock_emit.call_args.kwargs["extra_payload"]
-        assert "先自然地应一声" in ep1["notes"].get("ack", "")
+        # 2026-12-23 zhp 减法：ack 只说事实（他在叫我），不再给固定应声话术
+        assert "他在叫我" in ep1["notes"].get("ack", "")
         session._emit_to_instance("今天天气不错啊")
         ep2 = mock_emit.call_args.kwargs["extra_payload"]
         assert ep2["notes"].get("ack", "") == ""
@@ -1888,12 +1915,12 @@ def test_start_session_credential_gate_follows_provider(local_cfg, monkeypatch):
     assert "doubao ASR not configured" in message2
 
 
-# ── 会话启动静默意图（2026-11-09 双勾+自动值守根修） ─────────────────────────
+# ── 会话启动静默意图（2026-11-09 双勾+自动待机根修） ─────────────────────────
 
 
 def test_startup_silent_intent_dialog_overrides_default(vo_state, cfg, monkeypatch):
-    """不变量：握手 mode=dialog → 绝不自动进值守——用户点击是唯一事实源
-    （此前引擎无条件"应用默认静默值守"覆盖点击=zhp"点了对话自动变值守"）。"""
+    """不变量：握手 mode=dialog → 绝不自动进待机——用户点击是唯一事实源
+    （此前引擎无条件"应用默认静默待机"覆盖点击=zhp"点了对话自动变待机"）。"""
     pushed = []
     s = _make_session(cfg, pushed)
     s._doubao_ready = True
@@ -2382,28 +2409,19 @@ def test_buffer_revision_of_delivered_interval_dropped(cfg):
     assert "因为11月份" not in joined
 
 
-# ── 模式提示点名回应动词（2026-12-03 send_message 事故锁形）──────────────
+# ── 模式提示只说场合（2026-12-23 zhp 减法：行为纪律只留 event_types.yaml 一处）──
 
 
-def test_mode_note_names_send_message_with_channel(cfg):
-    """旁听/对话道的模式提示必须点名 send_message 并给通道实值——
-    事故：提示只说"自然回应"，send_message 改名/参数统一后模型纯文本
-    应答（纯文本不合成=静默，浩普喊三声没反应）。"""
+def test_mode_note_states_occasion_only(cfg):
+    """mode 段只说「现在是什么场合」，不再重复「要不要回 / 怎么答」，
+    也不再点名义工具和通道——那些在多处重复且互相打架（12-23 zhp「减法是
+    有章法的」：同一规则只说一遍）。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     note = session._current_mode_note()
-    assert "send_message" in note
-    assert "channel=" in note
-
-
-def test_mode_note_customer_channel_value(cfg):
-    """客户语音会话：提示里的 channel 是会话实值 customer:<id>。"""
-    pushed: list[dict] = []
-    with patch.object(WebVoiceSession, "start", return_value=True):
-        session = WebVoiceSession(
-            "iid-x", config=cfg, push_client=pushed.append, customer="zhp")
-    note = session._current_mode_note()
-    assert 'channel="customer:zhp"' in note
+    assert note.strip()
+    assert "send_message" not in note
+    assert "channel=" not in note
 
 
 def test_wake_gate_ghost_quiet_room_blocked_in_enforce(cfg, monkeypatch):
@@ -2616,7 +2634,7 @@ def test_barge_voiceprint_off_returns_none(cfg, monkeypatch):
 
 
 def test_silent_period_enter_log_carries_the_standby_flavor(cfg, marker, caplog):
-    """进闲置档的日志带档位：persist=True 值守 / False 聆听（判「当时在哪一
+    """进闲置档的日志带档位：persist=True 待机 / False 聆听（判「当时在哪一
     档」靠这一行，行文不动）。"""
     s = _make_session(cfg, [])
     with caplog.at_level(logging.INFO, logger="infrastructure.perception.web_voice"):
@@ -2922,14 +2940,14 @@ def test_discard_settles_ledger(cfg):
 
 
 def test_standby_does_not_feed_cloud_even_if_stream_open(cfg, monkeypatch):
-    """值守期本地优先：云流还开着也不喂云（所有权互斥）。2026-12-11 起本地
-    闸只属值守档（hotword 回退探测器），选型入口是 _standby_detector_ready。"""
+    """待机期本地优先：云流还开着也不喂云（所有权互斥）。2026-12-11 起本地
+    闸只属待机档（hotword 回退探测器），选型入口是 _standby_detector_ready。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._stream = object()            # 云流在位
     session._stream_creating = False
     session._silent_until = float("inf")
-    session._silent_persist = True        # 值守档
+    session._silent_persist = True        # 待机档
     monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: True)
     monkeypatch.setattr(type(session), "_standby_local_gate", lambda self, p, v: None)
     assert session._wake_gate_permits(b"\x01" * 3200, True) is False
@@ -2953,13 +2971,13 @@ def test_listen_mode_feeds_cloud_not_local_detector(cfg, monkeypatch):
 
 
 def test_kick_reopen_blocked_while_standby_local(cfg, monkeypatch):
-    """值守期本地探测器在位 → 不补开云流。"""
+    """待机期本地探测器在位 → 不补开云流。"""
     pushed: list[dict] = []
     session = _make_session(cfg, pushed)
     session._stream = None
     session._stream_creating = False
     session._silent_until = float("inf")
-    session._silent_persist = True        # 值守档
+    session._silent_persist = True        # 待机档
     monkeypatch.setattr(type(session), "_standby_detector_ready", lambda self: True)
     session._reopen_calls = []
     with patch.object(WebVoiceSession, "_reopen_stream",

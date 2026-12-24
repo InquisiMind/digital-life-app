@@ -3,10 +3,10 @@
 zhp：模型 TTS 输出之后理论上应切到对话模式——他此时大概率会回复或
 喊停，都得在对话模式才接得住，不该等人先说话。挂点=壳上报
 tts_playback state=start（壳 1.5.23 起 / 页面同协议）。
-值守（persist）的口径见 voice_settings.AGENT_VOICE_ENTERS_DIALOG：on（缺省，
+待机（persist）的口径见 voice_settings.AGENT_VOICE_ENTERS_DIALOG：on（缺省，
 2026-12-12 zhp「他一说话别人就可能回，那不进对话模式进啥」）时与聆听同规矩，
-起播即进对话；off/shadow（回退档）时模型开口不退值守。on 档的其余行为锁在
-test_standby_kws.py「值守里小满开口」小节。
+起播即进对话；off/shadow（回退档）时模型开口不退待机。on 档的其余行为锁在
+test_standby_kws.py「待机里小满开口」小节。
 
 入口只有 note_browser_playback 一个（2026-12-07 收敛）：此前路由在它
 之外再调一次 note_agent_voice_started，起播/播完都调。发言权模型接管
@@ -70,10 +70,10 @@ def test_playback_end_is_not_agent_voice(tmp_path, monkeypatch):
 
 
 def test_playback_start_enters_dialog_in_standby(tmp_path, monkeypatch):
-    """值守模式模型开口也退静默——缺省档（on，2026-12-12 转正）：两档同一规矩。"""
+    """待机模式模型开口也退静默——缺省档（on，2026-12-12 转正）：两档同一规矩。"""
     monkeypatch.delenv("ASR_AGENT_VOICE_DIALOG", raising=False)
     sess, pushed = _session(tmp_path, monkeypatch)
-    sess.enter_silent_period(minutes=0, reason="值守", persist=True)
+    sess.enter_silent_period(minutes=0, reason="待机", persist=True)
     sess.note_browser_playback(True)
     assert sess._in_silent() is False
     assert [p["trigger"] for p in pushed if p.get("type") == "silent_exit"] == ["模型开口"]
@@ -81,10 +81,10 @@ def test_playback_start_enters_dialog_in_standby(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])
 def test_playback_start_keeps_persist_when_switched_off(tmp_path, monkeypatch, mode):
-    """回退档（AGENT_VOICE_ENTERS_DIALOG=off/shadow）：值守不退。"""
+    """回退档（AGENT_VOICE_ENTERS_DIALOG=off/shadow）：待机不退。"""
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", mode)
     sess, pushed = _session(tmp_path, monkeypatch)
-    sess.enter_silent_period(minutes=0, reason="值守", persist=True)
+    sess.enter_silent_period(minutes=0, reason="待机", persist=True)
     sess.note_browser_playback(True)
     assert sess._in_silent() is True
     assert not any(p.get("type") == "silent_exit" for p in pushed)

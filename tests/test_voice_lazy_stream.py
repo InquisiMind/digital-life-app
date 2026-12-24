@@ -212,10 +212,10 @@ def test_dialog_keep_open_has_a_switch_to_roll_back(cfg, monkeypatch):
 
 
 def test_standby_entry_still_closes_the_stream(cfg):
-    """四档逐档：值守=进档即关（本地只听唤醒词，不上云）——对话档不关流不动这条。"""
+    """四档逐档：待机=进档即关（本地只听唤醒词，不上云）——对话档不关流不动这条。"""
     session, log = _stream_in_dialog(cfg)
     with patch.object(session, "_standby_detector_ready", return_value=True):
-        session.enter_silent_period(minutes=0, reason="测试：进值守", persist=True)
+        session.enter_silent_period(minutes=0, reason="测试：进待机", persist=True)
         assert _wait_idle(session)
     assert ("finish",) in log
     assert session._stream is None

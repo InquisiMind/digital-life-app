@@ -27,6 +27,7 @@ from collections import deque
 from pathlib import Path
 
 from infrastructure.perception.voice.ports import playback_port
+from infrastructure.perception.voice.speech_text import skip_symbols
 
 
 def _report_alert(kind: str, message: str, instance_id: str = "") -> None:
@@ -236,8 +237,10 @@ def _strip_markdown(text: str) -> str:
     # 加粗 **text** / __text__ → text
     text = re.sub(r"\*{2}([^*]+)\*{2}", r"\1", text)
     text = re.sub(r"_{2}([^_]+)_{2}", r"\1", text)
-    # 斜体 *text* / _text_ → text（注意不误伤 * 列表标记）
-    text = re.sub(r"(?<!^)(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", text)
+    # 斜体 *text* / _text_ → text（注意不误伤 * 列表标记）。开头的 * 不能贴着字或
+    # 数字、内侧不能贴空格——否则 2*3*4、2 * 3 * 4 这类乘式会被当成一对斜体吃掉
+    # （2026-12-24 符号对照实测：2 * 3 * 4 被念成「二三四」）。
+    text = re.sub(r"(?<!^)(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)", r"\1", text)
     # 分隔线 --- / === / *** → 删除整行
     text = re.sub(r"^[\s]*[-=\*]{3,}[\s]*$", "", text, flags=re.MULTILINE)
     # 标题 # / ## / ### → 去前缀
@@ -257,16 +260,20 @@ def _strip_markdown(text: str) -> str:
 
 
 def _clean_text_for_tts(text: str) -> str:
-    """清理文本供 TTS 朗读：去 @ 标签、剥 markdown 格式、合并空白。
+    """清理文本供 TTS 朗读：去 @ 标签、剥 markdown 格式、跳过念出来不好听的符号、合并空白。
 
     markdown 格式符号（星号、竖线、井号等）被 TTS 读出来会非常奇怪，
-    必须在送入合成引擎前剥掉，只保留纯文本内容。
+    必须在送入合成引擎前剥掉，只保留纯文本内容。引擎念得难听的其他符号
+    （箭头、贴着字的下划线、英文路径里的斜杠、网址…）在 skip_symbols 里跳过；
+    念得好的原样留，口径见 voice/speech_text.py 模块头。
     """
     # 去 @ 标签
     text = re.sub(r"<at[^>]*>.*?</at>", "", text)
     text = re.sub(r"<at[^>]*/>", "", text)
     # 剥 markdown 格式
     text = _strip_markdown(text)
+    # 跳过引擎念得难听的符号
+    text = skip_symbols(text)
     # 去多余空白
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

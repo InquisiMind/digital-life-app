@@ -65,6 +65,19 @@ def _get_extractor():
 _EMBED_TARGET_RMS = 0.05  # -26dBFS：正常说话电平（采集链无 AGC 时的固定基准）
 _EMBED_MAX_GAIN = 10.0  # 最多抬 +20dB：纯静音放大只抬噪声底，不越此线
 
+# 送进嵌入模型的音频上限（秒，取末尾）——2026-12-24 内存根因收口。
+# onnxruntime 的 CPU arena 按「见过的最大形状」留内存、**永不还**：喂 65 秒的
+# TTS 回声 WAV 进去，进程 footprint 一句就从 1.2G 涨到 1.9G，且之后不再回落
+# （实测：加载 160MB → 2s 220 → 8s 375 → 30s 940 → 60s 1706 → 整块 120s 3336）。
+# 真机 master 常驻 1.5G 的主因就是它（`heap -s` 里 32/64/128/256/512MB 各一块
+# 正是 arena 逐级扩容的台阶）。
+# 8 秒的依据（真机存档 38 句已标注「我」的音频实测）：整句嵌入 vs 末尾 8 秒嵌入
+# 自身 cos 中位 0.964、最差 0.902；对注册中心的相似度无一跨过 0.45 门禁线与
+# 0.60 识别线；而内存平台期从 1.9G+ 降到 ~440MB。
+# 声纹判据只需要音色，8 秒远远够（业界 speaker embedding 用 2~5 秒）。
+_EMBED_MAX_SECONDS = 8.0
+_EMBED_RATE = 16000
+
 
 def _normalize_gain(samples: np.ndarray) -> np.ndarray:
     """增益链不变式（2026-11-12 根修）：声纹身份不得依赖麦克风增益。
@@ -82,13 +95,21 @@ def _normalize_gain(samples: np.ndarray) -> np.ndarray:
 
 
 def embed(pcm_16k_s16le: bytes) -> np.ndarray | None:
-    """提取一段 PCM 的声纹嵌入向量。失败返回 None。"""
+    """提取一段 PCM 的声纹嵌入向量。失败返回 None。
+
+    送模型的音频**只取末尾 `_EMBED_MAX_SECONDS` 秒**（见该常量处的原因）：
+    嵌入只需要音色，而 onnxruntime 的 arena 会按见过的最大形状长期占内存。
+    截断放在这里=所有调用方（注册/实时门/吸锚/TTS 回声档/存档/评估）一处收口。
+    """
     ext = _get_extractor()
     if ext is None:
         return None
     samples = np.frombuffer(pcm_16k_s16le, dtype=np.int16).astype(np.float32) / 32768.0
     if len(samples) < 16000 * 0.5:  # <0.5 秒不足以提取可靠嵌入
         return None
+    cap = int(_EMBED_RATE * _EMBED_MAX_SECONDS)
+    if len(samples) > cap:
+        samples = samples[-cap:]      # 末尾（成句的收尾最像本人在说话）
     samples = _normalize_gain(samples)
     try:
         # sherpa-onnx 2.x 是流式接口（v1 的 ext.extract(samples) 已不存在，

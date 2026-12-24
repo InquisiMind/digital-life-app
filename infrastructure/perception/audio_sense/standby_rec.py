@@ -1,12 +1,12 @@
-"""值守录音（2026-12-19 zhp：「值守要录音，只是不转写而已。触发关键词就转写。
+"""待机录音（2026-12-19 zhp：「待机要录音，只是不转写而已。触发关键词就转写。
 转写的时候，基于前面的 vad 分段还是啥的做分割」）。
 
-值守档（kws）不转写、不上云，此前连音频也不落盘——他说过的话只有成功唤醒
-那一小段被云端转出来，其余全丢：既是「值守也记」的记录缺口（zhp 五条之①），
+待机档（kws）不转写、不上云，此前连音频也不落盘——他说过的话只有成功唤醒
+那一小段被云端转出来，其余全丢：既是「待机也记」的记录缺口（zhp 五条之①），
 也是评检测器的数据盲区（手里只有成功唤醒的幸存者录音）。
 
 StandbyRecorder 只做两件事，转写不归它：
-1. 值守期把 VAD 切出的人声段落盘：apps/<实例>/data/perception/standby_rec/
+1. 待机期把 VAD 切出的人声段落盘：apps/<实例>/data/perception/standby_rec/
    <YYYYMMDD>/<段起点时刻>.wav（16k/mono/s16le，与话语存档同格式）。
    不转写、不上云；按时间自动清（缺省留 12 小时，见下）。
 2. 记段边界（采集环内绝对字节位）：命中回放的起点从「固定回看 2s」换成
@@ -14,13 +14,13 @@ StandbyRecorder 只做两件事，转写不归它：
    仍走采集环（PCM_RING_MAX 120 秒，够），这里只记账、不搬音频。
 
 段规则（与 vad-tl 语末断点同参数）：VAD 人声帧开段；静默满 SEG_QUIET_S 收段；
-小满在响的帧不进段并收掉当前段（防把自己的播报录进去，与值守本地闸同口径）；
+小满在响的帧不进段并收掉当前段（防把自己的播报录进去，与待机本地闸同口径）；
 单段最长 SEG_MAX_S 强制切（VAD 卡死在开也只丢一个 60s 文件）；不足
 MIN_SEG_S 的碎段不落盘（几帧的咔哒声没保留价值，账上也当没这段）。
 
-按时间自动清（2026-12-21 zhp「值守的还是会自动删除的……值守的内容仅仅是一小段
-有用而已」；同日再定「值守态，3个小时吧。这样我开个会，他还能帮我复盘呢」——
-开会正落在值守期，留 3 小时够会中+会后复盘）：超过 KEEP_HOURS（缺省 3 小时，env
+按时间自动清（2026-12-21 zhp「待机的还是会自动删除的……待机的内容仅仅是一小段
+有用而已」；同日再定「待机态，3个小时吧。这样我开个会，他还能帮我复盘呢」——
+开会正落在待机期，留 3 小时够会中+会后复盘）：超过 KEEP_HOURS（缺省 3 小时，env
 DIGITAL_LIFE_STANDBY_REC_KEEP_HOURS 可调，≥1）的 wav 删掉、空日期目录收走；
 最多每 SWEEP_EVERY_S 扫一轮，逐项吞异常。
 绝不抛：录音是旁路，出错只少一段录音，不碰语音链路（调用方另有兜底）。
@@ -43,12 +43,12 @@ SEG_QUIET_S = 0.25      # 收段静默（与 vad-tl 语末断点同窗）
 SEG_MAX_S = 60.0        # 单段强制切
 MIN_SEG_S = 0.3         # 不足不落盘
 RECENT_CLOSED_S = 2.0   # 命中前这么长时间内刚收的段还算「这句话」（检测器晚 0.3~0.6s 响）
-KEEP_HOURS_DEFAULT = 3.0    # 值守录音保留时长（会后复盘够用，zhp 2026-12-21 定）
+KEEP_HOURS_DEFAULT = 3.0    # 待机录音保留时长（会后复盘够用，zhp 2026-12-21 定）
 SWEEP_EVERY_S = 30 * 60     # 清账最多每半小时一轮
 
 
 def keep_hours() -> float:
-    """值守录音保留小时数：env DIGITAL_LIFE_STANDBY_REC_KEEP_HOURS（≥1），缺省 3。"""
+    """待机录音保留小时数：env DIGITAL_LIFE_STANDBY_REC_KEEP_HOURS（≥1），缺省 3。"""
     try:
         return max(1.0, float(os.getenv(
             "DIGITAL_LIFE_STANDBY_REC_KEEP_HOURS", str(KEEP_HOURS_DEFAULT))))
@@ -160,7 +160,7 @@ class StandbyRecorder:
 
         return media_dir(self._iid) / "standby_rec"
 
-    # ── 内部：按时间清旧录音（zhp 2026-12-21：值守录音只一小段有用，留 3 小时够会后复盘）──
+    # ── 内部：按时间清旧录音（zhp 2026-12-21：待机录音只一小段有用，留 3 小时够会后复盘）──
     def _sweep_locked(self, now: float) -> None:
         cutoff = now - keep_hours() * 3600.0
         removed = 0

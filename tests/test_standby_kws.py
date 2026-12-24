@@ -1,23 +1,23 @@
-"""值守关键词检测档（kws，2026-12-11 zhp 四模式）。
+"""待机关键词检测档（kws，2026-12-11 zhp 四模式）。
 
-四模式定共识：对话 / 聆听 / 值守 / 静音。模式层只管「什么情况下投递事件」——
-值守=待机只有本地关键词检测在听，不转写、不上云；检测到关键词才开始转写
+四模式定共识：对话 / 聆听 / 待机 / 静音。模式层只管「什么情况下投递事件」——
+待机=只有本地关键词检测在听，不转写、不上云；检测到关键词才开始转写
 （云端最好的模型），命中后不做二次确认，直接进对话；投出去走快道还是慢道
 归分道（voice_lane），本文件不碰。
 
 锁五件事：
   - 封装层：同一个唤醒词出现两次必须命中两次（旧实现第二次被吞）
   - 选型：缺省 kws；起不来降 hotword 并告警；两档都不行才退回云流
-  - 值守命中链：全帧喂检测 → 命中即切对话态 → 回看补喂云端 → 唤醒句按
+  - 待机命中链：全帧喂检测 → 命中即切对话态 → 回看补喂云端 → 唤醒句按
     对话规则投递（不走静默汇总、不加包裹）；播报期暂停防自唤醒
-  - 进出值守：命中标记复位、检测器复位、云流关掉
-  - 值守里小满开口（2026-12-12 zhp「他一说话别人就可能回」）：与聆听档同一条
+  - 进出待机：命中标记复位、检测器复位、云流关掉
+  - 待机里小满开口（2026-12-12 zhp「他一说话别人就可能回」）：与聆听档同一条
     规矩，起播即进对话、说完闲置回人选的闲置档；开关
     AGENT_VOICE_ENTERS_DIALOG 缺省 on（off/shadow=回退档：旧行为）
-  - 检测器常开与转写核对（2026-12-12 zhp：「它在值守模式就应该检测」「你最好
+  - 检测器常开与转写核对（2026-12-12 zhp：「它在待机模式就应该检测」「你最好
     确实是能够转写出小满之后，你再进行切换」）：小满播报期不暂停（开关
     STANDBY_KWS_ALWAYS_ON）；命中只当疑似，云端转写出名字才进对话，否则回
-    值守不投（开关 STANDBY_KWS_VERIFY）。两个开关缺省 on（2026-12-12 转正）；
+    待机不投（开关 STANDBY_KWS_VERIFY）。两个开关缺省 on（2026-12-12 转正）；
     off=旧行为，各由 env 回退
   - 核对窗的证人资格（2026-12-12 zhp 修复单）：回看补喂的旧音频里没名字的定稿
     不确认也不否决（上一句旧话 1 秒内否决、真名字晚到一行被丢）；名字落在回看
@@ -104,7 +104,7 @@ def cfg(tmp_path, monkeypatch):
 
 
 class _InertRec:
-    """哑值守录音（2026-12-21 段起点线）：不给段起点。本文件多数用例锁的是
+    """哑待机录音（2026-12-21 段起点线）：不给段起点。本文件多数用例锁的是
     「没有段账 → 退固定回看 2s」的老路；段起点行为另有 _SegRec 两条专测。"""
 
     def feed(self, pcm, vad, tts_active, abs_pos):
@@ -128,7 +128,7 @@ class _SegRec:
 
 
 def _standby_session(cfg, pushed, kws: _FakeKws) -> WebVoiceSession:
-    """真实会话进值守（kws 档在位）：VAD 恒判人声、无播报、探测器已探明。"""
+    """真实会话进待机（kws 档在位）：VAD 恒判人声、无播报、探测器已探明。"""
     with patch.object(WebVoiceSession, "start", return_value=True):
         session = WebVoiceSession("iid-x", config=cfg, push_client=pushed.append)
     session._vad.feed = lambda pcm: True
@@ -182,7 +182,7 @@ def _wrapper(results) -> tuple[SherpaOnnxKWS, _Spot]:
 
 def test_kws_wrapper_reports_the_same_keyword_twice():
     """回归锁：命中后流复位，结果清空——同一个唤醒词第二次出现必须再报。
-    旧实现把上次结果一直留着，第二次被「与上次相同」吞掉（值守一晚上只会
+    旧实现把上次结果一直留着，第二次被「与上次相同」吞掉（待机一晚上只会
     醒一次；12-11 用两段真实录音拼接实测：旧 1 中、新 2 中）。"""
     det, spot = _wrapper(["小满", "", "", "小满", ""])
     frame = np.zeros(640, dtype=np.int16)
@@ -335,7 +335,7 @@ def test_build_kws_detector_opens_configured_streams(tmp_path, monkeypatch):
 
 
 def test_detector_default_kws_then_hotword_then_cloud(cfg, monkeypatch):
-    """缺省 kws；构建不起来降 hotword 并告警；两档都不行才让值守退回云流。"""
+    """缺省 kws；构建不起来降 hotword 并告警；两档都不行才让待机退回云流。"""
     monkeypatch.setenv("DIGITAL_LIFE_STANDBY_DETECTOR", "kws")
     kws = _FakeKws()
     built = []
@@ -415,11 +415,11 @@ def test_standby_detector_config_read_failure_falls_back(monkeypatch):
     assert standby_mod.standby_detector("x") == "kws"
 
 
-# ── 值守命中链 ─────────────────────────────────────────────────────────────
+# ── 待机命中链 ─────────────────────────────────────────────────────────────
 
 
 def test_standby_kws_never_opens_cloud_before_hit(cfg):
-    """值守待机：人声帧持续进来也不开云（不转写、不上云），全帧进检测器。"""
+    """待机期：人声帧持续进来也不开云（不转写、不上云），全帧进检测器。"""
     pushed: list = []
     kws = _FakeKws(hit_after=None)
     session = _standby_session(cfg, pushed, kws)
@@ -431,7 +431,7 @@ def test_standby_kws_never_opens_cloud_before_hit(cfg):
     assert session._in_standby() is True
     assert kicks == []
     assert session._stream is None
-    assert session._closed_onset_ring_pos is None   # 值守期断流锚不做账
+    assert session._closed_onset_ring_pos is None   # 待机期断流锚不做账
 
 
 def test_kws_hit_switches_to_dialog_and_replays_wake_utterance(cfg, monkeypatch):
@@ -473,7 +473,7 @@ def test_kws_hit_switches_to_dialog_and_replays_wake_utterance(cfg, monkeypatch)
 
 
 def test_kws_hit_replays_from_the_recorded_segment_start(cfg, monkeypatch):
-    """值守录音记了段账：命中回放从「这句话所在段的起点」起，不再固定回看 2s
+    """待机录音记了段账：命中回放从「这句话所在段的起点」起，不再固定回看 2s
     （zhp 2026-12-19「转写的时候，基于前面的 vad 分段还是啥的做分割」）——
     整句进云端核对，不再只有名字前两秒。"""
     monkeypatch.setenv("ASR_STANDBY_KWS_VERIFY", "off")
@@ -503,7 +503,7 @@ def test_kws_hit_replay_falls_back_when_segment_point_left_the_ring(cfg, monkeyp
 
 
 def test_kws_hit_replays_inside_open_stream_without_reopen(cfg, monkeypatch):
-    """云流恰好在位（进值守时关流在途等）：锁内直接补喂，省一次开流握手；
+    """云流恰好在位（进待机时关流在途等）：锁内直接补喂，省一次开流握手；
     触发命中的那一帧不喂两次。（核对档关着的旧行为）"""
     monkeypatch.setenv("ASR_STANDBY_KWS_VERIFY", "off")
     pushed: list = []
@@ -599,7 +599,7 @@ def test_kws_paused_while_agent_speaks_and_rearms_on_resume(cfg, monkeypatch):
     pushed: list = []
     kws = _FakeKws(hit_after=3)
     session = _standby_session(cfg, pushed, kws)
-    base = kws.rearms                              # 进值守时复位过一次
+    base = kws.rearms                              # 进待机时复位过一次
     monkeypatch.setattr(web_voice, "is_tts_active", lambda iid: True)
     session.feed_pcm(_frame(0))
     session.feed_pcm(_frame(1))
@@ -639,11 +639,11 @@ def test_kws_runtime_error_degrades_to_hotword_and_alerts(cfg, monkeypatch):
     assert session._standby_kind == "hotword" and builds == []
 
 
-# ── 进出值守 ───────────────────────────────────────────────────────────────
+# ── 进出待机 ───────────────────────────────────────────────────────────────
 
 
 def test_enter_standby_resets_hit_and_closes_cloud_stream(cfg):
-    """进值守：命中标记清零、检测器复位、云流异步关掉（不转写不上云）。"""
+    """进待机：命中标记清零、检测器复位、云流异步关掉（不转写不上云）。"""
     pushed: list = []
     kws = _FakeKws()
     with patch.object(WebVoiceSession, "start", return_value=True):
@@ -696,16 +696,16 @@ def test_standby_note_names_the_mode(cfg, monkeypatch):
     session.enter_silent_period(minutes=0, persist=False, reason="人选")
     notes = [m["note"] for m in pushed if m.get("type") == "silent_enter"]
     assert notes == [
-        "🔕 值守开始（人选；本地待机不上云，喊「小满」才进对话）",
+        "🔕 待机开始（人选；本地待机不上云，喊「小满」才进对话）",
         "🔇 聆听开始（人选；照常转写记录，喊「小满」才进对话）",
     ]
     assert [m["persist"] for m in pushed if m.get("type") == "silent_enter"] == [True, False]
 
 
-# ── 值守里小满开口（2026-12-12 zhp：「他一说话别人就可能回，那不进对话模式
+# ── 待机里小满开口（2026-12-12 zhp：「他一说话别人就可能回，那不进对话模式
 # 进啥」）：与聆听档同一条规矩，起播即进对话 ────────────────────────────────
 #
-# 实锤：2026-12-12 01:32:37 zhp 切值守，9 秒后小满开口说了 72 秒——值守不退，
+# 实锤：2026-12-12 01:32:37 zhp 切待机，9 秒后小满开口说了 72 秒——待机不退，
 # 本地检测器又按防自唤醒暂停、云端转写进档即关，这 60 多秒怎么喊都没反应。
 # 开关 voice_settings.AGENT_VOICE_ENTERS_DIALOG：on=进对话（缺省，2026-12-12
 # 转正）/ off=旧行为 / shadow=旧行为+留痕（两个都是回退档）。
@@ -729,7 +729,7 @@ def _shadow_lines(caplog) -> list[str]:
 
 
 def test_standby_agent_voice_default_is_on(cfg, monkeypatch, caplog):
-    """缺省 on（2026-12-12 转正）：值守里小满一开口就进对话，不留影子痕。"""
+    """缺省 on（2026-12-12 转正）：待机里小满一开口就进对话，不留影子痕。"""
     import logging
     monkeypatch.delenv("ASR_AGENT_VOICE_DIALOG", raising=False)
     assert voice_settings.AGENT_VOICE_ENTERS_DIALOG == "on"
@@ -744,7 +744,7 @@ def test_standby_agent_voice_default_is_on(cfg, monkeypatch, caplog):
 
 
 def test_standby_agent_voice_shadow_keeps_old_behavior_with_trace(cfg, monkeypatch, caplog):
-    """回退档 shadow：值守里小满开口仍是旧行为（不退），只多留痕。"""
+    """回退档 shadow：待机里小满开口仍是旧行为（不退），只多留痕。"""
     import logging
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "shadow")
     pushed: list = []
@@ -774,7 +774,7 @@ def test_standby_agent_voice_off_is_the_old_behavior(cfg, monkeypatch, caplog):
 
 
 def test_standby_agent_voice_enters_dialog_when_on(cfg, monkeypatch):
-    """开：值守里小满一开口就进对话（trigger=模型开口），之后按对话规矩走——
+    """开：待机里小满一开口就进对话（trigger=模型开口），之后按对话规矩走——
     本地检测器不再吃帧，人一出声就照常请求云端转写（能插话）。"""
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "on")
     pushed: list = []
@@ -793,24 +793,24 @@ def test_standby_agent_voice_enters_dialog_when_on(cfg, monkeypatch):
 
 
 def test_standby_agent_voice_returns_to_selected_standby_when_idle(cfg, monkeypatch):
-    """开：进对话不改「人选的闲置档」——小满说完、闲置到点，回值守重新上岗。"""
+    """开：进对话不改「人选的闲置档」——小满说完、闲置到点，回待机重新上岗。"""
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "on")
     kws = _FakeKws()
     session = _standby_session(cfg, [], kws)
     _floor_armed(session)
     _agent_utterance(session)
-    assert session._rest_persist_now() is True      # 选定的还是值守
+    assert session._rest_persist_now() is True      # 选定的还是待机
     session._last_agent_spoke_at = 0.0
     session._voice_epoch_at = 0.0
     session._dialogue_entered_at = time.time() - voice_settings.SILENT_AUTO_S - 1
     session._maybe_auto_silent()
     assert session._in_standby() is True
-    assert kws.rearms >= 2                          # 回值守：检测器复位重新上岗
+    assert kws.rearms >= 2                          # 回待机：检测器复位重新上岗
 
 
 def test_standby_agent_voice_same_utterance_tail_stays_standby(cfg, monkeypatch):
-    """开：12-07 那条口径对值守同样成立——同一条发言里后面的段不算开口（发言权
-    本来就在小满手里）：小满说着说着档位切到值守，这条发言的尾巴照播、不退。"""
+    """开：12-07 那条口径对待机同样成立——同一条发言里后面的段不算开口（发言权
+    本来就在小满手里）：小满说着说着档位切到待机，这条发言的尾巴照播、不退。"""
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "on")
     pushed: list = []
     session = _standby_session(cfg, pushed, _FakeKws())
@@ -818,7 +818,7 @@ def test_standby_agent_voice_same_utterance_tail_stays_standby(cfg, monkeypatch)
     session.end_silent_period(trigger="x")
     _agent_utterance(session)                          # 第一段在播：发言权到小满
     assert session.push_tts_audio(b"w", "你再想想", 1) is True   # 尾巴进待播队列
-    session.enter_silent_period(minutes=0, persist=True)   # 小满在说话时档位切到值守
+    session.enter_silent_period(minutes=0, persist=True)   # 小满在说话时档位切到待机
     session.note_browser_playback(False)               # 第一段播完（还有待播：不换人）
     assert session._core.holder is Holder.AGENT
     session.note_browser_playback(True)                # 尾巴起播：不算开口
@@ -840,9 +840,9 @@ def test_standby_agent_voice_listen_mode_unaffected(cfg, monkeypatch):
     assert [m["trigger"] for m in pushed if m.get("type") == "silent_exit"] == ["模型开口"]
 
 
-# ── 值守检测器常开（2026-12-12 zhp：「本地检测器只跟它的状态有关系，它在值守
+# ── 待机检测器常开（2026-12-12 zhp：「本地检测器只跟它的状态有关系，它在待机
 # 模式就应该检测」）：小满播报期不再暂停 ──────────────────────────────────────
-# 实锤：12-12 01:32 切值守 9 秒后小满开口说了 72 秒，检测器按防自唤醒全程暂停、
+# 实锤：12-12 01:32 切待机 9 秒后小满开口说了 72 秒，检测器按防自唤醒全程暂停、
 # 云端转写进档即关，三阵喊声（麦克风峰值 0.70）零命中。开关
 # voice_settings.STANDBY_KWS_ALWAYS_ON：on=常开（缺省，2026-12-12 转正）/ off=旧行为。
 
@@ -879,7 +879,7 @@ def test_kws_always_on_hit_during_playback_still_wakes(cfg, monkeypatch):
 # ── 命中后的转写核对（2026-12-12 zhp：「你最好确实是能够转写出小满之后，你再
 # 进行切换」）─────────────────────────────────────────────────────────────────
 # 检测器只负责「好像有人叫」：听到就开云端转写这句，转写里出现名字（原字或
-# 完全同音）才进对话；那句话说完了也没出现=没被叫，不投、回值守；云端始终
+# 完全同音）才进对话；那句话说完了也没出现=没被叫，不投、回待机；云端始终
 # 没到过位=按命中放行。实锤：上线以来 13 次命中 5 次听错（近音「小马/小班」，
 # 还有连近似音都没有的），命中即进对话让那些话全投了进去（12-12 09:35 一次
 # 误触，之后 3 分钟里 7 句话全成了事件）。开关 voice_settings.STANDBY_KWS_VERIFY：
@@ -887,7 +887,7 @@ def test_kws_always_on_hit_during_playback_still_wakes(cfg, monkeypatch):
 
 
 def _verify_session(cfg, pushed, kws, monkeypatch) -> WebVoiceSession:
-    """核对档开着的值守会话（唤醒词=小满）。"""
+    """核对档开着的待机会话（唤醒词=小满）。"""
     monkeypatch.setenv("ASR_STANDBY_KWS_VERIFY", "on")
     session = _standby_session(cfg, pushed, kws)
     session._silent_keywords = ["小满"]
@@ -930,7 +930,7 @@ def test_kws_verify_defaults_are_on(monkeypatch):
 
 
 def test_kws_verify_hit_opens_cloud_but_stays_standby(cfg, monkeypatch):
-    """开：命中只当疑似——请求开云端转写、回看起点照旧，档位留在值守。"""
+    """开：命中只当疑似——请求开云端转写、回看起点照旧，档位留在待机。"""
     pushed: list = []
     hit_frame = 300
     kws = _FakeKws(hit_after=hit_frame + 1)
@@ -945,7 +945,7 @@ def test_kws_verify_hit_opens_cloud_but_stays_standby(cfg, monkeypatch):
     for i in range(hit_frame + 1, hit_frame + 4):         # 核对期：检测器不吃帧
         session.feed_pcm(_frame(i))
     assert kws.fed == hit_frame + 1
-    # 帧放行去云端（不经糊声门）；值守期不做闲置关流（核对窗自己收口）
+    # 帧放行去云端（不经糊声门）；待机期不做闲置关流（核对窗自己收口）
     with patch.object(session, "_kick_idle_close",
                       lambda: (_ for _ in ()).throw(AssertionError("核对期不该闲置关流"))):
         session._stream = _FakeCloud()
@@ -956,7 +956,7 @@ def test_kws_verify_hit_opens_cloud_but_stays_standby(cfg, monkeypatch):
 
 def test_kws_verify_replays_lookback_and_feeds_live_frames(cfg, monkeypatch):
     """开：云流就绪后从「回看起点 - 通用余量」起整段补喂，之后活帧照常进云；
-    全程档位仍是值守——名字转写出来之前不进对话。"""
+    全程档位仍是待机——名字转写出来之前不进对话。"""
     pushed: list = []
     hit_frame = 300
     kws = _FakeKws(hit_after=hit_frame + 1)
@@ -1027,7 +1027,7 @@ def test_kws_verify_confirms_on_definite(cfg, monkeypatch):
 
 def test_kws_verify_rejects_nameless_sentence_and_stays_standby(cfg, monkeypatch):
     """开：那句话说完了也没转写出名字=没被叫——不投、不进背景账、关云流、
-    检测器复位、继续值守。12-12 09:35 的误触（之后 3 分钟 7 句话全成了事件）
+    检测器复位、继续待机。12-12 09:35 的误触（之后 3 分钟 7 句话全成了事件）
     到这里为止。"""
     pushed: list = []
     emitted: list = []
@@ -1045,7 +1045,7 @@ def test_kws_verify_rejects_nameless_sentence_and_stays_standby(cfg, monkeypatch
         session._on_sentence("你把门关一下。")
         assert session._in_standby() is True and session._kws_verify_at == 0
         session._flush_pending(force=True)                 # 队列里没有东西可投
-        # 关流在途旧流又吐出一条：值守里回来的一律吞掉——「小马」在聆听那套
+        # 关流在途旧流又吐出一条：待机里回来的一律吞掉——「小马」在聆听那套
         # 宽松哨兵里算命中，不吞的话否决就白做了
         session._on_sentence("小马你过来。")
         session._flush_pending(force=True)
@@ -1054,7 +1054,7 @@ def test_kws_verify_rejects_nameless_sentence_and_stays_standby(cfg, monkeypatch
     assert closes == [1]
     assert kws.rearms == base + 1
     assert session._kws_woke is False
-    # 之后还是值守规矩：帧不开云（云流摘掉之后）
+    # 之后还是待机规矩：帧不开云（云流摘掉之后）
     session._stream = None
     kicks: list = []
     with patch.object(session, "_kick_reopen", lambda: kicks.append(1)):
@@ -1098,7 +1098,7 @@ def test_kws_verify_empty_result_is_not_evidence(cfg, monkeypatch):
 
 def test_kws_verify_long_nameless_speech_rejected_at_deadline(cfg, monkeypatch):
     """开：一句很长的话里一直没名字（12-12 02:28 那句说了 20 秒）——核对窗到点
-    收口：云端到过位=没听到名字，回值守，这期间一个字不投。"""
+    收口：云端到过位=没听到名字，回待机，这期间一个字不投。"""
     pushed: list = []
     emitted: list = []
     kws = _FakeKws(hit_after=20)
@@ -1231,7 +1231,7 @@ def test_kws_verify_name_inside_replay_still_confirms(cfg, monkeypatch):
 
 
 def test_kws_verify_new_nameless_speech_after_hit_rejects_at_once(cfg, monkeypatch):
-    """回看段的旧句不算证据；命中之后新说的话说完了还没名字=没被叫，当场回值守
+    """回看段的旧句不算证据；命中之后新说的话说完了还没名字=没被叫，当场回待机
     （守卫还在：检测器听错之后对方接着说别的，照旧拦，不等到点）。"""
     pushed: list = []
     emitted: list = []
@@ -1255,7 +1255,7 @@ def test_kws_verify_new_nameless_speech_after_hit_rejects_at_once(cfg, monkeypat
 
 def test_kws_verify_replay_only_then_silence_rejected_at_deadline(cfg, monkeypatch):
     """回放段不能立刻否决，但不是免死金牌：检测器听错的那句就在回看段里（转写
-    没名字），之后没人再说话——云流在位、到点照样回值守。这次修复不放误触回来。"""
+    没名字），之后没人再说话——云流在位、到点照样回待机。这次修复不放误触回来。"""
     pushed: list = []
     emitted: list = []
     kws = _FakeKws(hit_after=301)
@@ -1344,7 +1344,7 @@ class _FakeKwsOnDemand(_FakeKws):
 
 
 def _rejected_session(cfg, monkeypatch, pushed: list):
-    """核对被否决过一次的值守会话（11:39:56 那类：触发句说完了也没名字）。"""
+    """核对被否决过一次的待机会话（11:39:56 那类：触发句说完了也没名字）。"""
     kws = _FakeKwsOnDemand(hit_after=20)
     session = _verify_session(cfg, pushed, kws, monkeypatch)
     _feed_until_hit(session, 20)

@@ -701,12 +701,12 @@ def test_floor_blocked_start_is_not_agent_voice(cfg, stops):
 
 
 def test_floor_persist_silence_exits_on_new_reply(cfg, stops):
-    """值守（persist）：小满新回复起播也进对话（2026-12-12 zhp：「他一说话别人就可能
-    回，那不进对话模式进啥」）。此前「应完继续值守是值守的定义」的旧口径退役——
-    它让值守里小满说话的整段时间没有耳朵。闲置后由 _maybe_auto_silent 回值守。"""
+    """待机（persist）：小满新回复起播也进对话（2026-12-12 zhp：「他一说话别人就可能
+    回，那不进对话模式进啥」）。此前「应完继续待机是待机的定义」的旧口径退役——
+    它让待机里小满说话的整段时间没有耳朵。闲置后由 _maybe_auto_silent 回待机。"""
     pushed: list[dict] = []
     s = _make(cfg, pushed)
-    s.enter_silent_period(minutes=0, reason="值守", persist=True)
+    s.enter_silent_period(minutes=0, reason="待机", persist=True)
     assert s.push_tts_audio(b"w", "提醒你一下", 0) is True
     s.note_browser_playback(True)
     assert s._in_silent() is False
@@ -714,11 +714,11 @@ def test_floor_persist_silence_exits_on_new_reply(cfg, stops):
 
 
 def test_floor_persist_silence_survives_new_reply_when_switched_off(cfg, stops, monkeypatch):
-    """回退档（AGENT_VOICE_ENTERS_DIALOG=off）：值守（persist）小满开口也不退。"""
+    """回退档（AGENT_VOICE_ENTERS_DIALOG=off）：待机（persist）小满开口也不退。"""
     monkeypatch.setenv("ASR_AGENT_VOICE_DIALOG", "off")
     pushed: list[dict] = []
     s = _make(cfg, pushed)
-    s.enter_silent_period(minutes=0, reason="值守", persist=True)
+    s.enter_silent_period(minutes=0, reason="待机", persist=True)
     assert s.push_tts_audio(b"w", "提醒你一下", 0) is True
     s.note_browser_playback(True)
     s.note_browser_playback(False)

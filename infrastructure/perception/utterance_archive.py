@@ -5,11 +5,20 @@
 是谁说的」时，线上每句的音频说完就扔（只有旧声纹分支才攒，真机声纹是关的），
 想回头听、想改了代码重算都没料。这里自己攒自己存，不动声纹分支。
 
-落在 apps/<实例>/data/perception/utterance_archive/，**永不自动删**：
+落在 apps/<实例>/data/perception/utterance_archive/：
   audio/<行号>.wav   这一句的 16k/16bit/单声道音频（行号 = 对话账本行 id）
   index.jsonl        每句一行：行号、时间、文字、线上给的说话人、时长、音量、质量档
-  labels.json        人工标注，按行号存：me / mixed / other
+  labels.json        人工标注，按行号存：me / mixed / other（或注册成员名）
   reports/latest.txt 最近一次自动算的成绩单（只给人看，不改线上任何判断）
+
+保留期（2026-12-24 zhp 定，此前是 2026-12-17 的「永不自动删」）：音频文件
+按标注分流——人工标注过的行**永留**（说话人标注建的声纹注册表每轮重算时
+就是回来读这些已标注行的音频当参考样本，注册表本身不存音频副本也不存路
+径，所以「被当作运算样本引用的」⊆「标注过的」，按标注保护 = 多保护一层）；
+没标注过的音频 1 天后删（env UTTERANCE_AUDIO_RETENTION_DAYS 可调，由
+scheduler/retention_gc 定时清，口径在本模块 prune_archive_audio）。文字
+记录、标注记录、成绩单（index.jsonl、labels.json、reports/）**永不自动
+删**——对话记录本身是产品。
 
 开关：系统设置 → 语音「话语存档（标注用）」，落 config/local.yaml 的
 perception.stream_asr.archive，默认关。关着时不存音频，标注照样能存（只是没料可算）。
@@ -22,6 +31,7 @@ import json
 import logging
 import math
 import os
+import stat
 import threading
 import time
 import wave
@@ -194,6 +204,69 @@ def load_index(instance_id: str) -> dict[int, dict[str, Any]]:
     except Exception:
         logger.warning("utterance index unreadable: %s", path, exc_info=True)
     return out
+
+
+# ── 保留期（只清未标注的音频）─────────────────────────────────────────
+
+def prune_archive_audio(base: Path, *, max_age_s: float,
+                        now: float | None = None,
+                        min_age_s: float = 60) -> tuple[int, int, int] | None:
+    """按保留期清 audio/ 里不受保护的音频，返回 (删除份数, 释放字节, 受保护份数)。
+
+    保护集 = labels.json 里有人工标注的行号（读法与 labels_for 同源）。说话人
+    标注的参考样本就是「已标注行」的 audio/<行号>.wav，按标注保护必把运算样本
+    全盖住。labels.json 读出来是坏的 → 返回 None、整个实例本轮跳过：宁可这一
+    轮不删，也别在人还在修标注文件时把可能要恢复的参考集误删（下轮再试）。
+    只认 audio/ 直层的 <纯数字>.wav（capture 写的名字）和 capture 落了一半的
+    <纯数字>.<pid>.tmp，其余名字一律不碰；不递归、不碰 audio/ 之外的任何东西。
+
+    时间判定用文件 mtime：capture 一次写入、落盘即定，与 index.jsonl 的 ts 是
+    同一刻；比解析索引稳，也兜得住「wav 写了但索引行没写上」的残句。
+    min_age_s 是保险丝：新落盘的绝不碰，时钟略歪也不误删。删失败的留着下轮
+    再试。绝不抛。
+    """
+    audio = base / "audio"
+    labels, broken = _read_labels_file(base / "labels.json")
+    if broken:
+        logger.warning("utterance prune skip: labels unreadable: %s", base)
+        return None
+    protected = set(labels)   # 键 = 行号的十进制字符串（与 wav 文件名主干同形）
+    now_ts = time.time() if now is None else now
+    removed = freed = kept = 0
+    try:
+        entries = sorted(audio.iterdir())
+    except FileNotFoundError:
+        return 0, 0, 0   # 没存过音频：常态
+    except OSError:
+        logger.warning("utterance prune: audio dir unreadable: %s", audio, exc_info=True)
+        return 0, 0, 0
+    for p in entries:
+        name = p.name
+        stem = name[:-4]   # 去掉 ".wav" / ".tmp" 的主干
+        parts = stem.split(".")
+        is_row_wav = name.endswith(".wav") and stem.isdigit()
+        is_capture_tmp = (name.endswith(".tmp") and len(parts) == 2
+                          and all(x.isdigit() for x in parts))   # <行号>.<pid>.tmp
+        if not is_row_wav and not is_capture_tmp:
+            continue   # 不认识的名字（备份、别的工具放的）一律不动
+        try:
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            age = now_ts - st.st_mtime
+            if age < max_age_s or age < min_age_s:
+                continue
+            if is_row_wav and stem in protected:
+                kept += 1
+                continue
+            size = st.st_size
+            p.unlink()
+        except OSError:
+            logger.warning("utterance prune failed: %s", p, exc_info=True)
+            continue
+        removed += 1
+        freed += size
+    return removed, freed, kept
 
 
 # ── 标注 ──────────────────────────────────────────────────────────────

@@ -229,8 +229,8 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
 
     # 线程化（2026-11-07 死锁修复配套）：start_session 含旧会话 flush/豆包
     # 连接，可秒级阻塞——此前同步跑在事件循环上，卡一次全引擎 HTTP/WS 全停。
-    # mode=前端收音意图随握手走（2026-11-09 双勾+自动值守根修）：dialog=
-    # 点对话绝不进值守；缺省（旧页面/控制台）→ 引擎侧 11-06 默认值守。
+    # mode=前端收音意图随握手走（2026-11-09 双勾+自动待机根修）：dialog=
+    # 点对话绝不进待机；缺省（旧页面/控制台）→ 引擎侧 11-06 默认待机。
     _mode = (request.query.get("mode") or "").strip().lower()
     _silent_intent = _mode if _mode in ("dialog", "silent", "persist") else None
     # customer=<cid>（2026-11-16 外部业务语音）：客户页语音会话——语音挂到
@@ -367,7 +367,7 @@ async def _handle_voice_settings(request: web.Request) -> web.Response:
 
 
 def _silent_state_now(session: object, now: float | None = None) -> tuple[bool, bool]:
-    """此刻的收音态（只读）：(在不在静默期, 是不是值守)。
+    """此刻的收音态（只读）：(在不在静默期, 是不是待机)。
 
     会话的 `_silent_until`：inf=无限期，>0=到期时刻，0=不在静默期。这里按时间算、
     不走会话自己的 `_in_silent()`——那个会把到期的静默期顺手关掉并推一条
@@ -389,8 +389,8 @@ async def _handle_voice_session_state(request: web.Request) -> web.Response:
 
     收音态（2026-12-23 zhp「重启后显示对话、但说不了话——假的对话状态」）：
     页面刷新/重开窗口后重新接上一个没断的会话，壳对「已在会话中」直接回成功、
-    引擎也不再发 silent_enter/hello，页面只能到这里问「此刻在不在值守」。
-    silent=在静默期（值守或聆听），persist=值守；不在会话里两个都是 false。
+    引擎也不再发 silent_enter/hello，页面只能到这里问「此刻在不在待机」。
+    silent=在静默期（待机或聆听），persist=待机；不在会话里两个都是 false。
     """
     from infrastructure.perception.web_voice import get_web_voice_hub
 
@@ -1047,7 +1047,7 @@ async def _handle_voice_session_control(request: web.Request) -> web.Response:
                 # keywords 已废除（2026-11-10 zhp：唤醒词与实例「唤醒词」合体
                 # =perception.wake_words），params 里的 keywords 一律忽略
                 reason=str(params.get("reason") or "模型设置"),
-                persist=bool(params.get("persist")),                # 值守模式（2026-11-05 zhp）
+                persist=bool(params.get("persist")),                # 待机模式（2026-11-05 zhp）
                 # 走这个口的都是显式选择（页面菜单 / 模型工具）：记住为选定
                 # 闲置档，之后对话闲置回这一档（2026-12-11 zhp 四模式）
                 rest=bool(params.get("persist")),

@@ -31,6 +31,7 @@ _WINDOW = (
 class _Buf:
     def __init__(self, text: str):
         self._text = text
+        self.first_pending_at = 0.0     # 这段话从何时开始在等（投出那行「待投」读它；真缓冲出队时清零）
 
     def pending_content(self) -> bool:
         return bool(self._text)

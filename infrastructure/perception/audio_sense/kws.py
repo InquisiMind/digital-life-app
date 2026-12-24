@@ -156,7 +156,7 @@ class SherpaOnnxKWS:
         if not result:
             # 流已清空（命中后的 reset_stream 生效）：上次命中的词随之作废。
             # 此前只在命中时记、从不清——同一个唤醒词第二次出现会被「与上次
-            # 结果相同」吞掉（2026-12-11 复核发现；值守一晚上只会醒一次）。
+            # 结果相同」吞掉（2026-12-11 复核发现；待机一晚上只会醒一次）。
             return stream, None, ""
         if result == last:
             return stream, None, last   # 同一次命中的结果在后续帧重复报出（流没复位干净）

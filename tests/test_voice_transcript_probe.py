@@ -139,3 +139,21 @@ def test_probe_copy_failure_falls_back_to_accepted(monkeypatch, exc):
     _delivered(buf, "好的没问题", B0, E0)
     assert buf.accepts_sentence("好的没问题", B0, E0) is True
     assert buf.accepts_partial("好的没问题", bg=B0) is True
+
+
+def test_a_rewritten_sentence_is_still_dropped_after_delivery():
+    """投出后服务端小改字重发（哎→买 这一案）仍是同一句 → 照旧整条丢，不二投。"""
+    buf = UtteranceBuffer()
+    _delivered(buf, "哎，小满，现在几点了？", B0, E0)
+    assert buf.accepts_sentence("买小满，现在几点了？", B0, E0) is False
+    buf.feed_sentence("买小满，现在几点了？", bg=B0, ed=E0)
+    assert buf.consume() == ""
+
+
+def test_another_sentence_on_a_reused_coordinate_is_delivered():
+    """坐标撞了、但根本是另一段话（重连后云端坐标从 0 重算）→ 必须照常投，
+    不许当成重复吞掉（2026-12-23 zhp「它重复个毛啊，一点都没重复」）。"""
+    buf = UtteranceBuffer()
+    _delivered(buf, "帮我看一下今天的行情怎么样", B0, E0)
+    buf.feed_sentence("那个事儿你后来到底办没办成", bg=B0, ed=E0)
+    assert "办没办成" in buf.consume()

@@ -107,14 +107,25 @@ def compose_wake_summary(entries: list[tuple[float, str]], trigger_sentence: str
 
 
 def auto_silence_due(*, now: float, last_agent_spoke_at: float, voice_epoch_at: float,
-                     dialogue_entered_at: float, threshold_s: float) -> bool:
+                     dialogue_entered_at: float, threshold_s: float,
+                     member_spoke_at: float | None = None) -> bool:
     """自动静默看门狗的判据：本轮对话里，模型是不是已超阈值没出声。
 
-    计时基准=max(模型开口锚, 零活动纪元兜底, 本轮对话起点)——本人说话不续窗
-    （2026-11-14 zhp 澄清：实案是媒体解说声过声纹门被当人说话，锚被连续
-    刷新令静默永不触发）。
+    计时基准=max(模型开口锚, 零活动纪元兜底, 本轮对话起点)。
+
+    「谁说话都算」的对话活动锚不进基准（2026-11-14 zhp 澄清：实案是媒体解说声
+    过声纹门被当人说话，锚被连续刷新令静默永不触发）——那时分不清是谁在说。
+
+    member_spoke_at（2026-12-24 zhp「之前是因为识别不出我还是背景音，所以才
+    这样了。但如果能识别出来的人，等于已注册声纹人，那就没问题了」）：说话人
+    标注在管「是谁」时，传「上一次认出注册成员说话」的时刻，也进基准——认出
+    的人在说话，就不是「没有值得听的」。认不出的（别人 / 杂音 / 判不了）不会有
+    新时刻传进来，照旧不续窗。声纹没在管「是谁」传 None，判据同 2026-11-14。
     """
-    return now - max(last_agent_spoke_at, voice_epoch_at, dialogue_entered_at) >= threshold_s
+    latest = max(last_agent_spoke_at, voice_epoch_at, dialogue_entered_at)
+    if member_spoke_at is not None:
+        latest = max(latest, member_spoke_at)
+    return now - latest >= threshold_s
 
 
 def dialog_warm(*, now: float, last_agent_spoke_at: float, last_fast_lane_at: float,

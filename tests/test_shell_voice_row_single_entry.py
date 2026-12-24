@@ -213,7 +213,7 @@ def test_reattach_restores_listening_mode():
     """页面重新接上一个已在跑的会话（壳对「已在会话中」直接回成功，引擎不再发
     silent_enter/hello）：收音态必须跟着会话走——引擎实况给了 silent/persist 以它为准，
     没给（旧引擎）就把这次开会的意图补上。2026-12-23 zhp「显示对话但说不了话——假的
-    对话状态」：页面刷新后引擎在值守、页面显示对话，说的话不转写。"""
+    对话状态」：页面刷新后引擎在待机、页面显示对话，说的话不转写。"""
     html = _html()
     fn = _fn_block(html, "function reattachSession(st){")
     assert "onSessionAlive();" in fn, "重新接上必须走 onSessionAlive（running 只在这里置真）"
@@ -228,11 +228,11 @@ def test_reattach_restores_listening_mode():
 
 
 def test_band_follows_real_mic_level_and_stays_flat_in_silence():
-    """声带跟壳推来的真实音量走（2026-12-23 zhp：值守时波纹「一直在简单地动、跟我的声音
-    没关系，效果不好看」）。此前壳模式只能靠转写文字到了顶一下——值守不转写，只剩一条
+    """声带跟壳推来的真实音量走（2026-12-23 zhp：待机时波纹「一直在简单地动、跟我的声音
+    没关系，效果不好看」）。此前壳模式只能靠转写文字到了顶一下——待机不转写，只剩一条
     跟声音无关的底噪式摆动。① 收 v-lvl → setLiveLevel；② veLoop 里真实音量排在最前，
     300ms 没收到退回老路（旧壳）；③ 没人说话=平线：幅度只来自音量，不许有常数项；
-    ④ 值守更小更淡。"""
+    ④ 待机更小更淡。"""
     html = _html()
     assert 'window.__TAURI__.event.listen("v-lvl"' in html, "没接壳的 v-lvl（真实音量进不来）"
     assert "function setLiveLevel(v){" in html
@@ -242,8 +242,8 @@ def test_band_follows_real_mic_level_and_stays_flat_in_silence():
     assert ve.index(live) < ve.index("_anaNode&&now-_veLastS>100"), "真实音量要排在浏览器 RMS / 转写顶一下之前"
     assert "const amp=power*7.6*calm,t=reduced?0:now;" in html, \
         "没人说话=平线：幅度里不许有常数项（此前 1.3+power*6.4 的 1.3 就是那条假摆动）"
-    assert "const calm=duty?.34:listen?.57:1;" in html and 'const duty=band.dataset.mode==="值守";' in html, "值守/聆听的弱幅系数"
-    assert "(duty?.6:1)" in html, "值守线更淡"
+    assert "const calm=duty?.34:listen?.57:1;" in html and 'const duty=band.dataset.mode==="待机";' in html, "待机/聆听的弱幅系数"
+    assert "(duty?.6:1)" in html, "待机线更淡"
 
 
 def test_kid_rests_on_composer_and_rises_only_on_input():
@@ -252,7 +252,7 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     ① 平时只有小人、没有线：线只在它起着的时候有，而且只有「有人在说话」才长（你 = 字幕有字；她 = 播放器正出声）；
     ② 起不起不看麦克风音量——真机上屋里的底噪（0.02~0.07）一直压在旧门槛（0.019）上，看音量 = 它永远站着。
        只认四件事：你的话来了（字幕）、她在忙 / 在念、你在输入框里打着字、你的话（或字）投出去了就坐着等她；
-       ** 只点进输入框、没打字不算输入（dl-r16，2026-12-24 zhp：「默认就是站起来的样子，当前是值守模式」——
+       ** 只点进输入框、没打字不算输入（dl-r16，2026-12-24 zhp：「默认就是站起来的样子，当前是待机模式」——
        真机窗口的输入框处在点进去的状态，r14 把它也算输入，它就坐着等、站一天）；
     ③ 读的是页面自己的状态（body 上的 agent-busy、播放器的 currentSource、抽屉时间线、顶部状态行），不再盯对话区；
     ④ 坐着等：她在忙时往上看、慢慢眨眼；状态行 15 秒没换步就打盹（--lid 眼皮搭下来、头沉一点），她换一步 / 一开口就醒；
@@ -304,7 +304,7 @@ def test_kid_rests_on_composer_and_rises_only_on_input():
     assert ".dl-band{position:absolute;left:0;right:0;bottom:100%;height:48px;" in html, "铺在输入框上沿外那一条、不占排版"
     assert "width:100%;height:34px;display:block;overflow:visible}" in html, "线的宽度要写死 100%（只写 left/right 按 300px 算）"
     assert "body:has(.dl-band.show) #msgs{padding-bottom:62px}" in html, "会话里消息流底部垫高不变"
-    # ⑦ 它为什么立着：全写在声带的 data-why 上，立起 / 趴下各记一笔（真机上没处开检查器——2026-12-24 查「值守里站着」时加的）
+    # ⑦ 它为什么立着：全写在声带的 data-why 上，立起 / 趴下各记一笔（真机上没处开检查器——2026-12-24 查「待机里站着」时加的）
     assert "if(why!==lastWhy){lastWhy=why;band.dataset.why=why.trim();}" in band, "为什么立着挂在声带上"
     assert 'const why=(typed?" typed":"")+(capText?" cap":"")+(busy?" busy":"")+(herVoice?" voice":"")' in band, \
         "原因逐个列：typed / cap / busy / voice / sent / word / her"
@@ -663,6 +663,33 @@ def test_kid_eye_enlarges_in_place_on_stir():
             "transform-box:fill-box;transform-origin:center}") in html, "眼珠的缩放原点要在圆心"
     assert ".dl-kid.stir .eye.open circle{transform:translateY(-.6px) scale(1.3)}" in html
 
+def test_pill_names_the_mode_without_zhong_and_idle_differs_from_listen():
+    """状态牌只写档位名、待机与聆听各一色（2026-12-24 zhp：「上面是待机中，聆听，对话。我觉得调整为
+    待机即可」+「待机和聆听，似乎颜色没区别。你看一下是否要调整色系」）。
+
+    改前：待机档写「待机中」（同行其余三个都是裸档名）、和聆听共用 .sil 一类，实测浅深两套主题
+    下背景/前景/描边三项逐字节相同——四态里有两态分不出来。锁住：
+      ① 徽标文字 = 档位名本身；
+      ② 聆听有自己的类 ear，待机仍是 sil，两档的像素颜色不许相同；
+      ③ 状态色是恒定变量（不随配色方案变），浅深各一套；麦按钮的 sil/ear 同样分家。"""
+    html = _html()
+    pill = _fn_block(html, "function setVoiceStatePill(){")
+    assert 'bd.textContent="待机";' in pill, "待机档的徽标要写「待机」，不带「中」"
+    assert 'bd.textContent="待机中";' not in pill, "「待机中」还在"
+    assert 'bd.classList.add("ear");' in pill and 'bd.classList.add("sil");' in pill, \
+        "两档要各戴一个类（sil=待机 / ear=聆听）"
+    # 颜色：语义变量分三色，浅深各一套
+    assert "--st-run:" in html and "--st-ear:" in html and "--st-idle:" in html, "四态语义色没定义"
+    assert "#recBadge.sil{background:color-mix(in srgb,var(--st-idle)" in html, "待机牌用 --st-idle"
+    assert "#recBadge.ear{background:color-mix(in srgb,var(--st-ear)" in html, "聆听牌用 --st-ear"
+    assert "8b7cf8" not in html.split("#recBadge{")[1].split("@keyframes")[0], \
+        "状态牌还在用写死的紫色（那正是两档同色的来路）"
+    assert "#micBtn.run.ear" in html and "#micBtn.ear" in html, "麦按钮的聆听也要分出来"
+    # 麦克风的类跟状态牌同步（否则麦还是两档同色）
+    silent_ui = _fn_block(html, "function setSilentUI(on,kws,persist){")
+    assert 'b.classList.toggle("ear",_silentOn&&!_silentPersist);' in silent_ui, \
+        "setSilentUI 没给麦按钮挂 ear（聆听时麦会留在待机的颜色上）"
+
 
 def test_composer_row_is_four_icons_only():
     """dl-r20：输入框底下一行只留四个图标（收音状态 / 添加文件 / 视觉跟随 / 安全档位）。
@@ -732,7 +759,7 @@ def test_settings_dialog_shares_the_instance_config_shell():
     dim = "rgb(%s/%s)" % tuple(rgba[5:-1].replace(",", " ", 2).rsplit(",", 1))   # rgba(10,10,14,.34) → rgb(10 10 14/.34)
     radius = re.search(r"border-radius:(\d+px)", _rule(html, "#cfgDrawer{")).group(1)
     # 浮层本体：满窗、不接点击、上下各留 pad（卡片居中靠它）
-    ov = _rule(html, "#sysOverlay{position:fixed;inset:0;z-index:35;")
+    ov = _rule(html, "#sysOverlay{position:fixed;inset:0;z-index:41;")
     assert "background:none;pointer-events:none;padding:%dpx 0;" % pad in ov, ov
     # ① 压暗：整窗一层，画在不接点击的 ::before 上，只画这一处
     assert _rule(html, "#sysOverlay::before{") == '#sysOverlay::before{content:"";position:absolute;inset:0;background:%s' % dim

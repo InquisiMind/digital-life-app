@@ -64,8 +64,8 @@ class PerceptionConfig:
     # 实时流式转写（网页语音会话用）：volc_sauc → 火山豆包 Seed-ASR 双向
     # 流式（volc_sauc.py），凭据=perception.doubao.api_key 单钥匙（与 TTS 共用，X-Api-Key）。
     stream_asr_provider: str = "volc_sauc"
-    # 应用打开默认静默值守（2026-11-06 zhp）：豆包凭据已配的实例，语音会话
-    # 一建立即进静默值守——说话只收集，喊名字才唤醒；文字对话不受影响。
+    # 应用打开默认静默待机（2026-11-06 zhp）：豆包凭据已配的实例，语音会话
+    # 一建立即进静默待机——说话只收集，喊名字才唤醒；文字对话不受影响。
     silent_open: bool = True
     # 文件转写（材料管道：客户上传的音频文件→文本旁车）provider：
     # glm=智谱 GLM ASR（HTTP，OpenAI 兼容，复用 asr_model/base_url/api_key）｜

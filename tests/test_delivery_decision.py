@@ -6,7 +6,8 @@ voice/gates/deliver.decide 是投递的唯一决策点：全部分支在此，�
 **两出口模型（2026-12-10 zhp 拍板；2026-12-18 确定道云证据独立定档）**：
     确定了就提交；没确定但转不出字了，也提交。
   出口①确定道：全定稿 → 停嘴 0.5s 或云停吐 CONFIRMED_STALL_S(0.5s)，先到先投；
-  出口②不清楚道：有未确认内容 → 云字停 1.5s 投草稿。
+  出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.5s 且云 0.5s 没吐新字，
+             两个钟并行取较大者，2026-12-23 zhp）或云字停 1.5s 兜底，先到先投。
 章（definite）迟到不再是等待理由（投出即终局，队列对账兜底），旧 2.8s
 深静默档与 10s 长垫底退役。
 """
@@ -48,7 +49,8 @@ class _DecisionSession:
         self._last_vad_speech_at = now
         self._last_speech_at = now
         self._last_gate_open_at = now
-        self._last_asr_activity_at = now
+        self._last_asr_activity_at = now     # 云没动静（草稿、定稿都算）
+        self._last_text_change_at = now      # 字没变（新草稿字、定稿改字才算）
         self._utterance_open = False
         # 区间账本恢复禁手窗（2026-12-03）：0 = 无禁手窗，云字停兜底不受限
         self._retranscribe_until = 0.0
@@ -95,14 +97,18 @@ def test_confirmed_cloud_stall_locks_0_5():
 
 
 def test_unclear_cloud_stall_locks_1_5():
-    """不清楚道云字停线仍钉在 1.5s（CLOUD_STALL_S 未动）：草稿无章在手，
-    1.4 不投，1.6 投。"""
+    """不清楚道云字停线钉在 1.5s：草稿无章在手，1.4 不投，1.6 投。
+    2026-12-23 试过压到 0.5 当天撤回——云吐草稿自带 0.5~0.8s 的节拍空档，
+    人还在一口气说（VAD 没停）就被切成碎片（真机 6 秒 4 刀）。这条线是
+    「云不响了」的兜底；要缩短「说完了到投出」的延迟得另找「人停了」的
+    依据，不能动它。"""
     def _probe(idle: float) -> bool:
         s = _DecisionSession(delta="还在转写中的草稿内容")
         s._last_asr_activity_at = time.time() - idle
         ok, _ = decide(s, force=False)
         return ok
 
+    assert _probe(0.9) is False      # 云换气（节拍空档最长约 0.8s）：人没停，不切
     assert _probe(1.4) is False
     assert _probe(1.6) is True
 
@@ -118,16 +124,136 @@ def test_unconfirmed_partial_cloud_stall_delivers():
     assert "不清楚道" in reason and "ASR停吐" in reason
 
 
-def test_unconfirmed_mouth_quiet_no_longer_delivers():
-    """闭嘴线已退役（2026-12-11 zhp）：说话人闭嘴 1.2s 但字停未满 1.5s
-    → 不投。声学证据会被背景声/回声喂饱，它是「一句拆两笔」的来源；
-    未定稿内容只认字停 1.5s。"""
+def test_mouth_quiet_alone_still_holds():
+    """光有闭嘴不投（2026-12-11 zhp「静默……一下」，2026-12-23 保留为「说完了」
+    的一半）：人静了 1.2s 但云 0.3s 前还在吐新字 → 不投（草稿可能还缺最后
+    一个字，先投半句、定稿到再补尾差）。"""
     s = _DecisionSession(delta="还在转写中的半句")
     s._last_vad_speech_at = time.time() - 1.2
-    s._last_asr_activity_at = time.time() - 1.0   # 字停未满 1.5
+    s._last_gate_open_at = time.time() - 1.2
+    s._last_text_change_at = time.time() - 0.3
+    assert decide(s, force=False)[0] is False
+
+
+def test_stopped_fires_when_sound_and_text_quiet_in_parallel():
+    """说完了=两件事并行、各记各的钟、两个取较大者（2026-12-23 zhp「只有确实
+    没有声音的时候，然后 0.5 秒」）：人没声音满 0.5s 且字 0.5s 没变 → 投
+    草稿。不是串行相加——较大的那个一到就投，不凑成 1 秒。"""
+    def _probe(sound: float, text: float) -> bool:
+        s = _DecisionSession(delta="还在转写中的草稿内容")
+        s._last_vad_speech_at = time.time() - sound
+        s._last_gate_open_at = time.time() - sound
+        s._last_text_change_at = time.time() - text
+        s._last_asr_activity_at = time.time() - text
+        return decide(s, force=False)[0]
+
+    assert _probe(0.6, 0.6) is True        # 两个同时满：0.5s 出头就投
+    assert _probe(0.4, 0.4) is False
+    assert _probe(1.2, 0.3) is False       # 人静了、云还在吐字：等最后一个字
+
+
+def test_a_definite_that_only_confirms_the_draft_does_not_restart_the_text_clock():
+    """「字」看的是队列文本有没有变（2026-12-23 zhp「都改」）：定稿到了、只是确认
+    草稿一个字没改 → 云有动静，但字没变这口钟不归零。此前定稿一到就归零，定稿后
+    还得再等 0.5s，和「云 0.5s 没吐新字」的口径对不上（真机 13:02:25 那句多等
+    0.23s）。草稿还剩没确认的部分、字 0.8s 没变、人静 0.8s、定稿刚到 → 现在就投。"""
+    s = _DecisionSession(confirmed=("前半句，"), delta="后半句还在草稿")
+    s._last_vad_speech_at = time.time() - 0.8
+    s._last_gate_open_at = time.time() - 0.8
+    s._last_text_change_at = time.time() - 0.8
+    s._last_asr_activity_at = time.time() - 0.05      # 定稿刚到
     ok, reason = decide(s, force=False)
-    assert ok is False
-    assert "字未停" in reason
+    assert ok is True and "人停+字停" in reason
+
+
+def test_a_definite_that_rewrites_the_text_restarts_the_text_clock():
+    """定稿改了字 = 字变了：字钟从这一刻重新数，0.5s 内不投。"""
+    s = _DecisionSession(confirmed=("前半句，"), delta="后半句还在草稿")
+    s._last_vad_speech_at = time.time() - 1.2
+    s._last_gate_open_at = time.time() - 1.2
+    s._last_text_change_at = time.time() - 0.2        # 定稿 0.2s 前改了字
+    s._last_asr_activity_at = time.time() - 0.2
+    assert decide(s, force=False)[0] is False
+
+
+def test_the_two_backstops_still_count_any_cloud_activity():
+    """两口兜底（确定道云停吐 0.5s / 不清楚道云字停 1.5s）看的仍是「云没动静」——
+    定稿也算动静：章刚到 0.4s、VAD 被环境声钉死 → 不投；静满 0.6s 才投。"""
+    s = _DecisionSession(confirmed=("帮我把这个投出去",))
+    s._last_asr_activity_at = time.time() - 0.4
+    s._last_text_change_at = time.time() - 3.0         # 字早就没变了：不能替云停吐作数
+    assert decide(s, force=False)[0] is False
+    s._last_asr_activity_at = time.time() - 0.6
+    ok, reason = decide(s, force=False)
+    assert ok is True and "云停吐" in reason
+
+
+def test_cloud_gap_while_still_talking_never_cuts():
+    """人还在说、云有空档：不切（2026-12-23 碎片事故的锁）。当天把云字停线压到
+    0.5s 上真机：人一口气说（VAD 没停）时云也 0.56~0.79s 不出新字，被当成
+    「说完了」，6 秒切 4 刀。云没吐字≠人停了，必须 VAD 也说没声音。"""
+    def _probe(sound: float, text: float) -> bool:
+        s = _DecisionSession(delta="还在转写中的草稿内容")
+        s._last_vad_speech_at = time.time() - sound
+        s._last_gate_open_at = time.time() - sound
+        s._last_asr_activity_at = time.time() - text
+        return decide(s, force=False)[0]
+
+    assert _probe(0.3, 1.2) is False       # 云空档 1.2s、人 0.3s 前还在响
+    assert _probe(0.1, 1.4) is False
+    assert _probe(0.1, 1.6) is True        # 云字停 1.5s 兜底仍在：声学层说不上话时照收口
+
+
+def test_stopped_needs_every_acoustic_signal_quiet():
+    """「确实没声音」= 可用的声学证据个个都静满 0.5s：VAD 说静了、声学门 0.2s
+    前还开过（还有声音）→ 快路不走，只剩云字停兜底。"""
+    s = _DecisionSession(delta="还在转写中的草稿内容")
+    s._last_vad_speech_at = time.time() - 1.0
+    s._last_gate_open_at = time.time() - 0.2
+    s._last_asr_activity_at = time.time() - 1.0
+    assert decide(s, force=False)[0] is False
+
+
+def test_retranscribe_window_holds_the_stopped_path_too():
+    """恢复禁手窗（≤0.5s）内不交半句——「说完了」这条快路也让路（坏半句+修正
+    半句各交一遍实锤）；窗过照投。"""
+    s = _DecisionSession(delta="还在转写中的草稿内容")
+    s._last_vad_speech_at = time.time() - 0.6
+    s._last_gate_open_at = time.time() - 0.6
+    s._last_text_change_at = time.time() - 0.6
+    s._last_asr_activity_at = time.time() - 0.6
+    assert decide(s, force=False)[0] is True
+    s._retranscribe_until = time.time() + 0.3
+    assert decide(s, force=False)[0] is False
+
+
+def test_stopped_reason_names_both_clocks():
+    s = _DecisionSession(delta="还在转写中的草稿内容")
+    s._last_vad_speech_at = time.time() - 0.6
+    s._last_gate_open_at = time.time() - 0.6
+    s._last_text_change_at = time.time() - 0.6
+    s._last_asr_activity_at = time.time() - 0.6
+    ok, reason = decide(s, force=False)
+    assert ok is True and "不清楚道" in reason and "人停+字停" in reason
+
+
+def test_person_quiet_needs_every_acoustic_signal():
+    """「人停了」是共用的判断（滞留取证、等待取证都用它）：可用的声学证据个个
+    都静满；声学门 0.2s 前还开过就不算停。两样声学钟都没有时退到停嘴静默。"""
+    from infrastructure.perception.voice.gates.deliver import person_quiet
+
+    s = _DecisionSession()
+    s._last_vad_speech_at = time.time() - 1.2
+    s._last_gate_open_at = time.time() - 1.2
+    assert person_quiet(s, 1.0) is True
+    s._last_gate_open_at = time.time() - 0.2
+    assert person_quiet(s, 1.0) is False
+    s._vad = types.SimpleNamespace(available=False)
+    s._last_gate_open_at = 0.0
+    s._last_speech_at = time.time() - 0.3
+    assert person_quiet(s, 1.0) is False
+    s._last_speech_at = time.time() - 1.5
+    assert person_quiet(s, 1.0) is True
 
 
 def test_confirmed_and_vad_silence_fires():

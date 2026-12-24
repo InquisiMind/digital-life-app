@@ -1,10 +1,10 @@
-"""值守本地层（2026-12-08 立项 ASR 降级；12-09 切流落地上机；12-11 改纯关键词待机）。
+"""待机本地层（2026-12-08 立项 ASR 降级；12-09 切流落地上机；12-11 改纯关键词待机）。
 
-值守期人声不上云（计费实测 96% 流式音频无产出，12-03，268 分/天）。探测器
+待机期人声不上云（计费实测 96% 流式音频无产出，12-03，268 分/天）。探测器
 两档（perception.standby.detector，缺省 kws）：
 
 - kws：纯关键词检测（sherpa-onnx KeywordSpotter，本模块 KwsDetector）——
-  不转写、不上云，命中才由会话回看补喂云端（2026-12-11 zhp 四模式：值守=
+  不转写、不上云，命中才由会话回看补喂云端（2026-12-11 zhp 四模式：待机=
   本地只听唤醒词）。模型缺失或构建失败时降 hotword（不聋）。
 - hotword：本地流式转写+热词偏置（12-09 切流档，web_voice 侧懒构建
   LocalHotwordASR + StandbyStreamProbe）。
@@ -24,9 +24,9 @@ logger = logging.getLogger(__name__)
 
 
 def standby_local_enabled() -> bool:
-    """值守本地闸开关（DIGITAL_LIFE_STANDBY_LOCAL，缺省开；0/false/off 关）。
+    """待机本地闸开关（DIGITAL_LIFE_STANDBY_LOCAL，缺省开；0/false/off 关）。
 
-    2026-12-09 zhp 拍板切流：值守期人声不上云——本地 SenseVoice 分段
+    2026-12-09 zhp 拍板切流：待机期人声不上云——本地 SenseVoice 分段
     转写，含唤醒词才升级云流（质量验证数：CER 1.6%/唤醒召回 8/8）。"""
     v = (os.environ.get("DIGITAL_LIFE_STANDBY_LOCAL") or "1").strip().lower()
     return v not in ("0", "false", "off", "no")
@@ -65,13 +65,13 @@ def wake_hit_in(text: str, keywords: list[str]) -> str | None:
         return next((k for k in keywords or [] if k and str(k) in text), None)
 
 
-# ── 值守探测器选型（2026-12-11 zhp 四模式：值守=本地只做关键词监听）──────
+# ── 待机探测器选型（2026-12-11 zhp 四模式：待机=本地只做关键词监听）──────
 DETECTOR_KWS = "kws"          # 纯关键词检测（sherpa-onnx KeywordSpotter）：不转写、不上云
 DETECTOR_HOTWORD = "hotword"  # 本地流式转写+热词（12-09 切流档）：kws 不可用时的回退
 
 
 def standby_detector(instance_id: str = "") -> str:
-    """值守探测器选型：实例配置 perception.standby.detector（kws|hotword，缺省
+    """待机探测器选型：实例配置 perception.standby.detector（kws|hotword，缺省
     kws）；env DIGITAL_LIFE_STANDBY_DETECTOR 覆盖（测试/排障）。只读配置，不构建。"""
     env = (os.environ.get("DIGITAL_LIFE_STANDBY_DETECTOR") or "").strip().lower()
     if env in (DETECTOR_KWS, DETECTOR_HOTWORD):
@@ -91,7 +91,7 @@ def standby_detector(instance_id: str = "") -> str:
 
 
 class KwsDetector:
-    """值守关键词探测器（会话级适配）。
+    """待机关键词探测器（会话级适配）。
 
     只回答「这段音频里有没有唤醒词」，不产出转写——唤醒句的转写归云端。
     帧进即检；命中后检测流自行复位（sherpa-onnx 约定：reset 后才能检下一个
@@ -114,7 +114,7 @@ class KwsDetector:
         return hit.keyword if hit else None
 
     def rearm(self) -> None:
-        """复位检测流（进值守 / 播报暂停后恢复）：此前攒下的声学上下文作废。"""
+        """复位检测流（进待机 / 播报暂停后恢复）：此前攒下的声学上下文作废。"""
         with self._lock:
             self._spotter.reset()
 
@@ -183,7 +183,7 @@ def build_kws_detector(instance_id: str, wake_words: list[str], *,
 
 
 class StandbyStreamProbe:
-    """值守真流式探针（12-10）：帧进即解→partial 含唤醒词当下交棒。
+    """待机真流式探针（12-10）：帧进即解→partial 含唤醒词当下交棒。
 
     与 StandbySegmenter 同构的纯逻辑内聚类（攒段档的姊妹件）：自持全部
     流式状态，会话只做接线（rms/关键词/命中投递/背景入账四回调注入），
@@ -230,7 +230,7 @@ class StandbyStreamProbe:
         return self._stream.active
 
     def rearm(self) -> None:
-        """值守（再）进入复位：上一轮 partial/能量峰/哑火带全作废。"""
+        """待机（再）进入复位：上一轮 partial/能量峰/哑火带全作废。"""
         self._stream.reset()
         self.partial = ""
         self.peak_rms = 0.0
@@ -295,7 +295,7 @@ class StandbyStreamProbe:
 
 
 class StandbySegmenter:
-    """值守本地分段器：人声帧攒段，静音收口（纯逻辑，无 IO）。
+    """待机本地分段器：人声帧攒段，静音收口（纯逻辑，无 IO）。
 
     段语义与云路 VAD 门同构：vad_speech 帧进段；短静音（词间停顿）继续
     攒；静音超 QUIET_END_S 收口为一「句」。MIN_SEGMENT_BYTES 以下的收口
@@ -391,7 +391,7 @@ class StandbySegmenter:
         self.pre.clear()
 
     def flush(self) -> bytes:
-        """强制收口（会话停止/值守退出时调用）。"""
+        """强制收口（会话停止/待机退出时调用）。"""
         if not self.buf:
             return b""
         return self._close()

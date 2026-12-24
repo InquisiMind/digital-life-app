@@ -9,17 +9,19 @@
 开关 = 系统设置「语音 · 上行音频留底」（config/local.yaml 的
 perception.stream_asr.tap，设置页写、本模块读；缺省关 = 不录、零开销）。
 每条云端流建立时看一次，改开关不用重启。它是常驻开关，不是排障期手工
-建的临时开关文件（2026-12-16 zhp 定）：录下的不自动删、不过期——事后
-要能回放「当时听到的是什么」，删除逻辑另做。一条流开多久就录多久：单份
-写满 MAX_SECONDS 换下一份，发上去的字节一个不丢；同一条流的文件名共用
-开头的时间戳，后缀 -p001、-p002 … 是第几份（补零，按文件名排序 = 时间
-先后）。录的是屋里所有人的声音，不用时关掉。任何出错只记日志，不影响
-上行——留底是旁观者，不能反过来伤到识别。
+建的临时开关文件（2026-12-16 zhp 定「录下的不自动删」；2026-12-24 zhp
+补定保留期：留底只留 2 天，过期由 scheduler/retention_gc 定时删，口径
+在本模块 prune_expired——排障窗口过了就不再占盘）。一条流开多久就录
+多久：单份写满 MAX_SECONDS 换下一份，发上去的字节一个不丢；同一条流的
+文件名共用开头的时间戳，后缀 -p001、-p002 … 是第几份（补零，按文件名
+排序 = 时间先后）。录的是屋里所有人的声音，不用时关掉。任何出错只记
+日志，不影响上行——留底是旁观者，不能反过来伤到识别。
 """
 
 from __future__ import annotations
 
 import logging
+import stat
 import time
 import wave
 from pathlib import Path
@@ -118,6 +120,52 @@ class AsrTap:
             self._file.close()
         except Exception:
             logger.debug("sauc tap close failed", exc_info=True)
+
+
+def prune_expired(
+    directory: Path | None = None,
+    *,
+    max_age_s: float,
+    now: float | None = None,
+    min_age_s: float = 60,
+) -> tuple[int, int]:
+    """删掉过保留窗的留底 WAV，返回 (删除份数, 释放字节)。绝不抛。
+
+    时间判定用文件 mtime：写线程一直在往「当前这份」追加字节，mtime = 这份
+    最后落字节的时间——正在录的那份 mtime ≈ 现在，天然落在保留窗内，不会
+    误删在录的文件。min_age_s 是第二道保险丝：新落盘的文件绝不碰，时钟略
+    歪（mtime 在未来）也不误删。只认本目录直层的 *.wav 普通文件（本模块
+    只写这种名字），不递归、不碰别的名字——目录穿越无从谈起。删失败（被
+    占用等）只记日志，留着下轮再试。
+    """
+    d = directory if directory is not None else tap_dir()
+    now_ts = time.time() if now is None else now
+    removed, freed = 0, 0
+    try:
+        entries = sorted(d.iterdir())
+    except FileNotFoundError:
+        return 0, 0   # 还没录过：常态，不是故障
+    except OSError:
+        logger.warning("sauc tap prune: dir unreadable: %s", d, exc_info=True)
+        return 0, 0
+    for p in entries:
+        if not p.name.endswith(_SUFFIX):
+            continue
+        try:
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            age = now_ts - st.st_mtime
+            if age < max_age_s or age < min_age_s:
+                continue
+            size = st.st_size
+            p.unlink()
+        except OSError:
+            logger.warning("sauc tap prune failed: %s", p, exc_info=True)
+            continue
+        removed += 1
+        freed += size
+    return removed, freed
 
 
 def start() -> AsrTap | None:

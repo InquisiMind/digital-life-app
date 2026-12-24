@@ -1,14 +1,14 @@
-"""值守本地闸测试（2026-12-09 拍板切流；12-10 真流式收口）。
+"""待机本地闸测试（2026-12-09 拍板切流；12-10 真流式收口）。
 
 终态=双档文本交接模型：热词档 StandbyStreamProbe 帧进即解（partial 含
 唤醒词当下交棒，不等收口；断流自愈懒重开）→ 命中走 _on_sentence 全链
-投递+开云流接后续；收口未命中 → _silent_buf 值守背景账（与云路同账）。
+投递+开云流接后续；收口未命中 → _silent_buf 待机背景账（与云路同账）。
 回退档（SenseVoice 非流式）=Segmenter 攒段（静音 0.8s 收口）→ 批量
 裁判。播报期弃权（TTS 自食防线）。模型缺失/开关关自动回退现行为
 （宁可烧钱不能聋）。能力派发=streamable 声明制，无字符串判型。
 
-2026-12-11 zhp 四模式之后，本文件测的 hotword 档=值守档的回退探测器
-（缺省是 kws 纯关键词档，见 test_standby_kws.py），且只在值守档生效：
+2026-12-11 zhp 四模式之后，本文件测的 hotword 档=待机档的回退探测器
+（缺省是 kws 纯关键词档，见 test_standby_kws.py），且只在待机档生效：
 聆听档走云端转写、不经本地闸。任意档被唤醒词叫醒都进对话。探测器选型
 由 conftest 统一钉在 hotword。
 """
@@ -132,7 +132,7 @@ class _FakeASR:
 
 
 def _session(fake_asr=None, silent=True):
-    """最小会话态：只装值守本地闸路径所需属性（floor_active 是 property
+    """最小会话态：只装待机本地闸路径所需属性（floor_active 是 property
     不直接赋——需要 True 的测试用 monkeypatch 打类级 property；未打桩时
     _standby_local_gate 里 getattr 缺省 False 生效）。"""
     from infrastructure.perception.web_voice import WebVoiceSession
@@ -149,10 +149,10 @@ def _session(fake_asr=None, silent=True):
     # 静默期用真 _in_silent 语义（读 _silent_until）：收口线程会主动退
     # 静默（唤醒成立），stub 若写死 lambda 会吞掉这个状态转移
     s._silent_until = float("inf") if silent else 0.0
-    # 缺省=值守档（2026-12-11：hotword 档探测器只在值守档生效）
+    # 缺省=待机档（2026-12-11：hotword 档探测器只在待机档生效）
     s._silent_persist = True
     s._handoff_waiting = False
-    # 唤醒分流门的字段（值守/聆听档之外的路径才会读）：已判放行，直通云路
+    # 唤醒分流门的字段（待机/聆听档之外的路径才会读）：已判放行，直通云路
     s._quiet_run_n = 0
     s._utt_rms_sum = 0.0
     s._utt_rms_n = 0
@@ -195,7 +195,7 @@ def test_gate_playback_abstains(monkeypatch):
 
 
 def test_gate_floor_mode_still_absorbs(monkeypatch):
-    """floor 判定门模式在位（全程态）≠播报中：值守段照常攒。
+    """floor 判定门模式在位（全程态）≠播报中：待机段照常攒。
     （曾误用 floor_active 当播报态=整场弃光，12-09 15:04 实弹三句聋。）"""
     from infrastructure.perception.web_voice import WebVoiceSession
     import infrastructure.perception.web_voice as wv
@@ -217,7 +217,7 @@ def test_gate_creating_returns_true_without_absorb():
 
 
 def test_gate_not_silent_falls_through():
-    """非值守：不走本地闸（不进段）——原判定链不受影响。"""
+    """非待机：不走本地闸（不进段）——原判定链不受影响。"""
     s = _session(silent=False)
     s._standby_local_gate = lambda *a: (_ for _ in ()).throw(
         AssertionError("should not be called"))
@@ -297,7 +297,7 @@ def test_judge_homophone_hit_delivers():
 
 
 def test_judge_miss_no_delivery_but_background():
-    """收口未命中：不投递不开流，进值守背景账（与云路同语义）。"""
+    """收口未命中：不投递不开流，进待机背景账（与云路同语义）。"""
     s = _session(fake_asr=_FakeASR("今天天气真不错"))
     s._standby_local_judge(b"\x01" * 8000)
     assert not s.sentences and not s.kick_calls
@@ -307,7 +307,7 @@ def test_judge_miss_no_delivery_but_background():
 
 
 def test_judge_miss_nonsilent_no_background():
-    """非静默下不进背景账（闸只在值守期活，防御性）。"""
+    """非静默下不进背景账（闸只在待机期活，防御性）。"""
     s = _session(fake_asr=_FakeASR("今天天气真不错"), silent=False)
     s._standby_local_judge(b"\x01" * 8000)
     assert s._silent_buf == []
@@ -415,9 +415,9 @@ def test_close_delivers_whole_sentence_then_opens_cloud():
 
 
 def test_close_persist_standby_delivers_and_enters_dialog():
-    """值守档（2026-12-11 语义）：收口照投（唤醒句必须送达），随后进对话、
+    """待机档（2026-12-11 语义）：收口照投（唤醒句必须送达），随后进对话、
     换云接后续——原「persist 应完继续守、不换云」随四模式退役（任意档被
-    唤醒词叫醒都进对话，闲置后由自动回档回值守）。"""
+    唤醒词叫醒都进对话，闲置后由自动回档回待机）。"""
     import time as _t
     from infrastructure.perception.web_voice import WebVoiceSession
     s = _session(silent=True)
@@ -560,7 +560,7 @@ def test_waiting_dead_local_stream_switches_cloud_immediately():
 
 def test_gate_fallback_permits_cloud_when_local_down():
     """本地层不可用（探明 False）：静默期帧放行走云路（真回退）——
-    此前落旧 ASR_GATE 门+关流=值守期整段聋（12-09 实弹三句零转写）。"""
+    此前落旧 ASR_GATE 门+关流=待机期整段聋（12-09 实弹三句零转写）。"""
     s = _session()
     s._standby_local_asr = False        # 探明不可用 memo（active() 短路）
     assert s._standby_local_active() is False
@@ -575,7 +575,7 @@ def test_probe_background_ignored_after_handoff():
     s._standby_collect_background("第二句的话")
     assert s._silent_buf == []
     s._silent_until = float("inf")
-    s._standby_collect_background("值守期背景")
+    s._standby_collect_background("待机期背景")
     assert len(s._silent_buf) == 1
 
 
@@ -746,7 +746,7 @@ def test_probe_hit_close_delivers_even_when_phantom():
 
 
 def test_probe_close_not_fired_without_hit():
-    """未命中句收口只进背景账，不触发换云（值守继续本地听）。"""
+    """未命中句收口只进背景账，不触发换云（待机继续本地听）。"""
     from infrastructure.perception.audio_sense.standby import StandbyStreamProbe
     st = _FakeStream(["今天天气真不错"])
     bgs, closes = [], []
@@ -770,7 +770,7 @@ def test_probe_belt_blocks_second_hit():
 
 
 def test_probe_quiet_flush_to_background():
-    """句尾静音收口：未命中 partial 入值守背景账（与批量档同语义）+重开。"""
+    """句尾静音收口：未命中 partial 入待机背景账（与批量档同语义）+重开。"""
     p, st, hits, bgs = _probe(["你好", "你好在吗"])
     p.feed(b"\x01" * 3200, True, now=1000.0)
     p.feed(b"\x01" * 3200, True, now=1000.1)
@@ -821,7 +821,7 @@ def test_probe_max_utterance_force_flush():
 
 
 def test_probe_rearm_clears_state():
-    """值守再入复位：partial/哑火带/能量峰全作废，探针重开。"""
+    """待机再入复位：partial/哑火带/能量峰全作废，探针重开。"""
     p, st, hits, bgs = _probe(["喂小满"])
     p.partial = "喂小满"
     p.hit_at = 999.0

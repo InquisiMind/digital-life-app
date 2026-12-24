@@ -1,4 +1,4 @@
-"""值守录音（StandbyRecorder，2026-12-19 zhp「值守要录音，只是不转写而已。
+"""待机录音（StandbyRecorder，2026-12-19 zhp「待机要录音，只是不转写而已。
 触发关键词就转写。转写的时候，基于前面的 vad 分段还是啥的做分割」）。
 
 锁六件事：
@@ -106,8 +106,8 @@ def test_two_segments_closing_in_the_same_millisecond_both_survive(rec_dir, monk
 
 
 def test_old_recordings_are_swept_after_the_keep_window(rec_dir):
-    """zhp 2026-12-21「值守的还是会自动删除的……值守的内容仅仅是一小段有用而已」
-    「值守态，3个小时吧。这样我开个会，他还能帮我复盘呢」：过保留窗（缺省 3h）
+    """zhp 2026-12-21「待机的还是会自动删除的……待机的内容仅仅是一小段有用而已」
+    「待机态，3个小时吧。这样我开个会，他还能帮我复盘呢」：过保留窗（缺省 3h）
     的录音删掉，新的留着。"""
     rec = StandbyRecorder(IID)
     mic = _Mic()

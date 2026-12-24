@@ -219,7 +219,9 @@ def test_two_streams_in_the_same_millisecond_never_share_a_file(tap_on, monkeypa
 
 
 def test_start_never_deletes_old_tapes(tap_on):
-    """录下的不自动删、不过期（2026-12-16 zhp：排查期事后要能回放）。"""
+    """start() 自己不删任何留底（2026-12-16 zhp：排查期事后要能回放）；
+    保留期删除走 scheduler/retention_gc（2026-12-24 zhp 定：留 2 天），
+    写方永不顺手删。"""
     directory = asr_tap.tap_dir()
     directory.mkdir(parents=True)
     ancient = directory / "ancient.wav"

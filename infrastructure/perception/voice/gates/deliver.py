@@ -10,13 +10,20 @@
          嘈杂环境本地 VAD 被旁人说话钉死、停嘴静默永不成立——12-18 实证
          确定道 ~35% 被拖到旧 1.5s 档才投；章在手=云已判完结，云 0.5s
          无新字即投，时效优先、换气拆句可接受）。
-  出口② 不清楚道：有未确认内容（章没来/草稿还在）→
-         - 云字停 ≥1.5s（_last_asr_activity_at 锚：partial/definite 都没有）
-         投手里的草稿版。
-         **闭嘴 1.0s 线退役（2026-12-11 zhp）**：它由声学证据驱动，视频/
-         回声/背景声都会误触发它，是本轮「一句话拆成两个事件」的直接来源
-         （00:30:16「静默……一下」：闭嘴线先到投半句，定稿到再投尾差）。
-         未定稿内容的最坏延迟本来就该是 1.5s 字停——这不是新增代价。
+  出口② 不清楚道：有未确认内容（章没来/草稿还在）→ 两条路，先到先投：
+         - 说完了（2026-12-23 zhp「两件事并行、各记各的钟、两个取最大值」）：
+         人确实没声音满 0.5s（可用的声学证据个个都静）且云 0.5s 没吐新字。
+         等的是两个钟里较大的那个，不串联相加。定稿在这之内来了就带定稿，
+         没来投草稿、晚到的按已投区间对账（「来就要，不来就抛弃」）。
+         恢复禁手窗同日从 3s 压到 0.5s（窗一禁 3 秒曾把这条道整个堵死，
+         投递回退成等定稿=12-23 断句收尾变慢的真根子）。
+         只看「云没吐字」不行（当天试过 0.5s 云字停就切，撤回）：人还在说
+         时云也会 0.56~0.79s 不出新字，一句话被切成碎片（真机 6 秒 4 刀）。
+         - 云字停 ≥1.5s（_last_asr_activity_at 锚）兜底：声学层被环境声钉死、
+         确认不了「没声音」时仍能收口。
+         **闭嘴线单独不投（2026-12-11 zhp）**：光有 VAD 静默不够——草稿可能
+         还缺最后一个字（00:30:16「静默……一下」：闭嘴线先到投半句，定稿到
+         再投尾差）；2026-12-23 起静默必须和「云没吐字」一起成立。
 
   章迟到不再是等待理由——投出即终局，迟到的 definite 由队列按已投区间
   对账（已投弃/尾差补），见 transcript.py 队列权威化。旧 2.8s 深静默档与
@@ -39,6 +46,50 @@ if TYPE_CHECKING:                       # 只为类型标注；运行时不产�
 logger = logging.getLogger(__name__)
 
 
+def clocks(session: WebVoiceSession) -> dict:
+    """这一刻五口钟各读了多少秒（投递判据的全部输入；decide 用它判、日志用它取证）。
+
+    取证口径（2026-12-23 zhp「到底是哪个判断的问题」）：投出那行只写「最后
+    是哪道放的行」，不写其余几道当时读了多少——「人停+字停」这类句子到底哪口
+    钟在拖就说不清。五口钟：vad=VAD 静默、gate=声学门静默、idle=停嘴静默
+    （前两口都不可用时的降级）、text=字没变（队列文本最后一次变化：新草稿字、
+    或定稿改了字；定稿只是确认草稿不算——2026-12-23 zhp「都改」）、
+    asr=云没动静（草稿、定稿、丢弃都算活动；两处兜底用的口径）。
+    """
+    now = time.time()
+    silence = (
+        now - session._last_vad_speech_at
+        if (session._vad.available and session._last_vad_speech_at > 0)
+        else None
+    )
+    asr_at = session._last_asr_activity_at
+    return {
+        "at": now,
+        "vad": silence,
+        "gate": (
+            now - session._last_gate_open_at
+            if session._last_gate_open_at > 0
+            else None
+        ),
+        "idle": now - session._last_speech_at,
+        "text": (
+            now - (getattr(session, "_last_text_change_at", 0.0) or asr_at)
+            if (getattr(session, "_last_text_change_at", 0.0) or asr_at) > 0
+            else None
+        ),
+        "asr": now - asr_at if asr_at > 0 else None,
+    }
+
+
+def person_quiet(session: WebVoiceSession, seconds: float) -> bool:
+    """人确实没声音了满 seconds：可用的声学证据个个都静了这么久（VAD、声学门；
+    两样都不可用时退到停嘴静默）——和 decide 里「停嘴静默」的降级同一口径。
+    滞留取证、等待取证都用它认「人停了」。"""
+    c = clocks(session)
+    quiet = [d for d in (c["vad"], c["gate"]) if d is not None] or [c["idle"]]
+    return all(d is not None and d >= seconds for d in quiet)
+
+
 def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     """投递判定的唯一决策点（2026-12-01 zhp「判断逻辑收口，不要分开写」）。
 
@@ -50,8 +101,9 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
          （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云停吐
          ≥CONFIRMED_STALL_S（0.5s，声学层被环境声钉死时的云兜底，
          独立于不清楚道的 CLOUD_STALL_S）
-      4. 出口②不清楚道：有未确认内容 → 云字停 ≥CLOUD_STALL_S（1.5s）；
-         禁手窗内不交半句
+      4. 出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.5s 且字 0.5s
+         没变——新草稿字、定稿改字才算变；两个钟取较大者）或云字停
+         ≥CLOUD_STALL_S（1.5s，云没动静的口径）兜底；禁手窗（0.5s）内不交半句
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
     """
     buf = session._buf
@@ -59,23 +111,9 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
         return False, "队列空"
     if force:
         return True, "force(会话停/说话人切换)"
-    now = time.time()
-    silence = (
-        now - session._last_vad_speech_at
-        if (session._vad.available and session._last_vad_speech_at > 0)
-        else None
-    )
-    _idle = now - session._last_speech_at
-    _gate_silence = (
-        now - session._last_gate_open_at
-        if session._last_gate_open_at > 0
-        else None
-    )
-    _asr_idle = (
-        now - session._last_asr_activity_at
-        if session._last_asr_activity_at > 0
-        else None
-    )
+    c = clocks(session)
+    silence, _gate_silence, _idle, _asr_idle = c["vad"], c["gate"], c["idle"], c["asr"]
+    _text_idle = c["text"]
     _stall_hit = (
         _asr_idle is not None and _asr_idle >= settings.CLOUD_STALL_S
     )
@@ -106,10 +144,29 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
         ):
             return False, "短句留队(<4字无定稿)"
         return True, "确定道(触发=" + "+".join(quiet_hits) + ")"
-    # 出口②不清楚道：未确认内容——闭嘴线 1.0s 或云字停 1.5s，先到先投。
+    # 「说完了」（2026-12-23 zhp「两件事并行、各记各的钟、两个取最大值」）：
+    # ① 人确实没声音了——可用的声学证据个个都静满 0.5s；② 云 0.5s 没吐新字。
+    # 两条同时成立才投：等的是两个钟里较大的那个，不串联相加。只看②不行——
+    # 人还在说时云也会 0.56~0.79s 不出新字，被当成「说完了」，一句话切成
+    # 碎片（当天真机 6 秒 4 刀）；只看①也不行——最后一个字的草稿可能还没到。
+    # 「字」看的是队列文本有没有变（_last_text_change_at，当日 zhp「都改」）：
+    # 定稿只是确认草稿、一个字没改 → 不算新字，这口钟不归零——此前定稿一到
+    # 就归零，定稿后还得再等 0.5s，和「云 0.5s 没吐新字」的口径对不上。
+    pause_s = settings.DELIVERY_PAUSE_CONFIRMED_S
+    text_s = settings.DELIVERY_TEXT_QUIET_S
+    _quiet = [d for d in (silence, _gate_silence) if d is not None]
+    _stopped = (
+        bool(_quiet) and all(d >= pause_s for d in _quiet)
+        and _text_idle is not None and _text_idle >= text_s
+    )
+    _in_window = time.time() < session._retranscribe_until
+    if _stopped and _in_window and session._ledger_mode() == "enforce":
+        _stopped = False     # 恢复窗（≤0.5s）内不交半句：坏半句+修正半句各交一遍实锤
+    # 出口②不清楚道：说完了（上面两条）或云字停 1.5s 兜底（声学层被环境声
+    # 钉死、确认不了「没声音」时仍能收口），先到先投。
     # 区间账本恢复禁手窗（原则3）：STUCK 滞留/带锚重开后，半句不交——
     # 14:05 :56/:58 两次兜底把坏半句+修正半句各交一遍实锤；窗口过仍可兜底。
-    if _stall_hit and time.time() < session._retranscribe_until:
+    if _stall_hit and _in_window:
         if session._ledger_mode() == "enforce":
             logger.info(
                 "ledger retranscribe-window: 云字停兜底禁手 (余%.1fs tail=%r)",
@@ -122,12 +179,12 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
                 "ledger shadow: would 禁手 云字停兜底 (恢复窗内 tail=%r)",
                 buf.pending_preview()[-24:],
             )
-    if not _stall_hit:
-        return False, "不清楚道等证据(字未停)"
+    if not (_stall_hit or _stopped):
+        return False, "不清楚道等证据(字未停/人没停)"
     if (
         not buf.has_confirmed()
         and len(buf.live_delta()) < 4
         and not session._utterance_open
     ):
         return False, "短句留队(<4字无定稿)"
-    return True, "不清楚道(触发=ASR停吐)"
+    return True, "不清楚道(触发=" + ("ASR停吐" if _stall_hit else "人停+字停") + ")"

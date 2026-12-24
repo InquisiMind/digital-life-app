@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -198,12 +199,13 @@ def test_switch_is_registered_as_a_system_setting_and_wired_on_the_page():
 
 
 def test_tagging_runs_after_the_subtitle_and_stop_playback_steps():
-    """提一次声纹要几十到几百毫秒：字幕上屏、打断停播都不能排在它后面
-    （2026-12-05「打断不敏感」的教训）。"""
+    """声纹再快也要几十毫秒：字幕上屏、打断停播都不能排在它后面（2026-12-05
+    「打断不敏感」的教训）。取结论这一步在它们之后、换人隔断之前（2026-12-23
+    起这一步只在有人等结论做决定时才当场算，见 5d）。"""
     voice = (_REPO / "infrastructure" / "perception" / "web_voice.py").read_text(encoding="utf-8")
     body = voice[voice.index("def _on_sentence_impl"):voice.index("def _flush_pending")]
-    assert body.index("以下为原有链路（白字上屏") < body.index("self._tag_speaker(_arch_pcm)")
-    assert body.index("self._tag_speaker(_arch_pcm)") < body.index("说话人切换硬隔断")
+    assert body.index("以下为原有链路（白字上屏") < body.index("self._tag_definite(_arch_pcm)")
+    assert body.index("self._tag_definite(_arch_pcm)") < body.index("说话人切换硬隔断")
 
 
 # ── 2. 「我的声音」────────────────────────────────────────────────────────
@@ -545,7 +547,9 @@ def test_my_sentence_goes_out_under_my_name(voice, root, monkeypatch):
     start = _ring(s, 1)[0]
     calls: list[dict] = []
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "帮我查个东西。", start, start + 3000)
+        _say(s, calls, "帮我查个东西。", start, start + 3000, flush=False)
+        _settle(s)                                          # 判完（投出前就绪）
+        _flush_drafts(s, calls)
     assert len(calls) == 1
     assert (calls[0]["speaker_label"], calls[0]["text"]) == ("浩普", "浩普：帮我查个东西。")
     assert s._current_speaker_tag["who"] == "me"
@@ -555,11 +559,15 @@ def test_my_sentence_goes_out_under_my_name(voice, root, monkeypatch):
 
 
 def test_someone_else_goes_out_as_other_speaker_and_is_still_delivered(voice, root, monkeypatch):
+    """结论在投出前就绪（说话过程中已判好）→ 投出只取现成的：别人的话标「其他说话人」、
+    照常送到（不拦）。"""
     s = _ready(voice, root, monkeypatch)
     start = _ring(s, 2)[0]
     calls: list[dict] = []
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "帮我查个东西。", start, start + 3000)
+        _say(s, calls, "帮我查个东西。", start, start + 3000, flush=False)   # 成句：声纹后台判
+        _settle(s)                                                          # 判完（投出前就绪）
+        _flush_drafts(s, calls)
     assert len(calls) == 1                                 # 不拦：照常送到
     assert (calls[0]["speaker_label"], calls[0]["text"]) == (OTHER_SPEAKER_NAME, "其他说话人：帮我查个东西。")
     assert s._current_speaker_tag == {
@@ -575,7 +583,9 @@ def test_a_mixture_during_her_playback_is_tagged_mixed_not_other(voice, root, mo
     calls: list[dict] = []
     s._last_playback_signal_at = time.time()              # 她刚推过流：回声嫌疑窗内
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "我在她说话时插一句。", start, start + 3000)
+        _say(s, calls, "我在她说话时插一句。", start, start + 3000, flush=False)
+        _settle(s)                                                          # 判完（投出前就绪）
+        _flush_drafts(s, calls)
     assert len(calls) == 1                                 # 只标不拦：照常送到
     assert (calls[0]["speaker_label"],
             calls[0]["text"]) == (st.MIXED_SPEAKER_NAME, f"{st.MIXED_SPEAKER_NAME}：我在她说话时插一句。")
@@ -588,7 +598,9 @@ def test_a_mixture_score_without_playback_stays_other(voice, root, monkeypatch):
     start = _ring(s, 5)[0]
     calls: list[dict] = []
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "她没说话时的一句。", start, start + 3000)
+        _say(s, calls, "她没说话时的一句。", start, start + 3000, flush=False)
+        _settle(s)                                                          # 判完（投出前就绪）
+        _flush_drafts(s, calls)
     assert (calls[0]["speaker_label"],
             calls[0]["text"]) == (OTHER_SPEAKER_NAME, "其他说话人：她没说话时的一句。")
 
@@ -598,7 +610,8 @@ def test_a_change_of_speaker_splits_the_utterance(voice, root, monkeypatch):
     a, b = _ring(s, 1, 2)
     calls: list[dict] = []
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "我说的一句。", a, a + 3000, flush=False)      # 只成句：积压着
+        _say(s, calls, "我说的一句。", a, a + 3000, flush=False)      # 只成句：积压着（声纹在后台判）
+        _settle(s)                                                   # 判完 → 它就是这段话的结论
         assert s._pending_speaker_tag["who"] == "me"
         _say(s, calls, "旁人接的一句。", b, b + 3000)                  # 成句时发现换了人
     assert [(c["speaker_label"], c["text"]) for c in calls] == [
@@ -647,11 +660,17 @@ def test_unknown_chatter_is_batched_into_one_message(voice, root, monkeypatch):
     a, b, c = _ring(s, 2, 2, 1)                    # 旁人、旁人、我
     calls: list[dict] = []
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "旁人一句。", a, a + 3000)
+        _say(s, calls, "旁人一句。", a, a + 3000, flush=False)
+        _settle(s)                                                  # 判完（投出前就绪）
+        _flush_drafts(s, calls)
         assert len(calls) == 0 and s._batch_queue().pending() == 1    # 攒着，没送
-        _say(s, calls, "旁人又一句。", b, b + 3000)
+        _say(s, calls, "旁人又一句。", b, b + 3000, flush=False)
+        _settle(s)
+        _flush_drafts(s, calls)
         assert len(calls) == 0 and s._batch_queue().pending() == 2
-        _say(s, calls, "我插一句。", c, c + 3000)
+        _say(s, calls, "我插一句。", c, c + 3000, flush=False)
+        _settle(s)
+        _flush_drafts(s, calls)
     assert len(calls) == 2                                          # 合条 + 我的
     assert calls[0]["text"] == "其他说话人：旁人一句。\n旁人又一句。"   # 只留一个抬头
     assert calls[0]["speaker_label"] == OTHER_SPEAKER_NAME
@@ -680,11 +699,15 @@ def test_gray_and_named_sentences_are_never_held(voice, root, monkeypatch):
     calls: list[dict] = []
     s._last_playback_signal_at = time.time()       # 她刚推过流：灰区判「混」
     with patch(_EMBED, _fake_embed):
-        _say(s, calls, "灰区的一句。", a, a + 3000)
+        _say(s, calls, "灰区的一句。", a, a + 3000, flush=False)
+        _settle(s)                                                  # 判完（投出前就绪）
+        _flush_drafts(s, calls)
         assert len(calls) == 1 and s._batch_queue().pending() == 0    # 秒到
     with patch(_EMBED, _fake_embed), \
             patch.object(s, "_interrupt_triggered", return_value=True):
-        _say(s, calls, "小满，听到的帮我记一下。", b, b + 3000)
+        _say(s, calls, "小满，听到的帮我记一下。", b, b + 3000, flush=False)
+        _settle(s)
+        _flush_drafts(s, calls)
         assert len(calls) == 2 and s._batch_queue().pending() == 0    # 点名不攒
 
 
@@ -755,7 +778,9 @@ def test_a_tagging_failure_never_breaks_delivery(voice, root, monkeypatch, caplo
     start = _ring(s, 1)[0]
     calls: list[dict] = []
     with caplog.at_level("WARNING"), patch.object(st, "judge", side_effect=RuntimeError("boom")):
-        _say(s, calls, "帮我查个东西。", start, start + 3000)
+        _say(s, calls, "帮我查个东西。", start, start + 3000, flush=False)
+        _settle(s)                                          # 后台那一刀出错（判不了）
+        _flush_drafts(s, calls)
     assert len(calls) == 1 and calls[0]["speaker_label"] == UNKNOWN_SPEAKER_NAME   # 话照常送到
     assert "web-voice speaker tag failed" in caplog.text
 
@@ -1134,7 +1159,9 @@ def test_a_short_utterance_still_interrupts_once_it_ends(voice, root, monkeypatc
     stops, stop_patch, arm_patch = _no_real_stop()
     with patch(_EMBED, _bomb), stop_patch, arm_patch:                   # 太短：一声纹都不提
         _say(s, calls, "好的。", 0, 500)                                 # 两个字才够资格抢话
-    assert stops == ["stop"] and len(calls) == 1                         # 停了，话也照常送到
+    # 两次停播：成句时打断门停一次，投出时再按「投出即停」作废旧内容一次
+    # （2026-12-23 zhp「我说了新的一句话之后，之前投递的内容都不该再播」）。
+    assert stops == ["stop", "stop"] and len(calls) == 1                  # 停了，话也照常送到
 
 
 def test_the_gate_never_breaks_the_voice_path(voice, root, monkeypatch, caplog):
@@ -1177,3 +1204,777 @@ def test_pure_tts_residue_does_not_interrupt(voice, root, monkeypatch):
         _ring(s, 2)                              # 纯旁人（≈0）：照旧挡住
         assert s._other_allowed("", bg_ms=0, bg_abs=0) is False
 
+
+# ── 5b. 钩子：草稿先投（2026-12-23 zhp「声纹转写不准」实为没标）──────────────
+# 「说完了」快路（人停+字停）把草稿先投出去、定稿后到：判「是谁」原先只挂在
+# 定稿到达处，走这条路的句子就永远没判（真机 27 条里 15 条还显示「说话人」，
+# 小满看到的前缀也是占位）。投出前补：停嘴静默满 0.25s 就在后台先算（提声纹
+# 60~120ms，算在 0.5s 等待里），投出时同一句的结果在就用，不在才现算。
+
+
+def _draft_feed(s, text: str, bg: int) -> None:
+    """一段话还在转写（只有草稿、没定稿）：草稿入队（bg=环内开口字节位）。"""
+    s._buf.feed_partial(text, bg=bg)
+
+
+def _draft_flush(s, calls: list, text: str, bg: int) -> None:
+    """一段话还在转写（只有草稿、没定稿）就被投出去：草稿入队 → 出队。
+    通道入口收到的参数记进 calls。"""
+    _draft_feed(s, text, bg)
+    _flush_drafts(s, calls)
+
+
+def _flush_drafts(s, calls: list) -> None:
+    """把在等的草稿投出去。"""
+    from infrastructure.perception import web_voice
+
+    with patch("domain.lifecycle.voice_channel.submit_voice_channel_message",
+               lambda **k: calls.append(k) or {"inserted": True, "event_id": 7, "row_id": len(calls)}), \
+         patch.object(web_voice, "is_tts_active", return_value=False):
+        s._flush_pending(force=True)
+
+
+_PRE_ME = {"who": "me", "name": "浩普", "label": "浩普", "why": "", "score": 0.8, "line": 0.55, "n_ref": 4}
+
+
+def test_a_draft_comes_out_with_whatever_is_ready_not_a_new_judgement(voice, root, monkeypatch):
+    """纯草稿先投：投出时绝不现算（2026-12-23 zhp「绝不串着它」）。停嘴预算算好了
+    就用它；一句话都还没判过 → 占位名照投，不占投递。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):                            # 投出时现算就炸
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    assert len(calls) == 1
+    assert (calls[0]["speaker_label"], calls[0]["text"]) == (
+        UNKNOWN_SPEAKER_NAME, "说话人：帮我查个东西")
+
+
+def test_a_draft_uses_the_speech_end_budget_when_it_has_one(voice, root, monkeypatch):
+    """停嘴预算算过这句（在本句开始等之后）→ 投出直接用，不提声纹。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    s._tag_pre = {"bg": 0, "tag": dict(_PRE_ME), "at": time.time()}
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _flush_drafts(s, calls)
+    assert (calls[0]["speaker_label"], calls[0]["text"]) == ("浩普", "浩普：帮我查个东西")
+
+
+def test_someone_elses_draft_goes_out_as_other_speaker(voice, root, monkeypatch):
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 2)
+    _draft_feed(s, "旁人的一句话", bg=0)
+    with patch(_EMBED, _fake_embed):
+        s._pre_tag_speaker()                               # 停嘴预算：这句是别人
+        s._tag_pre_th.join(timeout=3)
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _flush_drafts(s, calls)
+    assert len(calls) == 1                                 # 只标不拦：照常送到
+    assert calls[0]["speaker_label"] == OTHER_SPEAKER_NAME and s._current_speaker_tag["who"] == "other"
+
+
+def test_the_tag_the_definite_just_made_is_reused(voice, root, monkeypatch, caplog):
+    """最常见的一种（2026-12-23 真机实测）：定稿先到、那一刻已经判过「是我」，草稿
+    还在等 → 投出时直接用那次的结论，不再提声纹。此前每句都在投出时又算一遍，
+    60~120ms 白压在投递路上。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    s._adopt_tag(dict(_PRE_ME))                            # 定稿路的判定（在这句开始等之后）
+    assert s._current_speaker_tag_at >= s._buf.first_pending_at
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb), caplog.at_level(logging.INFO):   # 再提一次声纹就炸
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == "浩普"
+    assert "web-voice speaker tag at flush: source=definite" in caplog.text
+
+
+def test_an_unjudged_sentence_carries_the_previous_name_instead_of_waiting(voice, root, monkeypatch):
+    """这句还没判出来 → 沿用上一句的身份（zhp 2026-12-23：「0.5 秒之内没判出来，
+    就认为跟上回上一个保持一致」）。投出一步不等、不现算。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1, 2)
+    s._adopt_tag(dict(_PRE_ME))                            # 上一句判过：是我
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _draft_flush(s, calls, "旁人接的话", bg=96000)
+    assert calls[0]["speaker_label"] == "浩普"              # 沿用的，不是现算的
+
+
+def test_the_result_precomputed_at_speech_end_is_used_without_recomputing(voice, root, monkeypatch, caplog):
+    """停嘴时后台算好的同一句结果直接用：投出那一刻不再提声纹（不占投递时间）。
+    认「是不是同一句」看时间——算在这句开始等之后才算数；不看开口起点：定稿到达时
+    云端会微调句子起点，按起点认真机上 0 次命中。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    s._tag_pre = {"bg": 0, "tag": dict(_PRE_ME), "at": time.time()}
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb), caplog.at_level(logging.INFO):   # 再提一次声纹就炸
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == "浩普" and s._current_speaker_tag["who"] == "me"
+    assert "source=speech-end" in caplog.text and "(judged at speech end)" in caplog.text
+
+
+def test_a_precomputed_result_from_before_the_wait_is_not_used(voice, root, monkeypatch):
+    """上一句的预判结果不许安到下一句头上（它不是上一句的「结论」）。这句没有
+    别的结论 → 占位名照投，绝不拿别人的判定顶。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1, 2)                                         # 前 3 秒是我，后 3 秒是旁人
+    judged_at = time.time() - 0.05                         # 停嘴时给「我的那段」判的，很新
+    s._tag_pre = {"bg": 0, "tag": dict(_PRE_ME), "at": judged_at}
+    _draft_feed(s, "旁人接的话", bg=96000)                   # 这句从第二段开口（3s × 32000 字节），才开始等
+    assert judged_at < s._buf.first_pending_at
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == UNKNOWN_SPEAKER_NAME
+
+
+def test_a_precomputed_result_that_is_too_old_is_not_used(voice, root, monkeypatch):
+    """停了很久才投：预判太旧也不用（中间可能又说过话）。现算也判不了 → 保持占位。"""
+    s = _ready(voice, root, monkeypatch)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    s._tag_pre = {"bg": 0, "tag": dict(_PRE_ME), "at": time.time() - 60}
+    s._pcm_ring = bytearray()                              # 环里没音频了 = 现算也判不了
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == UNKNOWN_SPEAKER_NAME
+
+
+def test_an_in_flight_background_judgement_is_not_waited_for_nor_recomputed(voice, root, monkeypatch):
+    """预算那一刀还在算：投出一步不等（声纹不许占投递），也不另起一刀（重算排在它后面、
+    只会更慢）——这句先带占位名走，晚到的结论不追改。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    gate, seen = threading.Event(), []
+
+    def _slow_embed(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        gate.wait(3)
+        return _fake_embed(pcm)
+
+    calls: list[dict] = []
+    with patch(_EMBED, _slow_embed):
+        s._pre_tag_speaker()
+        assert s._tag_pre_th is not None
+        _flush_drafts(s, calls)
+    assert (calls[0]["speaker_label"], calls[0]["text"]) == (UNKNOWN_SPEAKER_NAME, "说话人：帮我查个东西")
+    assert len(seen) == 1                                  # 没有第二刀
+
+
+def test_speech_end_starts_the_background_judgement(voice, root, monkeypatch):
+    """停嘴静默满 0.25s：队列里有在等的话 → 后台把它判了，结果记下判定的时刻；
+    后台线程只写结果，不碰会话别的状态。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    t0 = time.time()
+    _draft_feed(s, "帮我查个东西", bg=0)
+    with patch(_EMBED, _fake_embed):
+        s._pre_tag_speaker()
+        th = s._tag_pre_th
+        assert th is not None and th.name == "voice-speaker-tag-pre"
+        th.join(timeout=3)
+    assert s._tag_pre["tag"]["who"] == "me" and s._tag_pre["at"] >= t0
+    assert s._current_speaker_tag == {}
+    assert getattr(s, "_current_speaker_label", UNKNOWN_SPEAKER_NAME) == UNKNOWN_SPEAKER_NAME
+
+
+def test_nothing_to_judge_means_no_thread(voice, root, monkeypatch):
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    with patch(_EMBED, _bomb):
+        s._pre_tag_speaker()                               # 队列空：没东西可判
+        assert s._tag_pre_th is None
+        _draft_feed(s, "帮我查个东西", bg=0)
+        _switches(root, archive=True, tag=False)           # 标注线关着：一次声纹都不提
+        s._pre_tag_speaker()
+    assert s._tag_pre_th is None
+
+
+def test_a_failed_judgement_never_breaks_a_draft(voice, root, monkeypatch):
+    """提声纹出错（停嘴预算那一刀炸了）= 这句没结论 → 占位名照投。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    _draft_feed(s, "帮我查个东西", bg=0)
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        s._pre_tag_speaker()
+        s._tag_pre_th.join(timeout=3)
+        _flush_drafts(s, calls)
+    assert len(calls) == 1                                 # 照常送到，占位名
+    assert (calls[0]["speaker_label"], calls[0]["text"]) == (UNKNOWN_SPEAKER_NAME, "说话人：帮我查个东西")
+    assert not s._current_speaker_tag.get("who")          # 判不了就是没标
+
+
+def test_the_draft_path_stays_untouched_when_the_tag_line_is_off(voice, root, monkeypatch):
+    _switches(root, archive=True, tag=False)
+    _enroll()
+    _named(monkeypatch, "浩普")
+    s = voice[0]()
+    _ring(s, 1)
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    assert (calls[0]["speaker_label"], calls[0]["text"]) == (UNKNOWN_SPEAKER_NAME, "说话人：帮我查个东西")
+
+
+# ── 5c. 投出取证：哪道判断在拖（2026-12-23 zhp「你要看一下到底是哪个判断的问题」）──
+# 「utterance final」那行只写最后是哪道判断放的行，不写其余几道当时读了多少——
+# 「人停+字停」这类句子到底哪口钟在拖，光看它说不清。投出记一行五口钟的读数
+# （VAD 静默 / 声学门静默 / 停嘴静默 / 字没变 / 云没动静）+ 云端认的句子结束点
+# 对照；等的时候每 0.5s 记一行。都只有数字，不带正文。
+
+
+_CLOCK_KEYS = ("vad静默=", "声学门静默=", "停嘴静默=", "字没变=", "云没动静=", "草稿没新字=",
+               "定稿静默=", "待投=", "闸放行→出队=", "云末距到达=", "云末→人声末=")
+
+
+def test_each_delivery_logs_what_every_clock_read(voice, root, monkeypatch, caplog):
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    calls: list[dict] = []
+    with patch(_EMBED, _fake_embed), caplog.at_level(logging.INFO):
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    line = next(r.getMessage() for r in caplog.records if "web-voice flush clocks:" in r.getMessage())
+    for key in _CLOCK_KEYS:
+        assert key in line, key
+    assert "待投=0." in line                                 # 这句等了多久（出队前取的，不是 N/A）
+    assert "帮我查个东西" not in line and "浩普" not in line  # 正文、名字都不进这一行
+
+
+def _stopped_recently(s, *, quiet: float, cloud_idle: float) -> None:
+    """把五口钟拨到指定读数：声学上人已停了 quiet 秒，云端 cloud_idle 秒没动静、字也没变。"""
+    now = time.time()
+    s._vad = SimpleNamespace(available=True)
+    s._last_vad_speech_at = now - quiet
+    s._last_gate_open_at = now - quiet
+    s._last_speech_at = now - quiet
+    s._last_asr_activity_at = now - cloud_idle
+    s._last_text_change_at = now - cloud_idle
+
+
+def test_waiting_with_the_person_stopped_says_the_text_is_what_is_holding(voice, root, monkeypatch, caplog):
+    """人已经停了、字还在来：记「人已停·等字」和四口钟读数，一看就知道在等哪一口。"""
+    s = voice[0]()
+    _draft_feed(s, "还在转写的半句", bg=0)
+    _stopped_recently(s, quiet=0.7, cloud_idle=0.1)
+    with caplog.at_level(logging.INFO):
+        s._flush_pending(force=False)
+        assert "还在转写的半句" not in caplog.text
+    line = next(r.getMessage() for r in caplog.records if "web-voice wait clocks:" in r.getMessage())
+    assert "人已停·等字" in line and "vad静默=0.7" in line and "云没动静=0.1" in line and "字没变=0.1" in line
+    assert "还在转写" not in line
+    caplog.clear()                                          # 0.5s 内不重复记
+    s._flush_pending(force=False)
+    assert "web-voice wait clocks:" not in caplog.text
+
+
+def test_waiting_with_the_text_stopped_says_the_acoustics_are_what_is_holding(voice, root, monkeypatch, caplog):
+    """字停了（云 ≥1s 没吐）、声学上还没静满：记「字已停·等声学」。"""
+    s = voice[0]()
+    _draft_feed(s, "转写停了的半句", bg=0)
+    _stopped_recently(s, quiet=0.3, cloud_idle=1.1)
+    with caplog.at_level(logging.INFO):
+        s._flush_pending(force=False)
+    line = next(r.getMessage() for r in caplog.records if "web-voice wait clocks:" in r.getMessage())
+    assert "字已停·等声学" in line and "声学门静默=0.3" in line and "字没变=1.1" in line and "云没动静=1.1" in line
+
+
+def test_no_wait_line_while_someone_is_still_talking(voice, root, monkeypatch, caplog):
+    """正常说话中（人没停、字也没停）不记。"""
+    s = voice[0]()
+    _draft_feed(s, "正在说的半句", bg=0)
+    _stopped_recently(s, quiet=0.2, cloud_idle=0.3)
+    with caplog.at_level(logging.INFO):
+        s._flush_pending(force=False)
+    assert "web-voice wait clocks:" not in caplog.text and "web-voice flush clocks:" not in caplog.text
+
+
+def test_the_readings_logged_are_the_ones_the_decision_used(voice, root, monkeypatch):
+    """判和记同源：deliver.clocks 就是 decide 用的那五口钟。"""
+    from infrastructure.perception.voice.gates import deliver
+
+    s = voice[0]()
+    _stopped_recently(s, quiet=0.8, cloud_idle=0.2)
+    c = deliver.clocks(s)
+    assert [round(c[k], 1) for k in ("vad", "gate", "idle", "text", "asr")] == [0.8, 0.8, 0.8, 0.2, 0.2]
+    assert "c = clocks(session)" in Path(deliver.__file__).read_text(encoding="utf-8")
+
+
+def test_no_stuck_warning_while_someone_is_still_talking(voice, root, monkeypatch, caplog):
+    """长句说到一半不算滞留（2026-12-23 zhp「都改」）：人在说、在等是正常的——
+    此前在等过 3s 就响（真机 13:02:24 他还在说就 STUCK），还会开 0.5s 禁手窗、
+    赶在句尾把投出往后推。"""
+    s = voice[0]()
+    _draft_feed(s, "还在说的半句", bg=0)
+    s._buf.first_pending_at = time.time() - 9.0
+    s._last_emit_at = time.time() - 30.0
+    _stopped_recently(s, quiet=0.2, cloud_idle=0.3)
+    with caplog.at_level(logging.WARNING):
+        s._log_stuck_if_any()
+    assert "web-voice STUCK" not in caplog.text and s._stuck_ban_used is False
+    assert s._retranscribe_until == 0.0
+
+
+def test_stuck_warning_only_once_the_person_has_stopped(voice, root, monkeypatch, caplog):
+    """说完了还挂着才算滞留：人才静 0.8s 不算，静满 1s 才告警、才开窗。"""
+    s = voice[0]()
+    _draft_feed(s, "说完了还挂着的半句", bg=0)
+    s._buf.first_pending_at = time.time() - 9.0
+    s._last_emit_at = time.time() - 30.0
+    with caplog.at_level(logging.WARNING):
+        _stopped_recently(s, quiet=0.8, cloud_idle=0.3)
+        s._log_stuck_if_any()
+        assert "web-voice STUCK" not in caplog.text and s._stuck_ban_used is False
+        _stopped_recently(s, quiet=1.2, cloud_idle=0.3)
+        s._log_stuck_if_any()
+    assert "web-voice STUCK" in caplog.text and s._stuck_ban_used is True and s._retranscribe_until > 0.0
+
+
+def test_a_definite_that_only_confirms_the_draft_leaves_the_text_clock_alone(voice, root):
+    """「字没变」钟：定稿只是确认草稿（一个字没改）不算字变了——它只是云的动静。"""
+    s = voice[0]()
+    a = _ring(s, 1)[0]
+    _draft_feed(s, "你回的太慢了。", bg=0)
+    changed = time.time() - 0.8
+    s._last_text_change_at = changed
+    s._on_sentence("你回的太慢了。", bg_ms=a, ed_ms=a + 3000)
+    assert s._last_asr_activity_at > changed                 # 定稿到了：云有动静
+    assert s._last_text_change_at == changed                 # 字没变
+
+
+def test_a_definite_that_rewrites_the_draft_restarts_the_text_clock(voice, root):
+    s = voice[0]()
+    a = _ring(s, 1)[0]
+    _draft_feed(s, "你回的太慢了", bg=0)
+    changed = time.time() - 0.8
+    s._last_text_change_at = changed
+    s._on_sentence("你回的太慢啦。", bg_ms=a, ed_ms=a + 3000)
+    assert s._last_text_change_at > changed                  # 定稿改了字 = 字变了
+
+
+def test_the_cloud_sentence_end_is_logged_against_the_last_voice(voice, root, monkeypatch, caplog):
+    """对照读数：云端认的句子结束点换算到墙上时间，和 VAD 认的最后一丝人声比——
+    量「VAD 尾巴」有多大（修后 9 句最后等的都是声学钟，就差这个数）。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)                                              # 环里 3 秒音频
+    s._stream = SimpleNamespace(accepts_ring_abs=True, ring_abs_at=lambda ms: ms * 32)
+    s._vad = SimpleNamespace(available=True)
+    s._last_vad_speech_at = time.time() - 0.5                # VAD：最后一丝人声在 0.5 秒前
+    calls: list[dict] = []
+    with patch(_EMBED, _fake_embed), caplog.at_level(logging.INFO):
+        _say(s, calls, "帮我查个东西。", 0, 2000)              # 云端认这句话结束在第 2 秒 = 离现在 1 秒
+    assert abs(s._cloud_end_gap - 1.0) < 0.05
+    line = next(r.getMessage() for r in caplog.records if "web-voice flush clocks:" in r.getMessage())
+    assert "云末距到达=1.00" in line and "云末→人声末=0.50" in line
+
+
+def test_a_draft_only_delivery_does_not_borrow_the_previous_sentence_definite(voice, root, monkeypatch, caplog):
+    """纯草稿投出：这一段话还没有定稿——「定稿静默」「云端结束点」记 N/A，不借用上一句的
+    （14:05 那段 15 句草稿投出全被读成「定稿后等了 9 秒」，其实 0.6 秒就投了）。"""
+    s = _ready(voice, root, monkeypatch)
+    a, b = _ring(s, 1, 1)
+    calls: list[dict] = []
+    with patch(_EMBED, _fake_embed), caplog.at_level(logging.INFO):
+        _say(s, calls, "第一段话。", a, a + 3000)              # 有定稿
+        _draft_flush(s, calls, "第二段话。", bg=b * 32)        # 只有草稿
+    final = [r.getMessage() for r in caplog.records if "web-voice utterance final (" in r.getMessage()]
+    clocks = [r.getMessage() for r in caplog.records if "web-voice flush clocks:" in r.getMessage()]
+    assert "definite→出队 0." in final[0] and "definite→出队 N/A" in final[1]
+    assert "定稿静默=0." in clocks[0] and "定稿静默=N/A" in clocks[1]
+    assert "云末距到达=N/A" in clocks[1] and "云末→人声末=N/A" in clocks[1]
+
+
+def test_the_cloud_sentence_end_is_simply_absent_when_the_stream_keeps_no_account(voice, root, monkeypatch):
+    """流没记账（本地档 / 别的 provider）→ 换算不出来，记 N/A，不猜。"""
+    s = voice[0]()
+    s._stream = SimpleNamespace()                            # 没有 accepts_ring_abs 的声明
+    s._note_cloud_end(2000)
+    assert s._cloud_end_gap is None
+    s._stream = None
+    s._note_cloud_end(0)
+    assert s._cloud_end_gap is None
+
+
+# ── 5d. 定稿路的声纹不再排在入队前面（2026-12-23 zhp「都改」）─────────────────
+# 此前定稿一到就当场提声纹（按句子长短 40~400ms），定稿要等它算完才进队列——
+# 定稿来得晚的那几句把投出往后推（真机 0.06~0.40s）。现在：停嘴时预算过的直接用；
+# 没人等这个结论做决定就丢后台、投出时取；要判「换人了没有」才当场判。
+
+
+def _settle(s) -> None:
+    """等后台那一刀判完、让会话把结论记上（线上是下一拍 _flush_pending 做的）。"""
+    th = getattr(s, "_tag_def_th", None)
+    if th is not None:
+        th.join(timeout=3)
+    s._adopt_bg_tag()
+
+
+def test_a_definite_is_not_held_up_by_the_voiceprint(voice, root, monkeypatch):
+    """定稿立刻入队（不等声纹），声纹在后台算；后台判完（投出前就绪）再投出时取用它的
+    结论，只提一次声纹、不现算。"""
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    gate, seen = threading.Event(), []
+
+    def _slow_embed(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        gate.wait(3)
+        return _fake_embed(pcm)
+
+    calls: list[dict] = []
+    with patch(_EMBED, _slow_embed):
+        s._on_sentence("帮我查个东西。", bg_ms=a, ed_ms=a + 3000)    # 成句
+        assert s._buf.has_unflushed()                              # 已经在队里了——没等声纹
+        assert s._tag_def_th is not None and s._tag_def_th.is_alive()
+        assert s._pending_speaker_tag == {}                        # 这一刻还没有结论
+        gate.set()                                                 # 后台判完
+        _settle(s)
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == "浩普" and s._current_speaker_tag["who"] == "me"
+    assert len(seen) == 1                                          # 只提了一次声纹
+
+
+def test_the_background_result_becomes_the_label_of_the_pending_utterance(voice, root, monkeypatch):
+    """后台判完、这句还在队里：它就是这段话的结论（主线程记，后台线程只写结果）。"""
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    with patch(_EMBED, _fake_embed):
+        s._on_sentence("帮我查个东西。", bg_ms=a, ed_ms=a + 3000)
+        assert s._pending_speaker_tag == {}
+        _settle(s)
+    assert s._pending_speaker_tag["who"] == "me" and s._pending_speaker_label == "浩普"
+    assert s._current_speaker_tag["who"] == "me"
+
+
+def test_a_definite_reuses_what_speech_end_already_judged(voice, root, monkeypatch):
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    _draft_feed(s, "帮我查个东西。", bg=0)
+    s._tag_pre = {"bg": 0, "tag": dict(_PRE_ME), "at": time.time()}
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb):                                     # 再提一次声纹就炸
+        s._on_sentence("帮我查个东西。", bg_ms=a, ed_ms=a + 3000)
+        _flush_drafts(s, calls)
+    assert calls[0]["speaker_label"] == "浩普"
+    assert s._tag_def_th is None                                   # 连后台线程都没起
+
+
+def test_a_speaker_change_is_still_decided_when_the_next_sentence_arrives(voice, root, monkeypatch):
+    """前一句在后台还没判完、后一句就到了：只等它一小会儿；等到了就当场判后一句、
+    照旧隔断。"""
+    s = _ready(voice, root, monkeypatch)
+    a, b = _ring(s, 1, 2)
+    calls: list[dict] = []
+    with patch(_EMBED, _fake_embed):
+        _say(s, calls, "我说的一句。", a, a + 3000, flush=False)      # 后台判
+        _settle(s)
+        assert s._pending_speaker_tag["who"] == "me"
+        _say(s, calls, "旁人接的一句。", b, b + 3000)                  # 成句时发现换了人
+    assert [(c["speaker_label"], c["text"]) for c in calls] == [
+        ("浩普", "浩普：我说的一句。"), (OTHER_SPEAKER_NAME, "其他说话人：旁人接的一句。")]
+
+
+def test_a_definite_after_an_unjudged_sentence_is_judged_at_once(voice, root, monkeypatch):
+    """前一句的后台结论还没回来、后一句就到了：后一句当场判（队里还有上一句没投，要判
+    「换人了没有」，这个结论得在后一句进队列之前有）；上一句晚到的结论不许盖到后一句头上。"""
+    s = _ready(voice, root, monkeypatch)
+    a, b = _ring(s, 1, 2)
+    seen: list[int] = []
+    release = threading.Event()
+
+    def _first_is_slow(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        if len(seen) == 1:
+            release.wait(3)
+        return _fake_embed(pcm)
+
+    with patch(_EMBED, _first_is_slow):
+        s._on_sentence("我说的一句。", bg_ms=a, ed_ms=a + 3000)        # 队里没别人：后台算、卡着
+        first = s._tag_def_th
+        s._on_sentence("旁人接的一句。", bg_ms=b, ed_ms=b + 3000)      # 队里还有上一句：当场判
+        assert s._current_speaker_tag["who"] == "other"
+        assert s._tag_def_th is first                                  # 没另起后台刀
+        release.set()
+        first.join(timeout=3)
+        _settle(s)
+    assert s._current_speaker_tag["who"] == "other"                 # 记的是后一句的结论
+
+
+def test_a_result_that_outlives_its_own_sentence_is_dropped(voice, root, monkeypatch):
+    """第一句的后台结论没算完就到投出：那句原样投走（占位名，不等、不现算）；它回来时
+    队里等着的已经是下一段话（只有草稿：没人另起一刀，编号对得上）。结论带着「属于哪
+    一段话」的代号，对不上就丢——不许给下一段话当名字。"""
+    from infrastructure.perception import web_voice
+
+    s = _ready(voice, root, monkeypatch)
+    a, b = _ring(s, 2, 1)                                           # 前一段旁人、后一段我
+    seen: list[int] = []
+    release = threading.Event()
+
+    def _first_is_slow(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        if len(seen) == 1:
+            release.wait(3)
+        return _fake_embed(pcm)
+
+    calls: list[dict] = []
+    with patch(_EMBED, _first_is_slow):
+        _say(s, calls, "旁人接的一句。", a, a + 3000)                 # 后台算、卡着；投出不等待，原样投
+        _draft_feed(s, "下一段话还在转写。", bg=b * 32)                # 新的一段话在等（从第二段开口：字节位）
+        release.set()
+        _settle(s)                                                  # 晚到的结论回来了（代号对不上 → 丢）
+        _flush_drafts(s, calls)
+    # 第二段同样没有就绪的结论：占位名照投，绝不为它现算（zhp「绝不串着它」）
+    assert [(c["speaker_label"], c["text"]) for c in calls] == [
+        (UNKNOWN_SPEAKER_NAME, "说话人：旁人接的一句。"),
+        (UNKNOWN_SPEAKER_NAME, "说话人：下一段话还在转写。")]
+    assert len(seen) == 1          # 只有第一句后台那一刀：投出时一刀都没起
+
+
+def test_giving_up_delivers_the_sentence_as_is_without_a_second_try(voice, root, monkeypatch):
+    """后台还没算完就到投出：这段话原样投（占位名），不再现算占投递；它之后算完了也不落给
+    下一段话。"""
+    from infrastructure.perception import web_voice
+
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    gate, seen = threading.Event(), []
+
+    def _stuck_embed(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        gate.wait(3)
+        return _fake_embed(pcm)
+
+    calls: list[dict] = []
+    with patch(_EMBED, _stuck_embed):
+        s._on_sentence("帮我查个东西。", bg_ms=a, ed_ms=a + 3000)
+        _flush_drafts(s, calls)
+        assert [(c["speaker_label"], c["text"]) for c in calls] == [(UNKNOWN_SPEAKER_NAME, "说话人：帮我查个东西。")]
+        assert len(seen) == 1                                           # 没有第二刀
+        gate.set()
+        _settle(s)
+    assert s._pending_speaker_tag == {}                                 # 那段话已经投走了
+
+
+def test_the_two_background_paths_never_judge_the_same_utterance_twice(voice, root, monkeypatch):
+    """停嘴预算和定稿路算的是同一段话：一刀在算，另一刀就不起（两刀同时算只会互相拖慢——
+    13:56:48 那句两刀都起了，各算了一秒多）。"""
+    s = _ready(voice, root, monkeypatch)
+    a, b = _ring(s, 1, 1)
+    gate, seen = threading.Event(), []
+
+    def _slow_embed(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        gate.wait(3)
+        return _fake_embed(pcm)
+
+    calls: list[dict] = []
+    with patch(_EMBED, _slow_embed):
+        s._on_sentence("帮我查个东西。", bg_ms=a, ed_ms=a + 3000)        # 定稿路起了后台刀
+        s._pre_tag_speaker()                                            # 停嘴预算：不另起
+        assert s._tag_pre_th is None
+        gate.set()
+        _settle(s)
+        _flush_drafts(s, calls)
+    assert len(seen) == 1 and calls[0]["speaker_label"] == "浩普"      # 这段话一共只提了一次声纹
+    gate2, seen2 = threading.Event(), []
+
+    def _slow2(pcm: bytes) -> np.ndarray:
+        seen2.append(1)
+        gate2.wait(3)
+        return _fake_embed(pcm)
+
+    with patch(_EMBED, _slow2):
+        _draft_feed(s, "第二段话", bg=b * 32)                            # 新的一段话（只有草稿）
+        s._pre_tag_speaker()                                            # 停嘴预算先起了刀
+        pre = s._tag_pre_th
+        assert pre is not None and pre.is_alive()
+        s._on_sentence("第二段话。", bg_ms=b, ed_ms=b + 3000)            # 定稿到了：不另起刀
+        assert s._tag_def_th is None or not s._tag_def_th.is_alive()
+        gate2.set()
+        pre.join(timeout=3)
+        _flush_drafts(s, calls)
+    assert len(seen2) == 1 and calls[1]["speaker_label"] == "浩普"
+
+
+def test_the_readings_can_never_cost_a_sentence(voice, root, monkeypatch):
+    """取证是旁枝：读数、记行自己出了错，话照投、名照标。记读数那步夹在「出队」和
+    「投出」中间——往外抛，这句已经出队的话就没了。"""
+    from infrastructure.perception import web_voice
+
+    def _boom(*args):
+        raise RuntimeError("forensics broke")
+
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    calls: list[dict] = []
+    channel = "domain.lifecycle.voice_channel.submit_voice_channel_message"
+    with patch(_EMBED, _fake_embed), \
+         patch.object(web_voice.deliver, "clocks", _boom), \
+         patch.object(s, "_log_flush_clocks", _boom), \
+         patch(channel, lambda **k: calls.append(k) or {"inserted": True, "event_id": 7, "row_id": len(calls)}), \
+         patch.object(web_voice, "is_tts_active", return_value=False):
+        _say(s, calls, "帮我查个东西。", a, a + 3000, flush=False)
+        _settle(s)                                                  # 判完（投出前就绪）
+        _flush_drafts(s, calls)
+        assert calls[0]["text"] == "浩普：帮我查个东西。"
+        with patch.object(s, "_trace_waiting", _boom):
+            _draft_feed(s, "还在转写的一句。", bg=a)                  # 这一拍判「先不投」
+            s._flush_pending(force=False)
+    assert len(calls) == 1                                          # 不抛、也没多投
+
+
+def test_the_definite_path_goes_back_to_judging_on_the_spot_if_its_own_setup_fails(voice, root, monkeypatch):
+    """后台这条路自己出了错（起不了线程）：退回老路当场判——宁可多花一次，不能没标。"""
+    from infrastructure.perception import web_voice
+
+    real_thread = threading.Thread
+
+    def _no_background_thread(*args, **kwargs):
+        if kwargs.get("name") == "voice-speaker-tag-def":
+            raise RuntimeError("cannot start new thread")
+        return real_thread(*args, **kwargs)
+
+    s = _ready(voice, root, monkeypatch)
+    a = _ring(s, 1)[0]
+    calls: list[dict] = []
+    with patch(_EMBED, _fake_embed), patch.object(web_voice.threading, "Thread", _no_background_thread):
+        _say(s, calls, "帮我查个东西。", a, a + 3000)
+    assert calls[0]["speaker_label"] == "浩普"
+
+
+def test_the_hooks_sit_where_they_must():
+    """接线位置：停嘴那一刀紧跟「语末断点」日志；投出那一刀在出队和加前缀之前
+    （晚了名字就拼不进正文）。"""
+    voice = (Path(__file__).resolve().parents[1]
+             / "infrastructure/perception/web_voice.py").read_text(encoding="utf-8")
+    i = voice.index('"[vad-tl] speech end: quiet0.25 at %.3f true_stop=%.3f last_voice=%.3f",')
+    assert 0 < voice.index("self._pre_tag_speaker()", i) - i < 400
+    body = voice[voice.index("def _flush_pending"):voice.index("def _log_stuck_if_any")]
+    k = body.index("self._tag_pending_for_flush(_flush_label)")
+    assert k < body.index("text = buf.consume(force=True)")
+    assert k < body.index('text = f"{_flush_label}：{text}"')
+
+
+
+# ── 说话中持续判（2026-12-23 zhp「它一会算一次一会算一次，投递时用上一次的结果」）──
+
+
+def test_the_voiceprint_is_judged_while_he_is_still_talking(voice, root, monkeypatch):
+    """开口够 2 秒就在后台判一刀；投出时取那次结论，投出一步不算。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    calls: list[dict] = []
+    seen: list[int] = []
+
+    def _count(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        return _fake_embed(pcm)
+
+    s._live_tag_utt_start = time.time() - 2.5          # 已经说了 2.5 秒
+    s._pcm_ring = bytearray(_tone(3.0, tag=1))          # 环里存着这段音频
+    _draft_feed(s, "帮我查个东西", bg=0)                  # 队列里有这段话（开口位置已知）
+    with patch(_EMBED, _count):
+        s._live_tag_tick()                              # 说话中那一刀
+        s._live_tag_th.join(timeout=3)
+        assert seen == [1]                              # 判了一次
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    assert calls[0]["speaker_label"] == "浩普"           # 投出用的是现成的
+    assert len(seen) == 1                               # 投出时一次都没再算
+
+
+def test_it_does_not_judge_before_two_seconds(voice, root, monkeypatch):
+    s = _ready(voice, root, monkeypatch)
+    with patch(_EMBED, _bomb):
+        s._live_tag_utt_start = time.time() - 1.0
+        s._live_tag_tick()                              # 才说 1 秒：不判
+    assert getattr(s, "_live_tag_th", None) is None      # 一刀都没起
+    assert getattr(s, "_live_tag_result", None) is None
+
+
+def test_it_stops_judging_once_it_recognises_me(voice, root, monkeypatch):
+    """认出是我、像度高出线一截 → 定论，不再每秒重算（长句也不白烧）。"""
+    s = _ready(voice, root, monkeypatch)
+    seen: list[int] = []
+
+    def _count(pcm: bytes) -> np.ndarray:
+        seen.append(1)
+        return _fake_embed(pcm)
+
+    s._live_tag_utt_start = time.time() - 3.0
+    s._pcm_ring = bytearray(_tone(3.0, tag=1))
+    _draft_feed(s, "帮我查个东西", bg=0)
+    with patch(_EMBED, _count):
+        s._live_tag_tick()
+        s._live_tag_th.join(timeout=3)
+        assert len(seen) == 1
+        s._live_tag_at = time.time() - 5.0              # 过了好几拍
+        s._live_tag_tick()                              # 已认定：不再判
+    assert len(seen) == 1
+
+
+def test_the_live_judgement_never_blocks_the_frame_path(voice, root, monkeypatch):
+    """判声纹自己出错：帧路径照走，最多这一次没结论。"""
+    s = _ready(voice, root, monkeypatch)
+    s._live_tag_utt_start = time.time() - 2.5
+    s._pcm_ring = bytearray(_tone(3.0, tag=1))
+    _draft_feed(s, "帮我查个东西", bg=0)
+    with patch(_EMBED, _bomb):
+        s._live_tag_tick()
+        s._live_tag_th.join(timeout=3)
+    assert getattr(s, "_live_tag_result", None) is None
+
+
+# ── 投出即停（2026-12-23 zhp「我说了新的一句话之后，之前投递的内容都不该再播」）──
+# 此前停播只挂在打断门（要等云端吐字对账：他开口→她真被停 中位 3s、最长 24s）
+# 和发言权让位两处；投出这一步从不停播 → 「这句已经交给她了，她还在放更早的
+# 东西」在两道门都没判到时漏掉。定下的规则：投出这一句的那一刻，比它更早的
+# 播报一律作废；投出之后才 armed 的新回复照常播。
+
+
+def test_delivering_a_sentence_stops_older_playback(voice, root, monkeypatch):
+    """这一句真要投出去 → 停一次播、作废水位抬到此刻。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    before = time.time()
+    calls: list[dict] = []
+    stops, stop_patch, arm_patch = _no_real_stop()
+    with patch(_EMBED, _bomb), stop_patch, arm_patch:
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    assert len(calls) == 1                          # 话照常投出
+    assert stops == ["stop"]                        # 旧播报被停
+    assert s._void_reply_ts >= before               # 比它早的回复全作废
+
+
+def test_older_replies_are_voided_and_new_ones_still_play(voice, root, monkeypatch):
+    """投出后按 armed 时刻分新旧：早于投出的回复段不播；晚于它的照常播。"""
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    calls: list[dict] = []
+    stops, stop_patch, arm_patch = _no_real_stop()
+    with patch(_EMBED, _bomb), stop_patch, arm_patch:
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    t_deliver = s._void_reply_ts
+    s._set_gates("floor")
+    assert s.speak_floor_verdict("旧回复剩下的段", 1, t_deliver - 30) is False
+    assert s.speak_floor_verdict("投出之后的新回复", 2, t_deliver + 1) is True
+
+
+def test_a_broken_stop_never_swallows_the_sentence(voice, root, monkeypatch):
+    """停播出错不能伤投递：旁枝自己出错只记一条，这句话照投。"""
+    from infrastructure.perception import voice_output
+
+    s = _ready(voice, root, monkeypatch)
+    _ring(s, 1)
+    calls: list[dict] = []
+    with patch(_EMBED, _bomb), \
+         patch.object(voice_output, "stop_playback", side_effect=RuntimeError("boom")):
+        _draft_flush(s, calls, "帮我查个东西", bg=0)
+    assert len(calls) == 1

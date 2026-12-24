@@ -64,7 +64,7 @@ def _capture_http(monkeypatch, payload=None, exc: Exception | None = None):
 def test_set_silent_period_worker_http_loopback(monkeypatch):
     """worker 无进程内会话 → HTTP 回环 master；keywords 已废除不回传
     （2026-11-10 zhp：唤醒词与实例「唤醒词」合体，模型不传词）。
-    2026-12-11 zhp 四模式：缺省进值守（persist 回环 True），listen=true
+    2026-12-11 zhp 四模式：缺省进待机（persist 回环 True），listen=true
     进聆听（persist 回环 False）——档位随载荷走，master 侧照此选闲置档。"""
     _as_worker(monkeypatch)
     calls = _capture_http(
@@ -73,7 +73,7 @@ def test_set_silent_period_worker_http_loopback(monkeypatch):
     out = json.loads(_handle_set_silent_period({"minutes": 30, "keywords": ["小满"]}))
     assert out["ok"] is True
     assert out["keywords"] == ["小满", "注册"]   # 唤醒词由 master 侧 config/默认决定
-    assert "已进入值守" in out["note"] and out["persist"] is True
+    assert "已进入待机" in out["note"] and out["persist"] is True
     assert "90 秒" in out["note"]                # 闲置回档时长取自引擎常量，不另写死
     assert len(calls) == 1
     assert calls[0]["url"] == _ENDPOINT

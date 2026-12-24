@@ -1,8 +1,8 @@
-"""闲置档：聆听 / 值守二选一 + 聆听自动降值守（2026-12-11 zhp 四模式）。
+"""闲置档：聆听 / 待机二选一 + 聆听自动降待机（2026-12-11 zhp 四模式）。
 
 共识：对话是临时态，闲置（SILENT_AUTO_S）后回「选定的闲置档」；选一次
-记住，缺省值守；任意档被唤醒词叫醒都进对话。值守→聆听只能人选或模型选；
-聆听→值守可自动降——选定满一个窗口、窗口内转写出的句子稀疏就降。
+记住，缺省待机；任意档被唤醒词叫醒都进对话。待机→聆听只能人选或模型选；
+聆听→待机可自动降——选定满一个窗口、窗口内转写出的句子稀疏就降。
 
 纯逻辑在 voice/rest_mode.py，这里锁：落盘读写、降档判据、会话接线
 （选/回/降三件事各自该动什么、不该动什么）。
@@ -54,7 +54,7 @@ def _idle_past_threshold(session) -> None:
 
 def test_rest_mode_file_roundtrip_and_default(tmp_path):
     path = tmp_path / "voice_rest.json"
-    assert rest_mode.load(path) is True                  # 没选过=缺省值守
+    assert rest_mode.load(path) is True                  # 没选过=缺省待机
     rest_mode.save(path, False)
     assert rest_mode.load(path) is False
     rest_mode.save(path, True)
@@ -95,7 +95,7 @@ def test_rest_defaults_to_standby_and_remembered_across_sessions(
         cfg, tmp_path, monkeypatch):
     pushed: list = []
     s1 = _session(cfg, pushed, tmp_path, monkeypatch)
-    assert s1._rest_persist_now() is True                 # 缺省值守
+    assert s1._rest_persist_now() is True                 # 缺省待机
     s1.enter_silent_period(minutes=0, persist=False, rest=False, reason="人类手动设置")
     assert s1._in_silent() and s1._in_standby() is False  # 聆听档
     assert json.loads((tmp_path / "voice_rest.json").read_text()) == {"persist": False}
@@ -105,7 +105,7 @@ def test_rest_defaults_to_standby_and_remembered_across_sessions(
 
 def test_auto_return_goes_to_selected_rest_mode_without_reselecting(
         cfg, tmp_path, monkeypatch):
-    """自动回档不改选：人选聆听 → 闲置回聆听，记住的仍是聆听；人选值守同理。"""
+    """自动回档不改选：人选聆听 → 闲置回聆听，记住的仍是聆听；人选待机同理。"""
     pushed: list = []
     session = _session(cfg, pushed, tmp_path, monkeypatch)
     session.enter_silent_period(minutes=0, persist=False, rest=False)   # 人选聆听
@@ -116,7 +116,7 @@ def test_auto_return_goes_to_selected_rest_mode_without_reselecting(
     assert json.loads((tmp_path / "voice_rest.json").read_text()) == {"persist": False}
 
     session.end_silent_period(trigger="x")
-    session.enter_silent_period(minutes=0, persist=True, rest=True)     # 人选值守
+    session.enter_silent_period(minutes=0, persist=True, rest=True)     # 人选待机
     session.end_silent_period(trigger="x")
     _idle_past_threshold(session)
     session._flush_tick()
@@ -170,8 +170,8 @@ def _listen_for(cfg, tmp_path, monkeypatch, pushed, seconds: float):
 
 
 def test_listen_downgrades_to_standby_after_a_quiet_hour(cfg, tmp_path, monkeypatch):
-    """选定聆听满一小时、期间只有几句话 → 自动降值守：记住并落盘，正在
-    聆听就地切值守，页面上收到降档标记。"""
+    """选定聆听满一小时、期间只有几句话 → 自动降待机：记住并落盘，正在
+    聆听就地切待机，页面上收到降档标记。"""
     pushed: list = []
     session = _listen_for(cfg, tmp_path, monkeypatch, pushed, W + 1)
     for _ in range(3):
@@ -202,13 +202,13 @@ def test_no_downgrade_before_the_window_or_for_standby(cfg, tmp_path, monkeypatc
     session._flush_tick()
     assert session._rest_persist_now() is False          # 选定还没满一小时
     session._rest_persist_now()
-    session._rest_persist = True                         # 选的是值守：没有降档这回事
+    session._rest_persist = True                         # 选的是待机：没有降档这回事
     session._rest_downgrade_tick()
     assert session._rest_persist is True
 
 
 def test_downgrade_in_dialog_only_flips_the_selection(cfg, tmp_path, monkeypatch):
-    """降档那一刻正在对话：只改记住的那一档（不打断对话），闲置后回值守。"""
+    """降档那一刻正在对话：只改记住的那一档（不打断对话），闲置后回待机。"""
     pushed: list = []
     session = _listen_for(cfg, tmp_path, monkeypatch, pushed, W + 1)
     session.end_silent_period(trigger="唤醒词")           # 对话中
@@ -217,7 +217,7 @@ def test_downgrade_in_dialog_only_flips_the_selection(cfg, tmp_path, monkeypatch
     assert not session._in_silent()                      # 没被打断
     _idle_past_threshold(session)
     session._flush_tick()
-    assert session._in_standby() is True                 # 闲置后回的是值守
+    assert session._in_standby() is True                 # 闲置后回的是待机
 
 
 def test_restart_does_not_reset_the_downgrade_clock(cfg, tmp_path, monkeypatch):

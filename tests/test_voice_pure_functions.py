@@ -132,6 +132,19 @@ def test_auto_silence_due_uses_latest_of_three_anchors():
     assert silent.auto_silence_due(now=459.0, **fresh) is True      # 279 + 180
 
 
+def test_auto_silence_due_member_speech_extends_window():
+    """声纹在管「是谁」：认出注册成员说话的时刻也进基准（2026-12-24 zhp）；不传同 11-14。"""
+    kw = dict(last_agent_spoke_at=100.0, voice_epoch_at=50.0, dialogue_entered_at=80.0,
+              threshold_s=180.0)
+    assert silent.auto_silence_due(now=280.0, **kw) is True                    # 不传：100 + 180 到点
+    assert silent.auto_silence_due(now=280.0, member_spoke_at=None, **kw) is True
+    assert silent.auto_silence_due(now=280.0, member_spoke_at=270.0, **kw) is False   # 10s 前认出注册成员
+    assert silent.auto_silence_due(now=449.9, member_spoke_at=270.0, **kw) is False
+    assert silent.auto_silence_due(now=450.0, member_spoke_at=270.0, **kw) is True   # 270 + 180
+    # 比模型开口还早的认领不拉短窗口
+    assert silent.auto_silence_due(now=279.9, member_spoke_at=60.0, **kw) is False
+
+
 def test_dialog_warm_window():
     kw = dict(last_agent_spoke_at=100.0, last_fast_lane_at=0.0, warm_s=8.0)
     assert silent.dialog_warm(now=108.0, **kw) is True

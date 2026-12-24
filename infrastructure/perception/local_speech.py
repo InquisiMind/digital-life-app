@@ -247,7 +247,7 @@ class LocalSenseVoiceASR:
 
 
 class LocalHotwordASR:
-    """流式 zipformer transducer（sherpa-onnx int8）+ 热词偏置——值守本地
+    """流式 zipformer transducer（sherpa-onnx int8）+ 热词偏置——待机本地
     ASR 的热词版（2026-12-09 zhp「本地的模型肯定也需要热词表」）。
 
     因为：SenseVoice 是 CTC 型模型，sherpa-onnx 热词偏置只支持 transducer
@@ -423,7 +423,7 @@ class LocalHotwordASR:
 
 
 class LocalHotwordStream:
-    """值守真流式探针：帧进→partial 即出（2026-12-09 zhp「ASR 一秒都不能卡」）。
+    """待机真流式探针：帧进→partial 即出（2026-12-09 zhp「ASR 一秒都不能卡」）。
 
     因为：LocalHotwordASR 底下本就是 sherpa OnlineRecognizer（流式模型），
     此前按「攒段→停嘴 0.8s→批量转写」用——说完到上屏 1.8s（20:51 实弹账：
@@ -507,7 +507,7 @@ def _warn_hotword_off_once(reason: str) -> None:
         logger.warning("local hotword off: %s", reason)
         from infrastructure.observability.alerts import report_alert
         report_alert("standby_hotword_off",
-                     f"值守本地热词偏置不可用（{reason}）——转写可能写不出"
+                     f"待机本地热词偏置不可用（{reason}）——转写可能写不出"
                      "正式唤醒词（小马≠小满），唤醒判定层同音网仍在兜底")
     except Exception:
         pass
