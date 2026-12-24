@@ -339,3 +339,71 @@ def test_drag_destination_occlusion_does_not_activate():
     assert out["ok"] is True
     assert ex.activations == []   # 起点没被盖；终点被盖也不激活
     assert "盖着" in out.get("note", "")
+
+
+# ── 画幅自动收窄（2026-12-24 原子定位对账：整桌 0/8 vs 窗口帧 8/8 中位 9px）────
+
+def test_auto_window_picks_largest_window_of_front_app():
+    ex = FakeExecutor([], wins=[
+        {"window_id": 5, "pid": 2, "owner": "小", "title": "s",
+         "bounds": {"x": 0, "y": 0, "width": 200, "height": 100}},
+        {"window_id": 9, "pid": 2, "owner": "大", "title": "l",
+         "bounds": {"x": 0, "y": 0, "width": 1129, "height": 788}},
+        {"window_id": 3, "pid": 7, "owner": "别人", "title": "o",
+         "bounds": {"x": 0, "y": 0, "width": 2000, "height": 1000}},   # 别家的，不算
+    ])
+    ctl = _ctl(ex, FakeGrounding([]))
+    ctl._frontmost_pid = lambda: 2
+    assert ctl._auto_window() == (9, "大")
+
+
+def test_auto_window_falls_back_when_front_has_no_windows():
+    ex = FakeExecutor([], wins=[{"window_id": 1, "pid": 99, "owner": "别家", "title": "w",
+                                 "bounds": {"x": 0, "y": 0, "width": 100, "height": 100}}])
+    ctl = _ctl(ex, FakeGrounding([]))
+    ctl._frontmost_pid = lambda: 2
+    assert ctl._auto_window() == (0, "")
+
+
+def test_click_without_window_narrows_frame_to_front_window():
+    # 未传 window_id：定位/复验/落点回证全部落前台主窗帧，结果带 frame 事实
+    frame = _frame_bytes(7)
+    ex = FakeExecutor([frame],
+                      window_geo={"origin": [299, 147], "size": [800, 600]},
+                      wins=[{"window_id": 244, "pid": 2, "owner": "微信", "title": "微信",
+                             "bounds": {"x": 299, "y": 147, "width": 800, "height": 600}}])
+    gr = FakeGrounding([_loc(500, 500)])
+    ctl = _ctl(ex, gr)
+    ctl._frontmost_pid = lambda: 2
+    out = ctl.click({"target": "蓝色按钮"})
+    assert out["ok"] is True
+    assert ex.shot_window_ids and all(w == 244 for w in ex.shot_window_ids)
+    assert out["frame"]["window_id"] == 244 and out["frame"]["owner"] == "微信"
+
+
+def test_click_explicit_window_skips_auto():
+    ex = FakeExecutor([], window_geo={"origin": [0, 0], "size": [800, 600]})
+    gr = FakeGrounding([_loc(500, 500)])
+    ctl = _ctl(ex, gr)
+    called = []
+
+    def _no_auto():
+        called.append(1)
+        return 0
+
+    ctl._frontmost_pid = _no_auto
+    out = ctl.click({"target": "蓝色按钮", "window_id": 7})
+    assert out["ok"] is True and called == []   # 点名窗口时不问前台
+    assert all(w == 7 for w in ex.shot_window_ids)
+
+
+def test_click_auto_falls_back_to_desktop_when_frontless():
+    frame = _frame_bytes(7)
+    ex = FakeExecutor([frame, frame])   # 定位+复验两帧；缺省 wins pid=2，前台设 3 → 前台无窗
+    gr = FakeGrounding([_loc(500, 500)])
+    ctl = _ctl(ex, gr)
+    ctl._frontmost_pid = lambda: 3
+    out = ctl.click({"target": "蓝色按钮"})
+    assert out["ok"] is True
+    assert ex.shot_window_ids[0] is None   # 整桌画幅兜底（旧行为）
+    assert "frame" not in out

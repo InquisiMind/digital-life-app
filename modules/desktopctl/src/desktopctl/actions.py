@@ -241,11 +241,12 @@ class Desktopctl:
         if not loc["ok"]:
             return {**loc, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
         pt, box_scr = loc["point"], loc["box"]
+        win_id = loc.get("frame_window")   # 定位帧用的窗号，复验/回证跟同一画幅
 
         # 复验：第二帧同区域指纹比对（本地零模型调用）。变了→对第二帧重新定位
         # 一次；再拍第三帧还不稳→scene_changed，让主脑等画面稳了再来。
         if self.cfg.revalidate:
-            frame2 = self._ground_frame("reval", window_id=args.get("window_id"),
+            frame2 = self._ground_frame("reval", window_id=win_id,
                                         monitor=int(args.get("monitor") or 1))
             if not _region_stable(Path(loc["frame_path"]), loc["frame_box"],
                                   Path(frame2["path"]),
@@ -254,7 +255,7 @@ class Desktopctl:
                 if not loc2["ok"]:
                     return {**loc2, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
                 pt, box_scr = loc2["point"], loc2["box"]
-                frame3 = self._ground_frame("reval2", window_id=args.get("window_id"),
+                frame3 = self._ground_frame("reval2", window_id=win_id,
                                             monitor=int(args.get("monitor") or 1))
                 if not _region_stable(Path(frame2["path"]), loc2["frame_box"],
                                       Path(frame3["path"]),
@@ -265,7 +266,7 @@ class Desktopctl:
                             "elapsed_ms": int((time.monotonic() - t0) * 1000)}
 
         try:
-            occl = self._ensure_unoccluded(args.get("window_id"), pt)
+            occl = self._ensure_unoccluded(win_id, pt)
             result = self.executor.click(pt[0], pt[1], button=button,
                                          click_count=click_count,
                                          hold_ms=int(args.get("hold_ms") or 0))
@@ -274,7 +275,7 @@ class Desktopctl:
                         elapsed_ms=int((time.monotonic() - t0) * 1000))
         # 落点回证：点击后截落点周围小图随结果送达——定位是否命中原目标，
         # 模型看图就知道（裸像素定稿无凭据，2026-12-23 验收翻车根子）
-        evi, evi_err = self._point_evidence(pt, window_id=args.get("window_id"),
+        evi, evi_err = self._point_evidence(pt, window_id=win_id,
                                             monitor=int(args.get("monitor") or 1))
         note = occl or ""
         if evi:
@@ -286,6 +287,10 @@ class Desktopctl:
             "target": target,
             "x": pt[0], "y": pt[1],
             "box": list(box_scr),
+            **({"frame": {"window_id": win_id,
+                          **({"owner": loc.get("frame_owner")}
+                             if loc.get("frame_owner") else {})}}
+               if win_id else {}),
             "button": button, "click_count": click_count,
             "hold_ms": int(args.get("hold_ms") or 0),
             **({"image_path": evi["path"]} if evi else {}),
@@ -336,10 +341,8 @@ class Desktopctl:
 
         sp, dp = src["point"], dst["point"]
         try:
-            occl = self._ensure_unoccluded(
-                int(src_win) if src_win else None, sp, activate=True)
-            occl2 = self._ensure_unoccluded(
-                int(dst_win) if dst_win else None, dp, activate=False)
+            occl = self._ensure_unoccluded(src.get("frame_window"), sp, activate=True)
+            occl2 = self._ensure_unoccluded(dst.get("frame_window"), dp, activate=False)
             result = self.executor.drag((int(sp[0]), int(sp[1])),
                                         (int(dp[0]), int(dp[1])))
         except Exception as exc:   # ActionError 带授权指引，原样回传
@@ -399,10 +402,51 @@ class Desktopctl:
                         f"「{w.get('owner') or w.get('title') or '其他窗口'}」盖着，{tail}")
         return None
 
+    # ── 画幅自动收窄（2026-12-24 原子定位对账：同 8 目标整桌画幅 0/8 命中、
+    # 偏 147~393px，窗口帧 8/8 中位 9px——画幅选择是准头第一杠杆）────────────
+    def _frontmost_pid(self) -> int:
+        """前台 app 的 pid；拿不到（权限/无前台）回 0。测试可覆写。"""
+        try:
+            from AppKit import NSWorkspace
+
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return int(app.processIdentifier()) if app is not None else 0
+        except Exception:
+            logger.debug("frontmost lookup failed", exc_info=True)
+            return 0
+
+    def _auto_window(self) -> tuple[int, str]:
+        """无 window_id 时把画幅收窄到前台 app 的在屏主窗（面积最大一扇）。
+
+        取不到（前台无窗口等）回 (0, "")，调用方回落整桌画幅——旧行为兜底。"""
+        pid = self._frontmost_pid()
+        if not pid:
+            return 0, ""
+        try:
+            wins = [w for w in self.executor.list_windows() if w.get("pid") == pid]
+        except Exception:
+            logger.debug("auto window list failed", exc_info=True)
+            return 0, ""
+        if not wins:
+            return 0, ""
+        best = max(wins, key=lambda w: (w.get("bounds") or {}).get("width", 0)
+                   * (w.get("bounds") or {}).get("height", 0))
+        return int(best.get("window_id") or 0), str(best.get("owner") or "")
+
     def _locate_fresh(self, target: str, window_id: int | None = None,
                       monitor: int = 1) -> dict[str, Any]:
+        owner = ""
+        if not window_id:   # 未点名窗口：默认画幅收窄到前台主窗
+            window_id, owner = self._auto_window()
+            if not window_id:
+                window_id = None
         frame = self._ground_frame("loc", window_id=window_id, monitor=monitor)
-        return self._locate_on(target, frame)
+        loc = self._locate_on(target, frame)
+        if loc.get("ok"):
+            loc["frame_window"] = window_id
+            if owner:
+                loc["frame_owner"] = owner
+        return loc
 
     def _locate_on(self, target: str, frame: dict[str, Any]) -> dict[str, Any]:
         img_w, img_h = int(frame["width"]), int(frame["height"])
