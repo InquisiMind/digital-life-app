@@ -152,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         _p.add_argument("--keep", type=int, default=8)
         _p.add_argument("--idle-s", type=float, default=1800.0)
         _p.add_argument("--monitor", type=int, default=1)
+        _p.add_argument("--source", choices=["desktop", "front"], default="desktop",
+                        help="拍什么：desktop=主屏整幅，front=前台应用主窗口")
     r_sub.add_parser("stop")
 
     args = parser.parse_args(argv)
@@ -165,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         params = ring_mod.RingParams.make(
             fps=getattr(args, "fps", None), width=getattr(args, "width", None),
             quality=getattr(args, "quality", None), keep=getattr(args, "keep", None),
-            idle_s=getattr(args, "idle_s", None), monitor=getattr(args, "monitor", None))
+            idle_s=getattr(args, "idle_s", None), monitor=getattr(args, "monitor", None),
+            source=getattr(args, "source", None))
         if args.ring_cmd == "status":
             out = ring_mod.status()
         elif args.ring_cmd == "latest":

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .ax import Ax, AxError
+from . import frontwin
 from .config import Config, state_home
 from .domain_map import DOMAIN_LABEL, box_to_screen, domain_for, to_screen
 
@@ -418,20 +419,19 @@ class Desktopctl:
     def _auto_window(self) -> tuple[int, str]:
         """无 window_id 时把画幅收窄到前台 app 的在屏主窗（面积最大一扇）。
 
-        取不到（前台无窗口等）回 (0, "")，调用方回落整桌画幅——旧行为兜底。"""
-        pid = self._frontmost_pid()
-        if not pid:
-            return 0, ""
+        取不到（前台无窗口等）回 (0, "")，调用方回落整桌画幅——旧行为兜底。
+        判定规则收口在 frontwin（ring front 连拍同源），这里注入 executor 的
+        窗口清单与可覆写的前台 pid。"""
         try:
-            wins = [w for w in self.executor.list_windows() if w.get("pid") == pid]
+            w = frontwin.front_window(
+                frontmost_pid_fn=self._frontmost_pid,
+                list_windows_fn=self.executor.list_windows)
         except Exception:
-            logger.debug("auto window list failed", exc_info=True)
+            logger.debug("auto window resolve failed", exc_info=True)
             return 0, ""
-        if not wins:
+        if not w:
             return 0, ""
-        best = max(wins, key=lambda w: (w.get("bounds") or {}).get("width", 0)
-                   * (w.get("bounds") or {}).get("height", 0))
-        return int(best.get("window_id") or 0), str(best.get("owner") or "")
+        return int(w.get("window_id") or 0), str(w.get("owner") or "")
 
     def _locate_fresh(self, target: str, window_id: int | None = None,
                       monitor: int = 1) -> dict[str, Any]:

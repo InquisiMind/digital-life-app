@@ -198,6 +198,17 @@ def _ring_frames(count: int, info: dict[str, Any] | None) -> list[dict[str, Any]
     return out[-max(1, count):]
 
 
+def _instance_follow_source(instance_id: str) -> str:
+    """实例当前跟随源（front/desktop/…）——ring 兜底叫起时按它选模式。"""
+    try:
+        from infrastructure.ai.vision_inline import _load_follow_cfg
+
+        _, _, v = _load_follow_cfg(instance_id)
+        return str((v or {}).get("follow_source") or "desktop")
+    except Exception:
+        return "desktop"
+
+
 def _desktop_follow_frames(instance_id: str, count: int, *, fps: float) -> list[dict[str, Any]] | None:
     """取最近 count 帧（旧→新）。采集没在滚就叫一次、等它出第一帧；还拿不到= None
     （调用方退回现拍一张——多帧模式永远不比单图差）。"""
@@ -214,7 +225,9 @@ def _desktop_follow_frames(instance_id: str, count: int, *, fps: float) -> list[
         return None              # 进程在拍却没出新帧（拍不出/屏没变过太久）：不瞎叫，交上层现拍
     if _ring_backoff_until > time.monotonic():
         return None              # 刚才已经确认起不来：别每轮都白等一遍
-    started = _ring_cli(ctl, "ensure", *_ring_args(fps))
+    ensure_args = (_front_ring_args if _instance_follow_source(instance_id) == "front"
+                   else _ring_args)(fps)   # 兜底叫起也要按跟随源的模式（front=连拍窗口）
+    started = _ring_cli(ctl, "ensure", *ensure_args)
     if not started or not started.get("ok"):
         _ring_backoff_until = time.monotonic() + _RING_BACKOFF_S
         return None
@@ -310,8 +323,9 @@ def _front_follow_frame(instance_id: str) -> dict[str, Any] | None:
     先问 desktopctl front 解析前台窗号，再 --window 截——跟定位层画幅自动收窄
     同一逻辑：模型在操作哪个 app，跟随近景就是哪个 app 的窗口（整桌远景里
     窗口文字读不了，那是 desktop 源的职责）。解析不到前台（无在屏窗）→ None
-    降级，跟随链自然退这轮不带帧。滚动多帧暂不随 front（desktop 源独有
-    ring 连拍）——front 每次唤醒现拍一帧近景已够对账。"""
+    降级，跟随链自然退这轮不带帧。滚动多帧走同一 ring（--source front 连拍
+    前台窗口），取帧与 desktop 源共用 _desktop_follow_frames（ring latest
+    不分模式）。"""
     ctl = _desktopctl_ctl()
     if ctl is None:
         return None
@@ -354,5 +368,22 @@ def _front_follow_frame(instance_id: str) -> dict[str, Any] | None:
 register_follow_source("desktop", _desktop_follow_frame,
                        rolling=_desktop_follow_frames,
                        roll_on=_desktop_ring_on, roll_off=_desktop_ring_off)
-register_follow_source("front", _front_follow_frame)
+def _front_ring_args(fps: float) -> list[str]:
+    return [*_ring_args(fps), "--source", "front"]
+
+
+def _front_ring_on(instance_id: str, fps: float) -> None:
+    """front 源开滚动：叫 ring 以 front 模式一直拍（模式变了它自己收工重起）。"""
+    global _ring_backoff_until
+    ctl = _desktopctl_ctl()
+    if ctl is None:
+        return
+    out = _ring_cli(ctl, "ensure", *_front_ring_args(fps))
+    _ring_backoff_until = (0.0 if out and out.get("ok")
+                           else time.monotonic() + _RING_BACKOFF_S)
+
+
+register_follow_source("front", _front_follow_frame,
+                       rolling=_desktop_follow_frames,
+                       roll_on=_front_ring_on, roll_off=_desktop_ring_off)
 register_follow_source("deskop", _deskop_follow_frame)

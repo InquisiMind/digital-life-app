@@ -179,7 +179,7 @@ def test_ensure_starts_once_then_reports_alive(home, monkeypatch):
     params = ring.RingParams.make(fps=2.0)
     out = ring.ensure(params)
     assert out == {"ok": True, "alive": "starting", "started": True, "pid": 4242}
-    assert spawned[0][-14:] == ["ring", "run", *params.to_argv()]
+    assert spawned[0][-2 - len(params.to_argv()):] == ["ring", "run", *params.to_argv()]   # 参数个数会扩（如 --source），从尾部对齐
     assert (home / "take").is_file()                     # 叫起来那一刻算有人要
 
     # 采集进程起来了：写下自己的进程号、拍了心跳

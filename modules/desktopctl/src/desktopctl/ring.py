@@ -58,7 +58,11 @@ def ring_dir() -> Path:
 
 @dataclass(frozen=True)
 class RingParams:
-    """采集参数。全部夹在安全区间里——外部传什么都不会把进程带崩。"""
+    """采集参数。全部夹在安全区间里——外部传什么都不会把进程带崩。
+
+    source：拍什么——desktop=主屏整幅（mss 快路），front=前台应用主窗口
+    （2026-12-24 zhp「调整视觉跟随对应的一个窗口」：每拍解析前台窗号再按窗
+    直拍，跟定位层画幅收窄同一套判定，见 frontwin）。"""
 
     fps: float = 1.0
     width: int = 1024
@@ -66,10 +70,12 @@ class RingParams:
     keep: int = DEFAULT_KEEP
     idle_s: float = DEFAULT_IDLE_S
     monitor: int = 1
+    source: str = "desktop"
 
     @classmethod
     def make(cls, *, fps: Any = None, width: Any = None, quality: Any = None,
-             keep: Any = None, idle_s: Any = None, monitor: Any = None) -> "RingParams":
+             keep: Any = None, idle_s: Any = None, monitor: Any = None,
+             source: Any = None) -> "RingParams":
         def _num(v: Any, lo: float, hi: float, default: float, as_int: bool = False) -> float:
             try:
                 x = float(v)
@@ -80,6 +86,9 @@ class RingParams:
             x = min(max(x, lo), hi)
             return int(round(x)) if as_int else x
 
+        src = str(source or cls.source).strip().lower()
+        if src not in ("desktop", "front"):
+            src = cls.source
         return cls(
             fps=_num(fps, MIN_FPS, MAX_FPS, cls.fps),
             width=_num(width, MIN_WIDTH, MAX_WIDTH, cls.width, as_int=True),
@@ -87,12 +96,14 @@ class RingParams:
             keep=_num(keep, 1, 64, cls.keep, as_int=True),
             idle_s=_num(idle_s, 5.0, 24 * 3600.0, cls.idle_s),
             monitor=_num(monitor, 0, 8, cls.monitor, as_int=True),
+            source=src,
         )
 
     def to_argv(self) -> list[str]:
         return ["--fps", str(self.fps), "--width", str(self.width),
                 "--quality", str(self.quality), "--keep", str(self.keep),
-                "--idle-s", str(self.idle_s), "--monitor", str(self.monitor)]
+                "--idle-s", str(self.idle_s), "--monitor", str(self.monitor),
+                "--source", self.source]
 
 
 # ── 目录里的小件 ───────────────────────────────────────────────────────────
@@ -201,6 +212,7 @@ def status(*, now: float | None = None) -> dict[str, Any]:
     return {
         "ok": True, "alive": alive, "pid": pid if alive else None,
         "fps": fps, "count": len(frames),
+        "source": str(idx.get("source") or "desktop"),
         "last_frame_age_s": (round(now - float(frames[-1]["ts"]), 2)
                              if frames and frames[-1].get("ts") else None),
         "grab_errors": int(idx.get("grab_errors") or 0),
@@ -237,8 +249,11 @@ def ensure(params: RingParams, *, spawn: Callable[[list[str]], Any] | None = Non
         return {"ok": False, "error": f"ring_dir_unwritable: {type(exc).__name__}"}
     st = status(now=now)
     if st["alive"]:
-        _touch(d / "take")
-        return {"ok": True, "alive": True, "started": False, "pid": st["pid"]}
+        running_src = str(_read_index(d).get("source") or "desktop")
+        if running_src == params.source:
+            _touch(d / "take")
+            return {"ok": True, "alive": True, "started": False, "pid": st["pid"]}
+        stop()               # 模式换了（desktop↔front）：收工重起，别拿着旧画幅装新源
     if platform.system() != "Darwin":
         _set_error(d, UNSUPPORTED)
         return {"ok": False, "error": UNSUPPORTED}
@@ -330,6 +345,22 @@ def _capture(monitor: int):
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
+def _capture_front(_monitor: int = 1):
+    """拍前台应用主窗口一帧（front 模式：每拍先解析前台窗号——前台切了跟着切）。
+
+    解析与直拍都走 frontwin（与定位层画幅收窄同一套「前台」判定）；拿不到
+    前台或拍不到（窗口刚关）抛错——run_loop 记 grab_errors 跳过这一拍。"""
+    from . import frontwin
+
+    w = frontwin.front_window()
+    if not w:
+        raise RuntimeError("no_front_window")
+    img = frontwin.window_image(int(w["window_id"]))
+    if img is None:
+        raise RuntimeError("window_capture_failed")
+    return img
+
+
 def run_loop(params: RingParams, *, grab: Callable[[int], Any], should_stop: Callable[[], bool],
              d: Path, now: Callable[[], float] = time.time,
              sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
@@ -345,7 +376,7 @@ def run_loop(params: RingParams, *, grab: Callable[[int], Any], should_stop: Cal
     last_take = _mtime(take) if _mtime(take) is not None else now()
 
     def _flush(pid: int) -> None:
-        _write_index(d, {"pid": pid, **{k: getattr(params, k) for k in ("fps", "width", "quality", "keep")},
+        _write_index(d, {"pid": pid, **{k: getattr(params, k) for k in ("fps", "width", "quality", "keep", "source")},
                          "frames": frames, "grab_errors": stats["grab_errors"]})
 
     pid = int(_read_index(d).get("pid") or os.getpid())
@@ -428,7 +459,7 @@ def run(params: RingParams, *, grab: Callable[[int], Any] | None = None) -> int:
         _set_error(d, "")
         clear_frames(d)
         _write_index(d, {"pid": os.getpid(),
-                         **{k: getattr(params, k) for k in ("fps", "width", "quality", "keep")},
+                         **{k: getattr(params, k) for k in ("fps", "width", "quality", "keep", "source")},
                          "frames": [], "grab_errors": 0})
         stop_flag = {"v": False}
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -436,7 +467,9 @@ def run(params: RingParams, *, grab: Callable[[int], Any] | None = None) -> int:
                 signal.signal(sig, lambda *_: stop_flag.__setitem__("v", True))
             except (ValueError, OSError):
                 pass
-        run_loop(params, grab=grab or _capture, should_stop=lambda: stop_flag["v"], d=d)
+        run_loop(params, grab=grab or (_capture_front if params.source == "front"
+                                       else _capture),
+                 should_stop=lambda: stop_flag["v"], d=d)
         return 0
     finally:
         clear_frames(d)
