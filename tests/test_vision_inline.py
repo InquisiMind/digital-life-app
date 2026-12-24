@@ -583,3 +583,53 @@ def test_set_follow_mode_stamps_ttl(monkeypatch, tmp_path):
         assert _time.time() - v["follow_last_used"] < 10
     finally:
         vi._FOLLOW_SOURCES.pop("desktop", None)
+
+
+def test_prune_keeps_newest_by_timestamp_not_name(tmp_path):
+    """混名目录按文件名时间戳排序：刚写出的 desktop 帧不被 follow_deskop_* 顶掉。
+
+    2026-12-24 真机实锤：'1'<'d' 让 follow_<ts>.jpg 在名字序里永远排在
+    follow_deskop_*.jpg 前面，旧实现（png/jpg 名单各排各的）把它当「最老」
+    当场删除——desktop 帧一落盘就没，跟随预取永远空手、真机 0 张帧文件。"""
+    from infrastructure.ai.vision_sources import _prune_follow_frames
+
+    d = tmp_path
+    base = 1_798_000_000_000
+    for i in range(8):
+        (d / f"follow_deskop_{base + i}.jpg").write_bytes(b"x")
+    fresh = d / f"follow_{base + 999}.jpg"
+    fresh.write_bytes(b"new")
+
+    _prune_follow_frames(d)
+
+    assert fresh.exists(), "最新帧被误删（名字序≠时间序）"
+    olds = sorted(d.glob("follow_deskop_*.jpg"))
+    assert len(olds) == 7, "顶掉的应该是最老的 deskop 帧"
+    assert int(olds[0].stem.rpartition("_")[2]) == base + 1
+
+
+def test_prefetch_take_rechecks_when_flipped_on_midwake(monkeypatch):
+    """唤醒开始时跟随关着 ≠ 整场没图：本轮内被打开（工具/HTTP/前端）也要见帧。
+
+    2026-12-24 zhp「我一说它就应该能打开」：09:15 那问撞上 TTL 自动收起，
+    旧实现把「开始时关着」快照成终身放行，本轮翻开关也没帧。"""
+    from infrastructure.ai import vision_inline as vi
+
+    pf = vi.FollowPrefetch("iid-x", "m")
+    pf._started = True            # 跳过 start()，不真起后台线程
+    pf._on = False                # 第一枪报关：跟随关着
+
+    monkeypatch.setattr(vi, "follow_mode", lambda iid: (False, "desktop"))
+    assert pf.take(0.01) is None  # 仍关着：立刻放行，不白等
+
+    # 本轮里刚被打开 → 复查翻转 → 补一枪并等到帧
+    monkeypatch.setattr(vi, "follow_mode", lambda iid: (True, "desktop"))
+
+    def _fake_capture(self):
+        self._on = True
+        self._msg = {"role": "user", "content": [{"type": "text", "text": "帧"}]}
+        self._event.set()
+
+    monkeypatch.setattr(vi.FollowPrefetch, "_capture", _fake_capture)
+    msg = pf.take(0.5)
+    assert msg is not None and msg["content"][0]["text"] == "帧"

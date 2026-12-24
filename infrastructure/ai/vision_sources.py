@@ -91,9 +91,25 @@ def _compress_follow_frame(png: Path) -> Path:
 
 
 def _prune_follow_frames(d: Path) -> None:
-    """时间戳命名 → 名字序即时间序，只留最近 _FOLLOW_FRAME_KEEP 张。"""
+    """只留最近 _FOLLOW_FRAME_KEEP 张。
+
+    排序按文件名末段毫秒时间戳解析，解析不出退 mtime——名字序≠时间序：
+    follow_<ts>.jpg 与 follow_deskop_<ts>.jpg 混在一个目录时，'1'<'d' 把
+    刚写出的 desktop 帧排到最前，按名字排序它会永远被当「最老」删掉
+    （2026-12-24 真机实锤：desktop 帧一落盘就被误删，跟随预取永远空手）。"""
+    def _rank(p: Path) -> float:
+        tail = p.stem.rpartition("_")[2]
+        try:
+            return float(tail)
+        except ValueError:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
     try:
-        frames = sorted(d.glob("follow_*.png")) + sorted(d.glob("follow_*.jpg"))
+        frames = list(d.glob("follow_*.png")) + list(d.glob("follow_*.jpg"))
+        frames.sort(key=_rank)
         for old in frames[:-_FOLLOW_FRAME_KEEP]:
             old.unlink(missing_ok=True)
     except Exception:

@@ -449,9 +449,13 @@ class FollowPrefetch:
         """等最多 timeout_s 拿这一枪的帧消息；没到就不带（后台继续跑）。"""
         self.start()
         with self._lock:
-            # 跟随明确关着 = 这一枪不会有图、也不会再补——立刻放行，别白等 1 秒
+            # 跟随上一枪报关 ≠ 这一轮还关着：本轮里刚被打开（工具/HTTP/前端）
+            # 的也要见帧（2026-12-24 zhp「我一说它就应该能打开」）。只在明确
+            # 关着时复查一次配置；翻转了就补一枪再等，仍关着立刻放行。
             if self._on is False and not self._event.is_set():
-                return None
+                if self._closed or not follow_mode(self.instance_id)[0]:
+                    return None
+                self._capture()
         got = self._event.wait(timeout_s)
         with self._lock:
             if not got:
