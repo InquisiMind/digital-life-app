@@ -243,9 +243,15 @@ def _handle_sense_image(args: Dict[str, Any], **kwargs) -> str:
                 if att:
                     break
     if not att:
+        # 实话实说（2026-12-24 附件回收上线）：本机产生的画面有保留期，过期的
+        # 已经被清掉——不再是「附件不会过期」。
+        from infrastructure.scheduler.attachment_gc import retention_days
+
         return registry.tool_error(
-            f"附件 {att_id} 不存在——附件不会过期，大概率是 ID 传错或从未登记成功。"
-            f"请确认 register_attachment 的返回，或重新登记后再 sense_image。")
+            f"附件 {att_id} 不存在——要么 ID 传错/从未登记成功，要么是本机产生的图片"
+            f"已过保留期被清理（本机截图/登记的图保留 {retention_days()} 天；"
+            f"人发来的图片不会清理）。请确认 register_attachment 的返回，"
+            f"或重新截图/登记后再 sense_image。")
 
     # 2. 仅 image mime 才走 vision
     if not att.mime.startswith("image/"):
