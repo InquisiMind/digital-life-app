@@ -304,7 +304,55 @@ def _deskop_follow_frame(instance_id: str) -> dict[str, Any] | None:
     return {"path": str(final), "name": name, "kind": "image", "note": note}
 
 
+def _front_follow_frame(instance_id: str) -> dict[str, Any] | None:
+    """front 源：跟前台应用的主窗口（2026-12-24 zhp「调整视觉跟随对应的一个窗口」）。
+
+    先问 desktopctl front 解析前台窗号，再 --window 截——跟定位层画幅自动收窄
+    同一逻辑：模型在操作哪个 app，跟随近景就是哪个 app 的窗口（整桌远景里
+    窗口文字读不了，那是 desktop 源的职责）。解析不到前台（无在屏窗）→ None
+    降级，跟随链自然退这轮不带帧。滚动多帧暂不随 front（desktop 源独有
+    ring 连拍）——front 每次唤醒现拍一帧近景已够对账。"""
+    ctl = _desktopctl_ctl()
+    if ctl is None:
+        return None
+    wid = 0
+    try:
+        from infrastructure.platform_compat import hidden_console_kwargs
+
+        r = subprocess.run([str(ctl), "front"], capture_output=True, text=True,
+                           timeout=8.0, **hidden_console_kwargs())
+        info = json.loads((r.stdout or "").strip() or "{}")
+        wid = int(info.get("window_id") or 0)
+        if r.returncode != 0:
+            wid = 0
+    except Exception:
+        logger.debug("front window resolve failed", exc_info=True)
+        return None
+    if not wid:
+        return None
+    out = _screenshot_dir() / f"follow_{int(time.time() * 1000)}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from infrastructure.platform_compat import hidden_console_kwargs
+
+        r = subprocess.run([str(ctl), "screenshot", "--window", str(wid)],
+                           capture_output=True, text=True, timeout=15.0,
+                           **hidden_console_kwargs())
+        info = json.loads((r.stdout or "").strip() or "{}")
+        src = str(info.get("image_path") or "")
+        if r.returncode != 0 or not src or not Path(src).is_file():
+            logger.debug("front follow frame failed rc=%s", r.returncode)
+            return None
+        shutil.copyfile(src, out)
+    except Exception:
+        logger.debug("front follow frame failed", exc_info=True)
+        return None
+    final = _compress_follow_frame(out)
+    return {"path": str(final), "name": final.name, "kind": "image"}
+
+
 register_follow_source("desktop", _desktop_follow_frame,
                        rolling=_desktop_follow_frames,
                        roll_on=_desktop_ring_on, roll_off=_desktop_ring_off)
+register_follow_source("front", _front_follow_frame)
 register_follow_source("deskop", _deskop_follow_frame)
