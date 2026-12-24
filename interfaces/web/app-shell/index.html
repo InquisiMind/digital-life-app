@@ -8501,7 +8501,8 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
    消息流底部那 62px 垫高在会话里一直不变，出 / 收 / 起 / 趴都不动版面。
    dl-r14：起不起不再看麦克风音量（屋里的底噪一直压在旧门槛上 = 它永远站着），只认三件事——你的话来了（字幕）、
    她在忙 / 在念、你点进了输入框；你的话投出去了它就坐着等她：往上看、慢慢眨眼、头发轻晃，她换一步抬一下头，
-   等久了打盹（.doze：眼皮搭下来、头沉一点、呼吸变慢），她一开口就醒。她说话时那条线跟她的声音走。 */
+   等久了打盹（.doze：眼皮搭下来、头沉一点、呼吸变慢），她一开口就醒。她说话时那条线跟她的声音走。
+   dl-r18，12-24「他在说话的时候……能不能叭叭嘴」：她出声时嘴真的开合，开多大跟她声音的起伏走；你说话时它只听着。 */
 .dl-band{position:absolute;left:0;right:0;bottom:100%;height:48px;z-index:9;pointer-events:none;opacity:0;transition:opacity 240ms ease}
 .dl-band.show{opacity:1}
 .dl-rim{position:absolute;left:0;right:0;bottom:-1px;width:100%;height:34px;display:block;overflow:visible}   /* width 必须写死 100%：替换元素只写 left/right 时按自带宽度 300px 算 */
@@ -8533,7 +8534,10 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 .dl-kid.doze .facegrp{animation-duration:6.4s}                            /* 打盹了：呼吸更慢 */
 .dl-kid .paw{transform-box:fill-box;transform-origin:50% 100%;transform:scale(var(--sx,1),var(--sy,1))}   /* 蹲下 / 落地时手被压一下 */
 .dl-kid .tuft{transform-box:fill-box;transform-origin:0 100%;transform:rotate(var(--tw,0deg))}   /* 头发跟着跳甩起来 */
-.dl-kid .mouth{transform-box:fill-box;transform-origin:center top;transform:scaleY(calc(1 + var(--lv) * 1.8))}   /* 嘴跟着音量张开 */
+/* 嘴（dl-r18）：一张图形。平时上下两沿叠着 = 笑线；她出声时下沿往下开，开多大 = --mo（0~1，脚本按她的声音给）。
+   竖着从 0.185（合着）到 1（全开，深 2.7 个单位），看得见的开合跟 --mo 成正比。描边不跟着缩放走（non-scaling-stroke），
+   不然合着时笑线会被压细、和原来的脸不一样；所以线宽按屏幕写 1.75px（= 1.4 个单位）。只动 transform，不动版面 */
+.dl-kid .mouth{fill:currentColor;vector-effect:non-scaling-stroke;stroke-width:1.75px;transform-box:fill-box;transform-origin:center top;transform:scaleX(calc(1 + var(--mo,0) * .2)) scaleY(calc(.185 + var(--mo,0) * .815))}
 .dl-kid .eye{transform-box:fill-box;transform-origin:center;transition:transform 70ms ease}
 .dl-kid.blink .eye.open{transform:scaleY(.12)}                 /* 眨眼：脚本按随机间隔点发（趴着 / 坐着等的时候） */
 .dl-kid.twitch .tuft{animation:dlTwitch 320ms ease}            /* 抖一下头发 */
@@ -8551,7 +8555,7 @@ footer::before{content:"";position:absolute;left:4%;right:4%;bottom:-5px;height:
 @keyframes dlTwitch{0%,100%{transform:rotate(0)}30%{transform:rotate(-11deg)}65%{transform:rotate(7deg)}}
 @keyframes dlZ{0%{opacity:0;transform:translate(0,1px)}30%{opacity:.8}100%{opacity:0;transform:translate(2.5px,-3.5px)}}
 @media(prefers-reduced-motion:reduce){.dl-kid .facegrp,.dl-kid.twitch .tuft,.dl-band[data-mode="值守"] .zz{animation:none!important}
-  .dl-kid .body,.dl-kid .mouth,.dl-kid .tuft,.dl-kid .paw{transform:none!important}.dl-kid .eye.open circle{transition:none}.dl-cap{transition:none}}
+  .dl-kid .body,.dl-kid .tuft,.dl-kid .paw{transform:none!important}.dl-kid .mouth{transform:scaleY(.185)!important}.dl-kid .eye.open circle{transition:none}.dl-cap{transition:none}}
 /* 收音态：声音交给声带，麦克风本体的双圆环涟漪/随声膨胀停掉（zhp 12-23：保留新设计，
    旧涟漪不好看）。按钮仍保留流光底与状态色——它表示「在收音」，声带表示「这一刻有声音」 */
 #micBtn.run::before,#micBtn.run::after{content:none}
@@ -8734,7 +8738,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
   /* ① 声带（dl-r13 / dl-r14）：趴在输入框边的小人——样子和规矩见样式里同名注释。常驻的是它，不是线。
      它什么时候起、什么时候趴（dl-r14）：只认三件事——① 你的话来了（字幕上有字）② 她在忙、在回话（页面自己的状态）
      ③ 你点进了输入框；你的话投出去了 / 一轮开始了，它坐着等她。麦克风音量不再叫醒它——屋里的底噪一直压在旧的
-     门槛上，等于它永远站着；音量只管那条线跳多高。她说话时线跟她的声音走。 */
+     门槛上，等于它永远站着；音量只管那条线跳多高。她说话时线跟她的声音走，嘴跟着开合（dl-r18）。 */
   const band=document.createElement("div");band.className="dl-band";band.setAttribute("aria-hidden","true");
   band.innerHTML='<svg class="dl-rim" aria-hidden="true"><path/><path/></svg><span class="dl-cap"></span>'+
    '<span class="dl-kid" aria-hidden="true"><span class="dl-clip"><span class="dl-body"><svg class="hd" viewBox="0 -12 24 36">'+
@@ -8742,7 +8746,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
    '<circle class="face" cx="12" cy="16.6" r="7.3"/><path class="ln tuft" d="M12.6 9.5c.3-1.5 1.8-2.3 3.2-1.7"/>'+
    '<g class="eye open"><circle cx="9.1" cy="15.9" r=".95"/><circle cx="14.9" cy="15.9" r=".95"/></g>'+
    '<path class="eye happy" d="M8 16.1q1.1-1.5 2.2 0M13.8 16.1q1.1-1.5 2.2 0"/><path class="eye shut" d="M8 16q1.1.9 2.2 0M13.8 16q1.1.9 2.2 0"/>'+
-   '<circle class="cheek" cx="6.7" cy="17.8" r="1.1"/><circle class="cheek" cx="17.3" cy="17.8" r="1.1"/><path class="ln mouth" d="M10.9 19.8q1.1 1 2.2 0"/></g></g>'+
+   '<circle class="cheek" cx="6.7" cy="17.8" r="1.1"/><circle class="cheek" cx="17.3" cy="17.8" r="1.1"/><path class="ln mouth" d="M10.9 19.4q1.1 1 2.2 0v.3a1.1 2.4 0 0 1-2.2 0z"/></g></g>'+
    '<path class="zz" d="M18.4 6.4h2.6l-2.6 2.7h2.6"/><path class="zz z2" d="M21.2 2.2h1.9l-1.9 2h1.9"/></svg></span></span>'+
    '<svg class="arm" viewBox="0 -12 24 36"><ellipse class="paw" cx="6.2" cy="23.5" rx="1.9" ry="1.25"/><ellipse class="paw" cx="17.8" cy="23.5" rx="1.9" ry="1.25"/></svg></span>';
   (footer.querySelector(".cbox")||footer).appendChild(band);   // 铺在输入框上沿外那一条；小人趴在它左上角的沿上
@@ -8750,7 +8754,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
   const HOLD=2600,LIFT=12,HER_HOLD=1400,SENT_WAIT=8000,DOZE=15000,DOZE_AGAIN=6000;
   /* HOLD：你的话停这么久才趴下（句间的停顿不来回折腾）；HER_HOLD：她念完之后再多等这一会儿；SENT_WAIT：你的话投出去了，
      最多坐这么久等她接；DOZE / DOZE_AGAIN：她在忙、状态行这么久没换字就打盹（醒过一次之后再打盹等得短些） */
-  let last=0,raf=0,level=0,herLv=0,herPulse=0,ttsBuf=null;
+  let last=0,raf=0,level=0,herLv=0,herPulse=0,ttsBuf=null,moT=0,moPeak=-90;   // moT：嘴开了几成（0~1）；moPeak：她这一阵子响度的峰值（dB），给嘴归一用
   let lastWhy=null;                                                   /* 它此刻为什么立着（见下），换了的才重写 */
   let lastWord=-1e9,lastHer=-1e9,sentAt=-1e9,actAt=-1e9,stirAt=-1e9,lastPlay=-1e9;   // 你的话 / 她在念最后一次是什么时候；sentAt=一句投出去了、一轮开始了；actAt=顶部状态行上一次换字
   let typed=false,capText="",hadCap=false,busy=false,wasBusy=false,dozeT=0,dozeNext=DOZE,wasDozing=false,actKey=null;                                 // actKey：顶部状态行「 · 」前面那一段 = 她现在这一步叫什么
@@ -8758,7 +8762,7 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
   let blinkAt=performance.now()+2400,blinkOff=0,twitchAt=performance.now()+5200,twitchOff=0;
   const clamp01=x=>x<0?0:x>1?1:x,eo=t=>1-Math.pow(1-t,3),eio=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
   const rig={setCaption(t){capText=t;cap.textContent=t;}};
-  function rest(){kid.style.setProperty("--hy","0px");kid.style.setProperty("--sx","1");kid.style.setProperty("--sy","1");kid.style.setProperty("--tw","0deg");kid.style.setProperty("--lid","0");kid.classList.add("down");kid.classList.remove("doze","wait","stir");}
+  function rest(){kid.style.setProperty("--hy","0px");kid.style.setProperty("--sx","1");kid.style.setProperty("--sy","1");kid.style.setProperty("--tw","0deg");kid.style.setProperty("--lid","0");kid.classList.add("down");kid.classList.remove("doze","wait","stir");kid.style.setProperty("--mo","0");moT=0;}
   function draw(now){
     raf=requestAnimationFrame(draw);
     if(!band.classList.contains("show")){                               // 没在会话里：整条不出现，小人回到趴着
@@ -8839,8 +8843,18 @@ body.rail-min nav#side #convList .av-tile>svg{width:17px;height:17px}
     kid.style.setProperty("--hy",hy.toFixed(2)+"px");
     kid.style.setProperty("--sx",sx.toFixed(3));kid.style.setProperty("--sy",sy.toFixed(3));kid.style.setProperty("--tw",tw.toFixed(1)+"deg");
     kid.style.setProperty("--lid",dozeT.toFixed(3));
-    const mouth=capText?Math.max(level,herLv*.8):herLv*.8;              /* 你在说，嘴跟你的音量；她在念，跟她的声音 */
-    kid.style.setProperty("--lv",(duty?mouth*.35:mouth).toFixed(3));   /* 跟着音量轻轻一提、嘴张开；值守=刚睡醒，只轻轻动 */
+    const lift=herVoice?herLv*.8:0;                                      /* 她在念，身子轻轻一提——只认她的声音（你说话它只听着） */
+    kid.style.setProperty("--lv",(duty?lift*.35:lift).toFixed(3));      /* 值守=刚睡醒，只轻轻动 */
+    /* 嘴（dl-r18）：她出声才开合，开多大跟她声音的起伏走。响度按分贝算、跟她这一阵子的峰值比（低 16dB 算合上，
+       低过 24dB 算没在出声）——不管她声音大小，音节之间的起伏都开合得到。起音快、收音慢半拍；她停了峰值很快忘掉，
+       下一句轻一点也照样开。读不到她的音量（没有旁路表）时跟状态行的节拍走。你说话时它不跟着动嘴 */
+    let mdb=-90;
+    if(playing&&tap&&ttsBuf){let e=0;for(let i=0;i<ttsBuf.length;i+=2)e+=ttsBuf[i]*ttsBuf[i];const r2=Math.sqrt(e/(ttsBuf.length/2));if(r2>1e-4)mdb=20*Math.log10(r2);}
+    moPeak=playing?Math.max(mdb,moPeak-dt*.008):Math.max(-90,moPeak-dt*.06);
+    const mv=tap?(playing&&mdb>Math.max(moPeak-24,-70)?clamp01((mdb-(moPeak-16))/16):0):(playing?clamp01(herPulse*2):0);
+    const moAim=mv>0?.3+.7*Math.pow(mv*mv*(3-2*mv),1.5):0;
+    moT=reduced?0:clamp01(moT+(moAim-moT)*(1-Math.exp(-dt/(moAim>moT?28:62))));
+    kid.style.setProperty("--mo",moT.toFixed(3));
     /* 眨眼：趴着 / 坐着等的时候，间隔随机（值守闭眼休息、打盹时不眨）；趴着还会抖一下头发 */
     const awake=dozeT<.5&&!(duty&&down);
     if(!reduced&&awake&&(down||waiting)&&now>blinkAt){kid.classList.add("blink");blinkOff=now+150;blinkAt=now+(waiting?2200+Math.random()*2000:2600+Math.random()*3800);}

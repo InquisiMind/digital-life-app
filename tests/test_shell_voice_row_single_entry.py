@@ -633,3 +633,22 @@ def test_markdown_stream_full_text_converges_in_place():
     """流式段已拼出气泡（正文=渲染后的 HTML，≠源文），全文到达要比源文：原地收拢。"""
     out = _replay(_html())["outMdStream"]
     assert out == {"agents": 1, "rendered": True, "full": True}, out
+
+
+def test_kid_lip_flap_follows_her_voice_only():
+    """她出声时小人叭叭嘴（dl-r18，2026-12-24 zhp：「他在说话的时候，那个小人，那个小孩能不能叭叭嘴呀？」）。
+    改前：嘴 = 笑线竖着放大 1~2.8 倍，连描边一起是一团黑东西在涨缩，而且你的音量也驱动它。
+    锁住：① 嘴是一张图形（上沿 = 笑线，下沿往下开），开多大 = --mo；② 描边不跟着缩放走（合着时和原来的笑线一样粗）；
+    ③ --mo 只由她的声音来（分贝、跟她自己的峰值比），不再看你的音量和字幕；④ 减弱动效下钉在合着。"""
+    html = _html()
+    assert '<path class="ln mouth" d="M10.9 19.4q1.1 1 2.2 0v.3a1.1 2.4 0 0 1-2.2 0z"/>' in html
+    assert (".dl-kid .mouth{fill:currentColor;vector-effect:non-scaling-stroke;stroke-width:1.75px;transform-box:fill-box;"
+            "transform-origin:center top;transform:scaleX(calc(1 + var(--mo,0) * .2)) scaleY(calc(.185 + var(--mo,0) * .815))}") in html
+    assert "scaleY(calc(1 + var(--lv) * 1.8))" not in html, "旧的「笑线竖着放大」还在：那是一团东西涨缩，不是嘴开合"
+    assert "if(r2>1e-4)mdb=20*Math.log10(r2);" in html, "响度按分贝算"
+    assert "clamp01((mdb-(moPeak-16))/16)" in html, "跟她这一阵子的峰值比"
+    assert 'kid.style.setProperty("--mo",moT.toFixed(3));' in html
+    assert "moT=reduced?0:" in html
+    assert "const mouth=capText?Math.max(level,herLv*.8):herLv*.8;" not in html, "你的音量不再驱动嘴和身子"
+    assert "const lift=herVoice?herLv*.8:0;" in html
+    assert ".dl-kid .mouth{transform:scaleY(.185)!important}" in html, "减弱动效：嘴钉在合着（跟着 transform:none 就等于永远全开）"
