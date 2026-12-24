@@ -52,7 +52,8 @@ tests-ui/bootstrap.sh
 
 种子三行（存量带附件=既有 bug 修复面 / 新格式视频行 / 纯存量文本行）直写
 隔离引擎的实例库，页面断言：结构化附件卡上窗、提示行剥净、缩略图真加载
-（raw 端点 200）、视频回退文件卡、放大层开/关、**真实发送链**（setInputFiles
+（raw 端点 200）、视频回退文件卡、点图交给系统看图打开（attachment_open，
+页内灯箱已退役）、**真实发送链**（setInputFiles
 → sendText → 上传落账 → 投影出卡）+ dark 主题截图。投影侧契约由 pytest
 富消息三件套锁定；两处改动须一起过：
 
@@ -62,7 +63,7 @@ tests-ui/bootstrap.sh
 | 页面渲染 | ① node --check + ⑤富消息门 | `tests-ui/ui_e2e.py --rich` |
 
 产物截图：`artifacts/rich-cards.png`（light）、`rich-cards-dark.png`（dark）、
-`rich-lightbox.png`、`rich-sent.png`。
+`rich-open.png`（点图→交接给系统看图）、`rich-sent.png`。
 
 ## 6. 执行过程门（2026-12-11 已落地：`--drawer`）
 

@@ -911,3 +911,50 @@ def test_instance_row_context_menu_is_chinese_and_offers_config_and_toggle():
     assert 'menu.addEventListener("contextmenu",e=>e.preventDefault());' in html
     assert 'document.addEventListener("contextmenu",e=>{if(!menu.hidden&&!menu.contains(e.target))closeMenu();},true);' in html
 
+
+
+def test_drop_anywhere_and_open_attachments_with_system_app():
+    """dl-r28（zhp 2026-12-24 两个需求）：
+    ①「从文档拖拽文件到对话框里面，无法实现文档或图片……它要支持拖拽输入」——拖进来的要跟点「＋」
+      选进来的一样。落点收全窗（一层提示 #dropVeil，拖文件进来才亮），松手进 addAttFiles（8 个上限、
+      图片/视频各自体积档、预览芯片都在原处）；只认带文件的拖拽，纯文字/链接不拦；文件夹说一声。
+      壳侧同一件事：Tauri 默认的拖拽处理会在 macOS 上把文件落窗接走（网页的 drop 根本不来），
+      main.rs 的窗口构造里要关掉它（disable_drag_drop_handler）。
+    ②「图片查看……最好用本地的预览打开，而不是你做的弹窗……我看了图片，我无法再看对话内容」——
+      附件（图片缩略图 / 文件卡 / md 内联图）点了都走 POST /internal/voice/attachment_open 交给系统
+      默认应用打开；页内灯箱整套退役（样式、六个函数、动画都不留），卡片上不再有会开 webview 标签页的
+      href / target=_blank。"""
+    html = _html()
+    # ① 拖拽：整窗落点、同一条附件管线、只认文件
+    assert "const zone=$(\"msgs\");" not in html and "msgsDrop" not in html, "拖拽落点还是只有消息区那一条"
+    assert html.count('veil.id="dropVeil"') == 1 and html.count("#dropVeil{position:fixed;inset:0;z-index:") == 1
+    assert 'const hasFiles=(e)=>{try{return !!(e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types||[],"Files")>=0);}catch(_){return false;}};' in html
+    drop = _rule(html, '  document.addEventListener("drop",(e)=>{', end="\n  });")
+    assert "addAttFiles(files)" in drop, "松手没进点「＋」那条管线"
+    assert "文件夹拖不进来" in drop, "文件夹应当明确说一声"
+    assert "e.preventDefault();hide();" in drop
+    # 撤掉的原件：不再有另一套上传/预览实现
+    assert html.count("function addAttFiles(files){") == 1 and html.count("async function uploadAtt(a,instanceId){") == 1
+    # 壳：Tauri 的拖拽处理关掉（macOS 上它把文件接走了，网页的 drop 不来）
+    shell = (REPO / "mac-app" / "src" / "main.rs").read_text(encoding="utf-8")
+    assert shell.count(".disable_drag_drop_handler()") == 1, "壳没关掉 Tauri 自带的拖拽处理（拖拽仍然不会落到页面上）"
+    # ② 附件打开：一个口、交给系统应用
+    assert html.count('"/internal/voice/attachment_open"') == 1, "打开附件的请求应当只有一处（_openAttLocal 里）"
+    assert "function _openAttLocal(a){" in html and "function _bindAttOpen(root){" in html
+    assert "function _attOf(el){return {attachment_id:el.dataset.aid||\"\",path:el.dataset.apath||\"\",instance:el.dataset.aiid||\"\"};}" in html
+    # 灯箱整套退役：样式 / 动画 / 六个函数 / 状态一个不留
+    for gone in ("class=\"lightbox\"", ".lightbox{position:fixed", "@keyframes lbIn", "@keyframes lbImg",
+                 "function _lbOpen(list,idx){", "function _lbKey(e){", "function _lbZoom(v){",
+                 "function _lbPaint(){", "function _lbClose(){", "_lbImgs", "_lbScale"):
+        assert gone not in html, "灯箱的旧件还在：" + gone
+    # 卡片不再自己开 webview 标签页（href / target=_blank），点了走统一绑定
+    assert 'target="_blank" rel="noopener" title="${esc(name)}（点击' not in html
+    assert 'a.href=hit.url' not in html, "md 内联图还挂着 href（点开会在窗口里开标签页）"
+    assert 'a.setAttribute("data-att","1");   // 点了交给系统看图（dl-r28）' in html
+    assert "_bindAttOpen(bub);" in html and "_bindAttOpen(grid);" in html
+    # md 内联图带实例（attachment_open 的 instance 就是它）；渲染入口把 iid 传下去
+    assert "function _mdImages(bub,atts,iid){" in html and "_mdImages(bub,atts,iid);" in html
+    assert "_mdImages(bub,null,selId);_bindAttOpen(bub);" in html
+    # 视频 / 音频仍留窗内播（点播放键不该弹出播放器）
+    assert '<span class="attcard vid" data-name="${esc(name)}" data-url="${esc(u)}">' in html
+    assert '<span class="attcard aud"><audio controls preload="metadata" src="${esc(u)}"></audio>' in html

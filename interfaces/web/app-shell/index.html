@@ -794,7 +794,18 @@ footer{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding:8px 12px
 .attChip .an{font-size:11px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px}
 .attChip .rm{border:none;background:none;color:var(--muted);cursor:pointer;font-size:13px;padding:0 2px}
 .attChip .rm:hover{color:var(--text)}
-.msgsDrop{outline:2px dashed color-mix(in srgb,var(--acc) 60%,transparent);outline-offset:-10px;border-radius:14px}
+/* 拖拽落点（dl-r28，zhp 2026-12-24「拖拽文件到对话框里面……要支持拖拽输入」）：整窗一层提示，
+   拖文件进来才亮、松手就进附件条（跟点「＋」选进来一条路）。pointer-events:none——落点判定
+   走 document，不挡页面上任何东西。 */
+#dropVeil{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;pointer-events:none;
+  background:color-mix(in srgb,var(--bg) 74%,transparent)}
+#dropVeil.on{display:flex}
+#dropVeil .dvBox{display:flex;flex-direction:column;align-items:center;gap:7px;padding:24px 36px;border-radius:18px;
+  background:var(--surface);border:2px dashed color-mix(in srgb,var(--acc) 55%,transparent);box-shadow:0 18px 50px rgba(0,0,0,.16)}
+#dropVeil .dvIc{color:var(--acc);display:flex}
+#dropVeil .dvIc .ico{width:26px;height:26px}
+#dropVeil .dvT{font-size:14px;font-weight:600;color:var(--text)}
+#dropVeil .dvS{font-size:12px;color:var(--muted)}
 /* 附件卡（2026-11-06 zhp：参考飞书/Slack——图片出缩略卡、文件出类型色卡，不出裸链接） */
 .attgrid{display:flex;flex-direction:column;gap:6px;margin:5px 0 2px}
 .attcard{display:flex;align-items:center;gap:9px;background:var(--surface2);border:1px solid var(--hairline);
@@ -859,22 +870,9 @@ a.attimg img{display:block;width:100%;height:150px;object-fit:cover;border-radiu
 .bub.md .md-copy{font-size:11px;color:#c9d1d9;background:rgba(255,255,255,.1);border:0;border-radius:6px;padding:2px 8px;cursor:pointer}
 .bub.md .md-copy:hover{background:rgba(255,255,255,.2)}
 .bub.md .md-hold{opacity:.55}
-.lightbox{position:fixed;inset:0;z-index:900;display:none;align-items:center;justify-content:center;background:rgba(8,10,16,.88)}
-.lightbox.open{display:flex;animation:lbIn .18s ease}
-.lightbox.open img{animation:lbImg .2s ease}
-@keyframes lbIn{from{opacity:0}to{opacity:1}}
-@keyframes lbImg{from{opacity:0;transform:scale(.965)}to{opacity:1;transform:scale(1)}}
-.lightbox img{max-width:92vw;max-height:86vh;border-radius:12px;transform-origin:center center;will-change:transform;transition:transform .08s ease-out}
-.lightbox.dragging img{transition:none;cursor:grabbing}
-.lightbox img.zoomable{cursor:grab}
-.lightbox .lb-ctl{position:absolute;bottom:14px;right:16px;display:flex;gap:6px;align-items:center;background:rgba(255,255,255,.12);border-radius:10px;padding:4px 8px;color:#fff;font-size:12px;user-select:none}
-.lightbox .lb-ctl button{background:none;border:0;color:#fff;font-size:16px;width:24px;height:24px;cursor:pointer;line-height:1}
-.lightbox .lb-ctl button:hover{opacity:.8}
-.lightbox .lb-x{position:absolute;top:14px;right:18px;font-size:26px;color:#fff;background:none;border:0;cursor:pointer}
-.lightbox .lb-prev,.lightbox .lb-next{position:absolute;top:50%;transform:translateY(-50%);font-size:30px;color:#fff;background:rgba(255,255,255,.12);border:0;border-radius:10px;width:44px;height:56px;cursor:pointer}
-.lightbox .lb-prev{left:16px}
-.lightbox .lb-next{right:16px}
-.lightbox .lb-name{position:absolute;bottom:16px;left:0;right:0;text-align:center;color:#fff;font-size:12px;opacity:.8}
+/* 图片/文档打开（dl-r28，zhp 2026-12-24）：「我看了图片，我无法再看对话内容」——
+   不再在窗口里盖灯箱，交给系统默认应用（macOS 预览 / 对应文档程序）打开，
+   看完窗口还在这儿，边看边聊。原 .lightbox 一套样式与 lbIn/lbImg 动画随灯箱退役。 */
 /* 安全档位 pill + 上拉菜单（2026-11-06 zhp：参考 ZCode 输入框权限选择器范式——
    高频切换面放输入框旁，系统设置卡保留为管理面） */
 #secWrap{position:relative;display:flex;align-items:center;flex-shrink:0;margin-left:2px}
@@ -4640,7 +4638,7 @@ function replyAddDeltaMd(t){
     bub.innerHTML=_mdRender().render(p.html);
     if(p.hold){const h=document.createElement("span");h.className="md-hold";h.textContent=p.hold;bub.appendChild(h);}
     _mdSanitizeLinks(bub);_mdEnhance(bub);
-    _mdImages(bub,null);   // US2：流式段同样执行折叠/占位（外链零请求不分支别）
+    _mdImages(bub,null,selId);_bindAttOpen(bub);   // US2：流式段同样执行折叠/占位（外链零请求不分支别）；dl-r28 点图=交系统看图
     msgsFollow();
   });
 }
@@ -5631,16 +5629,36 @@ function renderAttBar(){
 }
 $("attBtn").addEventListener("click",()=>$("attInput").click());
 $("attInput").addEventListener("change",()=>{addAttFiles([...$("attInput").files]);$("attInput").value="";});
-// 拖拽：整个消息区可收（dragover 高亮、drop 收文件）
+/* 拖拽（dl-r28，zhp 2026-12-24「从文档拖拽文件到对话框里面……要支持拖拽输入」）——
+   整窗都可落：拖文件进来亮一层提示，松手进附件条，和点「＋」选文件走同一条路
+   （addAttFiles：8 个上限、图片/视频各自体积档、预览芯片、随消息一起上传）。
+   只认「带着文件」的拖拽——页面里拖选文字、拖链接不亮提示也不拦。
+   壳那边（mac-app/src/main.rs）同步关掉了 Tauri 自己装的拖拽处理：macOS 上文件落到
+   窗口就被壳接走，网页的 drop 事件根本不来（这就是此前拖不进来的病根）。 */
 {
-  const zone=$("msgs");
-  let dragCnt=0;
-  zone.addEventListener("dragenter",(e)=>{e.preventDefault();dragCnt++;zone.classList.add("msgsDrop");});
-  zone.addEventListener("dragover",(e)=>{e.preventDefault();});
-  zone.addEventListener("dragleave",()=>{if(--dragCnt<=0){dragCnt=0;zone.classList.remove("msgsDrop");}});
-  zone.addEventListener("drop",(e)=>{
-    e.preventDefault();dragCnt=0;zone.classList.remove("msgsDrop");
-    if(e.dataTransfer&&e.dataTransfer.files.length)addAttFiles([...e.dataTransfer.files]);
+  const veil=document.createElement("div");veil.id="dropVeil";
+  veil.innerHTML=`<div class="dvBox"><span class="dvIc">${ico("image")}</span><span class="dvT">松手放进对话</span><span class="dvS">图片 / 视频 / 文档都行，跟点「＋」选进来一样</span></div>`;
+  document.body.appendChild(veil);
+  let overAt=0,watch=0;
+  const hasFiles=(e)=>{try{return !!(e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types||[],"Files")>=0);}catch(_){return false;}};
+  const hide=()=>{veil.classList.remove("on");if(watch){clearInterval(watch);watch=0;}};
+  const show=()=>{veil.classList.add("on");
+    if(!watch)watch=setInterval(()=>{if(Date.now()-overAt>600)hide();},250);};   // 拖出窗 / 松手没事件：600ms 没动静就收
+  document.addEventListener("dragenter",(e)=>{if(!hasFiles(e))return;e.preventDefault();overAt=Date.now();show();});
+  document.addEventListener("dragover",(e)=>{if(!hasFiles(e))return;e.preventDefault();overAt=Date.now();try{e.dataTransfer.dropEffect="copy";}catch(_){  }});
+  document.addEventListener("dragend",hide);
+  window.addEventListener("blur",hide);
+  document.addEventListener("drop",(e)=>{
+    if(!hasFiles(e))return;
+    e.preventDefault();hide();
+    const dt=e.dataTransfer;if(!dt)return;
+    // 文件夹：拖进来只是个空壳（0 字节、没类型），上传端收不了——明确说一声，别当坏文件吞了
+    const items=dt.items?[...dt.items]:[];
+    const dirs=items.filter(it=>{try{const en=it.webkitGetAsEntry&&it.webkitGetAsEntry();return !!(en&&en.isDirectory);}catch(_){return false;}});
+    const files=[...dt.files].filter(f=>!(f.size===0&&!f.type&&!/\./.test(f.name||"")));
+    if(dirs.length||files.length<[...dt.files].length)addSysLine("文件夹拖不进来——请把里面的文件拖进来");
+    if(files.length)addAttFiles(files);
+    else if(!dirs.length)addSysLine("没接到文件（拖进来的是文字或链接？）");
   });
 }
 async function uploadAtt(a,instanceId){   // 单附件上传 → {path,name,kind} 或 null
@@ -5661,13 +5679,39 @@ function _attExtColor(ext){   // 文件类型色块（参考飞书：类型即�
   return map[ext]||"var(--acc)";
 }
 function _fmtSize(n){return n>=1048576?(n/1048576).toFixed(1)+" MB":n>=1024?(n/1024).toFixed(0)+" KB":n+" B";}
-function _attCardHTML(kind,name,path,iid){   // 单张附件卡 HTML（kind: image|file）
+/* 附件交给系统应用打开（dl-r28，zhp 2026-12-24：看图片要能在本机预览里开着、这边接着说
+   话——页内弹窗把整个对话盖住了）。范围守卫在后端：只认已登记附件或本实例 uploads 内的
+   文件，越界 403；这里只管把「哪一件」报上去。attachment_id 优先（登记件按本地副本打开），
+   没有 id 才报路径。 */
+function _openAttLocal(a){
+  const body={};
+  if(a&&a.attachment_id)body.attachment_id=a.attachment_id;
+  else if(a&&a.path)body.path=a.path;
+  else return Promise.resolve(false);
+  if(a.instance)body.instance=a.instance;
+  return fetch("/internal/voice/attachment_open",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
+    .then(r=>r.json()).then(d=>{if(d&&d.ok)return true;toast("打不开："+((d&&d.error)||"未知原因"));return false;})
+    .catch(()=>{toast("打不开：网络错误");return false;});
+}
+/* 卡片上带「哪一件」：渲染时写进 data-*，点击由 _bindAttOpen 统一接（一处绑定，几种卡共用） */
+function _attOpenAttrs(aid,path,iid){
+  return ` data-att="1" data-aid="${esc(aid||"")}" data-apath="${esc(path||"")}" data-aiid="${esc(iid||"")}"`;
+}
+function _attOf(el){return {attachment_id:el.dataset.aid||"",path:el.dataset.apath||"",instance:el.dataset.aiid||""};}
+function _bindAttOpen(root){
+  root.querySelectorAll("[data-att]").forEach(el=>{
+    if(el._attBound)return;el._attBound=1;
+    el.addEventListener("click",ev=>{ev.preventDefault();_openAttLocal(_attOf(el));});
+  });
+}
+function _attCardHTML(kind,name,path,iid,aid){   // 单张附件卡 HTML（kind: image|file）；点开交给系统应用（dl-r28）
   const url="/internal/voice/uploads?instance="+encodeURIComponent(iid||"")+"&p="+encodeURIComponent(path);
+  const op=_attOpenAttrs(aid,path,iid);
   if(kind==="image"){
-    return `<a class="attcard img" href="${url}" target="_blank" rel="noopener" title="${esc(name)}（点击看原图）"><img src="${url}" alt="${esc(name)}" loading="lazy"></a>`;
+    return `<a class="attcard img"${op} title="${esc(name)}（点击用系统看图打开）"><img src="${url}" alt="${esc(name)}" loading="lazy"></a>`;
   }
   const ext=(name.split(".").pop()||"").toLowerCase().slice(0,4)||"文件";
-  return `<a class="attcard" href="${url}" target="_blank" rel="noopener" title="${esc(name)}（点击打开）">
+  return `<a class="attcard"${op} title="${esc(name)}（点击用系统应用打开）">
     <span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span>
     <span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">文件 · 点击打开</span></span></a>`;
 }
@@ -5679,6 +5723,7 @@ function attachCards(el,text,iid){   // 气泡里 [附件·图片/文件] 行 �
   let m,html="",last=0,cards=[];
   while((m=re.exec(raw))!==null){
     cards.push({kind:m[1]==="图片"?"image":"file",
+      aid:(m[2].match(/（attachment_id=([^）]*)）/)||[])[1]||"",
       name:m[2].replace(/（attachment_id=[^）]*），?\s*/g,"").trim(),
       path:m[3].trim(),
       before:raw.slice(last,m.index)});
@@ -5689,9 +5734,9 @@ function attachCards(el,text,iid){   // 气泡里 [附件·图片/文件] 行 �
   bub.innerHTML="";
   const push=(t)=>{const tt=t.replace(/^\n+|\n+$/g,"");if(tt){const sp=document.createElement("div");sp.innerHTML=tt.replace(/\n/g,"<br>");bub.appendChild(sp);}};
   const grid=document.createElement("div");grid.className="attgrid";
-  cards.forEach(c=>{push(c.before);grid.insertAdjacentHTML("beforeend",_attCardHTML(c.kind,c.name,c.path,iid));});
+  cards.forEach(c=>{push(c.before);grid.insertAdjacentHTML("beforeend",_attCardHTML(c.kind,c.name,c.path,iid,c.aid));});
   push(tail);
-  if(grid.childNodes.length)bub.appendChild(grid);
+  if(grid.childNodes.length){bub.appendChild(grid);_bindAttOpen(grid);}
 }
 
 /* ═══ 富消息统一渲染入口（007 切片A/T036·T040：显示=记录的投影，
@@ -5705,9 +5750,6 @@ function attachCards(el,text,iid){   // 气泡里 [附件·图片/文件] 行 �
    安全底线（US9）：附件地址只消费服务端投影的 att.url，页面绝不按
    path 拼地址（FR-032 范围守卫在后端）；文本只走 textContent/esc，
    消息内容永远不成为可执行 HTML。 */
-let _lbImgs=[],_lbIdx=0,_lbEl=null;
-// 灯箱缩放/平移状态（2026-12-22）：scale 1=适配显示，>1 后可拖动平移；换图/关闭复位
-let _lbScale=1,_lbX=0,_lbY=0,_lbDrag=null;
 /* ═══ markdown 渲染（007 切片B/US1：vendor markdown-it；html:false=消息内容
    永不成为可执行 HTML——US9 底线；链接只放行 http(s)，点击交系统浏览器） */
 let _md=null;
@@ -5803,17 +5845,18 @@ function _mdResolveInline(ph,path,alt){
     if(!d||!d.ok||!d.url)return;
     const a=document.createElement("a");
     a.className="attimg md-inimg";a.href=d.url;
-    a.title=(d.name||alt||"图片")+"（点击放大）";
+    a.title=(d.name||alt||"图片")+"（点击用系统看图打开）";
     const img=document.createElement("img");
     img.src=d.url;img.alt=alt||d.name||"图片";img.loading="lazy";
-    a.appendChild(img);ph.replaceWith(a);
-    a.addEventListener("click",ev=>{ev.preventDefault();
-      _lbOpen([{url:d.url,name:d.name||alt||"图片"}],0);});
+    a.appendChild(img);
+    a.setAttribute("data-att","1");a.dataset.aid=d.attachment_id||"";a.dataset.apath=path;
+    const host=ph.parentElement||document.body;
+    ph.replaceWith(a);_bindAttOpen(host);
   }).catch(()=>{  });   // 403/404/接口不在：占位保持原样，不放宽
 }
-function _mdImages(bub,atts){
+function _mdImages(bub,atts,iid){
   // US2（T029/T030）：markdown 内联图片双规则（FR-010/FR-011）——
-  // 本机路径按 path 命中本条附件记录 → 附件 url 直出（可放大，返回清单给灯箱）；
+  // 本机路径按 path 命中本条附件记录 → 附件 url 直出（点了交给系统看图打开，dl-r28）；
   // http(s) 外链 → 折叠块，不产 <img>（点击前零网络请求），点击才插入，
   // 失败/非图退化为可点链接（沿用系统浏览器拦截）。未命中的本机路径 → 占位。
   // 渲染层产出的是 .md-imgslot 占位（_mdRender 的 image 规则），不是 img。
@@ -5851,8 +5894,10 @@ function _mdImages(bub,atts){
       if(hit&&hit.url){
         locals.push({url:hit.url,name:hit.name||alt||"图片"});
         const a=document.createElement("a");
-        a.className="attimg md-inimg";a.href=hit.url;
-        a.title=(hit.name||alt||"图片")+"（点击放大）";
+        a.className="attimg md-inimg";
+        a.setAttribute("data-att","1");   // 点了交给系统看图（dl-r28）
+        a.dataset.aid=hit.attachment_id||"";a.dataset.apath=hit.path||"";a.dataset.aiid=iid||"";
+        a.title=(hit.name||alt||"图片")+"（点击用系统看图打开）";
         const real=document.createElement("img");
         real.src=hit.url;real.alt=alt||hit.name||"图片";real.loading="lazy";
         a.appendChild(real);slot.replaceWith(a);
@@ -5868,82 +5913,36 @@ function _mdImages(bub,atts){
   });
   return locals;
 }
-function _fileCardHTML(name,url,sub){
+function _fileCardHTML(name,sub,op){   // 文件卡；op = _attOpenAttrs(...)（有才可点，点了交给系统应用——dl-r28）
   const ext=(name.split(".").pop()||"").toLowerCase().slice(0,4)||"文件";
-  if(!url)return `<span class="attcard"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">文件已不在本地</span></span></span>`;
-  return `<a class="attcard" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(name)}（点击打开）"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">${esc(sub)}</span></span></a>`;
+  if(!op)return `<span class="attcard"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">文件已不在本地</span></span></span>`;
+  return `<a class="attcard"${op} title="${esc(name)}（点击用系统应用打开）"><span class="attic" style="background:${_attExtColor(ext)}">${esc(ext.toUpperCase())}</span><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">${esc(sub)}</span></span></a>`;
 }
-function _attViewHTML(a){
+function _attViewHTML(a,iid){   // 单张附件（结构化视图）；点开交给系统应用（dl-r28）
   const u=a.url||"",kind=a.kind||"file",name=a.name||"文件";
+  const op=_attOpenAttrs(a.attachment_id,a.path,iid);   // 只给图片 / 文件卡；视频音频留窗内播
   if(kind==="image"){
-    if(!u)return _fileCardHTML(name,"","文件已不在本地");
-    // 图片直出（豆包式，不套卡框）；点击放大层在 renderMessageBody 绑
-    return `<a class="attimg" href="${esc(u)}" title="${esc(name)}（点击放大）"><img src="${esc(u)}" alt="${esc(name)}" loading="lazy"></a>`;
+    if(!u)return _fileCardHTML(name,"");
+    // 图片直出（豆包式，不套卡框）；点缩略图 = 交给系统看图打开，缩略图留在气泡里
+    return `<a class="attimg"${op} title="${esc(name)}（点击用系统看图打开）"><img src="${esc(u)}" alt="${esc(name)}" loading="lazy"></a>`;
   }
   if(kind==="video"){
-    if(!u)return _fileCardHTML(name,"","文件已不在本地");
+    if(!u)return _fileCardHTML(name,"");
     return `<span class="attcard vid" data-name="${esc(name)}" data-url="${esc(u)}"><video controls playsinline preload="metadata" src="${esc(u)}"></video></span>`;
   }
   if(kind==="audio"){
-    if(!u)return _fileCardHTML(name,"","文件已不在本地");
+    if(!u)return _fileCardHTML(name,"");
     return `<span class="attcard aud"><audio controls preload="metadata" src="${esc(u)}"></audio><span class="attmeta"><span class="attname">${esc(name)}</span><span class="attsize">音频${a.size?" · "+_fmtSize(a.size):""}</span></span></span>`;
   }
-  return _fileCardHTML(name,u,a.size?`文件 · ${_fmtSize(a.size)} · 点击打开`:"文件 · 点击打开");
+  return _fileCardHTML(name,a.size?`文件 · ${_fmtSize(a.size)} · 点击打开`:"文件 · 点击打开",op);
 }
-function _lbOpen(list,idx){
-  if(!list.length)return;
-  _lbImgs=list;_lbIdx=idx;
-  if(!_lbEl){
-    _lbEl=document.createElement("div");_lbEl.className="lightbox";
-    _lbEl.innerHTML=`<button class="lb-x" title="关闭（Esc）">×</button><button class="lb-prev" title="上一张">‹</button><img alt=""><button class="lb-next" title="下一张">›</button><div class="lb-name"></div>`;
-    _lbEl.addEventListener("click",e=>{if(e.target===_lbEl||e.target.classList.contains("lb-x"))_lbClose();});
-    _lbEl.querySelector(".lb-prev").addEventListener("click",()=>{_lbIdx--;_lbPaint();});
-    _lbEl.querySelector(".lb-next").addEventListener("click",()=>{_lbIdx++;_lbPaint();});
-    _lbEl.insertAdjacentHTML("beforeend",`<div class="lb-ctl"><button class="lb-zo" title="缩小">−</button><span class="lb-zp">100%</span><button class="lb-zi" title="放大">+</button></div>`);
-    _lbEl.querySelector(".lb-zi").addEventListener("click",e=>{e.stopPropagation();_lbZoom(_lbScale*1.25);});
-    _lbEl.querySelector(".lb-zo").addEventListener("click",e=>{e.stopPropagation();_lbZoom(_lbScale/1.25);});
-    const img=_lbEl.querySelector("img");
-    // 滚轮缩放（ctrl=1 表示触控板 pinch，同一路径顺带支持）
-    _lbEl.addEventListener("wheel",e=>{e.preventDefault();_lbZoom(_lbScale*(e.ctrlKey?Math.exp(-e.deltaY*0.01):(e.deltaY<0?1.15:1/1.15)));},{passive:false});
-    img.addEventListener("dblclick",e=>{e.stopPropagation();_lbZoom(_lbScale>1.01?1:Math.max(1,(img.naturalWidth/img.clientWidth)||2));});
-    // 拖动平移（仅放大后）
-    img.addEventListener("pointerdown",e=>{if(_lbScale<=1)return;e.preventDefault();img.setPointerCapture(e.pointerId);_lbDrag={x:e.clientX,y:e.clientY,ox:_lbX,oy:_lbY};_lbEl.classList.add("dragging");});
-    img.addEventListener("pointermove",e=>{if(!_lbDrag)return;_lbX=_lbDrag.ox+(e.clientX-_lbDrag.x);_lbY=_lbDrag.oy+(e.clientY-_lbDrag.y);_lbApply();});
-    img.addEventListener("pointerup",()=>{_lbDrag=null;_lbEl.classList.remove("dragging");});
-    img.addEventListener("pointercancel",()=>{_lbDrag=null;_lbEl.classList.remove("dragging");});
-    document.body.appendChild(_lbEl);
-  }
-  document.addEventListener("keydown",_lbKey);
-  _lbEl.classList.add("open");
-  _lbPaint();
-}
-function _lbKey(e){if(e.key==="Escape")_lbClose();else if(e.key==="ArrowLeft"){_lbIdx--;_lbPaint();}else if(e.key==="ArrowRight"){_lbIdx++;_lbPaint();}}
-function _lbZoom(v){_lbScale=Math.min(4,Math.max(1,v));if(_lbScale<=1){_lbX=0;_lbY=0;}_lbApply();}
-function _lbApply(){
-  if(!_lbEl)return;
-  const img=_lbEl.querySelector("img");
-  img.style.transform=`translate(${_lbX}px,${_lbY}px) scale(${_lbScale})`;
-  img.classList.toggle("zoomable",_lbScale>1);
-  _lbEl.querySelector(".lb-zp").textContent=Math.round(_lbScale*100)+"%";
-}
-function _lbPaint(){
-  if(!_lbEl||!_lbImgs.length)return;
-  _lbIdx=((_lbIdx%_lbImgs.length)+_lbImgs.length)%_lbImgs.length;
-  const it=_lbImgs[_lbIdx];
-  _lbScale=1;_lbX=0;_lbY=0;   // 换图复位缩放/平移
-  _lbEl.querySelector("img").src=it.url;
-  _lbEl.querySelector(".lb-name").textContent=it.name||"";
-  const one=_lbImgs.length<2;
-  _lbEl.querySelector(".lb-prev").hidden=one;
-  _lbEl.querySelector(".lb-next").hidden=one;
-  _lbApply();
-}
-function _lbClose(){_lbScale=1;_lbX=0;_lbY=0;_lbDrag=null;if(_lbEl)_lbEl.classList.remove("open");document.removeEventListener("keydown",_lbKey);}
 function _videoFallback(span){
-  const name=span.dataset.name||"视频",url=span.dataset.url||"";
+  const name=span.dataset.name||"视频";
   const wrap=document.createElement("span");
-  wrap.innerHTML=_fileCardHTML(name,url,"无法在窗口内播放 · 点击打开");
+  wrap.innerHTML=_fileCardHTML(name,"无法在窗口内播放 · 点击打开",span.getAttribute("data-att")?` data-att="1" data-aid="${esc(span.dataset.aid||"")}" data-apath="${esc(span.dataset.apath||"")}" data-aiid="${esc(span.dataset.aiid||"")}"`:"");
+  const host=span.parentElement||document.body;
   span.replaceWith(wrap.firstElementChild);
+  _bindAttOpen(host);
 }
 function renderMessageBody(el,view,iid){
   const bub=el.querySelector(".bub");if(!bub||!view)return;
@@ -5959,25 +5958,16 @@ function renderMessageBody(el,view,iid){
     bub.classList.add("md");
     bub.innerHTML=_mdRender().render(text);
     _mdSanitizeLinks(bub);_mdEnhance(bub);
-    const mdImgs=_mdImages(bub,atts);   // US2/T029/T030：内联图片直出/折叠
-    const inimgs=bub.querySelectorAll("a.md-inimg");
-    if(inimgs.length)inimgs.forEach((card,i)=>{
-      card.addEventListener("click",ev=>{ev.preventDefault();_lbOpen(mdImgs,i);});
-    });
+    _mdImages(bub,atts,iid);   // US2/T029/T030：内联图片直出/折叠
+    _bindAttOpen(bub);         // dl-r28：点图 = 交给系统看图打开（不再盖页内弹窗）
   }else{
     bub.textContent=text;
   }
   if(atts&&atts.length){
     const grid=document.createElement("div");grid.className="attgrid";
-    const imgs=[];
-    atts.forEach(a=>{
-      grid.insertAdjacentHTML("beforeend",_attViewHTML(a||{}));
-      if((a&&a.kind)==="image"&&a.url)imgs.push({url:a.url,name:a.name||""});
-    });
+    atts.forEach(a=>{grid.insertAdjacentHTML("beforeend",_attViewHTML(a||{},iid));});
     if(grid.childNodes.length)bub.appendChild(grid);
-    grid.querySelectorAll("a.attimg").forEach((card,i)=>{
-      card.addEventListener("click",ev=>{ev.preventDefault();_lbOpen(imgs,i);});
-    });
+    _bindAttOpen(grid);
     // 视频兜底（豆包同款）：编解码不支持时 error 立刻回退；某些容器不触发
     // error 只停在无画面 → 8s 无元数据也回退成文件卡（可点开交给系统播放器）
     grid.querySelectorAll(".attcard.vid").forEach(span=>{

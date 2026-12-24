@@ -410,7 +410,12 @@ fn open_panel(app: &tauri::AppHandle, port: u16) {
         .inner_size(980.0, 680.0)
         .min_inner_size(760.0, 560.0)
         .resizable(true)
-        .visible(true),
+        .visible(true)
+        // 文件拖拽交给网页（2026-12-24 zhp「从文档拖拽文件到对话框里面……要支持拖拽输入」）：
+        // Tauri 默认装自己的拖拽处理，macOS 上文件一落到窗口就被它接走（wry 回 Copy/YES），
+        // 网页的 drop 事件根本不来——页面里的拖拽区因此形同虚设。关掉它，文件落进页面走
+        // HTML5 拖拽；Windows 上 WebView2 的同名处理器也是 HTML5 拖拽的前置条件。
+        .disable_drag_drop_handler(),
     );
     // 环境变量型浏览器参数（调试/自动化接 CDP 的正路）由平台函数并进
     // additional_browser_args——wry 无条件显式传参会让装载器无视该变量。

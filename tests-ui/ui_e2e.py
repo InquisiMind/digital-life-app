@@ -355,6 +355,42 @@ def _seed_one(app_dir: Path) -> None:
             (direction, text, sender, ts, atts, fmt))
     conn.commit()
     conn.close()
+    # 对话账本 2026-12-08 起并进 messages.db（一张账本）；页面投影读的是它。
+    # 上面那份 conversation_log 只是老形态（state.db 本地残留），种子必须同时落进
+    # messages.db——否则引擎启动时懒迁移已记过 done，页面一条也看不到（⑤A–E 全红，
+    # 2026-12-24 实证）。同形同源：source=chlog、msg_ref=seed_<n>。
+    mdb = app_dir / "data" / "messages.db"
+    mconn = sqlite3.connect(str(mdb))
+    mconn.executescript("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+            source TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            platform_sender TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            sender_role TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            msg_ref TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
+            chat_type TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '',
+            format TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '',
+            UNIQUE (source, msg_ref));
+        CREATE TABLE IF NOT EXISTS _ledger_meta (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
+    """)
+    for n, (direction, text, sender, ts, atts, fmt) in enumerate(rows):
+        mconn.execute(
+            "INSERT OR IGNORE INTO messages (ts, direction, source, chat_id, sender_name,"
+            " sender_role, text, msg_ref, attachments_json, platform, chat_type, meta_json, format)"
+            " VALUES (?, ?, 'chlog', 'customer:zhp_voice', ?, ?, ?, ?, ?, 'voice', 'dm', '', ?)",
+            (ts, direction, sender, "self" if direction == "out" else "human", text,
+             f"seed_{n}", atts if atts != "[]" else "", fmt))
+    mconn.commit()
+    mconn.close()
 
 
 def rich_gate(page, base: str) -> None:
@@ -442,15 +478,27 @@ def rich_gate(page, base: str) -> None:
     page.screenshot(path=str(ARTIFACTS / "rich-cards.png"), full_page=True)
     page.eval_on_selector("#msgs", "el=>el.scrollTop=99999")
     page.wait_for_timeout(300)
-    # 放大层：点击开 → Esc 关
+    # 打开附件（dl-r28，zhp 2026-12-24「最好用本地的预览打开，而不是你做的弹窗」）：
+    # 点图片缩略图 = POST /internal/voice/attachment_open（交给系统看图打开，窗口不被盖住）；
+    # 页内灯箱整套退役。这一枪拦在浏览器层回 ok——探针里不许真开预览。
+    opened = []
+
+    def _hold_open(route):
+        try:
+            opened.append(route.request.post_data_json)
+        except Exception:
+            opened.append({})
+        route.fulfill(status=200, content_type="application/json", body='{"ok":true,"path":"x"}')
+
+    page.route(re.compile(r"/internal/voice/attachment_open(\?.*)?$"), _hold_open)
     if a_ok:
         page.locator("a.attimg").first.click()
-        page.wait_for_timeout(400)
-        check(page.locator(".lightbox.open").is_visible(), "⑤图片放大层打开")
-        page.screenshot(path=str(ARTIFACTS / "rich-lightbox.png"))
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(300)
-        check(not page.locator(".lightbox.open").is_visible(), "⑤Esc 关闭放大层")
+        page.wait_for_timeout(500)
+        check(bool(opened) and opened[0].get("attachment_id") == "local:seedabc",
+              "⑤点图片 = 交给系统看图打开（attachment_open 带登记号）")
+        check(page.locator(".lightbox").count() == 0,
+              "⑤页内灯箱已退役（看完图窗口还在，能接着说）")
+        page.screenshot(path=str(ARTIFACTS / "rich-open.png"))
     # 真实发送链：用户路径 setInputFiles → sendText → 上传落账 → 投影出卡。
     # 等待锚=刚发那句话的气泡（种子卡会抢先满足 .attcard.img，不能拿它当信号）
     up_png = ARTIFACTS / "_rich-upload.png"
