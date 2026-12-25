@@ -57,6 +57,10 @@ KNOWN_CLIS: dict[str, str] = {
     "web-search": "联网搜索+网页抓取（search/fetch，必应中国站零 key）",
     "dl-cap": "注册我的工具/技能+看能力清单（tool-register/skill-register/skills 等）",
     "dl-sense": "环境感知读（conversation/my-projects/media/audio）",
+    # 模块 CLI（2026-12-25 开箱审计收口：命令由引擎垫片 var/bin 出厂布好，
+    # 不再依赖构建机 ~/.local/bin 手工 wrapper——见 infrastructure/cli_shims.py）
+    "desktopctl": "电脑操作原子命令（截图/点击/打字/按键/滚轮/窗口枚举激活，任何 app）",
+    "desktop-wechat": "微信专线 RPA（点名会话：看会话/读消息/发文字发文件，带台账审计配额急停）",
 }
 
 # 索引行容量上限：一行说清，超出的靠自发现（宁缺勿噪）

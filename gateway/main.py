@@ -182,6 +182,15 @@ def run_master() -> None:
 
     logger = logging.getLogger("gateway.master")
     logger.info("Master gateway starting...")
+    # 模块 CLI 垫片（var/bin + PATH 前插）：技能书教的裸命令（desktopctl/
+    # desktop-wechat）在包装版新机上靠这一步可达——CLI 探测与 agent 终端
+    # 同吃这一层。失败只记日志，不挡启动。
+    try:
+        from infrastructure.cli_shims import ensure_cli_shims
+
+        ensure_cli_shims()
+    except Exception:  # noqa: BLE001 — 垫片是增强，任何异常都不挡 master 起
+        logger.warning("cli shims bootstrap failed", exc_info=True)
     _bind_playback_port()
     try:
         asyncio.run(run_master_gateway())
