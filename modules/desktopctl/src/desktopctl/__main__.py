@@ -63,13 +63,7 @@ def _follow_flag_path(instance: str | None = None) -> "object":
     return _Path(root) / "apps" / iid / "config" / "visual_follow"
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("serve", "mcp"):
-        from .mcp_server import main as serve_main
-
-        return serve_main()
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="desktopctl")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
@@ -156,11 +150,112 @@ def main(argv: list[str] | None = None) -> int:
                         help="拍什么：desktop=主屏整幅，front=前台应用主窗口")
     r_sub.add_parser("stop")
 
+    # 常驻代理（2026-12-25 zhp「进入到常驻状态，等他长时间没操作的话，进入到
+    # 冷却状态」）：重件装一次、操作变 socket 消息；空闲自退=冷却，下发操作
+    # 由客户端 ensure 重新拉起。它自管理（run/ensure/stop/status），永不走代理。
+    p_daemon = sub.add_parser("daemon", help="常驻代理：热着常驻、闲了冷却")
+    d_sub = p_daemon.add_subparsers(dest="daemon_cmd", required=True)
+    d_sub.add_parser("status")
+    d_run = d_sub.add_parser("run", help="daemon 本体（ensure 拉起的就是它）")
+    from .serve import DEFAULT_IDLE_S as _IDLE
+    d_run.add_argument("--idle-s", type=float, default=_IDLE)
+    d_sub.add_parser("ensure")
+    d_sub.add_parser("stop")
+
+    return parser
+
+
+_ALIASES = {"list_windows": "windows", "activate_window": "activate",
+            "close_window": "close-window", "ax_tree": "ax-tree",
+            "ax_click": "ax-click", "ax_read": "ax-read"}
+
+
+def _via_daemon(serve_mod, argv: list[str]) -> int | None:
+    """热路：发给常驻代理跑。返回 None=没发出去（调用方直跑本发）。
+
+    已发出去（对方可能已执行）之后绝不回退直跑——直跑=二次点击风险；
+    超时按 daemon_timeout 报错收场。家族不符=代理拒收、本发没执行过：
+    收掉别家代理、按本进程家族重拉，同一发重投是安全的（2026-12-25 改：
+    原先直跑浪费一发，重拉重投让家族切换一发达成）。"""
+    res = serve_mod.request(argv)
+    if res is None:
+        started = serve_mod.ensure()
+        if not started.get("ok"):
+            return None
+        res = serve_mod.request(argv)
+        if res is None:
+            return None
+    if int(res.get("exit") or 0) == 5 or res.get("err") == "family_mismatch":
+        serve_mod.stop()
+        started = serve_mod.ensure()
+        if started.get("ok"):
+            res = serve_mod.request(argv)
+            if res is not None and not (int(res.get("exit") or 0) == 5
+                                        or res.get("err") == "family_mismatch"):
+                sys.stdout.write(res.get("out") or "")
+                sys.stderr.write(res.get("err") or "")
+                return int(res.get("exit") or 0)
+        return None   # 重拉也没发成（不该发生）→ 直跑保底
+    sys.stdout.write(res.get("out") or "")
+    sys.stderr.write(res.get("err") or "")
+    return int(res.get("exit") or 0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("serve", "mcp"):
+        from .mcp_server import main as serve_main
+
+        return serve_main()
+
+    parser = build_parser()
     args = parser.parse_args(argv)
     # 别名归一：argparse 的 aliases 打进来时 args.cmd 停在别名原样，分发按正名比对
-    args.cmd = {"list_windows": "windows", "activate_window": "activate",
-                "close_window": "close-window", "ax_tree": "ax-tree",
-                "ax_click": "ax-click", "ax_read": "ax-read"}.get(args.cmd, args.cmd)
+    args.cmd = _ALIASES.get(args.cmd, args.cmd)
+    if args.cmd in ("daemon", "ring"):
+        return _dispatch(args)          # 自管理命令：永不走代理
+    from . import serve as serve_mod
+    if serve_mod.serve_enabled():
+        via = _via_daemon(serve_mod, argv)
+        if via is not None:
+            return via
+    return _dispatch(args)
+
+
+def run_command(argv: list[str]) -> tuple[int, str, str]:
+    """同一段派发的可捕获形态（daemon 用；CLI 直跑不经过它）。"""
+    import contextlib
+    import io
+
+    parser = build_parser()
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            args = parser.parse_args(list(argv))
+            args.cmd = _ALIASES.get(args.cmd, args.cmd)
+            code = _dispatch(args) or 0
+    except SystemExit as exc:            # argparse 报错/help 的退出
+        code = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+        if isinstance(exc.code, str):
+            err_buf.write(str(exc.code) + "\n")
+    return code, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _dispatch(args) -> int:
+    if args.cmd == "daemon":
+        from . import serve as serve_mod
+
+        if args.daemon_cmd == "run":
+            return serve_mod.run(idle_s=args.idle_s)
+        if args.daemon_cmd == "status":
+            out = serve_mod.status()
+        elif args.daemon_cmd == "ensure":
+            out = serve_mod.ensure()
+        else:
+            out = serve_mod.stop()
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok", True) else 3
     if args.cmd == "ring":
         from . import ring as ring_mod
 
