@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 # 默认技能列表（新实例标配）
-DEFAULT_SKILLS = [
+BUILTIN_SKILLS = [
     "daily_planner",
     "proactive",
     "self_review",
@@ -47,6 +47,15 @@ DEFAULT_SKILLS = [
     "feishu_api",
     "todo_execution",
 ]
+# 模块技能书（2026-12-25 开箱审计收口，zhp 批「搞」）：文件随模块出厂、走模块
+# 查找链供给（interfaces/skills.get_module_skills_dirs），不随内置播种——所以
+# 与 BUILTIN_SKILLS 分列，只是 app.yaml 的启用声明。模块不在包的新装机静默
+# 解析不到，无害。
+MODULE_SKILLS = [
+    "mac_computer_control",
+    "mac_desktop_operator",
+]
+DEFAULT_SKILLS = BUILTIN_SKILLS + MODULE_SKILLS
 
 # 模板里「还没填」时写的占位值——不是凭据。写进新实例只是为了告诉手工改文件的人
 # 这一格填什么。判断「飞书配没配」的地方（interfaces/ingress/registry.py 起不起
@@ -241,7 +250,7 @@ def _seed_skills(inst_dir: Path) -> None:
     target_root = inst_dir / "skills"
     target_root.mkdir(parents=True, exist_ok=True)
     seeded, skipped = [], []
-    for name in DEFAULT_SKILLS:
+    for name in BUILTIN_SKILLS:
         src = builtin_root / name
         dst = target_root / name
         if dst.exists():
