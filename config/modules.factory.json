@@ -1,0 +1,49 @@
+{
+  "modules": {
+    "desktopctl": {
+      "id": "desktopctl",
+      "name": "desktopctl",
+      "kind": "external",
+      "author": "digital-life",
+      "version": "0.1.0",
+      "description": "Mac 电脑操作：截屏看画面、按一句\"目标描述\"点击/打字/按键/滚动、窗口枚举与激活。坐标由内置专职定位模型解（坐标域自动换算），带定位失败/画面变动三态与点击前复验。",
+      "events": [],
+      "rate_limit": 60,
+      "config_schema": [],
+      "runtime": {
+        "kind": "none"
+      },
+      "config": {},
+      "tools": [],
+      "cli": "./ctl",
+      "source_dir": "modules/desktopctl",
+      "enabled": false,
+      "created_at": "2026-12-25T00:00:00+00:00"
+    },
+    "deskop": {
+      "id": "deskop",
+      "name": "deskop",
+      "kind": "external",
+      "author": "digital-life",
+      "version": "0.9.2",
+      "description": "Mac 微信操作：看会话、读消息、发文字、发文件；按绑定把消息投给不同的 agent，发送可同步可排队，全链有审计；带发送名单、配额、急停。",
+      "events": [
+        "deskop.wechat_message",
+        "deskop.send_finished"
+      ],
+      "rate_limit": 240,
+      "config_schema": [],
+      "runtime": {
+        "kind": "external",
+        "run_mode": "managed",
+        "run": "./deskop serve"
+      },
+      "config": {},
+      "tools": [],
+      "cli": "./deskop",
+      "source_dir": "modules/desktop-operator",
+      "enabled": false,
+      "created_at": "2026-12-25T00:00:00+00:00"
+    }
+  }
+}

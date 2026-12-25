@@ -151,6 +151,11 @@ def _make_repo(tmp_path: Path, *, live_voice: bool = True) -> Path:
     if live_voice:
         _write(repo, "config/voice_sense.yaml", LIVE_VOICE)
     _write(repo, "config/voice_sense.example.yaml", LIVE_VOICE.replace("real-", "example-"))
+    # 模块出厂注册表（2026-12-25）：cmd_templates 必需件——干净（相对 source_dir、
+    # 无令牌哈希），与真仓 config/modules.factory.json 同一摆法的最小形。
+    _write(repo, "config/modules.factory.json",
+           '{"modules": {"desktopctl": {"id": "desktopctl", "source_dir": '
+           '"modules/desktopctl", "enabled": false}}}')
     return repo
 
 
@@ -1083,7 +1088,11 @@ def test_only_the_cloud_pipeline_may_scrub_without_an_identity_table():
     否则最后一步必红。macOS 两条脚本在本机出包，不许带：丢了身份表就得停下来。"""
     def scrub_lines(name):
         text = (REPO / "mac-app" / name).read_text(encoding="utf-8")
-        return [line for line in text.splitlines() if "scrub --path" in line and not line.lstrip().startswith("#")]
+        # 两种真实形态都算「清洗调用行」：逐个 --path 的直写式，与 build.sh 的
+        # SCRUB_PATHS 数组整把递（2026-12-25 清洗口径扩到 MacOS 全部二进制）。
+        return [line for line in text.splitlines()
+                if ("scrub --path" in line or "scrub \"${SCRUB_PATHS[@]}\"" in line)
+                and not line.lstrip().startswith("#")]
 
     windows = scrub_lines("package-windows.sh")
     assert windows and all("--allow-missing" in line for line in windows)

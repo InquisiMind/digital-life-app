@@ -390,6 +390,24 @@ def _models_ignore(dir_path: str, names: list) -> list:
             if not (Path(dir_path) / name).is_dir() and not is_model_weight(name)]
 
 
+# modules/ 出厂只带这两个（2026-12-25 zhp 批「搞」）：电脑操作 + 微信操作。
+# town 是 zhp 的沙盒项目不出厂；模块代码是 gitignore 本地件（与 models/ 同摆法）。
+MODULE_TOPS = ("desktopctl", "desktop-operator")
+
+
+def _modules_ignore(dir_path: str, names: list) -> list:
+    """modules/<mod> 拷贝过滤：开发/构建产物与安装包不入包（模块本体只在源码树）。"""
+    out = []
+    for name in names:
+        if (Path(dir_path) / name).is_dir():
+            if name in EXCLUDE_DIR_NAMES or name in ("dist", "build", "docs"):
+                out.append(name)
+        else:
+            if name in OS_JUNK_NAMES or name.endswith((".tar.gz", ".tgz", ".zip", ".pyc")):
+                out.append(name)
+    return out
+
+
 def cmd_engine(repo: Path, res: Path, with_scripts: bool, models_dir: Path | None = None) -> int:
     repo = repo.resolve()
     out = res / "engine"
@@ -423,6 +441,27 @@ def cmd_engine(repo: Path, res: Path, with_scripts: bool, models_dir: Path | Non
                 f"{'…' if len(skipped) > 3 else ''}）" if skipped else ""))
     else:
         _log("⚠️ 没有 models/（VAD/声纹/降噪/唤醒权重）——相关能力走降级兜底")
+    # modules/：电脑操作/微信操作两个外挂模块随包出厂（2026-12-25 开箱审计
+    # 收口，zhp 批「搞」）。壳首启把 engine/ 整份铺进数据根，模块从此就在
+    # <root>/modules/——引擎按固定路径找（vision_sources/cli_shims），模块
+    # 技能走登记表 source_dir 解析。缺省不炸打包（与 models/ 同摆法）。
+    mods_src = repo / "modules"
+    if mods_src.is_dir():
+        copied = []
+        for name in MODULE_TOPS:
+            src = mods_src / name
+            if not src.is_dir():
+                continue
+            shutil.copytree(src, out / "modules" / name,
+                            ignore=_modules_ignore, symlinks=True)
+            copied.append(name)
+        missing = [n for n in MODULE_TOPS if n not in copied]
+        if copied:
+            _log(f"modules/ 已并入：{'、'.join(copied)}（town 不出厂）")
+        if missing:
+            _log(f"⚠️ modules/ 缺 {('、'.join(missing))}——对应能力出厂缺席")
+    else:
+        _log("⚠️ 没有 modules/——电脑操作/微信操作出厂缺席（技能书与 CLI 都不在）")
     return 0
 
 
@@ -532,6 +571,27 @@ def cmd_templates(repo: Path, res: Path) -> int:
         return _die(f"语音配置骨架来源读不了（config/{src.name}）: {exc}")
     dst.write_text(_dump_yaml(data), encoding="utf-8")
     _log(f"voice_sense.yaml 骨架就绪（来源 config/{src.name}，凭据已清）")
+
+    # modules.json 出厂注册表（2026-12-25）：config/ 顶层的活登记表被 12-12
+    # 审计明令不进包（里面是构建机的令牌哈希与绝对路径）——出厂走这张干净的
+    # factory 表（相对 source_dir、无令牌、双模块 enabled=false），壳首启补拷
+    # 成 root/config/modules.json（已装机器的活登记表严格保留）。不是这张表
+    # 的 modules.json 一律不许进 config-template。
+    factory = repo / "config" / "modules.factory.json"
+    if factory.is_file():
+        import json as _json
+
+        body = _json.loads(factory.read_text(encoding="utf-8"))
+        leaked = [k for k, v in body.get("modules", {}).items()
+                  if "token_hash" in v or str(v.get("source_dir", "")).startswith("/")]
+        if leaked:
+            return _die(f"modules.factory.json 不干净（{'、'.join(leaked)}）："
+                        "出厂表不许带令牌哈希或绝对 source_dir")
+        (ct / "modules.json").write_text(
+            _json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _log("modules.json 出厂注册表就绪（相对 source_dir、无令牌）")
+    else:
+        return _die("缺少模块出厂注册表来源：config/modules.factory.json 不在")
     return 0
 
 

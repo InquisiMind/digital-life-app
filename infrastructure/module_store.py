@@ -88,6 +88,15 @@ class ModuleStore:
                     mid: rec for mid, rec in (data.get("modules") or {}).items()
                     if isinstance(rec, dict)
                 }
+                # source_dir 相对形态（出厂模板 2026-12-25）：按数据根补全成
+                # 绝对路径——消费方（模块技能目录/连接器启动）只认绝对路径。
+                from infrastructure.config import get_project_root as _gpr
+
+                root = Path(_gpr())
+                for rec in self._modules.values():
+                    sd = str(rec.get("source_dir") or "")
+                    if sd and not os.path.isabs(sd):
+                        rec["source_dir"] = str((root / sd).resolve())
             except Exception:
                 logger.warning("modules.json unreadable, starting empty: %s", path, exc_info=True)
                 self._modules = {}

@@ -144,6 +144,20 @@ fn ensure_root(res_dir: &Path) -> Result<PathBuf, String> {
             std::fs::copy(&tpl_cfg, &dst).map_err(|e| format!("copy voice_sense.yaml: {e}"))?;
             eprintln!("[init] voice_sense.yaml → {}", dst.display());
         }
+        // 模块注册表出厂模板（2026-12-25）：desktopctl/deskop 的登记（相对
+        // source_dir 由引擎按数据根解析，无令牌）。首启才放；已装机器的活
+        // modules.json 严格保留——升级路径也不碰它（config 白名单不含此名）。
+        let tpl_modules = res_dir.join("config-template/modules.json");
+        if tpl_modules.is_file() {
+            let dst = root.join("config/modules.json");
+            if !dst.exists() {
+                std::fs::create_dir_all(dst.parent().unwrap())
+                    .map_err(|e| format!("mkdir config: {e}"))?;
+                std::fs::copy(&tpl_modules, &dst)
+                    .map_err(|e| format!("copy modules.json: {e}"))?;
+                eprintln!("[init] modules.json → {}", dst.display());
+            }
+        }
     }
     Ok(root)
 }
