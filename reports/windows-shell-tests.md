@@ -1,19 +1,8 @@
-# windows-shell-tests @ a097827 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51614862125
+# windows-shell-tests @ c426f35 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51708209137
 
 ## job/step 结论
 ```
-job: engine-windows-test -> in_progress
-  step: Set up job -> success
-  step: Run actions/checkout@v4 -> success
-  step: Run actions/setup-python@v5 -> success
-  step: Install engine + capabilities + dev -> success
-  step: Run engine test suite -> in_progress
-  step: Engine smoke (/health) -> pending
-  step: Upload test log -> pending
-  step: Publish report to ci-report branch -> pending
-  step: Post Run actions/setup-python@v5 -> pending
-  step: Post Run actions/checkout@v4 -> pending
 job: windows-build -> in_progress
   step: Set up job -> success
   step: Run actions/checkout@v4 -> success
@@ -36,10 +25,21 @@ job: windows-build -> in_progress
   step: Post Run actions/setup-node@v4 -> pending
   step: Post Run astral-sh/setup-uv@v5 -> pending
   step: Post Run actions/checkout@v4 -> pending
+job: engine-windows-test -> in_progress
+  step: Set up job -> success
+  step: Run actions/checkout@v4 -> success
+  step: Run actions/setup-python@v5 -> success
+  step: Install engine + capabilities + dev -> success
+  step: Run engine test suite -> in_progress
+  step: Engine smoke (/health) -> pending
+  step: Upload test log -> pending
+  step: Publish report to ci-report branch -> pending
+  step: Post Run actions/setup-python@v5 -> pending
+  step: Post Run actions/checkout@v4 -> pending
 ```
 ## 日志尾部（mac-app/shell-tests.log，最后 400 行）
 ```
-[1m[92m   Compiling[0m digital-life v1.5.32 (D:\a\digital-life-app\digital-life-app\mac-app)
+[1m[92m   Compiling[0m digital-life v1.5.33 (D:\a\digital-life-app\digital-life-app\mac-app)
 [1m[93mwarning[0m[1m[97m: use of deprecated method `tauri_plugin_shell::Shell::<R>::open`: Use tauri-plugin-opener instead.[0m
    [1m[96m--> [0msrc\main.rs:733:43
     [1m[96m|[0m
@@ -64,8 +64,8 @@ job: windows-build -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2.50s
-[1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/e365a86ad4f138f5\out\digital_life-e365a86ad4f138f5.exe)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.44s
+[1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/dcda128c059efc2a\out\digital_life-dcda128c059efc2a.exe)
 
 running 7 tests
 test platform::sys::windows_tests::bytecode_cache_prefix_is_absolute_or_absent ... ok
@@ -76,9 +76,9 @@ test platform::tests::page_init_script_is_origin_guarded_and_carries_the_capabil
 test platform::sys::windows_tests::recorded_engine_alive_rejects_a_foreign_program_on_that_pid ... ok
 test platform::sys::windows_tests::pid_alive_is_true_for_live_and_false_for_exited ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
-[1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/bc0bb9eb6cd6c8f7\out\ws_probe-bc0bb9eb6cd6c8f7.exe)
+[1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/aea5259bc8b2dc2c\out\ws_probe-aea5259bc8b2dc2c.exe)
 
 running 0 tests
 
