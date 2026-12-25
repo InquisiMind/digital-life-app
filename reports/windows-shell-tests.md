@@ -1,5 +1,5 @@
-# windows-shell-tests @ c426f35 (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51708209137
+# windows-shell-tests @ 371c8dc (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51710828241
 
 ## job/step 结论
 ```
@@ -39,19 +39,19 @@ job: engine-windows-test -> in_progress
 ```
 ## 日志尾部（mac-app/shell-tests.log，最后 400 行）
 ```
-[1m[92m   Compiling[0m digital-life v1.5.33 (D:\a\digital-life-app\digital-life-app\mac-app)
+[1m[92m   Compiling[0m digital-life v1.5.34 (D:\a\digital-life-app\digital-life-app\mac-app)
 [1m[93mwarning[0m[1m[97m: use of deprecated method `tauri_plugin_shell::Shell::<R>::open`: Use tauri-plugin-opener instead.[0m
-   [1m[96m--> [0msrc\main.rs:733:43
+   [1m[96m--> [0msrc\main.rs:747:43
     [1m[96m|[0m
-[1m[96m733[0m [1m[96m|[0m                 .and_then(|url| h.shell().open(url.as_str(), None).map_err(|e| e.to_string()));
+[1m[96m747[0m [1m[96m|[0m                 .and_then(|url| h.shell().open(url.as_str(), None).map_err(|e| e.to_string()));
     [1m[96m|[0m                                           [1m[93m^^^^[0m
     [1m[96m|[0m
     [1m[96m= [0m[1m[97mnote[0m: `#[warn(deprecated)]` on by default
 
 [1m[93mwarning[0m[1m[97m: use of deprecated method `tauri_plugin_shell::Shell::<R>::open`: Use tauri-plugin-opener instead.[0m
-   [1m[96m--> [0msrc\main.rs:747:33
+   [1m[96m--> [0msrc\main.rs:761:33
     [1m[96m|[0m
-[1m[96m747[0m [1m[96m|[0m                 match h.shell().open(url.as_str(), None) {
+[1m[96m761[0m [1m[96m|[0m                 match h.shell().open(url.as_str(), None) {
     [1m[96m|[0m                                 [1m[93m^^^^[0m
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life" test) generated 2 warnings
@@ -64,8 +64,8 @@ job: engine-windows-test -> in_progress
    [1m[96m= [0m[1m[97mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 [1m[96mhelp[0m: consider removing the dependency on `chrono`
 [1m[93mwarning[0m: `digital-life` (manifest) generated 1 warning
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.44s
-[1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/dcda128c059efc2a\out\digital_life-dcda128c059efc2a.exe)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3.68s
+[1m[92m     Running[0m unittests src\main.rs (target\release\build\digital-life/a6d3a9c7c4bbf4cc\out\digital_life-a6d3a9c7c4bbf4cc.exe)
 
 running 7 tests
 test platform::sys::windows_tests::bytecode_cache_prefix_is_absolute_or_absent ... ok
@@ -76,9 +76,9 @@ test platform::tests::page_init_script_is_origin_guarded_and_carries_the_capabil
 test platform::sys::windows_tests::recorded_engine_alive_rejects_a_foreign_program_on_that_pid ... ok
 test platform::sys::windows_tests::pid_alive_is_true_for_live_and_false_for_exited ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
-[1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/aea5259bc8b2dc2c\out\ws_probe-aea5259bc8b2dc2c.exe)
+[1m[92m     Running[0m unittests src\bin\ws_probe.rs (target\release\build\digital-life/8bfe345953fcf2dd\out\ws_probe-8bfe345953fcf2dd.exe)
 
 running 0 tests
 
