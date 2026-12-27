@@ -74,6 +74,11 @@ _LIVE_TAG_STEP_S = 1.5
 _LIVE_TAG_CONFIRM_GAP = 0.10
 _LIVE_TAG_MAX_TRIES = 3      # 一句话最多判这么多刀（判不出就停手，别烧机器）
 
+# 作废水位台账（2026-12-27 8ee54b1e「浩普一句好啦判死整条回复」案）：条目寿命
+# 与上限。过期/超限淘汰见 _void_wm_prune——清理不许把当前有效水位一起清掉。
+_VOID_WM_TTL_S = 300.0
+_VOID_WM_MAX = 32
+
 
 def _unknown_speaker() -> str:
     """说话人占位名（措辞单一来源=domain.contacts，2026-12-08 zhp：未知说话人→说话人）。
@@ -1044,6 +1049,10 @@ class WebVoiceSession:
         if not res or res.get("seq") != getattr(self, "_tag_def_seq", 0):
             return
         self._tag_def_result = {}
+        # 作废水位台账按句 ID 回填（2026-12-27 8ee54b1e）：先于 gen 检查——gen
+        # 只挡「结论记到这段话上」（utterance 级不许飘到下一段话），句级 who 是
+        # 这句自己的声纹事实，段换代挡不着它；ID 对不上/已清理由 backfill 自己丢。
+        self._void_wm_backfill(res.get("sid"), res.get("tag"))
         if res.get("gen", 0) != getattr(self, "_tag_utter_gen", 0):
             return                                 # 那段话已经投出去了：结论不许飘到下一段话上
         tag = res.get("tag")
@@ -1073,10 +1082,13 @@ class WebVoiceSession:
             if th is not None and th.is_alive() and self._buf.has_unflushed():
                 th.join(timeout=0.3)
             self._adopt_bg_tag()
+            sid = getattr(self, "_void_wm_pending_sid", None)   # 本句抬水位发的句号（_void_wm_raise）
+            self._void_wm_pending_sid = None                    # 一次认领：结论回来按 ID 回填，不许串到下一句
             self._tag_def_seq += 1                 # 结果只认最新一句的
             self._tag_def_result = {}
             if not pcm:
                 self._tag_speaker(pcm)             # 没音频可判 = 判不了，照旧记一笔
+                self._void_wm_backfill(sid, getattr(self, "_current_speaker_tag", {}))
                 return
             started = float(getattr(self._buf, "first_pending_at", 0.0) or 0.0)
             pre = self._fresh_pre(started)
@@ -1084,12 +1096,14 @@ class WebVoiceSession:
                 tag = self._recheck_mixed(pre)
                 self._adopt_tag(tag)
                 self._log_tag(tag, " (judged at speech end)")
+                self._void_wm_backfill(sid, tag)
                 return
             need_now = self._buf.has_unflushed() or self._in_silent()
             if need_now:
                 # 队里还有上一句没投：要判「换人了没有」（前后两句标成两个人就得分开送），
                 # 这个结论必须在这句进队列之前有 → 当场判（同以前）；静默期哨兵马上要拼名字，同理
                 self._tag_speaker(pcm)
+                self._void_wm_backfill(sid, getattr(self, "_current_speaker_tag", {}))
                 return
             pre_th = getattr(self, "_tag_pre_th", None)
             if pre_th is not None and pre_th.is_alive():
@@ -1097,7 +1111,8 @@ class WebVoiceSession:
             seq, gen = self._tag_def_seq, self._tag_utter_gen
             self._tag_def_gen = gen                # 这一刀算的是哪一段话（投出换代后它的结果作废）
 
-            def _run(pcm: bytes = pcm, seq: int = seq, gen: int = gen) -> None:
+            def _run(pcm: bytes = pcm, seq: int = seq, gen: int = gen,
+                     sid: str | None = sid) -> None:
                 t0 = time.perf_counter()
                 try:
                     tag = self._tag_from_pcm(pcm, log=False)
@@ -1107,7 +1122,8 @@ class WebVoiceSession:
                             (time.perf_counter() - t0) * 1000, len(pcm) / 32000.0,
                             (tag or {}).get("who") or "-")
                 if seq == self._tag_def_seq:      # 后面没来新的定稿才写：旧一句的结论不许盖掉新一句的
-                    self._tag_def_result = {"seq": seq, "tag": tag, "gen": gen}
+                    self._tag_def_result = {"seq": seq, "tag": tag, "gen": gen,
+                                            "sid": sid}   # 句号随结论走：作废水位台账按 ID 回填（8ee54b1e）
 
             th = threading.Thread(target=_run, name="voice-speaker-tag-def", daemon=True)
             self._tag_def_th = th
@@ -4567,6 +4583,120 @@ class WebVoiceSession:
         # 通道账务已由 submit_voice_channel_message（通道统一入口）在投递时
         # 落（三本账），此处只管 hub 内存投影（页面刷新恢复），不再落库防双写。
 
+    # ── 作废水位台账（2026-12-27 8ee54b1e「浩普一句好啦判死整条回复」案）──────
+    # 水位不再是裸标量：确认句抬水位记台账条目 {sid, ts, who=None}，声纹结论
+    # 回来按句 ID 回填 who；裁决读「生效水位」=floor 基线与非已确认 other 条目
+    # 的最大 ts。旁人不能停播（_vp_ok 门），也不许用自己的话把别人 armed 的
+    # 回复判死——已确认 other 的条目从生效水位里除名，此前本人/待定条目的
+    # 水位保留（退回剩余最大，不归零）。待定/判不了/混/失效带照旧算数（维持
+    # 现行策略）；who 判错=这条水位被豁免（fail-open，与停播门同一判据）。
+    #
+    # 句 ID 跨会话隔离（实例:纪元:序号:time_ns），回填只认本会话台账里的精确
+    # ID——对不上（别句/已清理/别会话）直接丢弃。清理（过期/超限淘汰）不许
+    # 把当前有效水位一起清掉：被清条目里仍算数的最大 ts 先提升进 floor 基线
+    # 再淘汰条目本体，清完生效水位只升不降。
+    #
+    # 无人归属的抬升（打断门 _floor_interrupt / 让位 speak_floor_verdict /
+    # 打字提交 note_submit / 投出停播 deliver-stop）不经台账：它们是判决时刻
+    # 自己决定的抬升，没有声纹可归属，永远算数——落进 floor 基线（标量赋值
+    # `self._void_reply_ts = …` 是遗留写法，setter 只升不降地收进 floor）。
+
+    @property
+    def _void_reply_ts(self) -> float:
+        """生效作废水位（floor/held/legacy 三出口共用此读）：floor 基线与台账
+        里非已确认 other（"other"=speaker_tag.OTHER）条目的最大 ts。"""
+        eff = getattr(self, "_void_wm_floor", 0.0)
+        entries = getattr(self, "_void_wm_entries", None)
+        if entries:
+            for e in list(entries):        # 快照：写侧在语音线程，读侧在发送线程
+                if e.get("who") != "other" and e["ts"] > eff:
+                    eff = e["ts"]
+        return eff
+
+    @_void_reply_ts.setter
+    def _void_reply_ts(self, v: float) -> None:
+        """遗留标量写法兜底：无人归属的抬升收进 floor 基线，只升不降。"""
+        v = float(v)
+        if v > getattr(self, "_void_wm_floor", 0.0):
+            self._void_wm_floor = v
+
+    def _void_wm_raise(self, raise_ts: float) -> str:
+        """确认句抬水位：台账记一条 {sid, ts, who=None}（pending 照旧算数）。
+
+        抬升那一刻声纹多半还没判（后台线程判 / 异步回填），不许存快照——
+        句号先挂 _void_wm_pending_sid，_tag_definite 认领后随结论按 ID 回填。"""
+        n = getattr(self, "_void_wm_seq", 0) + 1
+        self._void_wm_seq = n
+        sid = "%s:%d:%d:%d" % (self.instance_id,
+                               int(getattr(self, "_voice_epoch_at", 0) or 0),
+                               n, time.time_ns())
+        entries = getattr(self, "_void_wm_entries", None)
+        if entries is None:
+            entries = self._void_wm_entries = []
+        entries.append({"sid": sid, "ts": float(raise_ts), "who": None})
+        self._void_wm_pending_sid = sid
+        self._void_wm_prune()
+        return sid
+
+    def _void_wm_backfill(self, sid: str | None, tag: Any) -> None:
+        """声纹结论按句 ID 回填台账条目（严格绑定，不串句不跨会话）。
+
+        ID 为空或台账里没有这个 ID（别句/已清理/别会话）→ 直接丢弃；已
+        回填过的条目不覆盖（一句一条结论）。who=other（已确认旁人）→ 条目
+        从生效水位除名；me/判不了/混 → 照旧算数，只记档。"""
+        if not sid or not isinstance(tag, dict):
+            return
+        entries = getattr(self, "_void_wm_entries", None)
+        if not entries:
+            return
+        for e in entries:
+            if e.get("sid") != sid:
+                continue
+            if e.get("who") is not None:
+                return                     # 这句已认领过结论，后来的不覆盖
+            e["who"] = tag.get("who") or ""
+            if e["who"] == "other":
+                logger.info(
+                    "web-voice void watermark exclude other speaker "
+                    "sid=%s ts=%.2f (void → %.2f)",
+                    sid, e["ts"], self._void_reply_ts,
+                )
+            else:
+                logger.debug("web-voice void watermark backfill sid=%s who=%s",
+                             sid, e["who"])
+            return
+        logger.debug("web-voice void watermark backfill dropped (sid not in "
+                     "ledger) sid=%s", sid)
+
+    def _void_wm_prune(self) -> None:
+        """台账清理（过期 / 超上限淘汰最老）：不许把当前有效水位一起清掉。
+
+        被清条目里仍算数的（非已确认 other）最大 ts 先提升进 floor 基线，
+        条目本体再淘汰——清完生效水位只升不降。已确认 other 的条目本来就
+        不在生效水位里，淘汰它动不了水位。被清条目的迟到回填因 ID 已不在
+        台账而被丢弃（_void_wm_backfill），不再影响水位。"""
+        entries = getattr(self, "_void_wm_entries", None)
+        if not entries:
+            return
+        now = time.time()
+        keep = [e for e in entries if now - e["ts"] <= _VOID_WM_TTL_S]
+        if len(keep) > _VOID_WM_MAX:
+            keep = keep[len(keep) - _VOID_WM_MAX:]     # 超限淘汰最老的
+        if len(keep) == len(entries):
+            return
+        keep_ids = {e["sid"] for e in keep}
+        promote = 0.0
+        for e in entries:
+            if e["sid"] not in keep_ids and e.get("who") != "other" \
+                    and e["ts"] > promote:
+                promote = e["ts"]
+        if promote > getattr(self, "_void_wm_floor", 0.0):
+            self._void_wm_floor = promote
+            logger.info("web-voice void watermark prune kept effective "
+                        "ts=%.2f in floor (dropped %d entries)",
+                        promote, len(entries) - len(keep))
+        self._void_wm_entries = keep
+
     def _confirm_void_watermark(self) -> None:
         """作废水位抬升=首个过闸确认句（2026-11-11 根修）。
 
@@ -4576,14 +4706,22 @@ class WebVoiceSession:
         抬，抬到本轮开口时刻：打断语义不丢——开口后 armed 的新回复仍放行，
         开口前 armed 的旧尾巴自过闸起全部作废，扣住段由 _release_held_tts
         复查拦截。语音 flush 仍不抬水位（封口语义，18:0x 契约）。
+
+        2026-12-27 8ee54b1e 台账化（「浩普好啦判死整条回复」案）：抬升改记
+        台账条目（_void_wm_raise），声纹结论回来按句 ID 回填 who；已确认
+        other 的条目裁决时除名（旁人不能停播，也不许抬水位杀别人的回复），
+        本人/待定水位保留。单调闸按「生效水位」判——other 条目除名把生效
+        水位退回去之后，同刻或更晚的抬升仍可入账。
         """
         raise_ts = self._vad_speech_started_at or time.time()
         if raise_ts > self._void_reply_ts:
+            prev = self._void_reply_ts
+            sid = self._void_wm_raise(raise_ts)
             logger.info(
-                "web-voice void watermark raised %.2f → %.2f (first confirmed text)",
-                self._void_reply_ts, raise_ts,
+                "web-voice void watermark raised %.2f → %.2f "
+                "(first confirmed text, sid=%s)",
+                prev, raise_ts, sid,
             )
-            self._void_reply_ts = raise_ts
 
     def _echo_recent_now(self) -> bool:
         """回声活动窗只读探测（停播判定用：窗内白字=确凿插话）。"""
