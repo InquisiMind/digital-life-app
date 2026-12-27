@@ -383,6 +383,9 @@ def test_install_launches_managed_process_with_credentials(isolated_root, monkey
 
     mcp_calls = _recorder(monkeypatch)
     d = make_module(isolated_root)
+    # conftest._seal_real_master 把 API_SERVER_PORT 钉成 1（单测不得打真机）；
+    # 本用例断言出厂默认网关地址，按契约显式自设端口。
+    monkeypatch.setenv("API_SERVER_PORT", "8642")
     status, body = _call(mr.handle_install_module, {"path": str(d)})
     assert status == 201 and body["created"] is True
     token = body["token"]
