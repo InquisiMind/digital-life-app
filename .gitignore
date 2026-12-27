@@ -228,3 +228,6 @@ experiments/
 
 # 出机清洗的身份表：构建机的真名/地址，只在本机（入库的是 identity.example.txt 模板）
 mac-app/packaging/identity.local.txt
+
+# 实例工作区（root_template 的 {data_root}/workspaces/；仓库即数据根的开发机上落在这）
+workspaces/

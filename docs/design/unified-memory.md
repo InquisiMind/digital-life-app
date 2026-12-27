@@ -580,6 +580,13 @@ first_boot 等 + 新鲜度双门，治 affair 重建把出生文案顶掉真思�
 **经历上下文恒定 2-3k 字，与 wake 频率无关**；never-throw（异常退全量原文）；
 一个 fold 一生只换形态不删除（个体→被时段吸收→被日行吸收→退役），原文永在。
 
+**取料（2026-12-23 / 2026-12-25）**：读侧先查段清单，只取要进上下文的段正文（T0 窗内 +
+最新 ≤6 条折叠段 + 巨石段），不再整场全量拉；封口段的正文按段保温
+（`renderer._SegmentStore`，一个库一份），段清单里的 (条数, 首行号, 末行号) 没变就不重取，
+只重取还在长的当前段。真机库拨回对话最密的时刻重放：一次取 8,806 行降到 1,439 行，
+渲染约 140 毫秒降到约 50 毫秒（安静时 18 毫秒）；保温开 / 关、补行之后输出都逐字相同。
+上限：一轮要保温的量超过 12,000 行就整轮不保温；闲置 15 分钟的段自动丢（内存不常驻）。
+
 **真实数据实证**（部署后 /tmp 副本干跑，小满真库）：注入块 2717 字 =
 `[昨天, 6×折叠, 临睡思绪]`，折叠原料 rest×88 / 叙事×9 / 规则×1；slot 干跑 6 时段合并
 （11-29 三桶终版 + 11-30 三桶终版，79 折叠的大桶走 map-reduce），当前时段零触发。
@@ -591,4 +598,5 @@ first_boot 等 + 新鲜度双门，治 affair 重建把出生文案顶掉真思�
 守卫：`tests/test_experience_renderer.py`（新建 15 例）+ `test_memory_consolidation_repair.py`
 slot 五态（不超线不产/溢出滚动吸收/终版/去抖/空档不产行+day=slot 合并）+
 `test_session_context_fold.py`（折叠语义迁 renderer）+ `test_load_prior_messages_ordering.py`
-（时间序）+ `test_prior_history_no_system_replay.py`（原文回放不带身份）。
+（时间序）+ `test_prior_history_no_system_replay.py`（原文回放不带身份）
++ `test_experience_render_selective.py`（按段取料）+ `test_experience_segment_cache.py`（封口段保温）。
