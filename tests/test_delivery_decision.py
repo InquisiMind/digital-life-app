@@ -6,8 +6,9 @@ voice/gates/deliver.decide 是投递的唯一决策点：全部分支在此，�
 **两出口模型（2026-12-10 zhp 拍板；2026-12-18 确定道云证据独立定档）**：
     确定了就提交；没确定但转不出字了，也提交。
   出口①确定道：全定稿 → 停嘴 0.5s 或云停吐 CONFIRMED_STALL_S(0.5s)，先到先投；
-  出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.5s 且云 0.5s 没吐新字，
-             两个钟并行取较大者，2026-12-23 zhp）或云字停 1.5s 兜底，先到先投。
+  出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.8s 且云 0.5s 没吐新字，
+             两个钟并行取较大者，2026-12-23 zhp；2026-12-26 停顿 0.4→0.8s、
+             判完没定稿最多再等 DELIVERY_FINAL_WAIT_S）或云字停 1.5s 兜底，先到先投。
 章（definite）迟到不再是等待理由（投出即终局，队列对账兜底），旧 2.8s
 深静默档与 10s 长垫底退役。
 """
@@ -137,8 +138,8 @@ def test_mouth_quiet_alone_still_holds():
 
 def test_stopped_fires_when_sound_and_text_quiet_in_parallel():
     """说完了=两件事并行、各记各的钟、两个取较大者（2026-12-23 zhp「只有确实
-    没有声音的时候，然后 0.5 秒」）：人没声音满 0.5s 且字 0.5s 没变 → 投
-    草稿。不是串行相加——较大的那个一到就投，不凑成 1 秒。"""
+    没有声音的时候，然后 0.5 秒」）：人没声音满 0.8s 且字 0.5s 没变 → 投。
+    不是串行相加——较大的那个一到（再给定稿一小段等待）就投，不凑成 1.3 秒。"""
     def _probe(sound: float, text: float) -> bool:
         s = _DecisionSession(delta="还在转写中的草稿内容")
         s._last_vad_speech_at = time.time() - sound
@@ -147,20 +148,98 @@ def test_stopped_fires_when_sound_and_text_quiet_in_parallel():
         s._last_asr_activity_at = time.time() - text
         return decide(s, force=False)[0]
 
-    assert _probe(0.6, 0.6) is True        # 两个同时满：0.5s 出头就投
+    assert _probe(1.1, 0.8) is True        # 两个钟都到点、过后那一小段等待：投
+    assert _probe(1.1, 0.55) is False      # 字刚停 0.05s：还在给定稿的那一小段里
+    assert _probe(0.6, 0.6) is False       # 停顿 0.6s：不到 0.8s，是句中换气不是说完
     assert _probe(0.4, 0.4) is False
     assert _probe(1.2, 0.3) is False       # 人静了、云还在吐字：等最后一个字
+
+
+def test_stopped_pause_is_0_8_and_the_final_wait_is_short():
+    """2026-12-26 zhp「可以」：说不完的声学闸从 0.4 提到 0.8（= 云端断句窗），判完
+    没定稿最多再等一小段。两个数钉死——改哪个都要先过 zhp（时延换不碎）。"""
+    from infrastructure.perception.voice import settings
+
+    assert settings.DELIVERY_DRAFT_PAUSE_S == 0.8
+    assert settings.DELIVERY_FINAL_WAIT_S == 0.2
+    assert settings.DELIVERY_TEXT_QUIET_S == 0.5
+    # 确定道不受影响：章在手=云已判完结，照旧 0.4
+    assert settings.DELIVERY_PAUSE_CONFIRMED_S == 0.4
+
+
+def test_stopped_holds_until_the_draft_pause_is_reached():
+    """0.79 不投、0.85 进「等定稿」、过了等待投草稿——刀口落在 0.8。"""
+    def _go(sound: float) -> tuple[bool, str]:
+        s = _DecisionSession(delta="还在转写中的草稿内容")
+        s._last_vad_speech_at = time.time() - sound
+        s._last_gate_open_at = time.time() - sound
+        s._last_text_change_at = time.time() - sound
+        s._last_asr_activity_at = time.time() - sound
+        return decide(s, force=False)
+
+    assert _go(0.79)[0] is False
+    ok, reason = _go(0.85)
+    assert ok is False and "等定稿" in reason
+    ok, reason = _go(1.1)
+    assert ok is True and "人停+字停" in reason
+
+
+def test_stopped_waits_a_little_for_the_final_then_delivers_the_draft():
+    """判完说完了优先投定稿：定稿没到先等一小段；这段等待归零（定稿来得快或
+    zhp 调小）就立刻投草稿——「来就要，不来就抛弃」的口径不变。"""
+    from infrastructure.perception.voice import settings
+
+    s = _DecisionSession(delta="还在转写中的草稿内容")
+    s._last_vad_speech_at = time.time() - 0.85
+    s._last_gate_open_at = time.time() - 0.85
+    s._last_text_change_at = time.time() - 0.85
+    s._last_asr_activity_at = time.time() - 0.85
+    assert decide(s, force=False)[0] is False
+    settings.DELIVERY_FINAL_WAIT_S = 0.0
+    try:
+        ok, reason = decide(s, force=False)
+    finally:
+        settings.DELIVERY_FINAL_WAIT_S = 0.2
+    assert ok is True and "人停+字停" in reason
+
+
+def test_a_final_in_hand_does_not_wait_for_the_draft_pause():
+    """章已在手走确定道：停 0.5s 就投权威版，不用等不清楚道的 0.8s，也没有等定稿这回事。"""
+    s = _DecisionSession(confirmed=("前半句，", "后半句"))
+    s._last_vad_speech_at = time.time() - 0.5
+    s._last_gate_open_at = time.time() - 0.5
+    s._last_asr_activity_at = time.time() - 3.0
+    ok, reason = decide(s, force=False)
+    assert ok is True and "确定道" in reason
+
+
+def test_resuming_speech_voids_the_final_wait():
+    """等定稿的时候他接着说了：这次「说完了」作废，前后并成一段（不再投半句）。"""
+    s = _DecisionSession(delta="还在转写中的草稿内容")
+    s._last_vad_speech_at = time.time() - 0.85
+    s._last_gate_open_at = time.time() - 0.85
+    s._last_text_change_at = time.time() - 0.85
+    s._last_asr_activity_at = time.time() - 0.85
+    ok, reason = decide(s, force=False)
+    assert ok is False and "等定稿" in reason
+    s._last_vad_speech_at = time.time()          # 他又开口了
+    s._last_gate_open_at = time.time()
+    ok, reason = decide(s, force=False)
+    assert ok is False and "等定稿" not in reason
+    s._last_vad_speech_at = time.time() - 0.3    # 这次只停了 0.3s
+    s._last_gate_open_at = time.time() - 0.3
+    assert decide(s, force=False)[0] is False
 
 
 def test_a_definite_that_only_confirms_the_draft_does_not_restart_the_text_clock():
     """「字」看的是队列文本有没有变（2026-12-23 zhp「都改」）：定稿到了、只是确认
     草稿一个字没改 → 云有动静，但字没变这口钟不归零。此前定稿一到就归零，定稿后
     还得再等 0.5s，和「云 0.5s 没吐新字」的口径对不上（真机 13:02:25 那句多等
-    0.23s）。草稿还剩没确认的部分、字 0.8s 没变、人静 0.8s、定稿刚到 → 现在就投。"""
+    0.23s）。草稿还剩没确认的部分、字 1.1s 没变、人静 1.1s、定稿刚到 → 现在就投。"""
     s = _DecisionSession(confirmed=("前半句，"), delta="后半句还在草稿")
-    s._last_vad_speech_at = time.time() - 0.8
-    s._last_gate_open_at = time.time() - 0.8
-    s._last_text_change_at = time.time() - 0.8
+    s._last_vad_speech_at = time.time() - 1.1
+    s._last_gate_open_at = time.time() - 1.1
+    s._last_text_change_at = time.time() - 1.1
     s._last_asr_activity_at = time.time() - 0.05      # 定稿刚到
     ok, reason = decide(s, force=False)
     assert ok is True and "人停+字停" in reason
@@ -218,10 +297,10 @@ def test_retranscribe_window_holds_the_stopped_path_too():
     """恢复禁手窗（≤0.5s）内不交半句——「说完了」这条快路也让路（坏半句+修正
     半句各交一遍实锤）；窗过照投。"""
     s = _DecisionSession(delta="还在转写中的草稿内容")
-    s._last_vad_speech_at = time.time() - 0.6
-    s._last_gate_open_at = time.time() - 0.6
-    s._last_text_change_at = time.time() - 0.6
-    s._last_asr_activity_at = time.time() - 0.6
+    s._last_vad_speech_at = time.time() - 1.2
+    s._last_gate_open_at = time.time() - 1.2
+    s._last_text_change_at = time.time() - 1.2
+    s._last_asr_activity_at = time.time() - 1.2
     assert decide(s, force=False)[0] is True
     s._retranscribe_until = time.time() + 0.3
     assert decide(s, force=False)[0] is False
@@ -229,10 +308,10 @@ def test_retranscribe_window_holds_the_stopped_path_too():
 
 def test_stopped_reason_names_both_clocks():
     s = _DecisionSession(delta="还在转写中的草稿内容")
-    s._last_vad_speech_at = time.time() - 0.6
-    s._last_gate_open_at = time.time() - 0.6
-    s._last_text_change_at = time.time() - 0.6
-    s._last_asr_activity_at = time.time() - 0.6
+    s._last_vad_speech_at = time.time() - 1.2
+    s._last_gate_open_at = time.time() - 1.2
+    s._last_text_change_at = time.time() - 1.2
+    s._last_asr_activity_at = time.time() - 1.2
     ok, reason = decide(s, force=False)
     assert ok is True and "不清楚道" in reason and "人停+字停" in reason
 

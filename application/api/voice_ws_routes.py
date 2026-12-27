@@ -27,7 +27,10 @@
   {"type": "stopped", ...}                         会话结束摘要
 
 上行：二进制帧 = raw PCM；文本帧 {"type": "stop"} = 主动结束，
-     {"type": "tts_playback", "state": "start"|"end"} = 浏览器播放起止回报。
+     {"type": "tts_playback", "state": "start"|"end"} = 浏览器播放起止回报，
+     {"type": "playback_level", "rms_dbfs", "ts", "playing", "muted"} = 播放响度
+     遥测（回声门，2026-12-25 施工单：前端在播放链上量实际播出的数字电平，
+     约 150ms 一条；引擎能量门按它放宽，只降不升，没遥测退回老阈值）。
 """
 from __future__ import annotations
 
@@ -289,6 +292,20 @@ async def _handle_voice_ws(request: web.Request) -> web.WebSocketResponse:
                     session = hub._session
                     if session is not None:
                         session.note_interrupted_at_seq(control.get("seq"))
+                elif ctype == "playback_level":
+                    # 播放响度遥测（回声门，2026-12-25 施工单）：只进会话滚动窗，
+                    # 不落任何账。高频轻量（~150ms 一条），解析失败静默丢——
+                    # 遥测缺位时引擎自然退回老阈值，这里绝不阻塞 WS 主链。
+                    session = hub._session
+                    if session is not None and hasattr(session, "note_playback_level"):
+                        try:
+                            session.note_playback_level(
+                                control.get("rms_dbfs"),
+                                playing=bool(control.get("playing")),
+                                muted=bool(control.get("muted")),
+                            )
+                        except (TypeError, ValueError):
+                            pass
                 elif ctype == "playback_stopped_at":
                     # 壳回报：打断时刻正在播的段号+文本（2026-11-09 zhp"打断
                     # 位置事件注入"）——随该用户话事件带出，agent 才知道

@@ -324,22 +324,29 @@ def _running_as_worker() -> bool:
     return bool(os.getenv("L4_INSTANCE_ID") or os.getenv("DIGITAL_LIFE_INSTANCE_ID"))
 
 
-def _speak_via_master(text: str, voice: str, rate: str, iid: str) -> bool:
+def _speak_via_master(text: str, voice: str, rate: str, iid: str,
+                      _timing: "dict | None" = None) -> bool:
     """worker → master 提交一段待说文本。返回 master 是否受理（已入队合成）。
 
     reply_ts 带 worker 侧 armed 值过河：agent 在 worker 进程里
     mark_agent_reply_start，回复归属锚不能换进程重取。提交失败不本地兜底
     （单一写者：同引擎两进程同时合成会互抢豆包 section 服务端会话=音色抽卡
     复发）——本轮按未受理处理，调用方按 sent:false 语义自行决定重试。
+    timing_v2：_timing=本进程首句锚时记 C（提交开始）并随 POST 过河
+    （A/B/C + verdict_ms 交 master 续记 D..K）；None（后续句/开关关）不带货。
     """
     try:
         import httpx as _httpx
 
         port = os.getenv("API_SERVER_PORT") or "8642"
+        payload = {"instance": iid, "text": text, "voice": voice, "rate": rate,
+                   "reply_ts": _cur_reply_ts}
+        if _timing is not None:
+            _timing["t"]["C"] = _timing_stamp()
+            payload["timing_v2"] = _timing
         r = _httpx.post(
             f"http://127.0.0.1:{port}/internal/voice/speak",
-            json={"instance": iid, "text": text, "voice": voice, "rate": rate,
-                  "reply_ts": _cur_reply_ts},
+            json=payload,
             timeout=8.0,
         )
         return bool(r.status_code == 200 and r.json().get("ok"))
@@ -411,8 +418,148 @@ def _send_verdict_withholds(clean: str) -> bool:
     return withheld
 
 
+# ── timing_v2 首响打点（第一批只计时不改行为；DL_TTS_TIMING_V2 缺省关）─────────
+# 量「首句文本就绪 → 第一声 PCM 出门」整条链的 11 个点，每个回复只记首句首片一次：
+#   A 首句文本就绪 → B 出声前裁决通过(verdict_ms 单列) → C worker 提交开始 →
+#   D master 收到 → E 合成队列入队 → F synth begin → G section 锁取得 →
+#   H 实际云端请求发出 → I 首个可用 PCM 回调 → J 首片入 outbox → K outbox 实际发送。
+# 锚（对齐键 turn_id+reply_id+seq+first_chunk）：
+#   worker 侧按 reply_ts 变化认「新回复的首句」，A/B/C 记在锚上随 POST 过河
+#   （payload timing_v2 字段）；master 端点记 D 后经 speak(timing_seed=…) 接住，
+#   seq 分配即把锚挂到 seq（重型引擎不经 master，A/B/E..K 全在本进程账）。
+# 口径：进程内分段用 monotonic 差；跨进程（C→D）只保留原始戳不出相减结论；
+#   锚过期/缺失=该点 invalid，负差值原样上报不钳 0，绝不沿用上一轮的锚。
+# K 点收账打一行 `timing_v2 …`；K 不发生（裁决拦/合成失败/判定拒绝）就不打行。
+_TIMING_TTL_S = 120.0
+_timing_mx = threading.Lock()
+_timing_cur_reply_ts: float = -1.0        # 上次认作「新回复首句」的 reply_ts（同值=同回复后续句）
+_timing_anchors: "dict[int, dict]" = {}   # seq → 锚（F..K 挂账；K 收账即摘）
+
+
+def _timing_v2_enabled() -> bool:
+    return os.getenv("DL_TTS_TIMING_V2", "0") not in ("", "0")
+
+
+def _timing_stamp() -> "dict[str, float]":
+    return {"mono": time.monotonic(), "wall": time.time()}
+
+
+def _timing_new_reply_anchor(reply_ts: float) -> "dict | None":
+    """worker：这句是不是新回复的第一句。是→造锚并记 A；同回复后续句→None。
+
+    未 armed（reply_ts<=0）的独立段（提示语/恢复播报）不进首响账；同回复的
+    迟到句也不补账——首片账只记一次，绝不沿用上一轮的锚。"""
+    global _timing_cur_reply_ts
+    if not _timing_v2_enabled() or reply_ts <= 0:
+        return None
+    with _timing_mx:
+        if reply_ts == _timing_cur_reply_ts:
+            return None
+        _timing_cur_reply_ts = reply_ts
+        try:
+            from domain.lifecycle.runtime_context import get_current_wake_id
+
+            turn_id = get_current_wake_id() or ""
+        except Exception:
+            turn_id = ""
+        return {"turn_id": turn_id, "reply_id": int(reply_ts * 1000),
+                "t": {"A": _timing_stamp()}, "verdict_ms": None,
+                "born_wall": time.time()}
+
+
+def _timing_register_seq(seq: int, anchor: "dict | None") -> None:
+    """seq 分配后把锚挂到 seq（master 收到的过河锚 / 重型引擎本进程锚共用此口）。
+
+    顺带清过期锚：没走到 K 的链整条作废——宁可缺账不串账。"""
+    if anchor is None or not _timing_v2_enabled():
+        return
+    with _timing_mx:
+        now = time.time()
+        for s in [s for s, a in _timing_anchors.items()
+                  if now - a["born_wall"] > _TIMING_TTL_S]:
+            _timing_anchors.pop(s, None)
+        _timing_anchors[seq] = anchor
+
+
+def _timing_mark(seq: int, point: str, *, once: bool = False) -> None:
+    """在 seq 的锚上记一个点。锚缺失/过期→跳过（收尾行里该点=invalid）。"""
+    if not _timing_v2_enabled():
+        return
+    with _timing_mx:
+        a = _timing_anchors.get(seq)
+        if a is None or (once and point in a["t"]):
+            return
+        if time.time() - a["born_wall"] > _TIMING_TTL_S:
+            a["expired"] = True   # 锚过期：不再收点，链断了就如实缺账
+            return
+        a["t"][point] = _timing_stamp()
+
+
+def _timing_finish(seq: int) -> None:
+    """K 点收账：一行 timing_v2（各点 wall 原始戳 + 进程内可算的分段毫秒）。
+
+    分段只算同进程相邻对（A→B→C 在 worker、D→…→K 在 master）；C→D 跨进程
+    只留原始戳。负差值原样上报并缀 ! 绝不钳 0；缺失/过期点进 invalid=。"""
+    with _timing_mx:
+        a = _timing_anchors.pop(seq, None)
+    if a is None:
+        return
+    t = a["t"]
+    pts = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K")
+    invalid = [p for p in pts if p not in t]
+    if a.get("expired"):
+        invalid.append("ttl")
+    kv = [f"turn_id={a['turn_id'] or '-'}", f"reply_id={a['reply_id']}",
+          f"seq={seq}", "first_chunk=1"]
+    kv += [f"{p}={t[p]['wall']:.3f}" for p in pts if p in t]
+    for key, lo, hi in (("ab_ms", "A", "B"), ("bc_ms", "B", "C"),
+                        ("de_ms", "D", "E"), ("ef_ms", "E", "F"),
+                        ("fg_ms", "F", "G"), ("gh_ms", "G", "H"),
+                        ("hi_ms", "H", "I"), ("ij_ms", "I", "J"),
+                        ("jk_ms", "J", "K")):
+        if lo in t and hi in t:
+            d = int(round((t[hi]["mono"] - t[lo]["mono"]) * 1000))
+            kv.append(f"{key}={d}" + ("!" if d < 0 else ""))
+    if a.get("verdict_ms") is not None:
+        kv.append(f"verdict_ms={a['verdict_ms']}")
+    if invalid:
+        kv.append("invalid=" + ",".join(invalid))
+    logger.info("timing_v2 %s", " ".join(kv))
+
+
+def timing_v2_master_recv(payload: dict) -> "dict | None":
+    """master 端点用：取 POST 里 worker 过河锚、记 D 点，返回 speak(timing_seed=…)
+    用的锚。开关关 / payload 无锚 / 字段残缺 → None（端点行为零变化）。
+
+    过河锚在此重建（字段逐项校验），D 记在本进程——C→D 跨进程只有各点原始戳
+    可对，不做相减结论（见 timing_v2 节头口径）。"""
+    if not _timing_v2_enabled() or not isinstance(payload, dict):
+        return None
+    raw = payload.get("timing_v2")
+    if not isinstance(raw, dict):
+        return None
+    a: "dict" = {"turn_id": str(raw.get("turn_id") or ""),
+                 "reply_id": 0, "t": {}, "verdict_ms": None,
+                 "born_wall": time.time()}
+    try:
+        a["reply_id"] = int(raw.get("reply_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    for p in ("A", "B", "C"):
+        v = (raw.get("t") or {}).get(p)
+        if (isinstance(v, dict) and isinstance(v.get("mono"), (int, float))
+                and isinstance(v.get("wall"), (int, float))):
+            a["t"][p] = {"mono": float(v["mono"]), "wall": float(v["wall"])}
+    vm = raw.get("verdict_ms")
+    if isinstance(vm, (int, float)):
+        a["verdict_ms"] = int(vm)
+    a["t"]["D"] = _timing_stamp()
+    return a
+
+
 def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "",
-          reply_ts: float = 0.0, local_master: bool = False) -> bool:
+          reply_ts: float = 0.0, local_master: bool = False,
+          timing_seed: "dict | None" = None) -> bool:
     """语音播报一段文本（排队，异步）。返回是否成功入队。
 
     多次调用自动排队串行播放（zero 可以分多次表达，不会叠音）；
@@ -431,10 +578,20 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
         reply_ts: 回复起点锚（2026-12-07 B5：跨进程提交方带 worker 侧 armed 值；
             缺省 0 = 用本进程 mark_agent_reply_start 的 armed 值，未 armed = 0
             = 独立段，不吃作废水位）。
+        timing_seed: timing_v2（只计时）master 端点传入的 worker 过河锚
+            （timing_v2_master_recv 产物，A/B/C/D 已记）；缺省 None=本进程自管锚
+            （新回复首句才造）或不开账（开关关）。
     """
     clean = _clean_text_for_tts(text)
     if not clean:
         return False
+    # timing_v2（只计时）：A=首句文本就绪。reply_ts 提前解析——锚要在裁决/提交
+    # 前挂上。过河锚（master 端点路）直接接手不再补 A/B；本进程路自造锚
+    # （只有新回复首句才造，后续句 None=不进账）。
+    reply_ts = reply_ts or _cur_reply_ts
+    _self_anchor = timing_seed is None
+    _tanchor = timing_seed if not _self_anchor else _timing_new_reply_anchor(reply_ts)
+    _vt0 = time.monotonic() if _self_anchor else 0.0
     # 发送裁决先于出声（2026-12-12 zhp：发送失败的那句话被念出来了）。语音
     # 回复是逐句提前提交合成的——第一句出声早于 send_message 真正执行，也早于
     # 发送关卡。这里让同一套关卡的只读预判跑在每一句出声前面：此刻会被拦的
@@ -443,6 +600,9 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     # 影子档：只留痕、照念（档位见 voice/settings）。
     if _send_verdict_withholds(clean):
         return False
+    if _tanchor is not None and _self_anchor:
+        _tanchor["verdict_ms"] = int((time.monotonic() - _vt0) * 1000)
+        _tanchor["t"]["B"] = _timing_stamp()   # B=裁决通过（被拦的句子链到此为止，不打行）
     _record_played_text(clean)   # 回声判别数据源（master 侧播放登记）
     # 实例 ID 必须在调用线程（唤醒线程，ContextVar 有效）捕获——合成/播放
     # 线程没有实例上下文，web sink 推送会找错对象（2026-10-28 实测踩坑）。
@@ -482,7 +642,7 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     # 都返回 ok:false（2026-12-12 17:2x 实测：curl 该端点 16s、{"ok":false}，两层自锁）。
     if (not local_master and _running_as_worker()
             and not voice.startswith(_MASTER_SYNTH_HEAVY_PREFIXES)):
-        if _speak_via_master(clean, voice, rate, iid):
+        if _speak_via_master(clean, voice, rate, iid, _timing=_tanchor):
             logger.info("speak → master submitted (B5): %d chars iid=%s voice=%s",
                         len(clean), iid[:8], voice[:24])
             return True
@@ -513,8 +673,11 @@ def speak(text: str, *, voice: str = "", rate: str = "+0%", instance_id: str = "
     section = ""
     if (voice or "").startswith("doubao:"):
         section = _doubao_section(iid, voice)
+    _timing_register_seq(base, _tanchor)   # timing_v2：锚挂首段 seq（只记首句首片）
     _outbox_assign(list(range(base, base + len(parts))))   # 分配即登记在飞（发送端保序）
     for i, part in enumerate(parts):
+        if i == 0:
+            _timing_mark(base, "E")   # timing_v2：合成队列入队（首段）
         _tts_queue.put((base + i, part, voice, rate, iid, reply_ts, section))
     _tts_dequeue_ready.set()   # 入队即唤醒合成线程（它们不持取段锁等队列，见取段权注释）
     _notify_turn_anchor(iid, "speak")  # 链路锚点④：模型首条可解析输出 → TTS 调用
@@ -841,6 +1004,7 @@ def _synthesize_item(item: tuple) -> None:
         "TTS synth begin: seq=%d %r iid=%s voice=%r rate=%r section=%s",
         seq, text[:20], iid[:8], voice, rate, (section or "")[:8],
     )
+    _timing_mark(seq, "F")   # timing_v2：synth begin（现日志所在处）
     _notify_turn_anchor(iid, "synth")  # 链路锚点⑤：合成线程取到首块
     try:
         # 同 section 串行（23:09 同句内音调漂移实锤）：section 续合成是
@@ -854,16 +1018,20 @@ def _synthesize_item(item: tuple) -> None:
                       _t0=t0, _rt=reply_ts, _st=streamed) -> None:
             first = not _st["any"]
             _st["any"] = True
+            if first:
+                _timing_mark(_seq, "I")   # timing_v2：首个可用 PCM 回调（空包/连接确认到不了这）
             _outbox_put_chunk(_seq, pcm, first=first, text=_text,
                               iid=_iid, t0=_t0, reply_ts=_rt)
 
         with _sec_lock:
+            _timing_mark(seq, "G")   # timing_v2：section 锁取得
             if _tts_stream_enabled() and (voice or "").startswith("doubao:"):
                 # B4 流式下发：云端首帧 ~0.4s 即入发送队列，攒整段的 1~3s 拆掉
                 data, _ext = _synth_one(text, voice, rate, iid, section_id=section,
-                                        on_chunk=_on_chunk)
+                                        on_chunk=_on_chunk, timing_seq=seq)
             else:
-                data, _ext = _synth_one(text, voice, rate, iid, section_id=section)  # ext 仅本地播放时代产物，页面路径不用
+                data, _ext = _synth_one(text, voice, rate, iid, section_id=section,
+                                        timing_seq=seq)  # ext 仅本地播放时代产物，页面路径不用
     except Exception as exc:
         logger.warning("TTS synth failed: %s (%s)", exc, text[:30])
         _report_alert("tts_failed", f"语音合成失败：{exc}", iid or "")
@@ -927,6 +1095,8 @@ def _outbox_put_chunk(seq: int, pcm: bytes, *, first: bool,
     with _send_outbox_lock:
         _send_outbox.setdefault(seq, deque()).append(
             (_SEND_FIRST if first else _SEND_CHUNK, pcm, text, iid, t0, reply_ts))
+    if first:
+        _timing_mark(seq, "J")   # timing_v2：首片入 outbox（锁外记账，不动 outbox 铁律）
     _send_outbox_ready.set()
 
 
@@ -1057,6 +1227,8 @@ def _send_one_item(seq: int, item) -> None:
         data, text, iid, t0, reply_ts = item
         try:
             _send_web_tts(data, text, iid, seq, t0, reply_ts)
+            _timing_mark(seq, "K", once=True)   # timing_v2：outbox 实际发送（整段路）
+            _timing_finish(seq)
         except Exception as exc:
             logger.exception("TTS send failed seq=%d (loop continues)", seq)
             _report_alert("tts_failed", f"语音下发失败（seq={seq}）：{exc}", iid or "")
@@ -1077,6 +1249,8 @@ def _send_one_item(seq: int, item) -> None:
             _send_stream_state[seq] = "streaming"
             try:
                 playback_port().push_tts_stream_data(iid, seq, pcm)
+                _timing_mark(seq, "K", once=True)   # timing_v2：首片实际出门（扣住/拒绝不走这）
+                _timing_finish(seq)
             except Exception:
                 logger.exception("tts stream data failed seq=%d", seq)
         elif verdict == "hold":
@@ -1121,12 +1295,18 @@ def _send_one_item(seq: int, item) -> None:
                 # 扣住段收尾：攒成整段 WAV 走旧扣住路（整段进 hold 队，停嘴补播）
                 sent_ok = bool(playback_port().hold_tts_stream(
                     iid, _pcm24_to_wav(b"".join(held or [])), text, seq, t0, reply_ts))
+                if sent_ok:
+                    _timing_mark(seq, "K", once=True)   # timing_v2：扣住段延到收尾才实际出门
+                    _timing_finish(seq)
             elif state == "nosession":
                 # worker 拓扑收尾：攒成的整段 WAV 走 _send_web_tts（跨进程投递，
                 # master 侧全量裁决；合成中断=无音频，与旧整段失败占位同语义）
                 if ok:
                     sent_ok = bool(_send_web_tts(
                         _pcm24_to_wav(b"".join(held or [])), text, iid, seq, t0, reply_ts))
+                    if sent_ok:
+                        _timing_mark(seq, "K", once=True)   # timing_v2：worker 拓扑跨进程实际出门
+                        _timing_finish(seq)
                 else:
                     logger.info("TTS stream seq=%d nosession 合成中断：无音频占位越过", seq)
             elif state is None:
@@ -1523,7 +1703,8 @@ def _mp3_to_pcm24(mp3: bytes) -> bytes:
 
 
 def _doubao_synth_v3(text: str, speaker: str, rate: str, timeout: int = 20,
-                     instance_id: str = "", on_chunk=None) -> bytes:
+                     instance_id: str = "", on_chunk=None,
+                     timing_seq: int = -1) -> bytes:
     """豆包 TTS 3.0 合成 → WAV 字节（24k/16bit/mono）。协议见上方段头。
 
     ``on_chunk``：本版整段回调一次（不做 MP3 增量解码），语义与 2.0 的
@@ -1553,6 +1734,7 @@ def _doubao_synth_v3(text: str, speaker: str, rate: str, timeout: int = 20,
     t0 = time.time()
     first = None
     mp3 = bytearray()
+    _timing_mark(timing_seq, "H")   # timing_v2：实际云端请求发出（锚缺失=跳过）
     with _url.urlopen(req, timeout=timeout) as resp:
         buf = b""
         while True:
@@ -1723,12 +1905,14 @@ def _voxcpm_synth(text: str, voice: str) -> bytes:
 
 
 def _synth_one(text: str, voice: str, rate: str, iid: str = "",
-               section_id: str = "", on_chunk=None) -> tuple[bytes, str]:
+               section_id: str = "", on_chunk=None,
+               timing_seq: int = -1) -> tuple[bytes, str]:
     """合成一段文本为音频字节 ``(data, ext)``。引擎按 voice 名分流，失败自动降级 say。
 
     （2026-11-09 收口：gen 位退役——段合法性裁决在 master 收货点，合成层无状态。）
     ``section_id``：形参保留占位（2.0 WS 跨段会话随 2.0 退役；调用链未动）。
     ``on_chunk``：流式出口（仅豆包支持，B4）——见 _doubao_synth_v3。
+    ``timing_seq``：timing_v2 只计时的 seq 挂账（仅豆包通路用它记 H 点）。
     """
     if (voice or "").startswith("doubao:"):
         # 豆包（火山）：doubao:<speaker_id>，统一走 3.0 HTTP 通路（2026-12-12
@@ -1736,7 +1920,7 @@ def _synth_one(text: str, voice: str, rate: str, iid: str = "",
         _spk = voice[7:]
         try:
             return _doubao_synth_v3(text, _spk, rate, instance_id=iid,
-                                    on_chunk=on_chunk), "wav"
+                                    on_chunk=on_chunk, timing_seq=timing_seq), "wav"
         except Exception as exc:
             logger.warning("doubao synth failed: %s (%s) — fallback local", str(exc)[:120], text[:30])
             _notify_engine_fallback(iid, "doubao")

@@ -60,7 +60,7 @@ def test_worker_light_engine_submits_text(monkeypatch):
     captured: list[tuple] = []
     monkeypatch.setattr(
         vo, "_speak_via_master",
-        lambda text, voice, rate, iid: captured.append((text, voice, rate, iid)) or True)
+        lambda text, voice, rate, iid, _timing=None: captured.append((text, voice, rate, iid)) or True)
     seq_before = vo._next_seq
     assert vo.speak("你好呀。", voice="doubao:x", instance_id=_IID) is True
     assert captured == [("你好呀。", "doubao:x", "+0%", _IID)]
@@ -87,7 +87,7 @@ def test_retired_switch_is_ignored(monkeypatch):
     monkeypatch.setenv("DL_TTS_IN_MASTER", "0")
     submitted: list = []
 
-    def _fake_submit(text, voice, rate, iid):
+    def _fake_submit(text, voice, rate, iid, _timing=None):
         submitted.append((text, voice, iid))
         return True
 

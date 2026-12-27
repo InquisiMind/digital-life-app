@@ -34,6 +34,21 @@ STREAM_IDLE_CLOSE_S = 10.0
 TTS_HOLD_CAP_S_DEFAULT = 8.0
 REPLAY_MARGIN_B = 38400   # 重开回放往人声锚前多喂的字节（1.2s×32B/ms，盖 VAD 触发延迟）
 
+# 门关窗环账补喂上限（字节；2026-12-26 浩普「打断光掐头」根修）。播报中打断
+# （barge-in）的时序：小满 TTS 在响时声学门把麦克风帧按住（Silero 认不出 AEC
+# 残声 / 播报期能量第二票说"不够响"），8s 余晖一过期门就关——用户此刻开口，
+# 句头帧全被按住，只进 400ms 预滚（PREROLL_B，流在位档），超出的部分被预滚
+# 容量当场滚掉。等用户声音终于过线门才开：预滚只喂出最后 400ms，句尾照常
+# 活喂——掐头不掐尾（12-26 实测「每句开头那一小截被吃掉，句尾正常」）。
+# 音频本体还在 120s 采集环里，但环账回放只服务"流缺位重开"（_reopen_stream
+# 的 _closed_onset_ring_pos 锚路），流在位的门关窗没有任何补喂口。
+# 修法：门开瞬间按「当前云流已拿到的最新环字节位」把门关窗被按住的跨度从
+# 环账一次性补喂（走 _feed_replay 补送口，不过节拍闸）。上限=最多往前补这么
+# 多（门关窗可能几分钟长，全补=把静音灌回去白烧计费）；3s 与流缺位档预滚
+# 容量（PREROLL_LAZY_B）同口径。0=关闭（回到只补 400ms 预滚的旧行为）。
+# env ASR_GATE_BACKFILL_B 覆盖。
+GATE_BACKFILL_B = 96000
+
 # TTS 下发→播完的回声活动窗（2026-11-05 壳模式播放回报缺失的近似）：
 # 段播放典型 2-8s，取 9s；每段下发刷新，误拒由 coverage≥0.6+≥6 字双条件兜底
 TTS_SENT_ECHO_WINDOW_S = 9.0
@@ -58,6 +73,17 @@ DELIVERY_TEXT_QUIET_S = 0.5       # 「字」那口钟的闸：云 0.5s 没吐�
 #                                  zhp「只要另一个是 0.5 就还好」）。它和声学闸是并行的
 #                                  两个钟、取较大者，不是一个等完再等一个；分开写是为了
 #                                  只改声学那档不连带改字钟。
+DELIVERY_DRAFT_PAUSE_S = 0.8      # 「说完了」的声学闸（不清楚道专用；2026-12-26 zhp「可以」）：
+#                                  人没声音满这么久才算说完。此前和确定道共用 0.4——真机
+#                                  量下来比他一句话中间的自然停顿短：138 次投出里 17 次
+#                                  （12%）他 0.8 秒内就接着说了，云端一句被投成 1.38 段
+#                                  （这条规则上线前的 12-22 是 0.97）。0.8 = 云端自己的
+#                                  断句窗。确定道不受影响（章在手=云已判完结，照旧 0.4）。
+DELIVERY_FINAL_WAIT_S = 0.2       # 判完「说完了」、定稿还没到，最多再等这么久（他接着说
+#                                  就作废、前后并成一段）。云端定稿比他停嘴晚得多（2026-12-26
+#                                  真机：距最后一丝人声中位约 1.5~1.8 秒、九成 2.3 秒内），
+#                                  0.2 只接得到两三成；要多接得多等。zhp 点头的是「说完到
+#                                  收到约 1.0 秒」，所以先定 0.2，往上调由他定。
 DELIVERY_PAUSE_S = 1.0            # 出口②说话人闭嘴线：未确认内容在麦克风闭嘴这么久
 #                                  后投草稿（2026-11-05 定稿值；旧「未确认停顿档位」
 #                                  语义由两出口取代）
@@ -135,6 +161,21 @@ STANDBY_KWS_STREAMS = 3
 # 理解（待核对），两个数都在这里改。
 LISTEN_DOWNGRADE_WINDOW_S = 3600.0
 LISTEN_DOWNGRADE_MAX_UTTS = 20
+# 对话档里连续多少条语音事件本端一条没回 → 发一条提醒事件，降不降档由模型
+# 自判（2026-12-26 zhp：「连续 N 条语音转写消息进来、但本端 agent 一条都没有
+# 对外发出过消息」时提醒；N 缺省 5——他明确「不是 3 条，是 5 条」）。
+# 判据只有一条：这段时间里本端有没有发出过消息（send_message 成功）。发过、
+# 或进过闲置档（聆听/待机），计数归零；到线提醒后接着数，再次提醒指数退避
+# （等待翻倍，封顶见下；她定「最多到 20 条」）。
+# 0=关。实例 app.yaml ``perception.unanswered_reminder_n`` 可按实例覆盖，
+# env DL_VOICE_UNANSWERED_REMINDER_N 次之（在 master 进程里读，重启才生效）。
+# 客户语音会话（外部业务语音）不在此列。计数与到线判定在 voice/unanswered.py；
+# 接线在 web_voice（投递口记一条、出站回流 / 进闲置档归零并收回在途的提醒）；
+# 给模型看的字在 event_types.yaml 的 voice_unanswered。
+UNANSWERED_REMINDER_N = 5
+# 再次提醒的等待上限（条）：第一次提醒在 N 条，之后每次等待翻倍（2N、4N…），
+# 到这个数封顶、且不少于 N。N=5 → 第 5、15、35、55、75 条提醒（zhp 2026-12-26）。
+UNANSWERED_REMINDER_MAX_GAP_UTTS = 20
 # 对话档不因静默关云流（2026-12-11 zhp 拍板「对话状态下不关流，损失能
 # 接受」）：关流→再开是一个 4 秒级的接缝（关流要等尾包确认、期间不许开新
 # 流），小满刚说完就接话正好撞上，开口到出字 ~3s（流本来开着 0.2~0.9s）。
@@ -223,6 +264,26 @@ PLAYBACK_ENERGY_GATE_MODES = ("off", "shadow", "on")
 # _WINDOW），取环里最新的这一段——上行分块比判定窗短时，单块的能量不代表
 # Silero 刚判过的那一窗。
 PLAYBACK_ENERGY_WINDOW_B = 1024
+
+# 播放响度感知门控（回声门，2026-12-25 施工单，浩普拍板直接启用不留 shadow）：
+# 前端量「实际播放出去」的数字电平（AnalyserNode RMS，经 WS 上行 playback_level），
+# 能量门阈值跟着播出响度放宽——固定 -45 是按"正常音量直播报"定的，播出变轻时
+# 残余回声近似等量变轻，多压着的余量该还给真人的人声。口径：
+#   阈值 = max(基础线 - min(参考电平-播出RMS, MAX_RELAX_DB), FLOOR_DBFS)
+# 只许比基础线更低（更宽松），播出比参考还响 → 不动；没有可信遥测（没收到
+# playback_level / 停播 / 静音 / 样本过期）→ 原样用基础线=老行为，绝不放开成 -inf。
+# 回退=改这里或 env ASR_PLAYBACK_LOUDNESS_GATE=off（重启实例进程才生效）。
+PLAYBACK_LOUDNESS_GATE = "on"
+PLAYBACK_LOUDNESS_GATE_MODES = ("off", "on")
+# 参考播出电平（dBFS）：定 -45 时假设的直播报 AnalyserNode RMS 典型值。播出比它
+# 轻 X dB → 阈值按 X 下调（env ASR_PLAYBACK_LEVEL_REF_DBFS 覆盖）。
+PLAYBACK_LEVEL_REF_DBFS = -20.0
+# 一次最多放宽多少 dB（env ASR_PLAYBACK_LEVEL_MAX_RELAX_DB 覆盖）。
+PLAYBACK_LEVEL_MAX_RELAX_DB = 12.0
+# 阈值下限 clamp：别把门放到噪声底以下（env ASR_PLAYBACK_LEVEL_FLOOR_DBFS 覆盖）。
+PLAYBACK_LEVEL_FLOOR_DBFS = -60.0
+# 遥测滚动窗（秒）：样本过期即不可信，回基础线。前端约 150ms 一条。
+PLAYBACK_LEVEL_WINDOW_S = 2.0
 
 ENROLL_NEED_S = 12.0   # 完成所需有效语音时长（秒）：全段读完约 25s，阈值留冗余
 ENROLL_MAX_WAIT_S = 180.0   # 单次注册最长挂起（秒）：超时自动收口防占坑

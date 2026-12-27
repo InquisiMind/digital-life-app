@@ -11,10 +11,14 @@
          确定道 ~35% 被拖到旧 1.5s 档才投；章在手=云已判完结，云 0.5s
          无新字即投，时效优先、换气拆句可接受）。
   出口② 不清楚道：有未确认内容（章没来/草稿还在）→ 两条路，先到先投：
-         - 说完了（2026-12-23 zhp「两件事并行、各记各的钟、两个取最大值」）：
-         人确实没声音满 0.5s（可用的声学证据个个都静）且云 0.5s 没吐新字。
-         等的是两个钟里较大的那个，不串联相加。定稿在这之内来了就带定稿，
-         没来投草稿、晚到的按已投区间对账（「来就要，不来就抛弃」）。
+         - 说完了（2026-12-23 zhp「两件事并行、各记各的钟、两个取最大值」；
+           2026-12-26 停顿标准 0.4→0.8s、判完优先投定稿）：
+         人确实没声音满 0.8s（可用的声学证据个个都静）且云 0.5s 没吐新字。
+         等的是两个钟里较大的那个，不串联相加。判完说完了定稿已在手就投定稿，
+         没在手最多再等 DELIVERY_FINAL_WAIT_S（他接着说就作废、前后并成一段），
+         到点仍没来投草稿、晚到的按已投区间对账（「来就要，不来就抛弃」）。
+         0.4 那档比他句中的自然停顿短——2026-12-26 真机 12% 的投出他 0.8s 内
+         就接着说了，云端一句被投成 1.38 段。
          恢复禁手窗同日从 3s 压到 0.5s（窗一禁 3 秒曾把这条道整个堵死，
          投递回退成等定稿=12-23 断句收尾变慢的真根子）。
          只看「云没吐字」不行（当天试过 0.5s 云字停就切，撤回）：人还在说
@@ -101,9 +105,10 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
          （VAD 静默 / 声学门静默 / 停嘴静默降级）——或云停吐
          ≥CONFIRMED_STALL_S（0.5s，声学层被环境声钉死时的云兜底，
          独立于不清楚道的 CLOUD_STALL_S）
-      4. 出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.5s 且字 0.5s
-         没变——新草稿字、定稿改字才算变；两个钟取较大者）或云字停
-         ≥CLOUD_STALL_S（1.5s，云没动静的口径）兜底；禁手窗（0.5s）内不交半句
+      4. 出口②不清楚道：有未确认内容 → 说完了（人没声音满 0.8s 且字 0.5s
+         没变——新草稿字、定稿改字才算变；两个钟取较大者；判完没定稿最多再等
+         DELIVERY_FINAL_WAIT_S）或云字停 ≥CLOUD_STALL_S（1.5s，云没动静的口径）
+         兜底；禁手窗（0.5s）内不交半句
       5. 短句闸：无定稿且 <4 字且话轮未开 → 杂音抖动不成段，留队等涨
     """
     buf = session._buf
@@ -145,14 +150,15 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
             return False, "短句留队(<4字无定稿)"
         return True, "确定道(触发=" + "+".join(quiet_hits) + ")"
     # 「说完了」（2026-12-23 zhp「两件事并行、各记各的钟、两个取最大值」）：
-    # ① 人确实没声音了——可用的声学证据个个都静满 0.5s；② 云 0.5s 没吐新字。
+    # ① 人确实没声音了——可用的声学证据个个都静满 DELIVERY_DRAFT_PAUSE_S（0.8s，
+    #    2026-12-26 从 0.4 提上来）；② 云 0.5s 没吐新字。
     # 两条同时成立才投：等的是两个钟里较大的那个，不串联相加。只看②不行——
     # 人还在说时云也会 0.56~0.79s 不出新字，被当成「说完了」，一句话切成
     # 碎片（当天真机 6 秒 4 刀）；只看①也不行——最后一个字的草稿可能还没到。
     # 「字」看的是队列文本有没有变（_last_text_change_at，当日 zhp「都改」）：
     # 定稿只是确认草稿、一个字没改 → 不算新字，这口钟不归零——此前定稿一到
     # 就归零，定稿后还得再等 0.5s，和「云 0.5s 没吐新字」的口径对不上。
-    pause_s = settings.DELIVERY_PAUSE_CONFIRMED_S
+    pause_s = settings.DELIVERY_DRAFT_PAUSE_S
     text_s = settings.DELIVERY_TEXT_QUIET_S
     _quiet = [d for d in (silence, _gate_silence) if d is not None]
     _stopped = (
@@ -162,6 +168,16 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     _in_window = time.time() < session._retranscribe_until
     if _stopped and _in_window and session._ledger_mode() == "enforce":
         _stopped = False     # 恢复窗（≤0.5s）内不交半句：坏半句+修正半句各交一遍实锤
+    # 判完说完了优先投定稿（2026-12-26 zhp「可以」）：定稿还没到就最多再等一小段。
+    # 「已经说完了多久」不用另记状态——每口钟都是「现在 − 它的锚」，各条件从
+    # 「锚 + 闸值」那一刻起成立，全部成立以来的时长 = 各钟超出闸值的最少那个。
+    # 他一接着说，锚挪了、这个数就掉回闸值以内，这次「说完了」自然作废、前后并一段。
+    _stopped_for = (
+        min([d - pause_s for d in _quiet] + [_text_idle - text_s])
+        if (_stopped and _text_idle is not None) else None
+    )
+    if _stopped and not _stall_hit and _stopped_for < settings.DELIVERY_FINAL_WAIT_S:
+        return False, "说完了·等定稿(最多%.1fs)" % settings.DELIVERY_FINAL_WAIT_S
     # 出口②不清楚道：说完了（上面两条）或云字停 1.5s 兜底（声学层被环境声
     # 钉死、确认不了「没声音」时仍能收口），先到先投。
     # 区间账本恢复禁手窗（原则3）：STUCK 滞留/带锚重开后，半句不交——

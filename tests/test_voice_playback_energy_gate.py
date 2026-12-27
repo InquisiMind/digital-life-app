@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import struct
+import time
+from collections import deque
 from unittest.mock import patch
 
 import pytest
@@ -243,3 +245,82 @@ def test_a_broken_second_vote_retires_without_breaking_the_pcm_loop(cfg, monkeyp
     assert s._pb_eg is None
     assert s._vad_true_run_ms == pytest.approx(3 * FRAME_MS)   # 主链照走（旧行为）
     assert any("second vote failed" in r.getMessage() for r in caplog.records)
+
+
+# ── 播放响度感知门控（回声门，2026-12-25 施工单，浩普拍板直接启用）──────────
+# 口径：阈值 = 基础线 - min(参考电平-播出RMS, 上限)，clamp 不许抬回基础线以上；
+# 没有可信遥测（没收到 / 过期 / 停播 / 静音 / 开关 off）= 老行为（基础线）。
+
+
+def test_playback_loudness_defaults_and_switch(monkeypatch):
+    """缺省 on（不留 shadow 档）；env 覆盖 + 非法值归缺省；off=一键回退。"""
+    assert voice_settings.PLAYBACK_LOUDNESS_GATE == "on"
+    assert voice_settings.PLAYBACK_LOUDNESS_GATE_MODES == ("off", "on")
+    monkeypatch.setenv("ASR_PLAYBACK_LOUDNESS_GATE", " OFF ")
+    assert WebVoiceSession._playback_loudness_gate_on() is False
+    monkeypatch.setenv("ASR_PLAYBACK_LOUDNESS_GATE", "whatever")
+    assert WebVoiceSession._playback_loudness_gate_on() is True
+    monkeypatch.delenv("ASR_PLAYBACK_LOUDNESS_GATE")
+    assert WebVoiceSession._playback_loudness_gate_on() is True
+
+
+def test_bad_telemetry_samples_are_dropped(cfg):
+    """坏样本（NaN/inf/非数值）整条丢弃，不进滚动窗。"""
+    s = _session(cfg)
+    for bad in (float("nan"), float("inf"), float("-inf"), "abc", None):
+        s.note_playback_level(bad, playing=True, muted=False)
+    assert len(s._pb_level) == 0
+
+
+def test_low_playback_level_relaxes_the_gate(cfg, speaking, monkeypatch):
+    """播出轻（-35dBFS，比参考-20 轻 15dB）→ 阈值降满上限 12dB 到 -57：
+    -50dBFS 的真人帧过线算人声（旧固定 -45 会拦成残声）。"""
+    monkeypatch.setenv("ASR_PLAYBACK_ENERGY_GATE", "on")
+    s = _session(cfg)
+    speaking.on = True
+    s.note_playback_level(-35.0, playing=True, muted=False)
+    assert s._effective_gate_db() == pytest.approx(-57.0)
+    _feed(s, [QUIET] * 20)
+    assert s._vad_true_run_ms == pytest.approx(20 * FRAME_MS)
+
+
+def test_high_playback_level_keeps_base_gate(cfg, speaking, monkeypatch):
+    """播出响（-18dBFS，比参考还响）→ 阈值不动（仍 -45）：只许更低不许更高，
+    遥测在手也不因它放宽。"""
+    monkeypatch.setenv("ASR_PLAYBACK_ENERGY_GATE", "on")
+    s = _session(cfg)
+    speaking.on = True
+    s.note_playback_level(-18.0, playing=True, muted=False)
+    assert s._effective_gate_db() == pytest.approx(-45.0)
+    _feed(s, [QUIET] * 20)
+    assert s._vad_true_run_ms == 0.0
+
+
+def test_no_or_stale_or_not_playing_telemetry_falls_back(cfg, speaking, monkeypatch):
+    """没遥测 / 样本过期 / 停播 / 静音 / 开关 off → 原样基础线=老行为，
+    绝不放开成 -inf。"""
+    monkeypatch.setenv("ASR_PLAYBACK_ENERGY_GATE", "on")
+    s = _session(cfg)
+    assert s._effective_gate_db() == pytest.approx(-45.0)   # 没收到过遥测
+    speaking.on = True
+    _feed(s, [QUIET] * 20)
+    assert s._vad_true_run_ms == 0.0
+    now = time.time()
+    s._pb_level = deque([(now - 10.0, -35.0, True, False)])   # 样本过期（窗 2s）
+    assert s._effective_gate_db() == pytest.approx(-45.0)
+    s._pb_level = deque([(now, -35.0, False, False)])          # playing=false
+    assert s._effective_gate_db() == pytest.approx(-45.0)
+    s._pb_level = deque([(now, -35.0, True, True)])            # muted=true
+    assert s._effective_gate_db() == pytest.approx(-45.0)
+    monkeypatch.setenv("ASR_PLAYBACK_LOUDNESS_GATE", "off")
+    s._pb_level = deque([(now, -35.0, True, False)])
+    assert s._effective_gate_db() == pytest.approx(-45.0)
+
+
+def test_floor_clamp_never_raises_above_base(cfg):
+    """播出极轻（-60）→ 放宽到上限 12dB 即止（-57）；基础线本就低于 FLOOR
+    （自定义 -65）时 FLOOR 不许把它抬回去——只许更低是硬口径。"""
+    s = _session(cfg)
+    s.note_playback_level(-60.0, playing=True, muted=False)
+    assert s._effective_gate_db() == pytest.approx(-57.0)
+    s._sens = {**s._sens, "energy_gate_db": -65.0}

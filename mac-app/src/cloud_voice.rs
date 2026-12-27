@@ -478,9 +478,19 @@ fn play_interrupt() {
                     return;
                 }
             };
+            // 空打断判据（2026-12-25 自动静默不触发根治）：槽里有段才算
+            // 「掐断了正在播的话」。段播完回调已收槽（slot=None），此刻背景
+            // 音连发的 stop_tts 只是清空气槽——不能拿 last_seg 的旧段号冒充
+            // 打断位置上行（seq=68 三十多条刷屏、自动静默 90s 永远凑不满）。
+            let was_playing = g.is_some();
             let old = p.abort.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *g = None;   // 当前段立即静音；done 等待循环见代际变化即退
-            (old, p.last_seg.lock().unwrap().clone())
+            let seg_at_cut = if was_playing {
+                p.last_seg.lock().unwrap().clone()
+            } else {
+                (-1, String::new())
+            };
+            (old, seg_at_cut)
         };
         log_voice(&format!("interrupt! abort {}→{}，槽位清空", old, old + 1));
         // 打断位置上行（2026-11-09 zhp"打断位置事件注入"）：被掐断时刻正在
@@ -780,6 +790,10 @@ fn play_clip(shared: &'static PlayShared, sink: &OutSink, samples: Vec<f32>, rat
         let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
     } else {
         log_voice("play done（本段播完）");
+        // 播完即清（2026-12-25）：last_seg 只代表「正在播/刚被掐断」的段，
+        // 留着旧段号=下个空打断拿它冒充打断位置。超时强跳也落这条
+        // （aborted 未置位）。
+        *shared.last_seg.lock().unwrap() = (-1, String::new());
         send_playback_state(false);
     }
 }
@@ -949,6 +963,9 @@ fn play_stream(shared: &'static PlayShared, sink: &OutSink, seg_rate: u32, seg_s
         let _ = app.emit("v-ev", json!({"type": "tts_audio", "playing": false}));
     } else {
         log_voice(&format!("stream done（流式段播完）chunks={n_chunks}"));
+        // 播完即清（2026-12-25）：同 play_clip——last_seg 留旧段号会被空
+        // 打断冒充成打断位置。
+        *shared.last_seg.lock().unwrap() = (-1, String::new());
         send_playback_state(false);
     }
 }
@@ -1119,10 +1136,14 @@ fn aec_current() -> Option<Arc<Processor>> {
 /// 新建消回声器：16k 单声道，只开 echo canceller（AEC3 Full，delay estimator 内建）
 fn aec_new_processor() -> Result<Arc<Processor>, String> {
     let proc = Processor::new(16000).map_err(|e| format!("APM 初始化: {e}"))?;
+    let ec = webrtc_audio_processing::config::EchoCanceller::default();
+    // 处理链证据（细项④）：记的是实际传进去的参数，不是文档值——配置真改了证据跟着变
+    let ec_desc = format!("{ec:?}");
     proc.set_config(Config {
-        echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::default()),
+        echo_canceller: Some(ec),
         ..Default::default()
     });
+    aec_dump_event("proc_config", &format!("rate=16000 frame={AEC_FRAME} ec={ec_desc}"));
     Ok(Arc::new(proc))
 }
 
@@ -1147,6 +1168,7 @@ fn aec_birth(mouth: u64) -> Result<Arc<Processor>, String> {
     }
     *aec_lock(&AEC_PROC) = Some(born.clone());
     log_voice(&format!("aec 消回声器出生 mouth={mouth}：这张嘴的第一帧参考到了（已预喂 {AEC_WARMUP_FRAMES} 帧静音）"));
+    aec_dump_event("proc_birth", &format!("mouth={mouth} warmup_frames={AEC_WARMUP_FRAMES}"));
     Ok(born)
 }
 
@@ -1157,11 +1179,13 @@ fn aec_mouth_retire() {
     AEC_MOUTH_ID.store(0, Ordering::SeqCst);
     *aec_lock(&AEC_PROC) = None;
     aec_lock(&AEC_RENDER_PENDING).clear();
+    aec_dump_event("proc_retire", "");   // 换嘴/闭嘴=旧消回声器退役（细项④：重建即 retire+birth）
 }
 
 /// 一路播放流跑起来之后，挂成当前的嘴。建不成/起不来的流不挂牌（旧的照旧）
 fn aec_mouth_arrive(mouth: u64) {
     AEC_MOUTH_ID.store(mouth, Ordering::SeqCst);
+    aec_dump_event("mouth_arrive", &format!("mouth={mouth}"));
 }
 
 /// 播放回调把这一拍即将进扬声器的样本登记成参考。只认当前的嘴：旧嘴的在飞
@@ -1188,6 +1212,446 @@ fn aec_ref_push(mouth: u64, rate: u32, mono: &[f32]) {
     }
 }
 
+// ══ AEC 三路诊断落盘（DIGITAL_LIFE_AEC_DUMP_DIR，默认关闭；2026-12-27 zhp 立项）══
+// 判「播报时浩普插话转写出错/丢字」是回声消除把他自己也消掉了、还是云端定稿层的
+// 问题——需要**同一时刻**三路音频对比。Python 侧 web_voice.py 只有 AEC 之后的一路
+// PCM，消回声前的原始混音只存在于本壳，所以开关落在这里：
+//   {前缀}_pre.wav  消回声前的原始近端混音（capture 线程 process_capture_frame 之前）
+//   {前缀}_post.wav 消回声后真正上行给 ASR 的那一帧（同一帧之后）——与上行完全同款
+//   {前缀}_ref.wav  render 线程喂 analyze_render_frame 的 16k 远端参考（本机播报的声音）
+// 三路都 16k/单声道/int16、逐帧 160 样本=10ms；pre/post 是同一循环的前后两拍，天然对齐。
+// 侧车（2026-12-27 细项：离线复现基线要复算对齐、要参数证据）：
+//   {前缀}_{路}_meta.csv 每帧一行：帧序/累计样本/单调时钟毫秒/距上一帧间隔(>50ms 标缺帧)/峰值
+//                        ——ref 与 pre/post 的对齐可复算；闭嘴期、聆听重开、真丢帧在 gap_flag 现形
+//   {前缀}_events.csv    生命周期一行一事：线程起停/消回声器建与退与真参数/截断/对齐点
+//   wav 头每秒回填一次真尺寸：进程硬杀/直接退出也最多陈旧 1 秒，Python wave 随时可读
+//   （细项①的根：此前头只在收口/截断回填，没走到那两步头长就是 0=wave 读成空文件）
+// 播放侧证据：播放链路没有任何增益旋钮（全文件 grep 实锤），实际播放音量=ref 帧峰值
+//（meta 的 peak 列；analyze 只读不改，ref 就是实际进扬声器的 16k 内容）。
+// 铁律：只加开关不改行为——env 未设/空=完全关闭（每帧只多一次 OnceLock 读）；能量门、
+// 打断门、AEC 参数一个不碰；落盘只在 aec_capture_thread / aec_render_thread 两个专用
+// 线程里做，绝不进 cpal 实时回调；单路写满 5 分钟截断并留痕。
+
+use std::io::{Seek, Write};
+
+/// 单路落盘上限：5 分钟 × 100 帧/秒 × 160 样本/帧
+const AEC_DUMP_CAP_SAMPLES: usize = 5 * 60 * 100 * 160;
+/// 头回填节拍：每 1 秒（16000 样本）把 WAV 头补成当时的真尺寸——收口/截断之外的第二道保险
+const AEC_DUMP_HEADER_TOUCH_SAMPLES: usize = 16000;
+/// meta 侧车的缺帧旗：距上一帧超过 50ms（>5 个 10ms 帧窗）=断档（闭嘴期/聆听重开/真丢帧）
+const AEC_DUMP_GAP_FLAG_MS: u64 = 50;
+
+/// 标准 44 字节 PCM WAV 头（16k/mono/16bit；samples=数据段样本数，0=开文件时的占位）
+fn wav_header_bytes(samples: usize) -> [u8; 44] {
+    let data_len = (samples * 2) as u32;
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());            // fmt 块长
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());             // PCM
+    h[22..24].copy_from_slice(&1u16.to_le_bytes());             // 单声道
+    h[24..28].copy_from_slice(&16000u32.to_le_bytes());         // 采样率
+    h[28..32].copy_from_slice(&16000u32.saturating_mul(2).to_le_bytes()); // 字节率
+    h[32..34].copy_from_slice(&2u16.to_le_bytes());             // 块对齐
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());            // 位深
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_len.to_le_bytes());
+    h
+}
+
+fn aec_dump_now_hms() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+/// 一路 WAV 的增量写手：开文件时写 44 字节占位头，逐帧追加；收口/截断时回填真尺寸。
+/// 回填后游标拨回数据尾——聆听重开再写自然接在原文件后面（同一启动同一前缀）。
+struct AecWavDump {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    /// 已写样本数（跨开闭累计；头里 data 尺寸=2×samples）
+    samples: usize,
+}
+
+impl AecWavDump {
+    fn open(path: &std::path::Path) -> Result<Self, String> {
+        let mut file =
+            std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.write_all(&wav_header_bytes(0))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { file, path: path.to_path_buf(), samples: 0 })
+    }
+
+    /// 追加一帧 i16（小端）
+    fn write_i16(&mut self, data: &[i16]) -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(data.len() * 2);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.file
+            .write_all(&bytes)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.samples += data.len();
+        Ok(())
+    }
+
+    /// 回填头里的真尺寸（截断/收尾/每秒保险各调一次，幂等），游标拨回数据尾供续写。
+    fn finalize(&mut self) -> Result<(), String> {
+        let end = (44 + self.samples * 2) as u64;
+        self.file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.file
+            .write_all(&wav_header_bytes(self.samples))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.file
+            .seek(std::io::SeekFrom::Start(end))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+/// 一条诊断路的账：懒开文件、首帧留痕、写满截断、写失败关闸。
+struct AecLane {
+    dump: Option<AecWavDump>,
+    /// meta 侧车（CSV 每帧一行；写失败只丢 meta 不连坐 wav）
+    meta: Option<std::fs::File>,
+    /// 帧序号（文件内连续累计，跨聆听重开不归零——对齐复算要看全程）
+    frame_idx: usize,
+    /// 上一帧的单调毫秒（gap 复算用；None=首帧）
+    last_mono_ms: Option<u64>,
+    /// 截断或写失败：本轮启动不再写（也不开新文件——同一次启动同一个前缀）
+    closed: bool,
+    name: &'static str, // "pre" / "post" / "ref"
+}
+
+/// 本帧写没写进去（capture 线程拿它当 post 这一拍的闸）
+#[derive(Debug, PartialEq, Eq)]
+enum LaneWrite {
+    /// 写进去了
+    Ok,
+    /// 本帧触发 5 分钟上限：lane 已截断收口（头已回填）
+    Capped,
+    /// lane 早已关闭（此前截断/写失败），本帧没动
+    Blocked,
+}
+
+impl AecLane {
+    fn new(name: &'static str) -> Self {
+        Self { dump: None, meta: None, frame_idx: 0, last_mono_ms: None, closed: false, name }
+    }
+
+    /// 已写到第几秒（每帧 10ms=160 样本）
+    fn seconds(&self) -> f64 {
+        self.dump.as_ref().map(|d| d.samples as f64 / 16000.0).unwrap_or(0.0)
+    }
+
+    /// 有没有已开着的 wav（close 包装口用来决定要不要留事件行）
+    fn active(&self) -> bool {
+        self.dump.is_some()
+    }
+
+    /// 写一帧（f32 → i16 截幅转换，与上行 out16 同款）。首帧开 wav+meta 并留痕。
+    /// `mono_ms` = 本启动起算的单调毫秒（记进 meta，ref 与 pre/post 的对齐靠它复算）。
+    fn write_frame(
+        &mut self,
+        dir: &std::path::Path,
+        prefix: &str,
+        frame: &[f32],
+        mono_ms: u64,
+    ) -> LaneWrite {
+        if self.closed {
+            return LaneWrite::Blocked;
+        }
+        if self.dump.is_none() {
+            let path = dir.join(format!("{prefix}_{}.wav", self.name));
+            match AecWavDump::open(&path) {
+                Ok(d) => {
+                    log_voice(&format!(
+                        "aec dump [{}] 首帧落盘 {} → {}",
+                        self.name,
+                        aec_dump_now_hms(),
+                        path.display()
+                    ));
+                    self.dump = Some(d);
+                }
+                Err(e) => {
+                    log_voice(&format!("aec dump [{}] 文件建不出来：{e}，本路停写", self.name));
+                    self.closed = true;
+                    return LaneWrite::Blocked;
+                }
+            }
+            // meta 侧车同拍开（建不出来只丢 meta，wav 照写）
+            let meta_path = dir.join(format!("{prefix}_{}_meta.csv", self.name));
+            match std::fs::OpenOptions::new().create(true).append(true).open(&meta_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "frame_idx,cum_samples,mono_ms,gap_ms,gap_flag,peak");
+                    self.meta = Some(f);
+                }
+                Err(e) => {
+                    log_voice(&format!("aec dump [{}] meta 建不出来：{e}（wav 照写）", self.name));
+                }
+            }
+        }
+        let samples = self.dump.as_ref().unwrap().samples;
+        if samples + frame.len() > AEC_DUMP_CAP_SAMPLES {
+            self.seal("写满 5 分钟上限，截断");
+            return LaneWrite::Capped;
+        }
+        let i16s: Vec<i16> =
+            frame.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+        if let Err(e) = self.dump.as_mut().unwrap().write_i16(&i16s) {
+            self.seal(&format!("写失败：{e}"));
+            return LaneWrite::Blocked;
+        }
+        // meta 一帧一行：帧序/累计样本/单调毫秒/距上一帧间隔(缺帧可见)/峰值（0~1）
+        self.frame_idx += 1;
+        let gap = self.last_mono_ms.map(|m| mono_ms.saturating_sub(m)).unwrap_or(0);
+        let gap_flag = u8::from(self.last_mono_ms.is_some() && gap > AEC_DUMP_GAP_FLAG_MS);
+        self.last_mono_ms = Some(mono_ms);
+        let peak = frame.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if let Some(f) = self.meta.as_mut() {
+            let samples = self.dump.as_ref().unwrap().samples;
+            if writeln!(f, "{},{},{},{},{},{:.3}", self.frame_idx, samples, mono_ms, gap, gap_flag, peak)
+                .is_err()
+            {
+                self.meta = None;
+                log_voice(&format!(
+                    "aec dump [{}] meta 写失败，本路 meta 停记（wav 照写）",
+                    self.name
+                ));
+            }
+        }
+        // 头每秒回填一次：哪怕进程被硬杀/直接退出，头也最多陈旧 1 秒——Python wave 随时可读
+        if self.dump.as_ref().unwrap().samples % AEC_DUMP_HEADER_TOUCH_SAMPLES == 0 {
+            let _ = self.dump.as_mut().unwrap().finalize();
+        }
+        LaneWrite::Ok
+    }
+
+    /// 停写并关闸：回填头为当前尺寸、留「最后落盘时刻」。截断/写失败/对齐联停都走这条。
+    fn seal(&mut self, why: &str) {
+        let sec = self.seconds();
+        if let Some(d) = self.dump.as_mut() {
+            if let Err(e) = d.finalize() {
+                log_voice(&format!("aec dump [{}] 截断回填头失败：{e}", self.name));
+            }
+            log_voice(&format!(
+                "aec dump [{}] 停写（{why}）：已写 {sec:.1}s，最后落盘 {}",
+                self.name,
+                aec_dump_now_hms(),
+            ));
+        }
+        self.closed = true;
+    }
+
+    /// 线程收尾（聆听结束）：只回填头、不关闸——重开聆听续写同一个文件。
+    /// 这条日志就是该路「最后一帧落盘时刻」的留痕。
+    fn close(&mut self, why: &str) {
+        let sec = self.seconds();
+        if let Some(d) = self.dump.as_mut() {
+            match d.finalize() {
+                Ok(()) => log_voice(&format!(
+                    "aec dump [{}] 收口（{why}）：已写 {sec:.1}s，最后落盘 {}；重开聆听续写同文件",
+                    self.name,
+                    aec_dump_now_hms(),
+                )),
+                Err(e) => log_voice(&format!("aec dump [{}] 收口回填头失败：{e}", self.name)),
+            }
+        }
+    }
+}
+
+/// 三路账本（懒建：第一帧/第一条事件要写时才读 env/建目录/定前缀；同一次启动同一前缀）
+struct AecDumpLanes {
+    dir: std::path::PathBuf,
+    prefix: String,
+    /// 本启动的单调钟起点：所有 mono_ms 都从这儿起算（同一启动内可比）
+    t0: std::time::Instant,
+    pre: Mutex<AecLane>,
+    post: Mutex<AecLane>,
+    far: Mutex<AecLane>, // ref.wav：远端参考（本机播报的声音）
+    /// 事件侧车（{前缀}_events.csv）的懒开写手
+    events: Mutex<Option<std::fs::File>>,
+}
+
+impl AecDumpLanes {
+    /// 本启动起第几毫秒（单调钟，不受系统对时影响）
+    fn mono_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    /// 事件侧车追加一行（懒开文件）。侧车建不出来只丢事件行，wav 不受影响。
+    fn event(&self, event: &str, detail: &str) {
+        let mut ev = aec_lock(&self.events);
+        if ev.is_none() {
+            let path = self.dir.join(format!("{}_events.csv", self.prefix));
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "mono_ms,event,detail");
+                    *ev = Some(f);
+                }
+                Err(e) => {
+                    log_voice(&format!("aec dump 事件侧车建不出来：{e}（wav 不受影响）"));
+                    return;
+                }
+            }
+        }
+        if let Some(f) = ev.as_mut() {
+            let _ = writeln!(f, "{},{},{}", self.mono_ms(), event, detail);
+        }
+    }
+}
+
+static AEC_DUMP: std::sync::OnceLock<Option<AecDumpLanes>> = std::sync::OnceLock::new();
+
+/// 开关读取口：DIGITAL_LIFE_AEC_DUMP_DIR 未设/空 → None（与不开完全一致）。
+/// 设了 → 目录建好、前缀定死。整个启动期只判这一次。
+fn aec_dump() -> Option<&'static AecDumpLanes> {
+    AEC_DUMP
+        .get_or_init(|| {
+            let raw = std::env::var("DIGITAL_LIFE_AEC_DUMP_DIR").unwrap_or_default();
+            let dir = raw.trim();
+            if dir.is_empty() {
+                return None;
+            }
+            let dir = std::path::PathBuf::from(dir);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                log_voice(&format!(
+                    "aec dump 目录建不出来（{}）：{e}，诊断落盘停用",
+                    dir.display()
+                ));
+                return None;
+            }
+            let prefix = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+            log_voice(&format!(
+                "aec dump 开启：dir={} 前缀={prefix}（pre/post/ref 三路 16k mono int16 + meta/events 侧车，单路上限 5 分钟）",
+                dir.display()
+            ));
+            let lanes = AecDumpLanes {
+                dir,
+                prefix,
+                t0: std::time::Instant::now(),
+                pre: Mutex::new(AecLane::new("pre")),
+                post: Mutex::new(AecLane::new("post")),
+                far: Mutex::new(AecLane::new("ref")),
+                events: Mutex::new(None),
+            };
+            lanes.event("dump_on", &format!("dir={}", lanes.dir.display()));
+            Some(lanes)
+        })
+        .as_ref()
+}
+
+/// 事件侧车的全局口（手里没有 lanes 的地方用：建消回声器/线程起停）。开关关=空操作。
+fn aec_dump_event(event: &str, detail: &str) {
+    if let Some(l) = aec_dump() {
+        l.event(event, detail);
+    }
+}
+
+/// 采集线程每帧**前拍**：process_capture_frame 之前，帧还是消回声前的原始近端混音。
+/// 返回值是 post 这一拍的闸——pre 被闸住/截断=两路同停，两个文件保持逐帧对齐。
+fn aec_dump_capture_pre(frame: &[f32]) -> LaneWrite {
+    let Some(l) = aec_dump() else { return LaneWrite::Blocked };
+    let ms = l.mono_ms();
+    let r = aec_lock(&l.pre).write_frame(&l.dir, &l.prefix, frame, ms);
+    if r == LaneWrite::Capped {
+        let sec = aec_lock(&l.pre).seconds();
+        l.event("lane_seal", &format!("lane=pre why=cap sec={sec:.1}"));
+    }
+    r
+}
+
+/// 采集线程每帧**后拍**：process_capture_frame 之后，这一帧就是将要上行给 ASR 的音频本体。
+fn aec_dump_capture_post(frame: &[f32], pre: LaneWrite) {
+    let Some(l) = aec_dump() else { return };
+    match pre {
+        LaneWrite::Ok => {
+            let ms = l.mono_ms();
+            if !matches!(
+                aec_lock(&l.post).write_frame(&l.dir, &l.prefix, frame, ms),
+                LaneWrite::Ok
+            ) {
+                // post 出问题（写失败；上限必与 pre 同帧触顶，不会独立触发）：
+                // pre 同步停，两个文件从此不再错开
+                aec_lock(&l.pre).seal("post 停写，pre 同步停保对齐");
+                let sec = aec_lock(&l.pre).seconds();
+                l.event("lane_seal", &format!("lane=pre+post why=post_fail sec={sec:.1}"));
+            }
+        }
+        LaneWrite::Capped => {
+            // pre 恰在此帧触顶：post 停在同一帧并回填头——两边尺寸一字不差
+            aec_lock(&l.post).seal("随 pre 同帧截断");
+            let sec = aec_lock(&l.post).seconds();
+            l.event("lane_seal", &format!("lane=post why=cap sec={sec:.1}"));
+        }
+        LaneWrite::Blocked => {}
+    }
+}
+
+/// 渲染线程每帧：喂 analyze_render_frame 之前——这一帧就是远端参考本体（本机播报）。
+fn aec_dump_render_frame(frame: &[f32]) {
+    let Some(l) = aec_dump() else { return };
+    let ms = l.mono_ms();
+    let r = aec_lock(&l.far).write_frame(&l.dir, &l.prefix, frame, ms);
+    if r == LaneWrite::Capped {
+        let sec = aec_lock(&l.far).seconds();
+        l.event("lane_seal", &format!("lane=ref why=cap sec={sec:.1}"));
+    }
+}
+
+/// 聆听收尾（capture 线程退出点）：pre/post 回填头、留「最后落盘时刻」。
+fn aec_dump_capture_close() {
+    let Some(l) = aec_dump() else { return };
+    for (lane, name) in [(&l.pre, "pre"), (&l.post, "post")] {
+        let mut g = aec_lock(lane);
+        if g.active() {
+            g.close("capture 线程退出");
+            let sec = g.seconds();
+            l.event("lane_close", &format!("lane={name} sec={sec:.1}"));
+        }
+    }
+}
+
+/// 聆听收尾（render 线程退出点）：ref 回填头、留「最后落盘时刻」。
+fn aec_dump_render_close() {
+    let Some(l) = aec_dump() else { return };
+    let mut g = aec_lock(&l.far);
+    if g.active() {
+        g.close("render 线程退出");
+        let sec = g.seconds();
+        l.event("lane_close", &format!("lane=ref sec={sec:.1}"));
+    }
+}
+
+/// 对齐线索（判案用）：打断时刻 × 三路各写到第几秒。barge_in / stop_tts 各一行
+///（shell 日志与 events 侧车各留一份，离线工具只读 dump 目录也能拿到）。
+fn aec_dump_log_align(event: &str) {
+    let Some(l) = aec_dump() else { return };
+    let (pre, post, far) = (aec_lock(&l.pre), aec_lock(&l.post), aec_lock(&l.far));
+    log_voice(&format!(
+        "aec dump 对齐点 {event} @{}：pre={:.1}s{} post={:.1}s{} ref={:.1}s{}",
+        aec_dump_now_hms(),
+        pre.seconds(),
+        if pre.closed { "(已停)" } else { "" },
+        post.seconds(),
+        if post.closed { "(已停)" } else { "" },
+        far.seconds(),
+        if far.closed { "(已停)" } else { "" },
+    ));
+    l.event(
+        "align",
+        &format!(
+            "{event} pre={:.1} post={:.1} ref={:.1}",
+            pre.seconds(),
+            post.seconds(),
+            far.seconds()
+        ),
+    );
+}
+
 /// render 喂入线程：把 AEC_RENDER_PENDING 里的样本按 10ms 帧喂 APM reverse，
 /// 并且是消回声器的**接生员**——这张嘴的第一帧参考到了，才建消回声器
 ///（嘴一闭由 aec_mouth_retire 退掉，见 open_sink / player_thread）。
@@ -1210,6 +1674,7 @@ fn aec_ref_push(mouth: u64, rate: u32, mono: &[f32]) {
 fn aec_render_thread(out_rate: u32) {
     set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
     log_voice(&format!("aec render 线程已启动 out_rate={out_rate}"));
+    aec_dump_event("render_start", &format!("out_rate={out_rate}"));   // 细项③：播放侧线程起停入侧车
     // 排水式喂入（2026-11-10 回声判案修复）：消费节奏跟随**设备时钟**——
     // 播放回调恒定入队（静音段照喂），本线程 drain 全部可用
     // 样本→设备率→16k 分数重采样（游标跨 chunk 连续，与 capture 同款）→
@@ -1227,6 +1692,8 @@ fn aec_render_thread(out_rate: u32) {
         if !AEC_ON.load(Ordering::SeqCst) {
             // 日志断点（zhp 排查法）：线程死点必须自己开口
             log_voice("aec render 线程退出：AEC_ON=false");
+            aec_dump_render_close();   // 诊断落盘：ref 回填头+最后落盘时刻（开关关=空操作）
+            aec_dump_event("render_stop", "");
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1309,11 +1776,14 @@ fn aec_render_thread(out_rate: u32) {
                     err_streak += 1;
                     if err_streak == 1 || err_streak % 200 == 0 {
                         log_voice(&format!("aec 消回声器建不出来（连续 {err_streak}）: {e}"));
+                        aec_dump_event("proc_birth_fail", &format!("streak={err_streak} err={e}"));
                     }
                     continue;
                 }
             },
         };
+        // 诊断落盘（DIGITAL_LIFE_AEC_DUMP_DIR）：这一帧就是远端参考本体
+        aec_dump_render_frame(&frame);
         // analyze（非 process）：参考只读不改——扬声器实际播出保持原样
         match proc.analyze_render_frame([&mut frame]) {
             Ok(()) => {
@@ -1344,6 +1814,7 @@ where
 {
     set_audio_thread_qos();   // 不受 App Nap 节流（回声残留根修 2026-11-11）
     log_voice(&format!("aec capture 线程已启动 in_rate={in_rate}"));
+    aec_dump_event("capture_start", &format!("in_rate={in_rate}"));
     let frame_len = AEC_FRAME; // 160
     let step = in_rate as f64 / 16000.0;
     let mut pos = 0.0f64; // 连续分数重采样游标
@@ -1354,6 +1825,9 @@ where
     loop {
         if !RUNNING.load(Ordering::SeqCst) || !AEC_ON.load(Ordering::SeqCst) {
             log_voice("aec capture 线程退出：聆听结束");
+            // 诊断落盘：pre/post 回填头+最后落盘时刻（开关关=空操作）
+            aec_dump_capture_close();
+            aec_dump_event("capture_stop", "");
             return; // 用户停了聆听（与 cpal 裸采路径同口径），拆牌归 mic_thread_aec
         }
         // 攒够一帧输入（160 个插值点各需 i0+1 相邻样本；余量保守即可）
@@ -1391,6 +1865,8 @@ where
             pos -= consumed as f64;
             frame
         };
+        // 诊断落盘前拍（DIGITAL_LIFE_AEC_DUMP_DIR）：此刻还是消回声前的原始近端混音
+        let pre_dump = aec_dump_capture_pre(&frame);
         // process_capture 原地消回声；偶发错误=本帧原样透传（等效降级裸采音频），
         // 连续错误限频留痕、不弃会话（APM 固定 16k/mono/160 帧，错误应趋近于零）。
         // 没有消回声器（嘴闭着）=透传，这是常态不是故障。
@@ -1405,6 +1881,8 @@ where
                 }
             }
         }
+        // 诊断落盘后拍：这一帧就是将要上行给 ASR 的音频本体（与 pre 同帧前后两拍，天然对齐）
+        aec_dump_capture_post(&frame, pre_dump);
         let muted = MIC_MUTED.load(Ordering::SeqCst);
         if !muted {
             let peak = frame.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -2232,8 +2710,8 @@ async fn run_session(app: AppHandle, instance: String, ptx: std::sync::mpsc::Sen
                                     let _ = tx.send(StreamItem::End(ok_end));
                                 }
                             }
-                            "barge_in" => { play_interrupt(); emit_ev(app, "barge_in", ""); }
-                            "stop_tts" => play_interrupt(),   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
+                            "barge_in" => { aec_dump_log_align("barge_in"); play_interrupt(); emit_ev(app, "barge_in", ""); }   // 诊断落盘开着时留一行对齐线索
+                            "stop_tts" => { aec_dump_log_align("stop_tts"); play_interrupt(); }   // 打断：当前段静音+清积压（2026-11-05 zhp 重叠/旧句重播根治）
                             "evicted" => {   // 会话被新连接接管（2026-11-07 互踢事故）：发事件给页面（收手+提示）并立即断开，不再占槽
                                 emit_ev(app, "evicted", &text);
                                 return Downflow::Evict;
@@ -2866,6 +3344,47 @@ mod echo_regression_tests {
             "嘴闭了一会儿再张嘴，头 0.12~0.40s 回声只消了 {head:.1} dB（后段 {steady:.1} dB）\
              = 冷启动整段漏：嘴闭期消回声器没有参考可喂（2026-12-12 回声案）");
     }
+
+    /// 空打断不冒充打断位置（2026-12-25 自动静默不触发根治）：段播完后槽已
+    /// 空，背景音连发的 stop_tts 只该清空气槽——不能拿 last_seg 的旧段号上行
+    /// playback_stopped_at（seq=68 三十多条刷屏的根源）；槽里真有段在播时照常
+    /// 上行。PLAY 是进程级单例，本测试独占初始化（无其他测试动它）。
+    #[test]
+    fn play_interrupt_uplinks_only_when_slot_holds_a_segment() {
+        let _serial = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+        *WS_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        let shared = PlayShared {
+            slot: std::sync::Mutex::new(None),
+            // 旧段还挂在 last_seg（播完不清的旧病）：空打断必须拿不出它
+            last_seg: std::sync::Mutex::new((68, "已播完的旧段".to_string())),
+            abort: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert!(PLAY.set(shared).is_ok(), "PLAY 只能本测试独占初始化");
+
+        play_interrupt();   // 空槽 + 陈年 last_seg=68：不该上行
+        assert!(rx.try_recv().is_err(), "空槽的 stop_tts 不该上行 playback_stopped_at");
+
+        // 槽里真有段在播（放槽时 last_seg 同步挂上，与真实流一致）：照常上行
+        {
+            let p = PLAY.get().unwrap();
+            *p.slot.lock().unwrap() = Some(SegSlot {
+                data: vec![0.0; 480], pos: 10, done: None, seq: 68,
+                text: "正在播的这句".to_string(), open: false,
+            });
+            *p.last_seg.lock().unwrap() = (68, "正在播的这句".to_string());
+        }
+        play_interrupt();
+        let got = rx.try_recv().expect("播中打断该上行 playback_stopped_at");
+        let OutMsg::Json(s) = got else { panic!("只该有控制帧: {got:?}") };
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["type"], "playback_stopped_at");
+        assert_eq!(v["seq"], 68);
+        assert_eq!(v["text"], "正在播的这句");
+
+        *WS_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[cfg(test)]
@@ -3450,5 +3969,590 @@ mod level_tests {
         assert_eq!(take_level(), 0.0, "负数=静音");
         note_level(1.9);
         assert!((take_level() - 1.0).abs() < 1e-4, "超界夹到满幅");
+    }
+}
+
+#[cfg(test)]
+mod aec_dump_tests {
+    //! AEC 三路诊断落盘（DIGITAL_LIFE_AEC_DUMP_DIR，默认关闭）：只验纯文件账本——
+    //! WAV 头声明与真尺寸、5 分钟截断、收口续写、每秒头回填（细项①）、meta 侧车的
+    //! 帧序/gap/峰值（细项②③）、events 侧车（细项④）。线程侧 pre/post 前后两拍的
+    //! 闸与对齐都靠同一条 AecLane 契约；AEC_DUMP 是 env 懒建单例，单测不碰静态表。
+
+    use super::{
+        wav_header_bytes, AecDumpLanes, AecLane, LaneWrite, AEC_DUMP_CAP_SAMPLES,
+        AEC_DUMP_HEADER_TOUCH_SAMPLES,
+    };
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("dl-aec-dump-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 一帧 160 样本（10ms），幅值 v/32767（f32↔i16 往返不削顶）
+    fn frame(v: f32) -> Vec<f32> {
+        vec![v / 32767.0; 160]
+    }
+
+    fn data_len(path: &std::path::Path) -> usize {
+        let b = std::fs::read(path).unwrap();
+        u32::from_le_bytes(b[40..44].try_into().unwrap()) as usize
+    }
+
+    fn file_len(path: &std::path::Path) -> usize {
+        std::fs::metadata(path).unwrap().len() as usize
+    }
+
+    #[test]
+    fn wav_header_declares_16k_mono_int16_and_true_sizes() {
+        let h = wav_header_bytes(0);
+        assert_eq!(&h[0..4], b"RIFF");
+        assert_eq!(&h[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes(h[20..22].try_into().unwrap()), 1, "PCM");
+        assert_eq!(u16::from_le_bytes(h[22..24].try_into().unwrap()), 1, "单声道");
+        assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), 16000);
+        assert_eq!(u16::from_le_bytes(h[34..36].try_into().unwrap()), 16, "位深");
+        assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), 0, "空头也是合法 WAV");
+        let h = wav_header_bytes(1000);
+        assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), 2000);
+        assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), 36 + 2000);
+    }
+
+    #[test]
+    fn lane_caps_at_five_minutes_and_patches_the_header() {
+        let dir = tmp_dir("cap");
+        let mut lane = AecLane::new("pre");
+        let f = frame(500.0);
+        let total = AEC_DUMP_CAP_SAMPLES / 160;
+        let mut capped_at = None;
+        for i in 0..(total + 5) {
+            if !matches!(lane.write_frame(&dir, "t", &f, (i as u64) * 10), LaneWrite::Ok) {
+                capped_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(capped_at, Some(total), "恰好写满 5 分钟（第 30000 帧）才截断");
+        assert!(lane.closed, "截断后关闸");
+        assert_eq!(
+            lane.write_frame(&dir, "t", &f, u64::MAX),
+            LaneWrite::Blocked,
+            "截断后再喂绝不落盘"
+        );
+        let path = dir.join("t_pre.wav");
+        assert_eq!(data_len(&path), AEC_DUMP_CAP_SAMPLES * 2, "头里 data 尺寸=真样本数");
+        assert_eq!(file_len(&path), 44 + AEC_DUMP_CAP_SAMPLES * 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_then_more_frames_appends_and_header_stays_true() {
+        let dir = tmp_dir("append");
+        let mut lane = AecLane::new("ref");
+        let f = frame(-800.0);
+        let mut ms = 0u64;
+        for _ in 0..10 {
+            assert!(matches!(lane.write_frame(&dir, "t", &f, ms), LaneWrite::Ok));
+            ms += 10;
+        }
+        lane.close("测试收口");
+        let path = dir.join("t_ref.wav");
+        assert_eq!(data_len(&path), 10 * 160 * 2, "收口即回填真尺寸");
+        // 聆听重开：接着写同一个文件，头跟着长；meta 的 gap 也要如实记下断档
+        let meta_before = std::fs::read_to_string(dir.join("t_ref_meta.csv")).unwrap().lines().count();
+        ms += 3_000; // 3 秒空档（聆听停了一阵）
+        for _ in 0..5 {
+            assert!(matches!(lane.write_frame(&dir, "t", &f, ms), LaneWrite::Ok));
+            ms += 10;
+        }
+        lane.close("测试收口二");
+        assert_eq!(data_len(&path), 15 * 160 * 2);
+        assert_eq!(file_len(&path), 44 + 15 * 160 * 2);
+        let text = std::fs::read_to_string(dir.join("t_ref_meta.csv")).unwrap();
+        assert_eq!(text.lines().count(), meta_before + 5, "续写帧继续追加 meta");
+        let reopen_line = text.lines().nth(11).expect("重开后的第一帧在 meta 第 12 行");
+        let parts: Vec<&str> = reopen_line.split(',').collect();
+        assert_eq!(parts[3], "3010", "重开断档 gap=上一帧 90ms → 3100ms：{reopen_line}");
+        assert_eq!(parts[4], "1", "重开断档帧 gap_flag=1：{reopen_line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 细项②③：meta 每帧一行——帧序/累计样本/单调毫秒/距上帧间隔/峰值。
+    #[test]
+    fn meta_csv_rows_track_frames_gaps_and_peaks() {
+        let dir = tmp_dir("meta");
+        let mut lane = AecLane::new("ref");
+        let f = frame(16000.0); // 峰值 16000/32767≈0.488
+        assert!(matches!(lane.write_frame(&dir, "t", &f, 100), LaneWrite::Ok));
+        assert!(matches!(lane.write_frame(&dir, "t", &f, 110), LaneWrite::Ok));
+        assert!(matches!(lane.write_frame(&dir, "t", &f, 500), LaneWrite::Ok));
+        let text = std::fs::read_to_string(dir.join("t_ref_meta.csv")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "frame_idx,cum_samples,mono_ms,gap_ms,gap_flag,peak");
+        assert_eq!(lines[1], "1,160,100,0,0,0.488", "首帧 gap=0、旗不立");
+        assert_eq!(lines[2], "2,320,110,10,0,0.488", "相邻帧 gap=10ms、旗不立");
+        assert_eq!(lines[3], "3,480,500,390,1,0.488", "断档 390ms > 50ms：缺帧旗立起");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 细项①：头每秒回填——没收口没截断，进程硬杀后头也合法（Python wave 能读）。
+    #[test]
+    fn header_backfills_each_second_even_if_process_dies() {
+        let dir = tmp_dir("touch");
+        let mut lane = AecLane::new("pre");
+        let f = frame(300.0);
+        for i in 0..150u64 {
+            assert!(matches!(lane.write_frame(&dir, "t", &f, i * 10), LaneWrite::Ok));
+        }
+        let path = dir.join("t_pre.wav");
+        assert_eq!(
+            data_len(&path),
+            AEC_DUMP_HEADER_TOUCH_SAMPLES * 2,
+            "第 100 帧（=1 秒）时头已回填，之后没再触发也没关系"
+        );
+        assert_eq!(file_len(&path), 44 + 150 * 160 * 2, "数据一字不少");
+        lane.close("测试收口");
+        assert_eq!(data_len(&path), 150 * 160 * 2, "收口后头=真全量");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 细项④：events 侧车一行一事（mono_ms,event,detail），懒开文件。
+    #[test]
+    fn events_sidecar_appends_lines() {
+        let dir = tmp_dir("events");
+        let lanes = AecDumpLanes {
+            dir: dir.clone(),
+            prefix: "t".into(),
+            t0: std::time::Instant::now(),
+            pre: std::sync::Mutex::new(AecLane::new("pre")),
+            post: std::sync::Mutex::new(AecLane::new("post")),
+            far: std::sync::Mutex::new(AecLane::new("ref")),
+            events: std::sync::Mutex::new(None),
+        };
+        lanes.event("dump_on", "dir=x");
+        lanes.event("align", "barge_in pre=1.0 post=1.0 ref=1.0");
+        let text = std::fs::read_to_string(dir.join("t_events.csv")).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("mono_ms,event,detail"));
+        let first = lines.next().unwrap();
+        assert!(first.ends_with(",dump_on,dir=x"), "got {first}");
+        let second = lines.next().unwrap();
+        assert!(
+            second.ends_with(",align,barge_in pre=1.0 post=1.0 ref=1.0"),
+            "got {second}"
+        );
+        assert!(
+            second.split(',').next().unwrap().parse::<u64>().is_ok(),
+            "mono_ms 列是数字"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// ── 离线复现 harness（小力 2026-12-27，D 阶段基线；只读三路 dump，不改任何线上行为）──
+/// 复刻线上喂法：aec_birth 预喂 30 帧静音（analyze+process 双路）→
+/// 参考帧按对齐偏移到达后 analyze_render_frame → 同帧 pre 走 process_capture_frame。
+/// 参考对齐：pre 时间轴上，ref 第 0 帧出现在 74.979s（互相关实测，含分数样本插值）。
+#[cfg(test)]
+mod offline_baseline_tests {
+    use super::*;
+    use std::f64;
+
+    fn replay_base_offset_s() -> f64 { std::env::var("AEC_REPLAY_BASE_OFFSET_S").ok().and_then(|v| v.parse().ok()).unwrap_or(74.9795) } // ref→pre 对齐偏移（秒，默认老 batch；env 可覆盖）
+
+    fn read_dump(path: &str) -> Vec<f32> {
+        let raw = std::fs::read(path).expect("读 dump wav");
+        raw[44..]
+            .chunks(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect()
+    }
+
+    // 决定性对照：合成回声（无近端）。若这里能深消，harness 喂法没问题，问题在 dump 数据。
+    #[test]
+    #[ignore]
+    fn aec3_real_ref_synth_echo_check() {
+        // 真实 ref 频谱做合成回声：capture = 0.3 * ref(delay 7 frames)
+        let dir = std::env::var("AEC_DUMP_DIR").expect("设 AEC_DUMP_DIR");
+        let stem = std::env::var("AEC_DUMP_STEM").unwrap_or_else(|_| "20261227-101323".into());
+        let refv = read_dump(&format!("{dir}/{stem}_ref.wav"));
+        let n = refv.len() / 160 * 160;
+        let proc = aec_new_processor().expect("aec processor");
+        for _ in 0..30 { let mut r = [0.0f32; 160]; let mut c = [0.0f32; 160]; let _ = proc.analyze_render_frame([&mut r]); let _ = proc.process_capture_frame([&mut c]); }
+        let mut ratio_sum = 0.0f32; let mut segs = 0usize;
+        let f0 = 40usize;
+        let mut f = f0;
+        while (f + 1) * 160 <= n {
+            let a = f * 160; let b = a + 160;
+            let mut r = [0.0f32; 160]; r.copy_from_slice(&refv[a..b]);
+            let mut c = [0.0f32; 160];
+            for t in 0..160 { c[t] = 0.3 * refv[a + t - 7 * 160]; }
+            let _ = proc.analyze_render_frame([&mut r]).expect("render");
+            let _ = proc.process_capture_frame([&mut c]).expect("capture");
+            let pre_rms = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+            let post_rms = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+            if pre_rms > 0.005 { ratio_sum += post_rms / pre_rms; segs += 1; }
+            f += 1;
+        }
+        println!("realref-synth: frames_with_echo={segs} mean post/pre ratio={:.3}", ratio_sum / segs.max(1) as f32);
+        // 细看：前 200 帧逐帧 pre/post RMS + ref RMS；延迟/gain 扫描
+        let g = 0.3f32; let dl = 7usize;
+        let proc2 = aec_new_processor().expect("aec processor 2");
+        for _ in 0..30 { let mut r = [0.0f32; 160]; let mut c = [0.0f32; 160]; let _ = proc2.analyze_render_frame([&mut r]); let _ = proc2.process_capture_frame([&mut c]); }
+        let mut f = 40usize;
+        let mut shown = 0;
+        while (f + 1) * 160 <= n && shown < 200 {
+            let a = f * 160;
+            let mut r = [0.0f32; 160]; r.copy_from_slice(&refv[a..a + 160]);
+            let mut c = [0.0f32; 160];
+            for t in 0..160 { c[t] = g * refv[a + t - dl * 160]; }
+            let rr = { let s: f32 = r.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+            let pre = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+            let _ = proc2.analyze_render_frame([&mut r]).expect("render");
+            let _ = proc2.process_capture_frame([&mut c]).expect("capture");
+            let post = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+            if pre > 0.001 && shown % 10 == 0 { println!("  f={f} ref={rr:.4} pre={pre:.4} post={post:.4}"); }
+            if pre > 0.001 { shown += 1; }
+            f += 1;
+        }
+        for &dl2 in &[0usize, 3, 7, 12] {
+            for &g2 in &[0.004f32, 0.01, 0.05] {
+                let proc3 = aec_new_processor().expect("aec processor 3");
+                for _ in 0..30 { let mut r = [0.0f32; 160]; let mut c = [0.0f32; 160]; let _ = proc3.analyze_render_frame([&mut r]); let _ = proc3.process_capture_frame([&mut c]); }
+                let mut rs = 0.0f32; let mut sg = 0usize;
+                let mut f2 = 60usize;
+                while (f2 + 1) * 160 <= n {
+                    let a = f2 * 160;
+                    let mut r = [0.0f32; 160]; r.copy_from_slice(&refv[a..a + 160]);
+                    let mut c = [0.0f32; 160];
+                    for t in 0..160 { c[t] = g2 * refv[a + t - dl2 * 160]; }
+                    let pre = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+                    let _ = proc3.analyze_render_frame([&mut r]).expect("render");
+                    let _ = proc3.process_capture_frame([&mut c]).expect("capture");
+                    let post = { let s: f32 = c.iter().map(|x| x * x).sum(); (s / 160.0).sqrt() };
+                    if pre > 0.0005 { rs += post / pre; sg += 1; }
+                    f2 += 1;
+                }
+                println!("  sweep dl={dl2} g={g2}: segs={sg} mean_ratio={:.3}", rs / sg.max(1) as f32);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn aec3_offline_baseline_replay() {
+        let dir = std::env::var("AEC_DUMP_DIR").expect("设 AEC_DUMP_DIR 指向三路 dump 目录");
+        let stem = std::env::var("AEC_DUMP_STEM").unwrap_or_else(|_| "20261227-101323".into());
+        let pre = read_dump(&format!("{dir}/{stem}_pre.wav"));
+        let ref16 = read_dump(&format!("{dir}/{stem}_ref.wav"));
+        let post_real = read_dump(&format!("{dir}/{stem}_post.wav"));
+        let frame_len = AEC_FRAME; // 160
+        let n_frames = pre.len() / frame_len;
+        let pace_realtime = std::env::var("AEC_REPLAY_REALTIME_PACE").ok().map(|v| v == "1").unwrap_or(false);
+        let t0 = std::time::Instant::now();
+        let off_samples = replay_base_offset_s() * 16000.0
+            + std::env::var("AEC_REPLAY_REF_DELAY_FRAMES").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) as f64
+                * frame_len as f64;
+
+        let mut proc = aec_new_processor().expect("APM 初始化");
+        // 实验：已知延迟提示（线上 None=盲估计；Some(ms)=模拟 set_stream_delay_ms 每帧提示）
+        if let Ok(ms) = std::env::var("AEC_REPLAY_STREAM_DELAY_MS") {
+            if let Ok(ms) = ms.parse::<u16>() {
+                proc.set_config(webrtc_audio_processing::config::Config {
+                    echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::Full { stream_delay_ms: Some(ms) }),
+                    ..Default::default()
+                });
+                println!("== 已设 stream_delay_ms={ms}");
+            }
+        }
+        let warm_rounds = std::env::var("AEC_REPLAY_WARM_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        // 预热轮：模拟线上处理器在 dump 开始前已有的适应史（整遍静默喂一遍，只改状态不留输出）
+        for _ in 0..warm_rounds {
+            let mut next_ref = 0usize;
+            let mut born = false;
+            for f in 0..n_frames {
+                let cap_t = (f * frame_len) as f64;
+                let avail = if cap_t + frame_len as f64 > off_samples { (((cap_t + frame_len as f64) - off_samples) / 10.0).floor() as usize * frame_len } else { 0 };
+                while next_ref + frame_len <= avail && next_ref + frame_len <= ref16.len() {
+                    if !born {
+                        let zeros = [0.0f32; 160];
+                        for _ in 0..AEC_WARMUP_FRAMES {
+                            let mut r = zeros; let mut c = zeros;
+                            proc.analyze_render_frame([&mut r]).ok(); proc.process_capture_frame([&mut c]).ok();
+                        }
+                        born = true;
+                    }
+                    let mut r = ref16[next_ref..next_ref + frame_len].to_vec();
+                    proc.analyze_render_frame([&mut r]).ok();
+                    next_ref += frame_len;
+                }
+                let mut cap = pre[f * frame_len..(f + 1) * frame_len].to_vec();
+                if born { proc.process_capture_frame([&mut cap]).ok(); }
+            }
+        }
+        let mut born = false;
+        let mut next_ref_sample = 0usize; // ref 已喂到哪个样本（线上游标式，一次一整帧）
+
+        // meta 消费端：AEC_REPLAY_ORDER_FILE 指向 JSON 操作序列 [{"op":"render","samples":160}|{"op":"capture","frame":f},...]
+        // 由离线工具从 _meta.csv/ref_meta.csv 还原真实调用顺序生成；设置后忽略时刻表推 ref，严格按序列喂。
+        let export_path = std::env::var("AEC_REPLAY_EXPORT_CALLS").ok();
+        let order_path = std::env::var("AEC_REPLAY_ORDER_FILE").ok();
+        let order_ops: Option<Vec<(u8, usize)>> = order_path.as_ref().and_then(|p| {
+            let txt = std::fs::read_to_string(p).ok()?;
+            let arr: serde_json::Value = serde_json::from_str(&txt).ok()?;
+            let mut ops = Vec::new();
+            for item in arr.as_array()? {
+                let op = item.get("op")?.as_str()?;
+                match op {
+                    "render" => ops.push((0u8, item.get("samples")?.as_u64()? as usize)),
+                    "capture" => ops.push((1u8, item.get("frame")?.as_u64()? as usize)),
+                    "warmup" => ops.push((2u8, item.get("frames")?.as_u64()? as usize)),
+                    _ => {}
+                }
+            }
+            Some(ops)
+        });
+        if let Some(ops) = &order_ops {
+            println!("== ORDER_FILE 模式：{} 个操作（render/capture 真实交错）", ops.len());
+            let mut out2 = vec![0.0f32; pre.len()];
+            let mut born_o = false;
+            let mut ref_pos = 0usize;
+            let mut n_render = 0usize; let mut n_capture = 0usize;
+            for (op, arg) in ops {
+                match op {
+                    0 => { // render
+                        if ref_pos + frame_len <= ref16.len() {
+                            if !born_o {
+                                let zeros = [0.0f32; 160];
+                                for _ in 0..AEC_WARMUP_FRAMES {
+                                    let mut r = zeros; let mut c = zeros;
+                                    proc.analyze_render_frame([&mut r]).ok(); proc.process_capture_frame([&mut c]).ok();
+                                }
+                                born_o = true;
+                            }
+                            let mut r = ref16[ref_pos..ref_pos + frame_len].to_vec();
+                            proc.analyze_render_frame([&mut r]).ok();
+                            ref_pos += frame_len; n_render += 1;
+                        }
+                    }
+                    2 => { // warmup: arg=帧数, 静音双路预喂（与基线 aec_birth 等价）
+                        let zeros = [0.0f32; 160];
+                        for _ in 0..*arg {
+                            let mut r = zeros; let mut c = zeros;
+                            proc.analyze_render_frame([&mut r]).ok(); proc.process_capture_frame([&mut c]).ok();
+                        }
+                        born_o = true;
+                    }
+                    1 => { // capture: arg=帧号
+                        let f = *arg;
+                        if f * frame_len + frame_len <= pre.len() {
+                            let mut cap = pre[f * frame_len..(f + 1) * frame_len].to_vec();
+                            if born_o { proc.process_capture_frame([&mut cap]).ok(); }
+                            out2[f * frame_len..(f + 1) * frame_len].copy_from_slice(&cap);
+                            n_capture += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            println!("== ORDER_FILE 完成：render {n_render} 帧 capture {n_capture} 帧");
+            let n2 = out2.len().min(post_real.len());
+            let d2: Vec<f64> = (0..n2).map(|i| (out2[i] - post_real[i]) as f64).collect();
+            let rms2 = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len().max(1) as f64).sqrt();
+            println!("ORDER_FILE 全段: rms(post_real)={:.1} rms(replay)={:.1} rms(diff)={:.1}",
+                rms2(&post_real[..n2].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0,
+                rms2(&out2[..n2].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0,
+                rms2(&d2) * 1000.0);
+            std::fs::write("/tmp/aec_replay_order_post.wav", {
+                let mut b = vec![0u8; 44 + n2 * 2];
+                b[0..4].copy_from_slice(b"RIFF");
+                b[4..8].copy_from_slice(&(36 + (n2 * 2) as u32).to_le_bytes());
+                b[8..12].copy_from_slice(b"WAVE");
+                b[12..16].copy_from_slice(b"fmt ");
+                b[16..20].copy_from_slice(&16u32.to_le_bytes());
+                b[20..22].copy_from_slice(&1u16.to_le_bytes());
+                b[22..24].copy_from_slice(&1u16.to_le_bytes());
+                b[24..28].copy_from_slice(&16000u32.to_le_bytes());
+                b[28..32].copy_from_slice(&32000u32.to_le_bytes());
+                b[32..34].copy_from_slice(&2u16.to_le_bytes());
+                b[34..36].copy_from_slice(&16u16.to_le_bytes());
+                b[36..40].copy_from_slice(b"data");
+                b[40..44].copy_from_slice(&((n2 * 2) as u32).to_le_bytes());
+                for k in 0..n2 { let v = (out2[k].clamp(-1.0, 1.0) * 32767.0) as i16; let p = 44 + k * 2; b[p..p + 2].copy_from_slice(&v.to_le_bytes()); }
+                b
+            }).ok();
+            println!("ORDER_FILE 重放已写 /tmp/aec_replay_order_post.wav；主循环跳过");
+            return;
+        }
+
+        let mut out = vec![0.0f32; pre.len()];
+        let mut trace: Vec<(u8, usize)> = Vec::new(); // (0=render,1=capture,2=warmup) 实际 AEC 调用边界记录
+        for f in 0..n_frames {
+            let cap_t = (f * frame_len) as f64;
+            // 这一刻 render 线程已能喂出的参考帧数（按对齐时刻表）
+            let avail_ref_samples = if cap_t + frame_len as f64 > off_samples {
+                (((cap_t + frame_len as f64) - off_samples) / 10.0).floor() as usize
+                    * frame_len
+            } else {
+                0
+            };
+            while next_ref_sample + frame_len <= avail_ref_samples && next_ref_sample + frame_len <= ref16.len() {
+                if !born {
+                    // aec_birth：30 帧静音 analyze+process 双路预喂
+                    let zeros = [0.0f32; 160];
+                    for _ in 0..AEC_WARMUP_FRAMES {
+                        let mut r = zeros;
+                        let mut c = zeros;
+                        proc.analyze_render_frame([&mut r]).expect("预热 analyze");
+                        proc.process_capture_frame([&mut c]).expect("预热 process");
+                    }
+                    born = true;
+                    trace.push((2, AEC_WARMUP_FRAMES));
+                }
+                let mut r = ref16[next_ref_sample..next_ref_sample + frame_len].to_vec();
+                proc.analyze_render_frame([&mut r]).expect("analyze");
+                trace.push((0, next_ref_sample));
+                next_ref_sample += frame_len;
+            }
+            if pace_realtime {
+                let ahead_ms = t0.elapsed().as_millis() as i64 - ((f * 10) as i64);
+                if ahead_ms < 0 { std::thread::sleep(std::time::Duration::from_millis((-ahead_ms) as u64)); }
+            }
+            let mut cap = pre[f * frame_len..(f + 1) * frame_len].to_vec();
+            // AEC_REPLAY_REBIRTH_FRAMES：到帧位时丢弃 proc 按 aec_birth 重建（默认关，不设 env 行为不变）
+            if let Ok(rf) = std::env::var("AEC_REPLAY_REBIRTH_FRAMES") {
+                let pts: Vec<usize> = rf.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).collect();
+                if pts.contains(&f) {
+                    proc = aec_new_processor().expect("APM 重建");
+                    if let Ok(ms) = std::env::var("AEC_REPLAY_STREAM_DELAY_MS") {
+                        if let Ok(ms) = ms.parse::<u16>() {
+                            proc.set_config(webrtc_audio_processing::config::Config {
+                                echo_canceller: Some(webrtc_audio_processing::config::EchoCanceller::Full { stream_delay_ms: Some(ms) }),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    let zeros = [0.0f32; 160];
+                    for _ in 0..AEC_WARMUP_FRAMES {
+                        let mut r = zeros; let mut c = zeros;
+                        proc.analyze_render_frame([&mut r]).ok();
+                        proc.process_capture_frame([&mut c]).ok();
+                    }
+                    println!("== rebirth @ frame {f} ({}s)", f as f64 * 0.01);
+                }
+            }
+            if born {
+                proc.process_capture_frame([&mut cap]).expect("process");
+            } // 没消回声器（前 75s 无参考）= 透传，与线上一致
+            trace.push((1, f)); // born 前也记录（透传帧），保证 ORDER 重放覆盖完整
+            out[f * frame_len..(f + 1) * frame_len].copy_from_slice(&cap);
+        }
+
+        // 全段 + barge-in 段 + 空隙段误差
+        let n = out.len().min(post_real.len());
+        let rms = |x: &[f64]| (x.iter().map(|v| (v * v)).sum::<f64>() / x.len().max(1) as f64).sqrt();
+        let d: Vec<f64> = (0..n).map(|i| (out[i] - post_real[i]) as f64).collect();
+        println!("全段: rms(post_real)={:.1} rms(replay)={:.1} rms(diff)={:.1}", rms(&post_real[..n].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0, rms(&out[..n].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0, rms(&d[..n]) * 1000.0);
+        let seg = |a: f64, b: f64| {
+            let i = (a * 16000.0) as usize; let j = (b * 16000.0) as usize;
+            let d2: Vec<f64> = (i..j.min(n)).map(|k| (out[k] - post_real[k]) as f64).collect();
+            println!("  [{a:.1}s,{b:.1}s] rms real={:.1} replay={:.1} diff={:.1} corr(ratio)={:.3}",
+                rms(&post_real[i..j.min(n)].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0, rms(&out[i..j.min(n)].iter().map(|v| *v as f64).collect::<Vec<_>>()) * 1000.0, rms(&d2) * 1000.0,
+                { let pr = rms(&post_real[i..j.min(n)].iter().map(|v| *v as f64).collect::<Vec<_>>()); let rp = rms(&out[i..j.min(n)].iter().map(|v| *v as f64).collect::<Vec<_>>()); if pr > 0.0 { rp / pr } else { 0.0 } });
+        };
+        seg(89.5, 91.5);   // barge_in 1
+        seg(121.3, 123.3); // barge_in 2
+        seg(96.0, 98.0);   // 空隙说话 1
+        seg(137.0, 138.5); // 空隙说话 2
+        seg(80.0, 89.0);   // 纯播放段 1（ref 有、无人声）
+        seg(100.0, 120.0); // 纯播放段 2
+        seg(126.0, 136.0); // 纯播放段 3
+        seg(144.0, 150.0); // 纯播放段 4
+        // 每秒粒度 CSV：t, rms(pre), rms(real), rms(replay)
+        let mut csv = String::from("t,rms_pre,rms_real,rms_replay\n");
+        let sec = 16000usize;
+        let pre_f: Vec<f64> = pre.iter().map(|v| *v as f64).collect();
+        let real_f: Vec<f64> = post_real.iter().map(|v| *v as f64).collect();
+        let out_f: Vec<f64> = out.iter().map(|v| *v as f64).collect();
+        for t in 0..(n / sec) {
+            let i = t * sec; let j = i + sec;
+            let r = |x: &Vec<f64>| (x[i..j].iter().map(|v| v * v).sum::<f64>() / (j - i) as f64).sqrt();
+            csv.push_str(&format!("{},{:.1},{:.1},{:.1}\n", t, r(&pre_f), r(&real_f), r(&out_f)));
+        }
+        std::fs::write("/tmp/aec_replay_persec.csv", &csv).ok();
+        std::fs::write("/tmp/aec_replay_post.wav", {
+            let mut b = vec![0u8; 44 + n * 2];
+            b[0..4].copy_from_slice(b"RIFF");
+            b[4..8].copy_from_slice(&(36 + (n * 2) as u32).to_le_bytes());
+            b[8..12].copy_from_slice(b"WAVE");
+            b[12..16].copy_from_slice(b"fmt ");
+            b[16..20].copy_from_slice(&16u32.to_le_bytes());
+            b[20..22].copy_from_slice(&1u16.to_le_bytes());
+            b[22..24].copy_from_slice(&1u16.to_le_bytes());
+            b[24..28].copy_from_slice(&16000u32.to_le_bytes());
+            b[28..32].copy_from_slice(&32000u32.to_le_bytes());
+            b[32..34].copy_from_slice(&2u16.to_le_bytes());
+            b[34..36].copy_from_slice(&16u16.to_le_bytes());
+            b[36..40].copy_from_slice(b"data");
+            b[40..44].copy_from_slice(&((n * 2) as u32).to_le_bytes());
+            for k in 0..n { let v = (out[k].clamp(-1.0, 1.0) * 32767.0) as i16; let p = 44 + k * 2; b[p..p + 2].copy_from_slice(&v.to_le_bytes()); }
+            b
+        }).ok();
+        println!("重放 post 已写 /tmp/aec_replay_post.wav");
+
+        if let Some(ep) = &export_path {
+            let arr: Vec<serde_json::Value> = trace.iter().map(|(op, arg)| match op {
+                0 => serde_json::json!({"op":"render","samples":arg}),
+                1 => serde_json::json!({"op":"capture","frame":arg}),
+                _ => serde_json::json!({"op":"warmup","frames":arg}),
+            }).collect();
+            std::fs::write(ep, serde_json::to_string(&arr).unwrap()).ok();
+            let n_r = trace.iter().filter(|(o,_)| *o==0).count();
+            let n_c = trace.iter().filter(|(o,_)| *o==1).count();
+            let n_w = trace.iter().filter(|(o,_)| *o==2).map(|(_,a)| *a).sum::<usize>();
+            println!("== 调用边界已导出 {}: render {} capture {} warmup {} 共 {} 条", ep, n_r, n_c, n_w, trace.len());
+        }
+
+        // 实验 PASS2：同一处理器不重置，整段再喂一遍——区分「慢收敛」vs「永不收敛」
+        if std::env::var("AEC_REPLAY_PASS2").is_ok() {
+            println!("== PASS2：同一处理器，不重置，整段重喂");
+            let mut out2 = vec![0.0f32; pre.len()];
+            let mut born = false;
+            let mut next_ref_sample = 0usize;
+            for f in 0..n_frames {
+                let cap_t = (f * frame_len) as f64;
+                if !born && cap_t + frame_len as f64 > off_samples {
+                    let zeros = [0.0f32; 160];
+                    for _ in 0..AEC_WARMUP_FRAMES {
+                        let mut r = zeros; let mut c = zeros;
+                        proc.analyze_render_frame([&mut r]).ok();
+                        proc.process_capture_frame([&mut c]).ok();
+                    }
+                    born = true;
+                }
+                let avail_ref_samples = if cap_t + frame_len as f64 > off_samples { (((cap_t + frame_len as f64) - off_samples) / 10.0).floor() as usize * frame_len } else { 0 };
+                while next_ref_sample + frame_len <= avail_ref_samples && next_ref_sample + frame_len <= ref16.len() {
+                    let mut r = ref16[next_ref_sample..next_ref_sample + frame_len].to_vec();
+                    proc.analyze_render_frame([&mut r]).ok();
+                    next_ref_sample += frame_len;
+                }
+                let mut cap = pre[f * frame_len..(f + 1) * frame_len].to_vec();
+                if born { proc.process_capture_frame([&mut cap]).ok(); }
+                out2[f * frame_len..(f + 1) * frame_len].copy_from_slice(&cap);
+            }
+            let rms = |x: &[f64]| (x.iter().map(|v| (v * v)).sum::<f64>() / x.len().max(1) as f64).sqrt();
+            let to_f = |v: &Vec<f32>| v.iter().map(|x| *x as f64).collect::<Vec<f64>>();
+            let n = out2.len().min(post_real.len());
+            let (a, b) = (to_f(&post_real), to_f(&out2));
+            println!("PASS2 全段: rms(post_real)={:.1} rms(replay)={:.1}", rms(&a[..n]) * 1000.0, rms(&b[..n]) * 1000.0);
+            let seg = |label: &str, x: f64, y: f64| {
+                let i = (x * 16000.0) as usize; let j = (y * 16000.0) as usize;
+                println!("  PASS2 [{label}] [{x:.1},{y:.1}] real={:.1} replay={:.1} ratio={:.3}",
+                    rms(&a[i..j]) * 1000.0, rms(&b[i..j]) * 1000.0, if rms(&a[i..j]) > 0.0 { rms(&b[i..j]) / rms(&a[i..j]) } else { 0.0 });
+            };
+            seg("纯播1", 80.0, 89.0); seg("纯播2", 100.0, 120.0); seg("纯播3", 126.0, 136.0); seg("纯播4", 144.0, 150.0);
+            seg("空隙1", 96.0, 98.0); seg("空隙2", 137.0, 138.5); seg("插话1", 89.5, 91.5); seg("插话2", 121.3, 123.3);
+        }
     }
 }

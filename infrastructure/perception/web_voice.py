@@ -50,7 +50,9 @@ from typing import Any, Callable
 
 from infrastructure.perception.config import PerceptionConfig
 from infrastructure.perception.voice import core as voice_core
-from infrastructure.perception.voice import keywords, ns, rest_mode, silent, transcript
+from infrastructure.perception.voice import (
+    keywords, ns, rest_mode, silent, transcript, unanswered,
+)
 from infrastructure.perception.voice import settings as voice_settings
 from infrastructure.perception.voice import stream as voice_stream
 from infrastructure.perception.voice.gates import deliver
@@ -208,6 +210,7 @@ class WebVoiceSession:
     _rest_persist: bool | None = None       # 选定的闲置档：True=待机 / False=聆听；None=未加载
     _rest_selected_at = 0.0                 # 聆听被选定的时刻（自动降待机的计时起点）
     _utt_times: deque[float] | None = None  # 转写成句的时刻（只留最近一个降档窗口）
+    _unanswered: unanswered.Streak | None = None  # 未回复连击（None=未经 __init__ 的测试替身，不计数）
     # 影子对账（B1 播放对账 + B3 判定门分歧账；临时，B6 随旧核心删除）
 
     # 语音模式文案（payload.notes 的 mode 段→提示层，2026-10-29 挂机收音）
@@ -269,6 +272,10 @@ class WebVoiceSession:
         self._agent_recent_text = ""
         self._user_interrupted = False
         self._low_coverage_streak = 0
+        # 播放响度遥测（回声门，2026-12-25 施工单）：前端上行 playback_level 的
+        # 滚动窗 (ts, rms_dbfs, playing, muted)——能量门放宽的原料，见
+        # _effective_gate_db。只攒证据不做判决。
+        self._pb_level: deque[tuple[float, float, bool, bool]] = deque()
         # 语末聚合（2026-10-28 连续说话被劈成两条的修复）：成句先扣住，
         # hold 窗口内用户继续出字（新 partial/新句）就继续合并，真正停顿
         # 才把累积的句子合成一条消息注入——模型拿到的一定是完整一段话。
@@ -300,6 +307,11 @@ class WebVoiceSession:
         # 本轮对话起点（状态机字段）：静默→对话唯一转移点 end_silent_period
         # 刷新，开局即对话=纪元。自动静默看门狗只读它，不关心是哪条路进的
         self._dialogue_entered_at = self._voice_epoch_at
+        # 未回复连击（2026-12-26 zhp）：对话档里连续多少条语音事件本端没回。
+        # 一个会话一份（=按实例）。别的线程也会来清这笔账（出站回流走 master 的
+        # HTTP 处理线程），单独一把叶子锁，不跟 _lock 沾边。
+        self._unanswered = unanswered.Streak()
+        self._unanswered_lock = threading.Lock()
         self.asr_idle_s = 1.5             # 转写流静默超此值 → 立即出队送模型（最高优先级判据）
         # 分段投递（2026-11-01）：长叙述不等终断，积压够长遇自然停顿先送一段
         self._pending_speaker: str | None = None  # 当前队列归属的说话人（声纹 id；None=空）
@@ -466,6 +478,10 @@ class WebVoiceSession:
         # ASR 从句首听到句尾，专名不再丢头字。
         self._preroll = bytearray()
         self._gate_open = False
+        # 当前云流已拿到的最新环字节位（环绝对坐标，活喂/门开补喂/重开回放/
+        # 就地回放都推进；摘流换流置 None）。门开瞬间用它算「门关窗被按住的
+        # 跨度」起点——那段音频没进过这条流，补喂不会双送（2026-12-26 掐头根修）。
+        self._stream_fed_hi_abs: int | None = None
         # 抢话抑制（2026-11-09 zhp 需求1+2 定稿）：用户说话中 agent TTS 一律
         # 不出声（文字产出不受限），被扣段文本记账、随下一条用户话提交带出。
         self._vad_is_user: bool | None = None   # 最近 VAD 人声帧的声纹判定缓存（True/False/None=判不了）
@@ -529,6 +545,7 @@ class WebVoiceSession:
         except ValueError:
             self._tts_hold_cap_s = voice_settings.TTS_HOLD_CAP_S_DEFAULT
         self._playback_stopped_at: tuple[int, str, float] | None = None   # 壳回报的打断位置
+        self._playback_stopped_seq_seen: int | None = None   # 已入账的打断段号（同号幂等闸，2026-12-25）
         self._last_submit_ts = 0.0   # 最近一次用户话提交时刻
         # 旧回复作废水位（2026-11-09 zhp"整段未播"根修）：armed（回复开始生成）
         # 早于它的回复=旧尾巴，作废。分界=**用户本轮开口时刻**而非提交时刻——
@@ -1516,7 +1533,14 @@ class WebVoiceSession:
         if self._core is None:
             return None
         if reply_ts and reply_ts < self._void_reply_ts:
-            # 被作废的回复尾巴（打断 / 让位之后才合成完的段）
+            # 被作废的回复尾巴（打断 / 让位之后才合成完的段）。逐 seq 打出
+            # reply_ts 与作废水位（2026-12-27 证据链补齐：与 voice_output 的
+            # armed 行、TTS stream blocked 行、held drop 行同字段对账——此前
+            # floor 出口只记 seq+text，armed 到底断没断只能靠推断）
+            logger.info(
+                "web tts stale-reply verdict seq=%s reply_ts=%.2f < void=%.2f",
+                seq, reply_ts, self._void_reply_ts,
+            )
             self._yield_tts(text, "stale reply tail", seq)
             return False
         decision = self._core_event("speak_decision")
@@ -1676,11 +1700,22 @@ class WebVoiceSession:
         2026-11-09 zhp"打断位置事件注入"：agent 收到打断信号但不知道外面
         播到哪个字——壳在 play_interrupt 时上行 playback_stopped_at，此处
         记账，提交点（_flush_pending）附进 extra_payload。
+
+        2026-12-25 幂等：同一段号只记一次。壳端视频背景音会连发 stop_tts
+        （空打断，见壳 play_interrupt 空槽判据），旧段号被反复冒充上行——
+        每条都把「他说完了」锚往后推，自动静默 90s 永远凑不满（21:44-21:51
+        三十多条 seq=68 实锤）。段号全局单调递增（voice_output._next_seq，
+        续播/重合成也发新段号），同号重复上行必然是壳的旧账，不是第二次真
+        打断——直接丢弃，不刷日志、不推锚。
         """
         try:
-            self._playback_stopped_at = (int(seq), text[:80], time.time())
+            seq = int(seq)
         except (TypeError, ValueError):
-            self._playback_stopped_at = (-1, text[:80], time.time())
+            seq = -1
+        if seq == getattr(self, "_playback_stopped_seq_seen", None):
+            return
+        self._playback_stopped_seq_seen = seq
+        self._playback_stopped_at = (seq, text[:80], time.time())
         self.note_agent_voice_play_end(time.time())   # 「他说完了」真时刻=被打断（壳上行，2026-11-11 zhp）
         logger.info("打断位置入账 seq=%s %r", self._playback_stopped_at[0],
                     self._playback_stopped_at[1][:20])
@@ -2115,6 +2150,18 @@ class WebVoiceSession:
         if keyword:
             self._kws_on_hit(keyword, len(pcm))
 
+    @staticmethod
+    def _playback_loudness_gate_on() -> bool:
+        """播放响度感知门控（回声门，2026-12-25 施工单）开不开：on=能量门阈值
+        跟着前端回报的实际播出电平放宽（只许更低不许更高，带下限 clamp）；
+        off=原样用基础线（一键回退，浩普拍板直接启用不留 shadow 档）。env
+        ASR_PLAYBACK_LOUDNESS_GATE 覆盖，非法值归缺省。"""
+        v = (os.getenv("ASR_PLAYBACK_LOUDNESS_GATE")
+             or voice_settings.PLAYBACK_LOUDNESS_GATE).strip().lower()
+        if v not in voice_settings.PLAYBACK_LOUDNESS_GATE_MODES:
+            v = voice_settings.PLAYBACK_LOUDNESS_GATE
+        return v == "on"
+
     def _kws_on_hit(self, keyword: str, cur_len: int = 0) -> None:
         """待机关键词命中。核对档关着（旧行为）＝命中即唤醒（zhp 12-11：命中后
         不做二次确认）。
@@ -2197,6 +2244,9 @@ class WebVoiceSession:
                     # 路同款防双喂）。
                     self._preroll.clear()
                     self._closed_onset_ring_pos = None
+                    # 就地回放喂到触发帧之前（2026-12-26）：已喂水位跟上，
+                    # 门开补喂才不会把刚喂过的回看段再送一遍
+                    self._stream_fed_hi_abs = self._pcm_dropped + end_b
                     return
         self._kick_reopen()
 
@@ -2981,7 +3031,10 @@ class WebVoiceSession:
                     # 停嘴就在后台把「这段话是谁说的」先算出来（提声纹 60~120ms，
                     # 算在 0.5s 等待里）——草稿路投出时直接用，见 _tag_pending_for_flush。
                     self._pre_tag_speaker()
-            allows = vad_speech or (time.time() - self._last_vad_speech_at < voice_settings.SPEAK_HOLD_S)
+            allows = (
+                vad_speech
+                or (time.time() - self._last_vad_speech_at < voice_settings.SPEAK_HOLD_S)
+            )
             if allows:
                 # 唤醒分流门（2026-12-03）：睡着期糊声不上云，见 _wake_gate_permits
                 allows = self._wake_gate_permits(pcm, vad_speech)
@@ -2996,7 +3049,7 @@ class WebVoiceSession:
             # 断流态）就地请求重开，就绪前的帧继续攒（重开线程就绪后一次性补喂）
             if not self._gate_open:
                 self._gate_open = True
-                self._gate_opened()
+                self._gate_opened(pcm)
             # 声学静默计时锚点（2026-11-05 zhp 终断语义）：终断从"用户说完
             # 最后"起算——刷新权只给真实人声证据（VAD 人声帧 / 能量真过门，
             # 各自在上方与 _energy_gate_allows 内刷新）。锚点此前挂在门开
@@ -3022,6 +3075,7 @@ class WebVoiceSession:
                         _live_abs = self._pcm_dropped + len(self._pcm_ring) - len(pcm)
                         self._note_stream_zero(_live_abs)
                         self._stream.feed(pcm, **_ring_kw(self._stream, _live_abs))
+                        self._stream_fed_hi_abs = _live_abs + len(pcm)
                     else:
                         self._preroll_extend(pcm)
             else:
@@ -3055,8 +3109,12 @@ class WebVoiceSession:
         着的 _note_stream_zero 同一个算式。"""
         return self._pcm_dropped + len(self._pcm_ring) - len(self._preroll)
 
-    def _gate_opened(self) -> None:
-        """门开瞬间：补喂预滚；云端流缺位则按需重开（异步，不堵事件循环）。"""
+    def _gate_opened(self, pcm: bytes = b"") -> None:
+        """门开瞬间：补喂预滚；云端流缺位则按需重开（异步，不堵事件循环）。
+
+        ``pcm``=触发门开的那一帧：它此刻已入环、还没进预滚（预滚只含门关期
+        的旧帧），随后走活喂——补喂跨度必须止于它之前，否则同一帧双送。
+        """
         if not self._cloud_lazy:
             if self._preroll:
                 with self._stream_lock:
@@ -3069,15 +3127,74 @@ class WebVoiceSession:
         if self._stream is None:
             self._kick_reopen()   # preroll 留存——重开线程就绪后一次性补喂
             return
-        if self._preroll:
-            with self._stream_lock:
-                if self._stream is None:
-                    self._kick_reopen()   # 恰逢关流：转补开（preroll 留存）
-                else:
-                    self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
-                    _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
-                    self.debug_log("preroll_fed", bytes=len(self._preroll))
-                    self._preroll.clear()
+        with self._stream_lock:
+            if self._stream is None:
+                self._kick_reopen()   # 恰逢关流：转补开（preroll 留存）
+                return
+            # ── 门关窗环账补喂（2026-12-26 浩普「打断光掐头」根修）────────
+            # 门关窗 >400ms 预滚容量时（播报期声学门按住插话句头是常态），句头
+            # 早已被预滚容量滚掉，而音频还在 120s 环里。按「当前流已拿到的最新
+            # 环字节位」(_stream_fed_hi_abs) 把被按住的跨度从环账一次补喂——
+            # 那段音频没进过这条流，补喂零双送。跨度以内含预滚内容，清掉不双喂。
+            _end_abs = self._pcm_dropped + len(self._pcm_ring) - len(pcm)
+            _start_abs = self._gate_gap_start(_end_abs)
+            _fed = False
+            if _start_abs is not None and _start_abs < _end_abs:
+                # 切片止于 _end_abs（触发帧的环内起点）：触发帧本身随后走活喂，
+                # 带上它=同一帧双送（2026-12-26 探针实锤过）
+                _data = bytes(
+                    self._pcm_ring[_start_abs - self._pcm_dropped:
+                                   _end_abs - self._pcm_dropped]
+                )
+                self._note_stream_zero(_start_abs)
+                _feed_replay(self._stream, _data, ring_abs=_start_abs)
+                self.debug_log("gate_gap_backfilled",
+                               bytes=len(_data), start_abs=_start_abs)
+                _fed = True
+            elif self._preroll:
+                # 门关窗 ≤ 预滚容量（或补喂关）：老路，预滚补喂
+                self._note_stream_zero(self._pcm_dropped + len(self._pcm_ring) - len(self._preroll))
+                _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
+                self.debug_log("preroll_fed", bytes=len(self._preroll))
+                _fed = True
+            self._preroll.clear()
+            if _fed:
+                # 预滚尾=当前帧的环内起点（触发帧不走补喂，随后活喂）——两条
+                # 路喂到的末位相同
+                self._stream_fed_hi_abs = _end_abs
+
+    def _gate_gap_start(self, end_abs: int) -> int | None:
+        """门开补喂的跨度起点（环绝对位）；None=没有要补的跨度。
+
+        起点=「当前云流已拿到的最新环字节位」(_stream_fed_hi_abs)：之后到
+        end_abs 之间的帧全被门按住、没进过这条流。三重界：
+          上限 GATE_BACKFILL_B（门关窗可能几分钟长，全补=静音灌回去白烧计费）；
+          已消费水位（保险：跨重开的旧窗不重灌已转写内容，与回放入口同纪律）；
+          环淘汰线（跨度早被 120s 环滚掉时只补环里还在的部分）。
+        水位未知（None，流从未喂过）=没有已知已喂位，无从定跨度 → 不补
+        （老路：预滚照喂）。
+        """
+        cap = self._gate_backfill_cap()
+        hi = self._stream_fed_hi_abs
+        if cap <= 0 or hi is None or end_abs <= hi:
+            return None
+        start = max(hi, end_abs - cap, self._consumed_abs_hi,
+                    self._pcm_dropped)
+        return start if start < end_abs else None
+
+    def _gate_backfill_cap(self) -> int:
+        """门关窗补喂上限（字节）：voice_settings.GATE_BACKFILL_B，env
+        ASR_GATE_BACKFILL_B 覆盖（0=关，回旧行为）；非法值归缺省。"""
+        raw = (os.getenv("ASR_GATE_BACKFILL_B") or "").strip()
+        if raw:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                pass
+        try:
+            return max(0, int(voice_settings.GATE_BACKFILL_B))
+        except (TypeError, ValueError):
+            return 0
 
     def _keep_open_in_dialog(self) -> bool:
         """对话档要不要因静默关云流（2026-12-11 zhp 拍板：不关，见
@@ -3281,6 +3398,13 @@ class WebVoiceSession:
                     if self._preroll:
                         _feed_replay(self._stream, bytes(self._preroll), ring_abs=self._preroll_abs())
                         self._preroll.clear()
+                    # 已喂水位随新连接重记（2026-12-26 门关窗补喂的基准）：回放+
+                    # 排水喂到环尾；什么都没喂（无锚无预滚）=流还没拿到任何环
+                    # 字节，水位留 None——首个活喂帧再记
+                    self._stream_fed_hi_abs = (
+                        self._pcm_dropped + len(self._pcm_ring)
+                        if zero_abs is not None else None
+                    )
             if orphan is not None:
                 orphan.finish()
         finally:
@@ -3296,6 +3420,7 @@ class WebVoiceSession:
         try:
             with self._stream_lock:
                 stream, self._stream = self._stream, None
+                self._stream_fed_hi_abs = None   # 换流：旧连接的已喂水位作废
             if stream is not None:
                 stream.finish()   # 主动 finish（不是饿死等 45000081），干净收尾
                 self.debug_log("stream_idle_closed")
@@ -3312,6 +3437,7 @@ class WebVoiceSession:
         """
         with self._stream_lock:
             stream, self._stream = self._stream, None
+            self._stream_fed_hi_abs = None   # 换流：旧连接的已喂水位作废（重开回放重记）
         if stream is None:
             return
         self._note_retire_anchor()
@@ -3339,8 +3465,66 @@ class WebVoiceSession:
         except Exception:
             logger.debug("dead stream finish failed", exc_info=True)
 
+    def note_playback_level(self, rms_dbfs: float, *, playing: bool,
+                            muted: bool) -> None:
+        """前端遥测收口（voice_ws_routes 上行 playback_level，约 150ms 一条）：
+        实际播出的数字电平入滚动窗。只攒证据不做判决——放宽量在
+        _effective_gate_db 里按窗算。窗长 PLAYBACK_LEVEL_WINDOW_S，旧样本随手
+        裁掉；坏值（NaN/inf，dbfs 不可能出 ±1000 外）整条丢弃不进窗。"""
+        try:
+            v = float(rms_dbfs)
+        except (TypeError, ValueError):
+            return
+        if not -1000.0 < v < 1000.0:   # NaN 比较为 False，±inf 也落不进
+            return
+        now = time.time()
+        self._pb_level.append((now, v, bool(playing), bool(muted)))
+        keep = now - voice_settings.PLAYBACK_LEVEL_WINDOW_S
+        while self._pb_level and self._pb_level[0][0] < keep:
+            self._pb_level.popleft()
+
+    def _effective_gate_db(self) -> float:
+        """能量门当前生效阈值：基础线（sens_energy_gate_db，缺省 -45）只随播出
+        响度往下放宽，永不上调。
+
+        公式：播出比参考电平（PLAYBACK_LEVEL_REF_DBFS，env
+        ASR_PLAYBACK_LEVEL_REF_DBFS）轻 X dB → 阈值降 X dB（残余回声近似等量
+        变轻，压着的余量还给真人的人声），最多降 MAX_RELAX_DB，且不低于
+        FLOOR_DBFS（别掉到噪声底以下）。门控开着但没有可信遥测——没收到
+        playback_level / 样本过期 / 停播（playing=false）/ 静音（muted=true）
+        ——原样返回基础线=老行为，绝不放开成 -inf。播出电平取窗内可样本的
+        RMS 最大值：说话间隙的瞬时低电平不松门，音量真正调小才松。
+        """
+        base = float(self._sens.get("energy_gate_db", -45.0))
+        if base <= -69.0:
+            return base   # 门本来就关着，无处放宽
+        if not self._playback_loudness_gate_on():
+            return base
+        now = time.time()
+        keep = now - voice_settings.PLAYBACK_LEVEL_WINDOW_S
+        while self._pb_level and self._pb_level[0][0] < keep:
+            self._pb_level.popleft()
+        live = [s for s in self._pb_level if s[2] and not s[3]]
+        if not live:
+            return base
+        try:
+            ref = float(os.getenv("ASR_PLAYBACK_LEVEL_REF_DBFS")
+                        or voice_settings.PLAYBACK_LEVEL_REF_DBFS)
+            relax = float(os.getenv("ASR_PLAYBACK_LEVEL_MAX_RELAX_DB")
+                          or voice_settings.PLAYBACK_LEVEL_MAX_RELAX_DB)
+            floor_db = float(os.getenv("ASR_PLAYBACK_LEVEL_FLOOR_DBFS")
+                             or voice_settings.PLAYBACK_LEVEL_FLOOR_DBFS)
+        except Exception:
+            ref = voice_settings.PLAYBACK_LEVEL_REF_DBFS
+            relax = voice_settings.PLAYBACK_LEVEL_MAX_RELAX_DB
+            floor_db = voice_settings.PLAYBACK_LEVEL_FLOOR_DBFS
+        delta = min(max(ref - max(s[1] for s in live), 0.0), max(0.0, relax))
+        # FLOOR clamp 不得把阈值抬回基础线以上（自定义基础线本就低于 FLOOR 时
+        # 只认基础线）——「只许更低，永不上调」是硬口径。
+        return max(base - delta, min(floor_db, base))
+
     def _energy_gate_allows(self, pcm: bytes) -> bool:
-        gate_db = float(self._sens.get("energy_gate_db", -45.0))
+        gate_db = self._effective_gate_db()
         if gate_db <= -69.0:
             return True  # 门控关闭
         db = voice_stream.frame_dbfs(pcm)
@@ -3374,7 +3558,7 @@ class WebVoiceSession:
             st = None
         if not vad_speech or not in_win:
             return vad_speech
-        gate_db = float(self._sens.get("energy_gate_db", -45.0))
+        gate_db = self._effective_gate_db()   # 随播出响度放宽（回声门，只降不升）
         if gate_db <= -69.0:
             # 能量线关着=第二票无从量：不拦，留一句话说明这一档为什么没动静
             self._playback_energy_close()
@@ -4011,6 +4195,25 @@ class WebVoiceSession:
             return tuple(str(w).strip() for w in configured if str(w).strip())
         return keywords.INTERRUPT_WORDS
 
+    def _cut_playback_now(self, reason: str, partial: str = "") -> None:
+        """播报期即时停嘴快路（显式喊停词 / 播报期 KWS 命中共用）：置打断
+        闩 + 取消恢复预约 + 停播 + 收声闸 + 页面 stop_command 版 barge_in
+        （页面侧同刻清队）。显式意图=绝不续播，不预约假打断恢复；停播失败
+        不拦日志与推送（没在播时停也是无害 no-op）。"""
+        self._user_interrupted = True
+        self._cancel_recovery()  # 显式喊停 = 真人意图，绝不续播
+        try:
+            from infrastructure.perception.voice_output import (
+                arm_cut_signal, stop_playback,
+            )
+
+            stop_playback(instance_id=self.instance_id)
+            arm_cut_signal(self.instance_id)   # 收声闸：喊停后别再生成
+        except Exception:
+            pass
+        logger.info("%s", reason)
+        self._push({"type": "barge_in", "partial": partial, "stop_command": True})
+
     def _maybe_barge_in(self, partial: str) -> None:
         """播报中检测真人打断：partial 与正在播的文案对不上 → 停 TTS。
 
@@ -4023,19 +4226,9 @@ class WebVoiceSession:
         clean = (partial or "").strip()
         # 喊停快路：显式中止指令零门槛（不要求标记活跃——没在播时停也是无害 no-op）
         if keywords.is_stop_command(clean):
-            self._user_interrupted = True
-            self._cancel_recovery()  # 显式喊停 = 真人意图，绝不续播
-            try:
-                from infrastructure.perception.voice_output import (
-                    arm_cut_signal, stop_playback,
-                )
-
-                stop_playback(instance_id=self.instance_id)
-                arm_cut_signal(self.instance_id)   # 收声闸：喊停后别再生成
-            except Exception:
-                pass
-            logger.info("web-voice STOP-COMMAND: %r → immediate stop", clean[:20])
-            self._push({"type": "barge_in", "partial": clean, "stop_command": True})
+            self._cut_playback_now(
+                "web-voice STOP-COMMAND: %r → immediate stop" % clean[:20],
+                partial=clean)
             return
         if not self.barge_in_enabled or self._user_interrupted:
             return
@@ -4723,6 +4916,32 @@ class WebVoiceSession:
                 prev, raise_ts, sid,
             )
 
+    def _confirm_void_watermark_on_sentence(self, text: str, *, source: str,
+                                            queue_took: bool) -> None:
+        """确认句抬水位的语句归属门（2026-12-27 f9c4e6a3「seq55-58 整轮误杀」）。
+
+        已投递旧句的迟到 definite（队列预演不收：重发/迟到/已投区间重叠/
+        活动句已完整投过/已投前缀改写——queue/shadow 档下不收=归属旧句）
+        不抬水位：它的开口时刻早已随提交封口清零（_flush_pending），落进
+        _confirm_void_watermark 的 now 回退会把水位抬到「现在」，越过其后
+        armed 的新回复，整条判旧尾巴（10:37/10:38 两轮同形：armed 后 ~0.5s
+        迟到 definite 到，seq 55-58 全灭）。真新句区间身份不同、队列照收，
+        照旧抬；真打断仍由打断门/deliver-stop 在判决时刻自己抬，不经此路。
+        raw 档（本地/交棒无队列账本）不判归属，行为同旧。
+
+        归属只禁「再抬一次」：不碰既有水位、不改任何 reply_ts——stale 裁决
+        三个出口（floor/held/legacy）读的仍是同一份 _void_reply_ts。
+        """
+        if source != "raw" and not queue_took:
+            logger.info(
+                "web-voice void watermark held back (late definite of delivered "
+                "sentence, queue took nothing; void stays %.2f): %r",
+                self._void_reply_ts, text[:30],
+            )
+            self.debug_log("void_hold", text=text[:30])
+            return
+        self._confirm_void_watermark()
+
     def _echo_recent_now(self) -> bool:
         """回声活动窗只读探测（停播判定用：窗内白字=确凿插话）。"""
         return self._tts_echo_suspect() or (
@@ -5141,8 +5360,10 @@ class WebVoiceSession:
             if _blocked:
                 return
         # 过闸确认句=真人话实锤：此刻才抬作废水位（2026-11-11 根修，见
-        # _confirm_void_watermark——开口不再抬，幽灵/回声假开口杀不掉新回复）
-        self._confirm_void_watermark()
+        # _confirm_void_watermark——开口不再抬，幽灵/回声假开口杀不掉新回复）；
+        # 语句归属门（2026-12-27 seq55-58 整轮误杀案）：已投递旧句的迟到
+        # definite 不再抬，见 _confirm_void_watermark_on_sentence
+        self._confirm_void_watermark_on_sentence(text, source=_src, queue_took=_queue_takes)
         # 同句修订合并（2026-11-05）：definite 完整版迟到（utterance 已终结）
         # 与 10s 内已送文本高度重合 → 丢弃，不重复落账
         # 声纹门槛（2026-11-01 晚 zhp"我说话打断，其他人的不打断"）：
@@ -6190,6 +6411,108 @@ class WebVoiceSession:
                 minutes=0, keywords=None, persist=True,
                 reason=f"聆听自动降待机：近一小时只有 {n} 句话", downgraded=True)
 
+    # ── 未回复连击（2026-12-26 zhp：连续 N 条没回 → 提醒她自判降档）──────────
+    # 判据与到线判定在 voice/unanswered（纯逻辑）；这里只接线，三个点：
+    #   投递口 _emit_to_instance 记一条 / 出站回流 note_outbound_message 归零 /
+    #   enter_silent_period 归零。提醒走标准事件（voice_unanswered），不另开通道。
+
+    def _unanswered_reminder_n(self) -> int:
+        """提醒线 N：实例 app.yaml perception.unanswered_reminder_n → env
+        DL_VOICE_UNANSWERED_REMINDER_N → settings 缺省。读不出来、写错了都落
+        缺省；0=关。"""
+        default = int(voice_settings.UNANSWERED_REMINDER_N)
+        raw = os.environ.get("DL_VOICE_UNANSWERED_REMINDER_N")
+        if raw is not None and raw.strip():
+            try:
+                default = max(0, int(raw))
+            except ValueError:
+                pass
+        try:
+            from infrastructure.perception.voice_router import (
+                read_instance_perception_config,
+            )
+
+            return unanswered.reminder_n(
+                read_instance_perception_config(self.instance_id).get("perception"),
+                default)
+        except Exception:
+            return default
+
+    def _note_voice_delivered(self, lane: str | None = None) -> None:
+        """一条语音事件送达了实例 → 未回复连击 +1，到线发提醒事件。
+
+        挂在投递口（_emit_to_instance）事件落库之后：数的是「真进了实例队列」
+        的语音事件——被订阅闸拦下、落账失败的不算。静默期汇总（唤醒词叫醒那
+        一投）同样记一条：投出即已回对话档，从它起数。绝不抛：提醒是附加
+        动作，不许反过来拖累语音投递。
+
+        客户语音会话（customer_id 非空，外部业务语音）不在此列：对面是冲本端
+        来的客户，没有「这几句可能不是说我」这回事，也谈不上降档——提醒在那
+        里是错的引导。按会话类型划界，不读人格。"""
+        st = self._unanswered
+        if st is None or getattr(self, "customer_id", ""):
+            return
+        try:
+            n = self._unanswered_reminder_n()
+            with self._unanswered_lock:
+                st.note_delivered(time.time())
+                # 到线判定连带排好下一次（指数退避，封顶在 settings）
+                if not st.take_due(n, voice_settings.UNANSWERED_REMINDER_MAX_GAP_UTTS):
+                    return
+                count, first_at = st.count, st.first_at
+                from infrastructure.perception.voice_router import (
+                    emit_unanswered_reminder,
+                )
+
+                # 同一连击在途的提醒至多一条：上一条还没被看走就被这条取代
+                # （她忙了很久，5/15/35 堆成三句不如一句「已 35 条」）。发射
+                # 放在锁里——归零要靠 reminder_event_id 找回在途那条，中间不
+                # 许有「已发出、还没记账」的空档。
+                superseded = st.reminder_event_id
+                new_id = emit_unanswered_reminder(self.instance_id, unanswered=count,
+                                                  first_at=first_at, lane=lane)
+                if new_id:
+                    st.reminder_event_id = int(new_id)   # 发射失败：接着盯原来那条
+                to_withdraw = superseded if new_id and superseded != new_id else 0
+            if to_withdraw:
+                self._withdraw_reminder(to_withdraw, "被新的提醒取代")
+        except Exception:
+            logger.warning("web-voice unanswered reminder seam failed",
+                           exc_info=True)
+
+    def note_outbound_message(self) -> None:
+        """本端发出了一条消息（send_message 成功；hub.notify_agent_outbound
+        转来，master/worker 两种摆法都走这里）→ 未回复连击归零。"""
+        self._reset_unanswered("本端已发出消息")
+
+    def _reset_unanswered(self, why: str) -> None:
+        st = self._unanswered
+        if st is None:
+            return
+        with self._unanswered_lock:
+            was = st.count
+            pending = st.reset()
+        if pending:
+            # 在途的提醒一起收回：它说的「一条都没回」从这一刻起不成立了，
+            # 留着会自己再把她叫醒一次（刚回完话看到「5 条未回复」）
+            self._withdraw_reminder(pending, why)
+        if was:
+            logger.info("web-voice unanswered streak reset (%s): was %d", why, was)
+
+    def _withdraw_reminder(self, event_id: int, why: str) -> None:
+        """收回一条在途的提醒事件（voice_router.withdraw_unanswered_reminder）。
+        纯附加动作：收回失败只记一笔——最坏结果是模型多看到一条已经过时的
+        提醒，不许反过来影响归零和语音投递。"""
+        try:
+            from infrastructure.perception.voice_router import (
+                withdraw_unanswered_reminder,
+            )
+
+            withdraw_unanswered_reminder(self.instance_id, event_id, reason=why)
+        except Exception:
+            logger.debug("web-voice unanswered reminder withdraw failed",
+                         exc_info=True)
+
     def _load_silent_wake_keywords(self) -> list[str]:
         """静默唤醒词（2026-11-10 zhp 二次裁决：与实例「唤醒词」合体，同一词表）。
 
@@ -6218,6 +6541,8 @@ class WebVoiceSession:
         选定的。minutes>0=有限时长，到期自然退出。
         keywords 形参已废弃（2026-11-10 zhp：唤醒词归系统设置配置，模型不得
         自定义）——保留形参仅为旧调用方兼容，传入值一律忽略。"""
+        # 进闲置档=这一轮对话收摊：未回复连击归零（回对话后从零数，2026-12-26）
+        self._reset_unanswered("进入闲置档")
         self._silent_persist = bool(persist)
         if rest is not None:
             self._select_rest(rest)
@@ -6663,6 +6988,9 @@ class WebVoiceSession:
                 lane=_lane,
             )
             event_id = _res["event_id"] if _res["inserted"] else None
+            if event_id:
+                # 事件真进了实例队列才算「进来一条」——未回复连击记一笔（到线发提醒）
+                self._note_voice_delivered(_res.get("lane"))
             if event_id is not None:
                 self._core_event("note_submission", text)   # 判定门核心（B3）：对方的话落库
             if _res.get("inserted") and _res.get("lane") == Lane.FAST.value:
@@ -7283,6 +7611,17 @@ class WebVoiceHub:
             ev["attachments"] = attachments
         self._notify_session_or_forward(instance_id, ev)
 
+    def notify_agent_outbound(self, instance_id: str) -> None:
+        """本端发出了一条消息（send_message 成功）→ 活跃会话的未回复连击归零
+        （2026-12-26）。供 action_tools._handle_send_message 回调；进程内无会话
+        → 跨进程兜底（与 notify_agent_voice_reply 同一架构位，master 在
+        push_event 里折回 note_outbound_message，不进 WS 下行）。"""
+        session = self._session
+        if session is not None and session.instance_id == instance_id:
+            session.note_outbound_message()
+            return
+        self._notify_session_or_forward(instance_id, {"type": "agent_outbound"})
+
     # ── 跨进程事件桥（2026-11-04 E2E 实证：worker 里 notify_* 全静默丢——
     #    ws 会话在 master，agent_reply/执行明细/思考流到不了前端）──────────
 
@@ -7318,6 +7657,7 @@ class WebVoiceHub:
 
         turn_anchor 是内部计时锚点不是前端事件——在此折回 note_turn_anchor，
         不进 WS 下行（2026-12-05：合成侧锚点自 worker 跨进程回流的真实通道）。
+        agent_outbound 同理：折回 note_outbound_message（未回复连击归零）。
         """
         session = self._session
         if session is None or session.instance_id != instance_id:
@@ -7325,6 +7665,9 @@ class WebVoiceHub:
         try:
             if event.get("type") == "turn_anchor":
                 session.note_turn_anchor(str(event.get("key") or ""))
+            elif event.get("type") == "agent_outbound":
+                # 内部信号不是前端事件：折回会话（未回复连击归零），不进 WS 下行
+                session.note_outbound_message()
             else:
                 session._push(event)
             return True
