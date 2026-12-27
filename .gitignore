@@ -231,3 +231,6 @@ mac-app/packaging/identity.local.txt
 
 # 实例工作区（root_template 的 {data_root}/workspaces/；仓库即数据根的开发机上落在这）
 workspaces/
+
+# 模块代码：出厂经 packaging 产线随包（与 models/ 同摆法），不进 git
+modules/
