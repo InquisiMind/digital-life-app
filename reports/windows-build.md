@@ -1,5 +1,5 @@
-# windows-build @ 371c8dc (windows-build)
-- run: https://github.com/InquisiMind/digital-life-app/actions/runs/51710828241
+# windows-build @ 8069b95 (windows-build)
+- run: https://github.com/InquisiMind/digital-life-app/actions/runs/52113270471
 
 ## job/step 结论
 ```
@@ -56,7 +56,7 @@ job: engine-windows-test -> in_progress
     [1m[96m|[0m                                 [1m[93m^^^^[0m
 
 [1m[93mwarning[0m: `digital-life` (bin "digital-life") generated 2 warnings
-[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 13s
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 06s
        Built application at: D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe
         Info Patching D:\a\digital-life-app\digital-life-app\mac-app\target\release\digital-life.exe with bundle type information: nsis
         Info Verifying NSIS package
@@ -68,7 +68,7 @@ job: engine-windows-test -> in_progress
         Info Target: x64
      Running makensis to produce D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.34_x64-setup.exe
     Finished 1 bundle at:
-        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.34_x64-setup.exe (64.50 MiB)
+        D:\a\digital-life-app\digital-life-app\mac-app\target\release\bundle\nsis\Digital Life_1.5.34_x64-setup.exe (64.55 MiB)
 
 ── 阶段结果 ──
 NSIS_OK
@@ -77,10 +77,10 @@ test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 SHELL_TEST_OK
 ── exe 产物 ──
-total 66044
-drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:45 .
-drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
--rwxr-xr-x 1 runneradmin 197121 67628576 Dec 25 02:45 Digital Life_1.5.34_x64-setup.exe
+total 66096
+drwxr-xr-x 1 runneradmin 197121        0 Dec 27 13:15 .
+drwxr-xr-x 1 runneradmin 197121        0 Dec 27 13:13 ..
+-rwxr-xr-x 1 runneradmin 197121 67681136 Dec 27 13:15 Digital Life_1.5.34_x64-setup.exe
 ── 装包体检 ──
 
 ---
@@ -91,11 +91,11 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 
 ## 基本信息
 
-- 安装包：Digital Life_1.5.34_x64-setup.exe（64 MB）
+- 安装包：Digital Life_1.5.34_x64-setup.exe（65 MB）
 - 安装路径：D:\a\_temp\dl-smoke\plain
 - 数据根：C:\Users\runneradmin\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-25 02:45:27
-- 安装目录：19,340 个文件，310 MB
+- 运行时间：2026-12-27 13:15:36
+- 安装目录：19,364 个文件，310 MB
 
 ## 逐项
 
@@ -104,13 +104,13 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\plain\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
 | ✅ | 出厂预置已建（小满 + 小力） | 小力、小满（第 1 次询问） |
-| ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
-| ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 73 MB |
-| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 608 字，截图 smoke-app.png |
+| ✅ | 主页面能取（/app） | 状态 200，626,696 字符 |
+| ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 75 MB |
+| ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 990 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 7 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤 | 71 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤 | 70 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤 | 22 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤 | 55 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤 | 54 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤 | 24 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」 | 有 |
 | ✅ | 硬杀壳后引擎树跟着收掉（不留孤儿） | 一个进程都不剩（第 1 次询问） |
@@ -119,9 +119,9 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 | ✅ | 收尾：引擎树全部退出 | 一个进程都不剩（第 1 次询问） |
 | ✅ | 收尾：浏览器内核进程（WebView2）也退出 | 浏览器内核进程也都退了（第 1 次询问） |
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
-| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 96 行，没有崩溃/缺模块/编码错 |
-| ✅ | digital-life.log 没有硬伤· 含再次启动 | 94 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 39 行，没有崩溃/缺模块/编码错 |
+| ✅ | shell-engine.log 没有硬伤· 含再次启动 | 95 行，没有崩溃/缺模块/编码错 |
+| ✅ | digital-life.log 没有硬伤· 含再次启动 | 93 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 73 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
@@ -136,11 +136,11 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 
 ## 基本信息
 
-- 安装包：Digital Life_1.5.34_x64-setup.exe（64 MB）
+- 安装包：Digital Life_1.5.34_x64-setup.exe（65 MB）
 - 安装路径：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life
 - 数据根：D:\a\_temp\dl-smoke\张三 的电脑\AppData\Roaming\DigitalLife\root
-- 运行时间：2026-12-25 02:46:20
-- 安装目录：19,340 个文件，310 MB
+- 运行时间：2026-12-27 13:16:23
+- 安装目录：19,364 个文件，310 MB
 
 ## 逐项
 
@@ -149,7 +149,7 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 | ✅ | 静默安装完成（主程序就位） | D:\a\_temp\dl-smoke\张三 的电脑\AppData\Local\Digital Life\digital-life.exe（第 1 次询问） |
 | ✅ | 引擎健康（/health） | status=ok（第 2 次询问） |
 | ✅ | 出厂预置已建（小满 + 小力） | 小满、小力（第 1 次询问） |
-| ✅ | 主页面能取（/app） | 状态 200，625,009 字符 |
+| ✅ | 主页面能取（/app） | 状态 200，626,696 字符 |
 | ✅ | 指标接口（/api/app/metrics） | 引擎常驻内存 79 MB |
 | ✅ | 页面体检（壳的能力声明 + 截图） | os=windows，语音 native=False，可见文字 608 字，截图 smoke-app.png |
 | ✅ | shell-stderr.log 没有硬伤 | 7 行，没有崩溃/缺模块/编码错 |
@@ -166,7 +166,7 @@ drwxr-xr-x 1 runneradmin 197121        0 Dec 25 02:43 ..
 | ✅ | shell-stderr.log 没有硬伤· 含再次启动 | 11 行，没有崩溃/缺模块/编码错 |
 | ✅ | shell-engine.log 没有硬伤· 含再次启动 | 96 行，没有崩溃/缺模块/编码错 |
 | ✅ | digital-life.log 没有硬伤· 含再次启动 | 94 行，没有崩溃/缺模块/编码错 |
-| ✅ | stdout.log 没有硬伤· 含再次启动 | 28 行，没有崩溃/缺模块/编码错 |
+| ✅ | stdout.log 没有硬伤· 含再次启动 | 29 行，没有崩溃/缺模块/编码错 |
 | ✅ | 壳日志有「── shell start」· 含再次启动 | 有 |
 | ✅ | 壳日志有「[engine] spawned pid=」· 含再次启动 | 有 |
 | ✅ | 静默卸载完成（主程序移除） | 主程序已移除（第 1 次询问） |
