@@ -99,13 +99,16 @@ def reset_wake_suppressed(token: contextvars.Token) -> None:
 # 若被订阅闸拦下，工具返回变成谎言且无任何日志线索；工具自面孔事件
 # 是工具行为的一部分，不是外部馈源，不该过订阅审查）。
 _ALWAYS_PASSTHROUGH_KINDS = {"message", "group_message", "birth", "screen_frame",
-                             "voice_note", "tool_result"}
+                             "voice_note", "tool_result", "voice_unanswered"}
 # voice_note（2026-12-03 语音 lane 普通道）：同为"人发的语音必须能叫醒"——
 # 与 message 同语义；显式枚举订阅的实例没配它也不许静默失聪
 # （perception_signal 走实例既有订阅面，不动）。
 # tool_result（2026-12-17 spec 008 慢工具让路）：后台任务的结局——与
 # screen_frame 同理，是 TA 自己工具行为的收尾，不是外部馈源；被订阅闸拦下
 # = 结果永远回不来（FR-006 结果不丢）。
+# voice_unanswered（2026-12-26 连续未回复提醒）：语音会话自己的收音状态提醒
+# ——前提是语音事件已经进了这个实例的队列，拦下它=提醒机制对显式订阅的实例
+# 静默失效。
 
 
 # 出厂禁用清单缓存(mtime 变化即重读,写完即生效——与订阅闸同款约定)

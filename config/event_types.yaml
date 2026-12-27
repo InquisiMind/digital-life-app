@@ -509,6 +509,59 @@ event_types:
       include_proactive_policy: false
       include_recent_sent: true
       include_vector_recall: false
+  voice_unanswered:
+    display_name: 语音未回复提醒
+    trigger_type: system
+    trigger_description: 语音会话里连续若干条语音进来、你一条都没回时触发——把这件事告诉你，降不降档由你自己判断
+    priority: 8
+    payload_schema:
+      source: string
+      unanswered: integer
+      since: string?
+      at: string?
+      lane: string?
+    description: 连续若干条语音事件未回复，请自判是否降档
+    # 2026-12-26 zhp：连续 N 条语音事件进来、本端一条消息都没发出过 → 发这一条
+    # （N 见 voice/settings.UNANSWERED_REMINDER_N，缺省 5）。判据只有「这段时
+    # 间有没有出站消息」，不认人名不认实例——文案保持中性通用。
+    # 到线才发；再次提醒指数退避——等待翻倍、封顶 20 条（N=5 时落在第 5/15/35/55
+    # 条，见 voice/settings.UNANSWERED_REMINDER_MAX_GAP_UTTS）。不防抖不合并，
+    # 也不为攒批延后叫醒。
+    debounce_window_s: 0
+    merge_policy: latest
+    storm_defer: false
+    consumption_policy: on_trigger
+    # 事件层只说事实：连击几条、从何时起、期间没发过消息（数字由语音会话随
+    # payload 给，模板只排版——SafeFormatter 缺键渲染空串）。
+    wake_prompt: |-
+      🔕 连续 {unanswered} 条语音事件未回复，请自判是否降档。
+      这段时间：{since} 起，期间我没有发出过任何消息。
+    # 提示层：三个去向都摆出来，选哪个是模型自己的判断。
+    note: |-
+      这段时间进来的语音，可能都不是冲我来的。降不降档由我自己判断：
+      - 不必逐句回应、但想留着记录 → set_silent_period(listen=true)：转聆听，照常转写记录，喊唤醒词才叫我
+      - 这阵子不用听 → set_silent_period(listen=false)：转待机，本地只听唤醒词
+      - 该继续听着 → 什么都不用做
+    allowed_tools:
+    - set_silent_period
+    - end_silent_period
+    - get_silent_log
+    - get_latest_input
+    - send_message
+    - sense_status
+    - record_thought
+    - rest
+    context_policy:
+      include_history: true
+      max_turns: 12
+      include_rules: false
+      include_daily: false
+      include_consciousness: false
+      include_session_digests: false
+      include_entity_recall: false
+      include_proactive_policy: false
+      include_recent_sent: false
+      include_vector_recall: false
   screen_frame:
     display_name: 屏幕画面
     trigger_type: external

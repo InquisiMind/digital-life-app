@@ -409,6 +409,31 @@ def _get_dm_reply_chat_id() -> str:
     return (_REPLY_CONTEXT.get(iid) or {}).get("dm") or _DM_REPLY_CHAT_ID
 
 
+def _sent_ok(out: Any) -> bool:
+    """send_message 一路的回执里 sent 是否为真（回执是 JSON 串；解析不了按没发出去算）。"""
+    try:
+        parsed = json.loads(out) if isinstance(out, str) else out
+        return bool(isinstance(parsed, dict) and parsed.get("sent"))
+    except Exception:
+        return False
+
+
+def _note_voice_outbound() -> None:
+    """send_message 真发出去了 → 通知语音会话「本端发过消息了」（2026-12-26）。
+
+    语音会话拿它给「连续 N 条语音事件未回复」的连击归零（提醒机制见
+    web_voice._note_voice_delivered）。纯附加动作：拿不到实例、没有会话、
+    转发失败都不影响发送回执。"""
+    try:
+        from infrastructure.perception.web_voice import get_web_voice_hub
+
+        iid = _get_instance_id_for_context()
+        if iid and iid != "_default":
+            get_web_voice_hub().notify_agent_outbound(iid)
+    except Exception:
+        logger.debug("voice outbound note failed", exc_info=True)
+
+
 def _handle_send_message(args: Dict[str, Any], **context) -> str:
     """把消息发给对方 — 数字生命唯一的对外表达通道。
 
@@ -438,7 +463,10 @@ def _handle_send_message(args: Dict[str, Any], **context) -> str:
     args["format"] = _fmt
     if len(targets) <= 1:
         # 单通道原路径（空 channel → 走失败-附候选清单路径）
-        return _express_one(args, targets[0] if targets else "", **context)
+        out = _express_one(args, targets[0] if targets else "", **context)
+        if _sent_ok(out):
+            _note_voice_outbound()
+        return out
 
     # 多通道扇出：依次发；拦截即全部中止（拦截有事件消费副作用）
     results: list[dict] = []
@@ -459,6 +487,8 @@ def _handle_send_message(args: Dict[str, Any], **context) -> str:
         results.append(parsed)
 
     ok = [r for r in results if r.get("sent")]
+    if ok:
+        _note_voice_outbound()
     return _j({
         "sent": bool(ok),
         "multi": True,

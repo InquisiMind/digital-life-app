@@ -14,6 +14,10 @@
      链路原样）；未命中 → voice_note（普通道，不在 preempt_kinds 清单 →
      软注入，与其他事件消费语义一致）。判据策略归 voice_lane 模块，本模块
      只提供词表提取规则（单一来源）与投递点接线。
+  5. ``emit_unanswered_reminder(...)`` / ``withdraw_unanswered_reminder(...)``
+     —— 连续未回复到线的提醒事件，发出与收回成对（2026-12-26 zhp）：计数
+     在会话侧（web_voice → voice/unanswered），本模块只管发和收；也是同一套
+     event 注册与注入，不另开通道。
 
 配置示例（实例 app.yaml）：
   perception:
@@ -304,3 +308,108 @@ def emit_segment_to_instance(
         logger.error("emit_segment_to_instance failed (target=%s): %s",
                      instance_id[:8], exc)
         return None
+
+
+# 未回复提醒事件的 kind（2026-12-26）：语音会话自己发的系统提醒。不是转写成品，
+# 不进 VOICE_SESSION_KINDS——未读闸/回复路由那套「语音句」语义不适用。
+KIND_UNANSWERED = "voice_unanswered"
+
+_unanswered_unregistered_warned = False
+
+
+def emit_unanswered_reminder(instance_id: str, *, unanswered: int,
+                             first_at: float = 0.0,
+                             lane: str | None = None) -> int | None:
+    """连续未回复到线 → 给目标实例发一条提醒事件（2026-12-26 zhp）。
+
+    计数与到线判定在会话侧（web_voice → voice/unanswered），这里只管发：
+    两个 ContextVar 都设到目标实例（同 emit_segment_to_instance），用完复位
+    （同 voice_channel.submit_voice_channel_message）。payload 只放事实——
+    连击几条、从何时起、此刻；给模型看的字在 event_types.yaml 的
+    voice_unanswered 模板里。reply_channel=voice：这一醒要是开口，仍走语音。
+
+    类型没注册（代码到了、event_types.yaml 没跟上）→ 告警一次、返回 None：
+    提醒发不出去不该拖累语音投递，也不该每满 N 条刷一行错。
+    """
+    global _unanswered_unregistered_warned
+    try:
+        from datetime import datetime
+
+        from domain.lifecycle.clock import beijing_now_dt
+        from domain.lifecycle.event_registry import get_event_type
+        from domain.lifecycle.events import (
+            emit_event,
+            reset_instance_context,
+            set_instance_context,
+        )
+        from infrastructure.config import (
+            reset_current_instance_id,
+            set_current_instance_id,
+        )
+
+        if get_event_type(KIND_UNANSWERED) is None:
+            if not _unanswered_unregistered_warned:
+                _unanswered_unregistered_warned = True
+                logger.warning(
+                    "event type %r not registered — unanswered reminder skipped "
+                    "(config/event_types.yaml 里没有这一类？)", KIND_UNANSWERED)
+            return None
+        now = beijing_now_dt()
+        evt_token = set_instance_context(instance_id)
+        db_token = None
+        try:
+            db_token = set_current_instance_id(instance_id)
+            payload = {
+                "source": "voice_session",
+                "unanswered": int(unanswered),
+                "since": (datetime.fromtimestamp(first_at, tz=now.tzinfo)
+                          .isoformat(timespec="seconds") if first_at > 0 else ""),
+                "at": now.isoformat(timespec="seconds"),
+                "reply_channel": "voice",
+            }
+            if lane:
+                payload["lane"] = lane
+            event_id = emit_event(KIND_UNANSWERED, payload)
+            logger.info(
+                "voice unanswered reminder routed: event_id=%s unanswered=%d "
+                "instance=%s", event_id, unanswered, instance_id[:8])
+            return event_id
+        finally:
+            reset_instance_context(evt_token)
+            if db_token is not None:
+                try:
+                    reset_current_instance_id(db_token)
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.error("emit_unanswered_reminder failed (target=%s): %s",
+                     instance_id[:8], exc)
+        return None
+
+
+def withdraw_unanswered_reminder(instance_id: str, event_id: int,
+                                 reason: str = "") -> bool:
+    """收回一条已发出、还没被看走的提醒（与 emit_unanswered_reminder 成对）。
+
+    什么时候收回（判定在会话侧）：连击归零——本端发过消息了、或进了闲置档，
+    提醒说的「一条都没回」不成立了；或被更新的提醒取代。不收回的话它会自己
+    再把她叫醒一次：刚回完话就看到「连续 5 条未回复」，照着选了转待机。
+
+    收回=标消费，事件生命周期的终点（事件总线的 cancel 也是同一写法）。
+    只认自己的类型：id 不是一条未消费的 voice_unanswered → 不动，回 False
+    （绝不替别的事件销账）。已被看走 / 不存在同样是 False。绝不抛。"""
+    try:
+        from domain.lifecycle.events import consume_event, peek_unconsumed_event
+
+        row = peek_unconsumed_event(int(event_id))
+        if not row or row.get("kind") != KIND_UNANSWERED:
+            return False
+        consume_event(int(event_id))
+        logger.info(
+            "voice unanswered reminder withdrawn: event_id=%s instance=%s reason=%s",
+            event_id, instance_id[:8], reason)
+        return True
+    except Exception as exc:
+        logger.error("withdraw_unanswered_reminder failed (event=%s target=%s): %s",
+                     event_id, instance_id[:8], exc)
+        return False
