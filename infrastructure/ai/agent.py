@@ -11,11 +11,12 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import httpx
 import hashlib
 
+from infrastructure.ai import llm_transport
 from infrastructure.ai.llm_call_guard import PreemptGuard, shutdown_inflight_sockets
 
 
@@ -1535,6 +1536,7 @@ class AIAgent:
         url: str,
         headers: dict[str, str],
         payload: dict[str, Any],
+        on_response: "Callable[[], None] | None" = None,
     ) -> dict[str, Any]:
         """SSE 流式调用，组装回与非流式同构的响应 dict。
 
@@ -1544,6 +1546,8 @@ class AIAgent:
           端点不给则计 0，_record_token_usage 对缺失 usage 已有容忍）。
         - 语音唤醒时对第一个工具调用（send_message）做 text 参数的
           按句提前 TTS（_maybe_voice_early_speak）。
+        - on_response：响应头到了（对端开始回了）时叫一声——调用方据此分辨
+          「还没开始回就断」和「回了一半才断」（见 llm_transport.is_dead_keepalive）。
         """
         stream_payload = self._protocol.stream_request_payload(payload)
         content_parts: list[str] = []
@@ -1592,6 +1596,8 @@ class AIAgent:
                 pool=float(__import__("os").getenv("DIGITAL_LIFE_API_POOL_TIMEOUT", "5")),
             ),
         ) as response:
+            if on_response is not None:
+                on_response()
             if response.status_code >= 400:
                 # 4xx 响应体入日志（2026-12-01 排障 400 Bad Request：httpx 默认
                 # 异常只带 URL 不带 body，DeepSeek 的具体拒绝原因——超限/字段
@@ -1996,6 +2002,14 @@ class AIAgent:
         with self._stage("tools_def"):
             _tool_defs = registry.get_definitions(self._full_schema_tools(), quiet=True)
             _tools_chars = len(json.dumps(_tool_defs, ensure_ascii=False))
+        # ── 低频工具索引块（2026-12-01 zhp 任务5）────────────────────────
+        # 注入语义与近期经历一致：每次新唤醒重新计算注入，同醒去重
+        # （agent 每 wake 新建，_tool_index_shown 旗标随实例天然复位）。
+        # 不进 system prompt——面每醒会变（用量晋升/授予），动态内容进 system
+        # 会破坏跨醒共享前缀（见 system_prompts 头注纪律）。贴进内存消息
+        # （见 _attach_tool_index），所以排在压缩之前。
+        with self._stage("tool_index"):
+            self._attach_tool_index(messages)
         with self._stage("compress"):
             _compressed = self._maybe_compress_messages(
                 self._compact_old_tool_messages(messages),
@@ -2044,13 +2058,6 @@ class AIAgent:
         # 历史零积累（成本恒定每轮一图）。源经注册表取（vision_inline）。
         with self._stage("follow"):
             self._apply_follow_frame(payload)
-        # ── 低频工具索引块（2026-12-01 zhp 任务5）────────────────────────
-        # 注入语义与近期经历一致：每次新唤醒重新计算注入，同醒去重
-        # （agent 每 wake 新建，_tool_index_shown 旗标随实例天然复位）。
-        # 挂唤醒 user 消息而非 system prompt——面每醒会变（用量晋升/授予），
-        # 动态内容进 system 会破坏跨醒共享前缀（见 system_prompts 头注纪律）。
-        with self._stage("tool_index"):
-            self._inject_tool_index(payload)
         # provider 是模型知识的唯一家园 —— reasoning_effort / tools 格式
         # / extra_body 这些"按家族差异"的字段全部由 provider.customize_payload 决定，
         # agent.py 不识别"现在是 GLM 还是 o1 还是 Claude"。
@@ -2206,6 +2213,8 @@ class AIAgent:
         LLM_CALL_MAX_DURATION_S = float(os_env("DIGITAL_LIFE_LLM_CALL_MAX_DURATION", "480"))
         net_attempts = 0
         retry_429_attempts = 0
+        # 热连接被对端收走（零字节断线）的当场重发只用一次：见 llm_transport 规矩 3。
+        stale_resent = False
         _call_start = _time.time()
         # 生成中标记：LLM 调用起止跨进程可见（status.py 据此区分"长生成"与"真卡住"）。
         # 只写 start_ts、无需清理——start 晚于最后 turn 即在生成，早于即已完成。
@@ -2221,8 +2230,17 @@ class AIAgent:
             _inflight_marker = None
         while True:
             guard: PreemptGuard | None = None
+            conn_reused = False
+            _responding = [False]      # 对端已经开始回（流式路：响应头到了）
             try:
-                with httpx.Client(timeout=http_timeout) as client:
+                # 连接保温（2026-12-25，见 llm_transport 模块说明）：借一个 client，
+                # 用完健康才还。借出期间它是这次调用独占的——下面的看门狗和看护
+                # 掐的都是它，池里别的连接不受牵连。
+                with llm_transport.lease(
+                    lambda: httpx.Client(timeout=http_timeout, limits=llm_transport.limits())
+                ) as _lease:
+                    client = _lease.client
+                    conn_reused = _lease.reused
                     # 墙钟预算强制执行看门狗（2026-11-12 61s 卡顿案根修）：
                     # 下方 elapsed 预算只在重试间隙「检查」——请求不返回就永远
                     # 轮不到检查。stdout.log 实证 6 次黑洞挂死（14914s/15251s/
@@ -2279,7 +2297,10 @@ class AIAgent:
                         except Exception:
                             pass
                         if use_stream:
-                            data = self._post_chat_stream(client, url, headers, payload)
+                            data = self._post_chat_stream(
+                                client, url, headers, payload,
+                                on_response=lambda: _responding.__setitem__(0, True),
+                            )
                         else:
                             response = client.post(url, headers=headers, json=payload)
                             response.raise_for_status()
@@ -2406,6 +2427,18 @@ class AIAgent:
                     raise ChatCancelled(
                         "preempt: preempt_kinds 内新事件到达，放弃在飞调用重拼"
                     ) from e
+                # 热连接被对端收走：请求发出去了、对端还没开始回连接就断了 = 请求没被
+                # 处理。换新连接当场重发一次（不退避、不计重试），预算不够才不重发。
+                # 看护掐断的也是这句原文，所以必须排在上面 guard.abort 之后。
+                if (conn_reused and not stale_resent
+                        and llm_transport.is_dead_keepalive(e, responding=_responding[0])
+                        and (_time.time() - _call_start) + 5.0 < LLM_CALL_MAX_DURATION_S):
+                    stale_resent = True
+                    logger.info(
+                        "LLM conn: keep-alive stale (no response bytes), "
+                        "resending on a fresh connection: %s", e,
+                    )
+                    continue
                 last_error = e
                 net_attempts += 1
                 if net_attempts < MAX_NET_RETRIES:
@@ -2700,28 +2733,27 @@ class AIAgent:
             + "\n".join(lines)
         )
 
-    def _inject_tool_index(self, payload: dict[str, Any]) -> None:
-        """索引块注入唤醒 user 消息；同醒一次（agent 每 wake 新建）。"""
+    def _attach_tool_index(self, messages: list[dict[str, Any]]) -> None:
+        """索引块贴进内存消息：独立的系统工具对，同醒一次（agent 每 wake 新建）。
+
+        2026-12-26 位置更正。旧实现把块拼进 payload 里「system 之后第一条
+        user」——那条自 2026-12-02 起是位置恒定的开场白（前缀缓存的顶部），
+        不是唤醒消息。后果有二：① payload 是副本，内存消息没带上，第二条调用起
+        块就没了；② 开场白一有一无，下一条调用从第 2 条消息起就变了，整段
+        上下文要重读（真机 12 小时里 53 次，合计多读约 80 万没命中缓存的
+        token）。现在和 round_note 同构：_sys_tool_call 对追加在消息尾部，
+        纯内存不落库，本醒一直在——后一条调用相对前一条是纯追加。
+        """
         index = getattr(self, "_payload_index", None)
         if not index or getattr(self, "_tool_index_shown", False):
             return
         block = self._tool_index_block(index)
         if not block:
             return
-        for m in payload.get("messages") or []:
-            if m.get("role") != "user":
-                continue  # system 之后第一条 user = 本醒唤醒消息
-            c = m.get("content")
-            if isinstance(c, str):
-                m["content"] = c + "\n\n" + block
-                self._tool_index_shown = True
-            elif isinstance(c, list):
-                for part in c:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        part["text"] = part.get("text", "") + "\n\n" + block
-                        self._tool_index_shown = True
-                        break
-            break
+        assistant_msg, tool_msg = self._sys_tool_call("tool_index", block)
+        messages.append(assistant_msg)
+        messages.append(tool_msg)
+        self._tool_index_shown = True
 
     # ─────────────── 操作现场的经验联想（钥匙 = 复盘写的「什么时候提醒我」行；DL_OP_RECALL=1 才启用） ───────────────
 
@@ -4399,8 +4431,8 @@ class AIAgent:
         # 11-29「事件首轮不思考」同一意图：人叫的答复就是新一轮的第一轮。
         _delivered = [s for s in summaries if s not in failed_delivery]
         if any(str(s.get("kind")) == "perception_signal" for s in _delivered):
-            self._first_call_depth_pending = "quick"
-            logger.info("voice pickup arms quick depth for next call")
+            self._first_call_depth_pending = "standard"  # 2026-12-27 zhp 关 quick 档
+            logger.info("voice pickup arms standard depth for next call")
         # 与 _inject_signalled_events 一致：登记 viewed，避免回复被关卡二拦一轮
         for ev in summaries:
             if ev in failed_delivery:
@@ -5364,6 +5396,7 @@ _AUTO_CONSUME_SIGNAL_KINDS: frozenset[str] = frozenset({
     "voice_note",  # 环境语音（2026-12-03 语音 lane）：同为转写成品，直接展示
     "screen_frame",  # 视觉直达（2026-11-14）：截图帧事件，图在紧随的临时 user 消息
     "tool_result",  # 后台工具结局（2026-12-17 spec 008）：已是给模型看的成品，全文注入
+    "voice_unanswered",  # 语音未回复提醒（2026-12-26）：随第 N 条语音同一通调用送达，全文注入
 })
 
 

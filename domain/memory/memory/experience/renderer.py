@@ -20,9 +20,13 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -672,13 +676,128 @@ def render_experience_stream(session_db, current_session_id: str, now_ts: float)
     sys_blocks：  折叠档位块（_sys_tool=experience_stream，追加在轮次之后）
     """
     try:
-        return _render(session_db, current_session_id, now_ts)
+        out = _render(session_db, current_session_id, now_ts)
+        # 段正文可能是缓存里只读共享的（见 _SegmentStore）：交出去的保留行深拷
+        # 一份，下游怎么改（补配对、转工具对、就地压缩）都碰不到缓存。
+        out["raw_messages"] = copy.deepcopy(out["raw_messages"])
+        return out
     except Exception:
         logger.warning("experience stream render failed, falling back to verbatim", exc_info=True)
         try:
             return {"raw_messages": fallback_raw(session_db, current_session_id), "sys_blocks": []}
         except Exception:
             return {"raw_messages": [], "sys_blocks": []}
+
+
+# ── 段正文保温（2026-12-25 zhp 点头「经历流改增量」）─────────────────────
+# 按段取料（12-23）解决的是「不读无关的段」；还剩一层浪费：读过的段每次唤醒
+# 都重新取。T0 窗 60 分钟、对话十几秒一句——窗里早已封口的段每次原样重取
+# （真机库时钟拨回 12-24 20:00 重放：一次取 8,400 行，83% 在封口段里，只有
+# ~320 行真进上下文；离线 136ms，安静的下午 1,800 行只要 22ms）。
+#
+# 做法：按段记住「取回来的行」。段的身份 = (session, 段号)；新鲜度 = 段清单
+# 里的 (条数, 首行号, 末行号)——messages 只增不改（唯一的 UPDATE 是迁移补
+# platform 字段，渲染不读它），这三个数没变 = 行没变，直接用上次取的；变了
+# （被清理删过行）就重取并覆盖。只保温**封口段**（同场里后面还有更新的段号
+# = 不会再长；还在长的当前段每次都变，占位不划算）。清单查得出来这三个数才
+# 保温，查不出来（老库/替身）照常每次取。
+#
+# 行对象只读共享：渲染期间谁都不改它们，交出去的保留行在
+# render_experience_stream 里深拷一份。占用的行数有上限：一轮要保温的量超过
+# 上限就整轮不保温（边放边挤=每轮都白取，比不保温还差）；闲置超过
+# SEGMENT_CACHE_IDLE_S 没被用到的段自动丢掉，内存不常驻。
+
+SEGMENT_CACHE_MAX_ROWS = 12000
+SEGMENT_CACHE_IDLE_S = 15 * 60
+
+
+class _SegmentStore:
+    """一个库一份的段正文保温。线程安全：取料在并行池线程里跑。"""
+
+    __slots__ = ("_lock", "_entries", "_rows")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # (sid, idx) → [stamp, rows, 上次用到时刻]；OrderedDict = 最久没用的在前面
+        self._entries: "OrderedDict[Tuple[str, int], list]" = OrderedDict()
+        self._rows = 0
+
+    def begin(self, planned_rows: int) -> bool:
+        """一次渲染开头：这一轮要保温的行数超过上限 → 清空并返回 False（这一轮不保温）。"""
+        with self._lock:
+            if planned_rows > SEGMENT_CACHE_MAX_ROWS:
+                self._entries.clear()
+                self._rows = 0
+                return False
+            return True
+
+    def get(self, key: Tuple[str, int], stamp: tuple, now: float) -> Optional[List[dict]]:
+        """新鲜度戳对得上 → 上次取的行（同一批对象，调用方只许读）；对不上 None。"""
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None or hit[0] != stamp:
+                return None
+            hit[2] = now
+            self._entries.move_to_end(key)
+            return list(hit[1])
+
+    def put(self, key: Tuple[str, int], stamp: tuple, rows: List[dict], now: float) -> bool:
+        """记下一段的行。行与戳对不上（条数/首末行号不一致）或单段超过上限不记。"""
+        if not rows or len(rows) != stamp[0] or len(rows) > SEGMENT_CACHE_MAX_ROWS:
+            return False
+        try:
+            ids = [int(r.get("id")) for r in rows]
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if min(ids) != stamp[1] or max(ids) != stamp[2]:
+            return False
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._rows -= len(old[1])
+            self._entries[key] = [stamp, tuple(rows), now]
+            self._rows += len(rows)
+        return True
+
+    def sweep(self, max_idle_s: float, now: float) -> None:
+        """渲染收尾：闲置超过 max_idle_s 没被用到的段丢掉。"""
+        with self._lock:
+            for key in [k for k, e in self._entries.items() if now - e[2] > max_idle_s]:
+                _s, rows, _t = self._entries.pop(key)
+                self._rows -= len(rows)
+
+    def rows_cached(self) -> int:
+        with self._lock:
+            return self._rows
+
+
+def _segment_store(session_db) -> Optional[_SegmentStore]:
+    """取这个库的保温池（没有就挂一个）；挂不上属性的库对象返回 None＝不保温。"""
+    store = getattr(session_db, "_experience_segment_store", None)
+    if type(store) is _SegmentStore:
+        return store
+    store = _SegmentStore()
+    try:
+        session_db._experience_segment_store = store  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return store
+
+
+def _segment_stamp(meta: Any) -> Optional[tuple]:
+    """段的新鲜度戳 (条数, 首行号, 末行号)；清单行缺项返回 None。"""
+    if not isinstance(meta, dict):
+        return None
+    try:
+        n, lo, hi = int(meta.get("n") or 0), meta.get("lo"), meta.get("hi")
+    except (TypeError, ValueError):
+        return None
+    if lo is None or hi is None:
+        return None
+    try:
+        return (n, int(lo), int(hi))
+    except (TypeError, ValueError):
+        return None
 
 
 def _collect_segments(
@@ -692,6 +811,9 @@ def _collect_segments(
     现在按段取料：先查段清单（聚合查询），再只把**要进上下文**的段正文取回来
     （T0 窗内的段 + 最新 ≤T1_MAX_ITEMS 条折叠段 + 需要虚拟切段的巨石段）。
     渲染结果逐字不变；任何异常退回旧的整场读取（never-throw 兜底）。
+
+    2026-12-25：取回的段正文按段保温（见 _SegmentStore）——段清单里
+    (条数, 首行号, 末行号) 没变的段不再重取，只重取还在长的那一段。
     """
     try:
         return _collect_segments_selective(session_db, current_session_id, now_ts)
@@ -742,16 +864,30 @@ def _collect_segments_selective(
             pass
 
     placeholders = ",".join("?" * len(sids))
+    # 清单顺带量出每段的首末行号：和条数一起当「这段的行变没变」的新鲜度戳
+    # （行号 = rowid，清单本来就逐行走到，不多读一页）。
     meta = _rows_as_dicts(conn.execute(
         "SELECT session_id AS sid, CAST(COALESCE(segment_index, 0) AS INTEGER) AS idx, "
-        "COUNT(*) AS n, MIN(timestamp) AS st, MAX(timestamp) AS et "
+        "COUNT(*) AS n, MIN(timestamp) AS st, MAX(timestamp) AS et, "
+        "MIN(id) AS lo, MAX(id) AS hi "
         f"FROM messages WHERE session_id IN ({placeholders}) "
         "GROUP BY sid, idx",
         tuple(sids),
     ).fetchall())
     meta_by_sid: Dict[str, List[dict]] = {}
+    meta_by_key: Dict[Tuple[str, int], dict] = {}
     for m in meta:
         meta_by_sid.setdefault(str(m.get("sid") or ""), []).append(m)
+        try:
+            meta_by_key[(str(m.get("sid") or ""), int(m.get("idx") or 0))] = m
+        except (TypeError, ValueError):
+            continue
+    # 封口段 = 同场里后面还有更新的段号（段号只往前走，封了口的不会再长）
+    last_idx = {
+        sid: max(int(m.get("idx") or 0) for m in segs)
+        for sid, segs in meta_by_sid.items()
+        if sid
+    }
 
     # 该取正文的段：T0 窗内（原文进上下文）+ 最新 ≤T1_MAX_ITEMS 条折叠段
     # （折叠摘要的第一档原料是段内 rest 自述，要正文）+ 可能要虚拟切段的巨石段。
@@ -777,14 +913,48 @@ def _collect_segments_selective(
     for _end, sid, idx in fold_meta[-T1_MAX_ITEMS:]:
         need.append((sid, idx))
 
+    # 先问保温池：清单戳没变的封口段直接用上次取的行，其余（还在长的当前段、
+    # 变过的段）才真去库里取。
+    now = time.monotonic()
+    store = _segment_store(session_db)
+    keep = {(sid, idx) for sid, idx in dict.fromkeys(need) if idx < last_idx.get(sid, idx)}
+    over_cap = False
+    if store is not None:
+        planned = sum(int((meta_by_key.get(k) or {}).get("n") or 0) for k in keep)
+        if not store.begin(planned):
+            over_cap = True
+            store = None      # 这一轮要保温的量超过上限：整轮不保温，别边放边挤
     bodies: Dict[Tuple[str, int], List[dict]] = {}
     missing = 0
+    fetched_rows = 0
+    warm_rows = 0
     for sid, idx in dict.fromkeys(need):
-        try:
-            bodies[(sid, idx)] = session_db.get_segment_messages(sid, idx)
-        except Exception:
-            bodies[(sid, idx)] = []
-            missing += 1
+        key = (sid, idx)
+        stamp = _segment_stamp(meta_by_key.get(key))
+        warm = store is not None and stamp is not None and key in keep
+        rows = store.get(key, stamp, now) if warm else None
+        if rows is None:
+            try:
+                rows = session_db.get_segment_messages(sid, idx)
+            except Exception:
+                rows = []
+                missing += 1
+            fetched_rows += len(rows)
+            if warm and rows:
+                store.put(key, stamp, rows, now)
+        else:
+            warm_rows += len(rows)
+        bodies[key] = rows
+    if store is not None:
+        store.sweep(SEGMENT_CACHE_IDLE_S, now)
+    if need:
+        logger.info(
+            "experience stream segments: need=%d keep=%d fetched_rows=%d warm_rows=%d "
+            "cached_rows=%d%s",
+            len(need), len(keep), fetched_rows, warm_rows,
+            store.rows_cached() if store is not None else 0,
+            " cache=off(over_cap)" if over_cap else "",
+        )
     # 按段取料整体不可用（老库/假库没有这个方法）→ 退回旧全量路径，
     # 别静默渲染成空（正文进不了上下文 = 失忆，比慢严重得多）。
     if missing and not any(bodies.values()):

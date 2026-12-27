@@ -191,6 +191,11 @@ def reset_current_wake_id(token) -> None:
         pass
 
 
+def get_current_wake_id() -> str:
+    """读当前 wake 的 audit id（timing_v2 首响打点的 turn 键用；空串=无唤醒上下文）。"""
+    return _current_wake_id.get()
+
+
 # 模型可见上下文（2026-12-12 zhp：rest 睡前提示卡改按「上下文里还有没有卡」判定）。
 # agent._chat 每次把压缩、清洗之后真正发给模型的 messages 按 session_id 发布；
 # rest 工具分派时按分派用的同一个 session_id 读回，判断提示卡是否还在模型的

@@ -391,13 +391,27 @@ def test_deepseek_customize_payload_does_not_mutate_input_messages():
     assert out["messages"][1] is not msgs[1]
 
 
-def test_deepseek_quick_leaves_messages_untouched():
-    """思考关闭时不碰消息：历史里已有的思考内容照发（两端点都接受），
-    与思考轮保持字节一致，前缀缓存照常命中。"""
+def test_deepseek_quick_and_standard_emit_identical_message_bytes():
+    """思考开着、关着，发出去的消息逐字相同（2026-12-26 更正）。
+
+    同一个唤醒里档位会来回切（视觉跟随开=quick、关=回基本档）。旧实现 quick
+    不补 reasoning_content、standard 给所有 assistant 行补——两种形态交替，
+    历史行从第二条消息起就变了，前缀缓存断掉。开关只在顶层 thinking 字段里。"""
+    import json
+
     msgs = _mixed_turn()
-    out = DeepSeekProvider().customize_payload({"messages": msgs}, reasoning_config={"depth": "quick"})
-    assert out["messages"] is msgs
-    assert "reasoning_content" not in out["messages"][1]
+    quick = DeepSeekProvider().customize_payload(
+        {"messages": msgs}, reasoning_config={"depth": "quick"},
+    )
+    standard = DeepSeekProvider().customize_payload(
+        {"messages": msgs}, reasoning_config={"depth": "standard"},
+    )
+    assert quick["thinking"] == {"type": "disabled"}
+    assert standard["thinking"] == {"type": "enabled"}
+    wire = lambda out: json.dumps(out["messages"], ensure_ascii=False, sort_keys=True)  # noqa: E731
+    assert wire(quick) == wire(standard)
+    assert quick["messages"] is not msgs                 # 补字段落在副本上
+    assert "reasoning_content" not in msgs[1]            # 入参不被改
 
 
 def test_deepseek_reuses_bounded_rounds():

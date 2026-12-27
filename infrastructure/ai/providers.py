@@ -323,9 +323,15 @@ class DeepSeekProvider(_BaseProvider):
         assistant 消息（速答轮生成的）会 400「must be passed back」；补空串即
         通过。上一轮的消息不需要，全历史都补也通过。
       - 方舟端点：不校验，任何组合都通过。
-      所以思考开启时给所有缺该字段的 assistant 消息补 ``""``（速答轮确实没有
-      思考，空串是如实表示）。思考关闭时不动消息——两端点都接受带历史思考的
-      请求，保持字节一致，前缀缓存照常命中。
+      所以给所有缺该字段的 assistant 消息补 ``""``（速答轮确实没有思考，
+      空串是如实表示）。
+
+    思考开着关着都补（2026-12-26 更正）。此前思考关闭时不补——同一个唤醒里
+    档位会来回切（视觉跟随开=quick、关=回基本档），历史行就跟着「有这个字段
+    / 没这个字段」翻转，前缀缓存从第二条消息起断掉（真机 12 小时里 160 次，
+    合计多读约 79 万没命中缓存的 token）。两端点都接受「思考关着 + 带历史
+    思考」的请求（历史思考行本来就一直带着），空串同理；开关只在顶层
+    ``thinking`` 字段里，不进前缀。
 
     流式：官方 SSE 完全 OpenAI 兼容（supports_stream=True，含 usage chunk）。
     """
@@ -345,18 +351,19 @@ class DeepSeekProvider(_BaseProvider):
         reasoning_config: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         out = super().customize_payload(payload, reasoning_config=reasoning_config)
+        # 基类只浅拷贝 payload，messages 仍是入参那个 list——逐条复制后再补
+        # 字段，不动 agent 内存里的消息（隐性共享可变状态）。没有消息列表的
+        # 请求体原样放过（不能凭空塞一个空列表进去）。思考开/关两个分支补出
+        # 同一份消息：同一唤醒里档位来回切时，前缀字节不变。
+        msgs = out.get("messages")
+        if isinstance(msgs, list):
+            out["messages"] = [self._with_reasoning_key(m) for m in msgs]
         depth = str((reasoning_config or {}).get("depth") or "").strip()
         if depth not in self.depth_map:
             out["thinking"] = {"type": "disabled"}
             out.pop("reasoning_effort", None)   # 思考关闭时 effort 无意义，不带
             return out
         out["thinking"] = {"type": "enabled"}
-        # 基类只浅拷贝 payload，messages 仍是入参那个 list——逐条复制后再补
-        # 字段，不动 agent 内存里的消息（隐性共享可变状态）。没有消息列表的
-        # 请求体原样放过（不能凭空塞一个空列表进去）。
-        msgs = out.get("messages")
-        if isinstance(msgs, list):
-            out["messages"] = [self._with_reasoning_key(m) for m in msgs]
         return out
 
     @staticmethod

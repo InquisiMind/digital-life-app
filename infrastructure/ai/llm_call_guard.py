@@ -13,8 +13,9 @@
 3. **发包前主人再看一眼**（``PreemptGuard.stale_before_send``）：有人在叫，
    这一包就不发了。
 
-分工：看护只管掐连接；client 的开和关归调用的主人。墙钟预算耗尽是另一条
-出口（``agent._force_close_client``），与这里无关。
+分工：看护只管掐连接；client 的开和关归调用的主人（2026-12-25 起主人是
+``llm_transport`` 的独占借用：一次调用借一个 client，用完连接健康才还）。墙钟预算
+耗尽是另一条出口（``agent._force_close_client``），与这里无关。
 """
 from __future__ import annotations
 
