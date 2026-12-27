@@ -262,6 +262,27 @@ def test_playback_stopped_at_freshness(monkeypatch):
     assert s.drain_playback_stopped_at() is None
 
 
+def test_playback_stopped_at_same_seq_is_idempotent(monkeypatch):
+    """同段号重复上行只记一次（2026-12-25 自动静默不触发根治）：壳端视频
+    背景音连发 stop_tts，旧段号被反复冒充上行——每条都把「他说完了」锚往后
+    推，自动静默 90s 永远凑不满（21:44-21:51 三十多条 seq=68 实锤）。段号
+    全局单调（voice_output._next_seq，续播也发新号），同号重复=壳旧账不是
+    第二次真打断，丢弃不推锚；新段号照常入账。"""
+    s = object.__new__(WebVoiceSession)
+    s._last_agent_spoke_at = 0.0
+    s.note_playback_stopped_at(68, "播完的旧段")
+    first_anchor = s._last_agent_spoke_at
+    assert s.drain_playback_stopped_at() == (68, "播完的旧段")
+    assert s.drain_playback_stopped_at() is None
+    time.sleep(0.05)   # 墙钟走一格（时钟粒度，同 test_interrupt_sets_voice_end_anchor_to_now 注）
+    s.note_playback_stopped_at(68, "播完的旧段")   # 同号重复（提交带出后也不复活）
+    assert s.drain_playback_stopped_at() is None   # 不再入账
+    assert s._last_agent_spoke_at == first_anchor  # 「他说完了」锚不被拖后
+    s.note_playback_stopped_at(69, "新一段真被打断")   # 新段号照常
+    assert s.drain_playback_stopped_at()[0] == 69
+    assert s._last_agent_spoke_at > first_anchor
+
+
 def test_silent_period_defers_interrupt_materials(monkeypatch):
     """静默期暂存的打断材料随唤醒汇总事件带出（20:09 实锤静默吞材料的根修）。"""
     s = object.__new__(WebVoiceSession)

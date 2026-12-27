@@ -4754,14 +4754,51 @@ function ensureTts(){if(!ttsCtx||ttsCtx.state==="closed")ttsCtx=new (window.Audi
 let ttsFrames=0;
 function reportPlay(on){setAgentSt(on?("说话中 · 已收 "+ttsFrames+" 帧"):(_restSeen?"休息了":null));if(on)setActLine("说话中",false);}
 function sendPlaybackState(st){if(ws&&ws.readyState===WebSocket.OPEN){try{ws.send(JSON.stringify({type:"tts_playback",state:st}));}catch(_){}}}
-function reportEnd(){if(endTimer)clearTimeout(endTimer);endTimer=setTimeout(()=>{endTimer=null;reportPlay(false);sendPlaybackState("end");},1200);}
-function stopAllAudio(){audioEpoch++;audioQueue=[];if(currentSource){try{currentSource.stop();}catch(_){}currentSource=null;}decoding=false;}
+function reportEnd(){if(endTimer)clearTimeout(endTimer);endTimer=setTimeout(()=>{endTimer=null;reportPlay(false);sendPlaybackState("end");pbLvlStop();},1200);}
+function stopAllAudio(){audioEpoch++;audioQueue=[];if(currentSource){try{currentSource.stop();}catch(_){}currentSource=null;}decoding=false;pbLvlStop();}
 /* 旁路音量表（dl-r14，给声带上的线用）：她说话时小人嘴边的线跟她的声音走。
    只多接一条静音（增益 0）的支路读数——出声的那条通路一个字节不动；读不到也没关系，线退回去跟吐字的节拍走。 */
 let _ttsTapAna=null;
 function ttsTap(ctx){
   if(!_ttsTapAna){const a=ctx.createAnalyser();a.fftSize=512;const m=ctx.createGain();m.gain.value=0;a.connect(m);m.connect(ctx.destination);_ttsTapAna=a;}
   return _ttsTapAna;
+}
+/* 播放响度遥测（回声门，2026-12-25 施工单）：她实际播出多大声 → 引擎能量门按它
+   放宽（只降不升、带 clamp，没遥测退回老阈值）。量点=正在播的这条 BufferSource
+   （decode 后送进扬声器的数字信号；TTS 链上没有应用级音量节点，此处即全量），
+   不是送去播放之前的源信号。节流 150ms 走现有 WS 上行；收尾补一条 playing:false
+   再停表。仅浏览器/WebView 播放路上报——壳原生链（cpal）播放时页面不发声、
+   无遥测，引擎侧拿不到样本自然退回老阈值（安全侧，语义已定）。 */
+let _pbLvlAna=null,_pbLvlTimer=null,_pbLvlLast=0;
+function pbLvlTap(ctx){
+  if(!_pbLvlAna){const a=ctx.createAnalyser();a.fftSize=1024;const m=ctx.createGain();m.gain.value=0;a.connect(m);m.connect(ctx.destination);_pbLvlAna=a;}
+  return _pbLvlAna;
+}
+function pbLvlSend(playing){
+  if(!(ws&&ws.readyState===WebSocket.OPEN))return;
+  let rmsDb=-100.0;
+  try{
+    const a=_pbLvlAna,n=a.fftSize;let sum=0;
+    if(a.getFloatTimeDomainData){
+      const buf=new Float32Array(n);a.getFloatTimeDomainData(buf);
+      for(let i=0;i<n;i++)sum+=buf[i]*buf[i];
+    }else{
+      const buf=new Uint8Array(n);a.getByteTimeDomainData(buf);
+      for(let i=0;i<n;i++){const d=(buf[i]-128)/128;sum+=d*d;}
+    }
+    const rms=Math.sqrt(sum/n);
+    rmsDb=rms>1e-5?Math.max(-100,Math.round(200*Math.log10(rms))/10):-100.0;
+  }catch(_){}
+  try{ws.send(JSON.stringify({type:"playback_level",rms_dbfs:rmsDb,ts:Date.now(),playing:!!playing,muted:!!micMuted}));}catch(_){}
+}
+function pbLvlStart(){
+  const now=Date.now();if(now-_pbLvlLast<150)return;_pbLvlLast=now;   // 开播立刻来一条，别空等 150ms
+  if(!_pbLvlTimer)_pbLvlTimer=setInterval(()=>pbLvlSend(true),150);
+}
+function pbLvlStop(){
+  if(!_pbLvlTimer)return;
+  clearInterval(_pbLvlTimer);_pbLvlTimer=null;
+  pbLvlSend(false);
 }
 function enqueueAudio(buf,delay){
   audioQueue.push({data:buf,epoch:audioEpoch,buf:null,seq:_pendingSegSeq});
@@ -4786,7 +4823,8 @@ async function playNext(){
     if(my!==audioEpoch||!item.buf)return;
     const ctx=ensureTts();const src=ctx.createBufferSource();src.buffer=item.buf;src.connect(ctx.destination);
     try{src.connect(ttsTap(ctx));}catch(_){/* 读不到她的音量：线只跟吐字的节拍走 */}
-    currentSource=src;curSeq=item.seq!=null?item.seq:curSeq;reportPlay(true);sendPlaybackState("start");
+    try{src.connect(pbLvlTap(ctx));}catch(_){/* 播放响度遥测读不到=不上报，引擎退回老阈值 */}
+    currentSource=src;curSeq=item.seq!=null?item.seq:curSeq;reportPlay(true);sendPlaybackState("start");pbLvlStart();
     src.onended=()=>{if(src===currentSource&&my===audioEpoch){currentSource=null;
       if(!audioQueue.some(i=>i.epoch===audioEpoch))reportEnd();
       schedulePlay();}};   // 段间链（原缺失：上一段播完无人拉起下一段，只能等下一次入队的定时器——长回复播一段停一截=体感"跳"）
