@@ -179,29 +179,38 @@ def test_tool_index_block_shape(fresh_registry):
 
 
 def test_tool_index_injection_once_and_shape(fresh_registry):
-    """注入只一次；str 与 content-parts 两种消息形状都落位。"""
+    """索引块是独立的系统工具对，贴进内存消息尾部；同醒一次；不碰任何 user 消息。
+
+    2026-12-26 位置更正：旧实现拼进 payload 里「system 之后第一条 user」——那条
+    是位置恒定的开场白（前缀缓存顶部），且 payload 是副本，第二条调用起块就没了。"""
     _r, _grants, _tmm = fresh_registry
     from infrastructure.ai.agent import AIAgent
 
     agent = AIAgent.__new__(AIAgent)
+    agent._sys_tool_counter = 0
     agent._payload_index = {"terminal"}
     agent._tool_index_shown = False
-    payload = {"messages": [
+    messages = [
         {"role": "system", "content": "sys"},
-        {"role": "user", "content": "wake"},
-        {"role": "assistant", "content": "hi"},
-    ]}
-    agent._inject_tool_index(payload)
-    assert "## 我的更多工具" in payload["messages"][1]["content"]
-    # 第二轮不再注入
-    agent._inject_tool_index(payload)
-    assert payload["messages"][1]["content"].count("## 我的更多工具") == 1
-    # content-parts 形状（图片直传升级后）
-    agent2 = AIAgent.__new__(AIAgent)
-    agent2._payload_index = {"terminal"}
-    agent2._tool_index_shown = False
-    payload2 = {"messages": [
-        {"role": "user", "content": [{"type": "text", "text": "wake"}, {"type": "image_url", "image_url": {"url": "x"}}]},
-    ]}
-    agent2._inject_tool_index(payload2)
-    assert "## 我的更多工具" in payload2["messages"][0]["content"][0]["text"]
+        {"role": "user", "content": "开场白"},
+        {"role": "user", "content": "事件"},
+    ]
+    before = [dict(m) for m in messages]
+    agent._attach_tool_index(messages)
+    assert messages[:3] == before                      # 开场白/事件一字不动
+    assistant_msg, tool_msg = messages[3], messages[4]
+    assert assistant_msg["role"] == "assistant" and tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"].startswith("sys_")
+    assert assistant_msg["tool_calls"][0]["id"] == tool_msg["tool_call_id"]
+    assert "## 我的更多工具" in tool_msg["content"]
+    # 第二条调用不再注入：相对前一条是纯追加
+    agent._attach_tool_index(messages)
+    assert len(messages) == 5
+    # 空索引不产块
+    agent3 = AIAgent.__new__(AIAgent)
+    agent3._sys_tool_counter = 0
+    agent3._payload_index = set()
+    agent3._tool_index_shown = False
+    msgs3 = [{"role": "user", "content": "事件"}]
+    agent3._attach_tool_index(msgs3)
+    assert len(msgs3) == 1
