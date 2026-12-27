@@ -55,9 +55,10 @@ _WAKE_FAIL_REDRIIVE_MAX = 3
 WAKE_ZOMBIE_SECONDS = float(os.environ.get("DIGITAL_LIFE_WAKE_ZOMBIE_SECONDS", "600"))  # 10 分钟
 
 # 每次唤醒第一次 LLM 调用的档位（2026-11-29 zhp「事件首轮不思考，后续执行要
-# 思考」）：固定速答——先应一声，之后的调用回到人的基本档（agent.reasoning_depth）。
-# 2026-10-28 的语音会话例外（事件 payload 带 quick_first_reply）由此扩到所有事件。
-FIRST_CALL_DEPTH = "quick"
+# 思考」：固定速答。2026-12-27 zhp 撤回——速答没思考回的话质量差，已改回标准档）。
+# 2026-12-27 zhp「把 quick 模式关掉，没思考回的话全是垃圾」——首轮不再降档速答，
+# 与后续调用同用人的基本档（agent.reasoning_depth）。
+FIRST_CALL_DEPTH = "standard"
 
 # 短间隔唤醒延续：记录每个实例上一轮 session 的结束时间。
 # 上轮结束 <15min 内的下一次唤醒复用同一 session（接上对话，而非新建）。
