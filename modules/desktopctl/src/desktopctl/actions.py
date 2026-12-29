@@ -213,14 +213,23 @@ class Desktopctl:
                                quality=self.cfg.screenshot.jpeg_quality)
         self._prune(self._dir("shots"), "screen_*.jpg", self.cfg.screenshot.keep)
         w, h = _image_size(final)
+        # 「图上像素 → 屏幕逻辑点」的倍率（2026-12-29 浩普：换算是工具的事，
+        # 主脑只管报图上的坐标）。图被 max_width 缩过 → 倍率 > 1。
+        try:
+            sw, sh = self.executor.screen_size()
+        except Exception:
+            sw = sh = 0
+        px_scale = [round(sw / w, 4), round(sh / h, 4)] if (w and h and sw and sh) else None
         return {
             "ok": True,
             "image_path": str(final),
             "width": w, "height": h,
+            "screen": [sw, sh],
+            "px_to_screen": px_scale,
             "window_id": info.get("window_id"),
             "monitor": monitor,
-            "note": f"截图已归一到逻辑分辨率（{w}x{h}）。画面已随本结果送达；"
-                    "看完用 desktopctl click --target 「…的一句话描述」 动手。",
+            "note": f"截图 {w}x{h}（屏幕 {sw}x{sh}）。坐标直接报这张图上的位置"
+                    f"——desktopctl click --x … --y … --shot 这张图，工具自己换算。",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -305,6 +314,179 @@ class Desktopctl:
             **result,
         }
 
+    def click_point(self, x: float, y: float, button: str = "left",
+                    click_count: int = 1, shot: str | None = None,
+                    monitor: int | None = None,
+                    window_id: int | None = None,
+                    hold_ms: int = 0) -> dict[str, Any]:
+        """坐标点击：跳过 4V 定位，直接点（主脑已自己看图给点）。
+
+        坐标语义：**逻辑点**（1710x1107 那套）。若给了 shot（这张坐标量自的
+        截图绝对路径），自动把「该图上的像素」换算成逻辑点——看图的人不用
+        知道 Retina 两倍的事：px * (screen_logical / img_size)。
+        不给 shot 就按逻辑点直接点。2026-12-29 加。
+
+        坐标是**窗口内坐标系**（2026-12-29 浩普：「把某个软件放到前台，整个
+        坐标系都基于这个软件来定义」）：给了 window，则 (x,y) 先在该窗口内
+        （由该窗截图归一化到逻辑点后量得），换算：逻辑点 = 窗口 bounds 原点 +
+        (x,y)*scale；并先把该窗口激活到前台再点。窗口再小也不影响——坐标系
+        跟着窗口走。「准的时候就不用 activate」也兼容：不传 window 就是原来的
+        整屏逻辑点直点（零额外开销）。
+        """
+        t0 = time.monotonic()
+        lx, ly = float(x), float(y)
+        conv = None
+        if window_id is not None:
+            try:
+                b = self.executor._window_bounds(int(window_id))
+                if not b:
+                    return _err("bad_args", f"窗口 {window_id} 不在屏（可能被关）",
+                                elapsed_ms=int((time.monotonic() - t0) * 1000))
+                # 窗口内坐标 → 屏幕逻辑点：窗口截图是「按 display_scale 归一后」
+                # 的逻辑点尺寸，因此窗口内给的 x,y 直接就是逻辑点，加 bounds 原点即可。
+                sc = 1.0
+                try:
+                    sc = float(self.executor.display_scale())
+                except Exception:
+                    sc = 1.0
+                if sc and abs(sc - 1.0) > 0.01:
+                    # 若调用方给的是「窗口截图的物理像素」，除 scale 归一到逻辑点
+                    lx, ly = lx / sc, ly / sc
+                lx, ly = lx + float(b.get("x") or 0), ly + float(b.get("y") or 0)
+                conv = {"window_id": int(window_id), "bounds": b,
+                        "scale": sc, "screen_point": [round(lx, 1), round(ly, 1)]}
+                # 先把该窗口提到前台（浩普：坐标系基于这个软件）
+                try:
+                    self.executor.activate_window(int(window_id))
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+            except Exception as exc:
+                return _err("bad_args", f"window 换算失败：{type(exc).__name__}: {exc}",
+                            elapsed_ms=int((time.monotonic() - t0) * 1000))
+        # 坐标语义：**图上像素**（主脑看的就是这张图）→ 工具负责换算成屏幕逻辑点。
+        # 浩普 2026-12-29：「应该是工具层自己来做这件事，它可以检测屏幕是什么、
+        # 对应的分辨率是什么，给你换算好」「你说是什么坐标，它理上就应该点到」。
+        # 没给 shot 就默认用最近一张截图（就是主脑刚看的那张）。
+        src_shot = shot
+        if not src_shot and window_id is None:
+            try:
+                shots = sorted(self._dir("shots").glob("screen_*.jpg"),
+                               key=lambda q: q.stat().st_mtime, reverse=True)
+                if shots:
+                    src_shot = str(shots[0])
+            except Exception:
+                src_shot = None
+        if src_shot:
+            try:
+                from PIL import Image
+
+                with Image.open(src_shot) as im:
+                    iw, ih = im.width, im.height
+                sw, sh = self.executor.screen_size()
+                if iw and ih and sw and sh:
+                    sx, sy = sw / iw, sh / ih
+                    lx, ly = lx * sx, ly * sy
+                    conv = {"shot": src_shot, "img": [iw, ih], "screen": [sw, sh],
+                            "scale": [round(sx, 4), round(sy, 4)]}
+            except Exception as exc:
+                return _err("bad_args", f"shot 读不了：{type(exc).__name__}: {exc}",
+                            elapsed_ms=int((time.monotonic() - t0) * 1000))
+
+        pt = (lx, ly)
+        win_id = None
+        try:
+            win_id, _owner = self._auto_window()
+        except Exception:
+            win_id = None
+        try:
+            # 2026-12-29 浩普：人的操作是鼠标挪过去直接点，不要预判遮挡去激活窗口。
+            # z 序前有「ego lite / 与您的 Agent 聊天」浮层时会把正常点击带偏。
+            occl = None
+            result = self.executor.click(lx, ly, button=button,
+                                         click_count=int(click_count),
+                                         hold_ms=int(hold_ms or 0))
+        except Exception as exc:
+            return _err("action_failed", str(exc),
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+        # 坐标模式不拍「落点回证」：视觉跟随（vision_follow）开着时画面每轮
+        # 自动随消息送达，点完下一轮我自己就看见了；再截一张小图纯属多余，
+        # 而且前台窗口猜错时 CGWindowList 会阻塞 ~30s（2026-12-29 实测 30.7s）。
+        # 浩普 2026-12-29：「你打开视觉的时候，为什么还需要落点回证的小图呢」。
+        note = occl or ""
+        evi, evi_err = None, ""
+        return {
+            "ok": True,
+            "mode": "point",
+            "x": lx, "y": ly,
+            "button": button, "click_count": int(click_count),
+            **({"hold_ms": int(hold_ms)} if hold_ms else {}),
+            **(("conversion" + "") if False else {}),
+            **({"conversion": conv} if conv else {}),
+            **({"image_path": evi["path"]} if evi else {}),
+            **({"evidence_error": evi_err} if evi_err else {}),
+            **({"note": note} if note else {}),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    def mouse_down(self, x=None, y=None, *, button: str = "left",
+                   shot: str | None = None) -> dict[str, Any]:
+        """按下鼠标不抬（拖拽/长按的第一步）。坐标同 click_point：图上像素先换逻辑点。"""
+        t0 = time.monotonic()
+        lx, ly = None, None
+        if x is not None and y is not None:
+            lx, ly = self._shot_to_screen(float(x), float(y), shot)
+        try:
+            out = self.executor.mouse_down(
+                int(lx) if lx is not None else None,
+                int(ly) if ly is not None else None, button=button)
+        except Exception as exc:
+            return _err("action_failed", str(exc),
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+        out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return out
+
+    def mouse_up(self, x=None, y=None, *, button: str = "left",
+                 shot: str | None = None) -> dict[str, Any]:
+        """抬起鼠标（拖拽/长按收尾）。坐标同 click_point。"""
+        t0 = time.monotonic()
+        lx, ly = None, None
+        if x is not None and y is not None:
+            lx, ly = self._shot_to_screen(float(x), float(y), shot)
+        try:
+            out = self.executor.mouse_up(
+                int(lx) if lx is not None else None,
+                int(ly) if ly is not None else None, button=button)
+        except Exception as exc:
+            return _err("action_failed", str(exc),
+                        elapsed_ms=int((time.monotonic() - t0) * 1000))
+        out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return out
+
+    def _shot_to_screen(self, x: float, y: float, shot: str | None):
+        """图上像素 → 屏幕逻辑点（同 click_point 的换算；没给 shot 用最近一张屏幕截图）。"""
+        src_shot = shot
+        if not src_shot:
+            try:
+                shots = sorted(self._dir("shots").glob("screen_*.jpg"),
+                               key=lambda q: q.stat().st_mtime, reverse=True)
+                if shots:
+                    src_shot = str(shots[0])
+            except Exception:
+                src_shot = None
+        if not src_shot:
+            return x, y
+        try:
+            from PIL import Image
+            with Image.open(src_shot) as im:
+                iw, ih = im.width, im.height
+            sw, sh = self.executor.screen_size()
+            if iw and ih and sw and sh:
+                return x * sw / iw, y * sh / ih
+        except Exception:
+            pass
+        return x, y
+
     def drag(self, args: dict[str, Any]) -> dict[str, Any]:
         """拖拽：source 起点、destination 终点，两端各自定位后交给执行器。
 
@@ -314,6 +496,20 @@ class Desktopctl:
         t0 = time.monotonic()
         src_desc = str(args.get("source") or "").strip()
         dst_desc = str(args.get("destination") or "").strip()
+        # 坐标拖拽（2026-12-29）：给了 src_x/src_y 与 dst_x/dst_y 就跳过 4V 定位，
+        # 语义同 click --x/--y（图上像素 → 逻辑点，配 shot 换算）。
+        if args.get("src_x") is not None and args.get("dst_x") is not None:
+            shot = args.get("shot")
+            try:
+                sx_, sy_ = self._shot_to_screen(float(args["src_x"]), float(args["src_y"]), shot)
+                dx_, dy_ = self._shot_to_screen(float(args["dst_x"]), float(args["dst_y"]), shot)
+                res = self.executor.drag((int(sx_), int(sy_)), (int(dx_), int(dy_)))
+            except Exception as exc:
+                return _err("action_failed", str(exc),
+                            elapsed_ms=int((time.monotonic() - t0) * 1000))
+            return {"ok": True, "mode": "point",
+                    "from": [int(sx_), int(sy_)], "to": [int(dx_), int(dy_)],
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000), **res}
         if not src_desc or not dst_desc:
             return _err("bad_args",
                         "source 和 destination 都不能为空——各给一句能让人在屏幕上"
@@ -604,7 +800,9 @@ class Desktopctl:
         try:
             w = self._ax_window(int(wid))
             data = self.ax.tree(w["pid"], w["bounds"], title=w["title"],
-                                depth=int(args.get("depth") or 4))
+                                depth=int(args.get("depth") or 32),
+                                path=args.get("path"),
+                                full=bool(args.get("full")))
         except AxError as exc:
             return _err(exc.code, str(exc),
                         elapsed_ms=int((time.monotonic() - t0) * 1000))
@@ -614,9 +812,11 @@ class Desktopctl:
         return {"ok": True, "window_id": int(wid), "owner": w["owner"],
                 "window_title": w["title"], "ax_title": data.get("title"),
                 "truncated": bool(data.get("trunc")), "tree": data.get("tree"),
+                "folded": data.get("folded", 0), "full": bool(data.get("full")),
                 "note": "节点字段：p=路径（ax_click/ax_read 按它定位）、r=角色、"
-                        "t=名字、c=子节点数。truncated=true 说明预算截断——要么提高 "
-                        "depth 逐层看，要么转视觉路。",
+                        "t=名字、c=子节点数。默认骨架模式：无名空壳已折叠(folded 计数)、"
+                        "文本截到 240 字；要看全文用 ax_read --target 或 --path；"
+                        "要看某一支用 path=0.0.3 下钻；full=true 才给全量。",
                 "elapsed_ms": int((time.monotonic() - t0) * 1000)}
 
     def ax_click(self, args: dict[str, Any]) -> dict[str, Any]:

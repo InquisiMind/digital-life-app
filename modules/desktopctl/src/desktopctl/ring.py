@@ -328,21 +328,31 @@ def _encode(img: Any, params: RingParams) -> bytes:
 
 
 def _capture(monitor: int):
-    """拍主屏一帧，返回 PIL 图（只在采集进程里用；测试用替身，不碰真屏）。"""
-    global _MSS
-    import mss
-    from PIL import Image
+    """拍主屏一帧，返回 PIL 图（只在采集进程里用；测试用替身，不碰真屏）。
 
-    if _MSS is None:
-        _MSS = mss.mss()
-    mons = _MSS.monitors
-    idx = monitor if 0 <= monitor < len(mons) else (1 if len(mons) > 1 else 0)
+    只走系统 screencapture CLI（实测 0.25s）。进程内 mss（CGWindowListCreateImage）
+    在本机会走 ScreenCaptureKit 代理卡满 30s 信号量超时（2026-12-29 采样实证），
+    已按浩普要求彻底删掉 mss 兜底——留着会被调回来又卡 30 秒。
+    """
+    from PIL import Image
+    import os
+    import subprocess
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(suffix=".png", prefix="ringshot_")
+    os.close(fd)
     try:
-        raw = _MSS.grab(mons[idx])
-    except Exception:
-        _MSS = None                  # 显示器换了分辨率/拔了：下次重建设备再试
-        raise
-    return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        r = subprocess.run(["/usr/sbin/screencapture", "-x", tmp],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0 or os.path.getsize(tmp) == 0:
+            raise RuntimeError(f"screencapture failed rc={r.returncode}")
+        with Image.open(tmp) as im:
+            return im.convert("RGB").copy()
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def _capture_front(_monitor: int = 1):

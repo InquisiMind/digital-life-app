@@ -48,6 +48,7 @@ _MOUSE_BUTTONS = {"left": 0, "right": 1, "middle": 2}   # CGMouseButton
 # 约定）；正 delta=滚轮前滚（内容上移/右移），负=后滚。
 _SCROLL_DIRECTIONS = {"up": (1, 1), "down": (1, -1), "right": (2, 1), "left": (2, -1)}
 _MAX_CLICK_COUNT = 3
+DEFAULT_HOLD_MS = 1000   # 长按不填 --hold-ms 时的默认按住时长（12-29 浩普：默认1秒够弹长按菜单）
 _MAX_SCROLL_AMOUNT = 10
 _ACTION_TIMEOUT_MS = 3000
 
@@ -331,51 +332,26 @@ class MacExecutor:
         if window_id:
             return self._screenshot_window(out_path, int(window_id))
 
-        if not screen_recording_trusted():
-            # macOS 15/26 系统设置的屏幕录制开关对新 app 不可用——回退链：
-            # ①系统 screencapture CLI（2026-11-12 实证：引擎上下文调用不走
-            #   调用方 TCC，零授权直拍真画面，方差 37 非黑图）
-            # ②SCContentSharingPicker 选屏流（面板授权路，保留备用）
-            # ③TCC 指引
-            cli_err = self._screenshot_screencapture_cli(out_path)
-            if cli_err is None:
-                scale = self.display_scale()
-                from PIL import Image
-
-                with Image.open(out_path) as im:
-                    img = im.convert("RGB")
-                    if scale > 1.01 and img.width > int(img.width / scale):
-                        img = img.resize((int(img.width / scale), int(img.height / scale)))
-                    img.save(str(out_path), format="PNG")
-                    w, h = img.size
-                return {"path": str(out_path), "width": w, "height": h,
-                        "scale": scale, "normalized": True, "window_id": None,
-                        "via": "screencapture_cli"}
-            self._require_screen_recording("截屏")
-
-        import mss
-
-        with mss.mss() as sct:
-            idx = monitor if 0 <= monitor < len(sct.monitors) else (
-                1 if len(sct.monitors) > 1 else 0)
-            mon = sct.monitors[idx]
-            raw = sct.grab(mon)
-
+        # 主屏截屏：只走系统 screencapture CLI（实测 0.25s）。进程内
+        # CGWindowListCreateImage/mss 在本机会走 ScreenCaptureKit 代理，
+        # 带权限也卡满 30s 信号量超时（2026-12-29 采样实证：
+        # SLSWindowListCreateImageProxying → semaphore_timedwait_trap）。
+        # mss 兜底已按浩普 12-29 要求删除——留着会被调回来又卡 30 秒。
+        cli_err = self._screenshot_screencapture_cli(out_path)
+        if cli_err is not None:
+            raise ActionError(f"截屏失败（screencapture CLI）：{cli_err}")
         scale = self.display_scale()
-        img = _pil_open_mss(raw)
-        if img is None:
-            # 无 Pillow 时落原始 PNG（mss.tools），坐标按 scale 换算说明返回
-            import mss.tools
+        from PIL import Image
 
-            mss.tools.to_png(raw.rgb, raw.size, output=str(out_path))
-            w, h = int(raw.width / scale), int(raw.height / scale)
-            return {"path": str(out_path), "width": w, "height": h,
-                    "scale": scale, "normalized": False, "window_id": None}
-        if abs(scale - 1.0) > 0.01 and img.width > int(img.width / scale):
-            img = img.resize((int(img.width / scale), int(img.height / scale)))
-        img.save(str(out_path), format="PNG")
-        return {"path": str(out_path), "width": img.width, "height": img.height,
-                "scale": scale, "normalized": True, "window_id": None}
+        with Image.open(out_path) as im:
+            img = im.convert("RGB")
+            if scale > 1.01 and img.width > int(img.width / scale):
+                img = img.resize((int(img.width / scale), int(img.height / scale)))
+            img.save(str(out_path), format="PNG")
+            w, h = img.size
+        return {"path": str(out_path), "width": w, "height": h,
+                "scale": scale, "normalized": True, "window_id": None,
+                "via": "screencapture_cli"}
 
     def _screenshot_window(self, out_path: Path, window_id: int) -> dict[str, Any]:
         """按 CGWindowID 截窗口内容（含被遮挡部分；需要屏幕录制权限）。
@@ -554,7 +530,9 @@ class MacExecutor:
         if not 1 <= click_count <= _MAX_CLICK_COUNT:
             raise ActionError(
                 f"click_count 只支持 1~{_MAX_CLICK_COUNT}，收到 {click_count}")
-        hold_ms = int(hold_ms or 0)
+        if hold_ms is None:
+            hold_ms = 0
+        hold_ms = int(hold_ms)
         if not 0 <= hold_ms <= 8000:
             raise ActionError(f"hold_ms 只支持 0~8000，收到 {hold_ms}")
         if hold_ms > 0 and click_count > 1:
@@ -612,9 +590,98 @@ class MacExecutor:
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
         return {"ok": True, "from": [fx, fy], "to": [tx, ty]}
 
-    def _move_to(self, x: int, y: int) -> None:
+    def _button_events(self, button: str):
         import Quartz
+        button = str(button or "left").lower()
+        if button not in _MOUSE_BUTTONS:
+            raise ActionError(
+                f"mouse_button 只支持 left/right/middle，收到 \"{button}\"")
+        btn = _MOUSE_BUTTONS[button]
+        down_t = {0: Quartz.kCGEventLeftMouseDown,
+                  1: Quartz.kCGEventRightMouseDown,
+                  2: Quartz.kCGEventOtherMouseDown}[btn]
+        up_t = {0: Quartz.kCGEventLeftMouseUp,
+                1: Quartz.kCGEventRightMouseUp,
+                2: Quartz.kCGEventOtherMouseUp}[btn]
+        return button, btn, down_t, up_t
 
+    def mouse_down(self, x: int | None = None, y: int | None = None, *,
+                   button: str = "left") -> dict[str, Any]:
+        """按下鼠标按键不抬（拖拽/长按的第一步）。不给坐标=在光标当前位置按下。"""
+        import Quartz
+        self._require_accessibility("按下鼠标")
+        button, btn, down_t, _up_t = self._button_events(button)
+        if x is not None and y is not None:
+            x, y = _validate_point(int(x), int(y))
+            self._move_to(x, y)
+        else:
+            cur = self.cursor_position()
+            x, y = int(cur["x"]), int(cur["y"])
+        ev = Quartz.CGEventCreateMouseEvent(None, down_t, (x, y), btn)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, 1)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.02)
+        return {"ok": True, "x": x, "y": y, "button": button, "state": "down"}
+
+    def mouse_up(self, x: int | None = None, y: int | None = None, *,
+                 button: str = "left") -> dict[str, Any]:
+        """抬起鼠标按键（拖拽/长按的收尾）。不给坐标=在光标当前位置抬起。"""
+        import Quartz
+        self._require_accessibility("抬起鼠标")
+        button, btn, _down_t, up_t = self._button_events(button)
+        if x is not None and y is not None:
+            x, y = _validate_point(int(x), int(y))
+            self._move_to(x, y)
+        else:
+            cur = self.cursor_position()
+            x, y = int(cur["x"]), int(cur["y"])
+        ev = Quartz.CGEventCreateMouseEvent(None, up_t, (x, y), btn)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, 1)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.02)
+        return {"ok": True, "x": x, "y": y, "button": button, "state": "up"}
+
+    def _move_to(self, x: int, y: int) -> None:
+        """把鼠标从当前位置沿一条类人轨迹移到 (x, y)。
+
+        不是瞬移：先读当前光标位置，按距离决定步数，用缓动（慢-快-慢）
+        加每步随机抖动走一条不可预测的曲线，最后精确落在目标点。"""
+        import Quartz
+        import random
+        import math
+
+        loc = Quartz.CGEventCreate(None)
+        cur = Quartz.CGEventGetLocation(loc)
+        fx, fy = float(cur.x), float(cur.y)
+        tx, ty = float(x), float(y)
+        dist = math.hypot(tx - fx, ty - fy)
+        if dist < 3:
+            ev = Quartz.CGEventCreateMouseEvent(
+                None, Quartz.kCGEventMouseMoved, (x, y), 0)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.02)
+            return
+
+        steps = max(8, min(40, int(dist / 18)))
+        # 垂直于主方向的一侧随机偏差，整条轨迹会微微弯。
+        # 2026-12-29 浩普：「弧线好像不是特别稳定」→ 弯曲量减半（18px/8% → 8px/4%），
+        # 走起来更贴直线，但仍有弧度不像瞬移。
+        nx, ny = -(ty - fy) / dist, (tx - fx) / dist
+        bend = random.uniform(-1, 1) * min(8.0, dist * 0.04)
+        for i in range(1, steps + 1):
+            t = i / steps
+            # ease-in-out: 起步慢、中段快、收尾慢
+            e = 0.5 - 0.5 * math.cos(math.pi * t)
+            px = fx + (tx - fx) * e + nx * bend * math.sin(math.pi * t)
+            py = fy + (ty - fy) * e + ny * bend * math.sin(math.pi * t)
+            # 每步人手上的细微抖动，越靠近终点越小
+            jitter = 1.0 * (1 - t) + 0.15
+            px += random.uniform(-jitter, jitter)
+            py += random.uniform(-jitter, jitter)
+            ev = Quartz.CGEventCreateMouseEvent(
+                None, Quartz.kCGEventMouseMoved, (px, py), 0)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.008 + random.uniform(0, 0.006))
         ev = Quartz.CGEventCreateMouseEvent(
             None, Quartz.kCGEventMouseMoved, (x, y), 0)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
@@ -720,18 +787,6 @@ def _validate_point(x: Any, y: Any) -> tuple[int, int]:
     if xi < 0 or yi < 0:
         raise ActionError(f"坐标不能为负：x={xi}, y={yi}")
     return xi, yi
-
-
-def _pil_open_mss(raw: Any):
-    """mss 截屏帧 → PIL Image（无 Pillow 时返回 None）。"""
-    try:
-        from io import BytesIO
-
-        from PIL import Image
-
-        return Image.frombytes("RGB", raw.size, raw.rgb)
-    except Exception:
-        return None
 
 
 def _pil_open_file(path: Path):

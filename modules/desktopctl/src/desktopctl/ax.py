@@ -18,10 +18,21 @@ import time
 
 AX_TIMEOUT_HINT = "AX 查询异常——先 list_windows 核对窗口，或转视觉路"
 
-NODE_BUDGET_TREE = 400     # ax_tree 输出节点预算（防巨型树灌爆上下文）
+NODE_BUDGET_TREE = 1500    # ax_tree 输出节点预算（防巨型树灌爆上下文）
+CHAR_BUDGET_TREE = 60000   # ax_tree 输出名字总字数预算（节点多时按字符截断）
+MAX_DEPTH_TREE = 40        # ax_tree 深度硬上限（12-28 改：原来写死 8 层，网页壳应用内容在第 9 层起，永远读不到）
 NODE_BUDGET_SEARCH = 1200  # 搜索预算
-MAX_DEPTH_SEARCH = 14
+MAX_DEPTH_SEARCH = 40   # 12-28: 同步放开搜索深度
 MAX_KIDS_PER_NODE = 40     # 单节点展开子元素上限（巨型列表不灌爆）
+TEXT_ROLES = {          # 正文在 AXValue 里的角色（title/description 是空的那批）
+    "AXStaticText", "AXTextArea", "AXTextField", "AXHeading",
+    "AXLink", "AXComboBox", "AXSearchField",
+}
+MAX_TEXT_PER_NODE = 4000   # 单节点文本上限（长文档/大文本框防单点灌爆）
+SKELETON_TEXT_CAP = 80      # 骨架模式单节点文本截断（12-28 浩普：骨架只给方向，正文用 ax_read 取）
+CHAR_BUDGET_SKELETON = 2500 # 骨架模式总字数预算（12-28：别把 2 万字塞进上下文）
+FOLD_ROLES = {"AXGroup", "AXUnknown"}   # 骨架模式可穿透的空壳容器角色
+DECOR_ROLES = {"AXImage", "AXListMarker", "AXSplitter"}  # 骨架模式整枝丢弃的装饰叶子
 
 
 class AxError(Exception):
@@ -205,46 +216,85 @@ class Ax:
 
     # ── 四个动作 ──────────────────────────────────────────────────────────
     def tree(self, pid: int, bounds: tuple[int, int, int, int],
-             depth: int = 4, budget: int = NODE_BUDGET_TREE,
-             title: str | None = None) -> dict:
-        """读窗口 AX 树：{"idx","title","trunc","tree"}；节点 {"p","r","t","c","k"}。"""
+             depth: int = 3, budget: int = NODE_BUDGET_TREE,
+             title: str | None = None, path: str | None = None,
+             full: bool = False) -> dict:
+        """读窗口 AX 树：{"idx","title","trunc","tree"}；节点 {"p","r","t","c","k"}。
+
+        骨桙模式（默认 full=False）：12-28 浩普定——树不是一下子到底。
+        无名的空壳容器（AXGroup/AXUnknown 之类）穿透折叠，文本节点截到
+        SKELETON_TEXT_CAP 字，只给「有名字的 / 有分叉的」骨架；要看正文用
+        ax_read 按名/按 path 取全文。传 full=True 才给全量（旧行为）。
+        path 给了就只从那一支开始展开（逐层下钻）。
+        """
         be = self.backend
         win, title = self._window(pid, bounds, title)
-        state = {"count": 0, "trunc": False}
-        cap = max(1, min(int(depth), 8))   # 配置上限算一次——递归参数不能遮蔽它
+        state = {"count": 0, "trunc": False, "chars": 0, "folded": 0}
+        cap = max(1, min(int(depth), MAX_DEPTH_TREE))   # 配置上限算一次——递归参数不能遮蔽它
+        root_path = "0"
+        if path:
+            win = self._navigate(win, str(path))
+            root_path = str(path)
+        text_cap = MAX_TEXT_PER_NODE if full else SKELETON_TEXT_CAP
+        char_budget = CHAR_BUDGET_TREE if full else CHAR_BUDGET_SKELETON
 
-        def node(el, path: str, lvl: int) -> dict:
+        def node(el, path: str, lvl: int) -> list:
+            """返回节点列表（骨架模式可以穿透/丢弃，所以是 list 不是 dict）。"""
             state["count"] += 1
-            if state["count"] > budget:
+            if state["count"] > budget or state["chars"] > char_budget:
                 state["trunc"] = True
-                return {}
-            n: dict = {"p": path,
-                       "r": be.attr(el, "AXRole") or "?",
-                       "t": be.attr(el, "AXTitle") if be.attr(el, "AXTitle") is not None
-                       else be.attr(el, "AXDescription")}
+                return []
+            role = be.attr(el, "AXRole") or "?"
+            label = be.attr(el, "AXTitle")
+            if not label:
+                label = be.attr(el, "AXDescription")
+            if not label and role in TEXT_ROLES:
+                # 12-28：静态文本/输入框的正文在 AXValue 里（AXTitle 是空）——不兜这一下，
+                # 网页壳应用的正文（消息、输入框内容）永远读不到，只能看到按钮标题。
+                try:
+                    label = be.scalar(be.attr(el, "AXValue"))
+                except Exception:
+                    label = None
+            if not full and not label and role in DECOR_ROLES:
+                return []
+            if not full and not label and role in FOLD_ROLES:
+                kids = be.children(el)
+                if not kids:
+                    return []
+                if len(kids) == 1:
+                    state["folded"] += 1
+                    # 12-28 浩普：树不是一下子到底——穿透的空壳不该消耗深度额度，
+                    # 否则网页壳应用光到 AXWebArea 就烧掉 8 层，default depth 3 = 空树。
+                    return node(kids[0], f"{path}.0", lvl)
+            n: dict = {"p": path, "r": role, "t": label}
             if n["t"] is not None:
-                n["t"] = str(n["t"])
+                t = str(n["t"])
+                if len(t) > text_cap:
+                    n["t"] = t[:text_cap] + f"…(+{len(t) - text_cap}字，ax_read 取全文)"
+                else:
+                    n["t"] = t
+                state["chars"] += len(n["t"])
             if lvl >= cap:
-                return n
+                return [n]
             kids = be.children(el)
             n["c"] = len(kids)
             if kids:
                 arr = []
                 for i, k in enumerate(kids[:MAX_KIDS_PER_NODE]):
-                    child = node(k, f"{path}.{i}", lvl + 1)
+                    arr.extend(node(k, f"{path}.{i}", lvl + 1))
                     if state["trunc"]:
                         break
-                    if child:
-                        arr.append(child)
                 if arr:
                     n["k"] = arr
-            return n
+            return [n]
 
-        tree = node(win, "0", 0)
+        nodes = node(win, root_path, 0)
+        tree = nodes[0] if nodes else {}
         if state["trunc"]:
             tree = {**tree, "cut": True}
         return {"idx": 0, "title": str(title) if title else None,
-                "trunc": state["trunc"], "tree": tree}
+                "trunc": state["trunc"], "tree": tree,
+                "folded": state["folded"], "full": bool(full)}
 
     def locate(self, pid: int, bounds: tuple[int, int, int, int], name: str,
                exact: bool = False, budget: int = NODE_BUDGET_SEARCH,
@@ -262,7 +312,16 @@ class Ax:
                 state["trunc"] = True
                 return
             title = be.attr(el, "AXTitle")
-            label = title if title is not None else be.attr(el, "AXDescription")
+            # 12-28: AXTitle 可能是空串 ''（ChatGPT 的按钮就是）——`is not None` 判定会把
+            # 空串当成有效名，永远读不到 AXDescription 里的真名字，必须用 falsy 判。
+            label = title if title else be.attr(el, "AXDescription")
+            role = be.attr(el, "AXRole") or "?"
+            if not label and role in TEXT_ROLES:
+                # 12-28: 搜索也要看 AXValue——消息正文/输入框内容都在这里，只看 title 找不到文本节点
+                try:
+                    label = be.scalar(be.attr(el, "AXValue"))
+                except Exception:
+                    label = None
             if label is not None:
                 s = str(label).lower()
                 if (s == needle) if exact else (needle in s):

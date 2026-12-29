@@ -6,6 +6,92 @@ import json
 import sys
 
 
+def _ax_text(res, max_lines=45, per_role=3, grep=None):
+    """紧凑文本渲染（digest 骨架）：<缩进><role> "<text>" @<path> (n子)
+
+    12-28 浩普：树不是一下子到底——默认只给"能看懂的骨架"：
+      · 同一父节点下同名角色兄弟最多 3 个，其余折叠成一行「…同类还有 N 个」
+      · 全部行数封顶（max_lines），超了给下钻/搜索的提示
+      · --grep 只留命中名（+ 它的祖先链）
+    想看某一支：--path 0.0.3 ｜ 找东西：locate 按名字搜 ｜ 全文：ax-read --target
+    """
+    head = []
+    if res.get("trunc"):
+        head.append("…预算截断（truncated）：缩小 depth / 用 --path 下钻 / 或 --full")
+    out = []            # [(depth, text)] 先攒再用 grep/封顶裁
+    skipped = []        # [(depth, role, n)]
+
+    def walk(n, d, parent_name=None):
+        if not isinstance(n, dict):
+            return
+        role = n.get("r") or "?"
+        t = n.get("t")
+        p = n.get("p")
+        kids = [k for k in (n.get("k") or []) if isinstance(k, dict)]
+        # 按角色数兄弟（只看"有名字的"，空壳不算）
+        cnt = {}
+        for k in kids:
+            if (k.get("t") or "").strip():
+                cnt[k.get("r") or "?"] = cnt.get(k.get("r") or "?", 0) + 1
+        seen = {}
+        s = " " * d + role
+        if t is not None and str(t).strip() != "":
+            s += ' "' + str(t).replace("\n", " ⏎ ") + '"'
+        s += "  @" + str(p)
+        if n.get("c"):
+            s += f" ({n['c']})"
+        if n.get("cut"):
+            s += " ⟨cut⟩"
+        dup = (t is not None and str(t).strip() != "" and parent_name is not None
+               and str(t).strip() == parent_name and n is not res.get("tree"))
+        if dup:
+            nd = d          # 子节点名字和父节点一模一样 = 同一句话读了两遍，不占行
+        elif (t is not None and str(t).strip() != "") or not kids or n is res.get("tree"):
+            out.append((d, s))
+            nd = d + 1
+        else:
+            nd = d          # 无名空壳不占行：只当"通道"，把子节点提上来
+        for k in kids:
+            r2 = k.get("r") or "?"
+            if (k.get("t") or "").strip():
+                seen[r2] = seen.get(r2, 0) + 1
+                if cnt.get(r2, 0) > per_role and seen[r2] > per_role:
+                    continue
+            walk(k, nd, (str(t).strip() if t is not None and str(t).strip() != "" else parent_name))
+        for r2, tot in cnt.items():
+            if tot > per_role:
+                skipped.append((d + 1, r2, tot - per_role))
+
+    walk(res.get("tree") or {}, 0)
+
+    if grep:
+        g = str(grep)
+        keep = set()
+        for idx, (d, s) in enumerate(out):
+            if g in s:
+                keep.add(idx)
+                # 祖先链（按缩进深度回溯）
+                want = d - 1
+                for back in range(idx - 1, -1, -1):
+                    if out[back][0] == want:
+                        keep.add(back)
+                        want -= 1
+                        if want < 0:
+                            break
+        out = [x for i, x in enumerate(out) if i in keep]
+
+    lines = head + [s for _, s in out]
+    if len(lines) > max_lines + len(head):
+        rest = len(lines) - max_lines - len(head)
+        lines = lines[:max_lines + len(head)]
+        lines.append(f"…还有 {rest} 行没显示（--grep 词 定点找 / --path 0.0.3 下钻 / --max-lines 200 全看）")
+    for d, r2, n in skipped[:12]:
+        lines.append(" " * d + f"…{r2} 同类还有 {n} 个")
+    lines.append(f"-- {res.get('title') or ''} · folded={res.get('folded', 0)} · {len(out)} 行"
+                 + (f" · grep={grep}" if grep else ""))
+    return "\n".join(lines)
+
+
 def _mask(key: str) -> str:
     return (key[:6] + "***" + key[-4:]) if len(key) > 12 else ("***" if key else "（空）")
 
@@ -74,21 +160,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_loc.add_argument("--target", required=True)
     p_loc.add_argument("--window", type=int, default=None)
     p_click = sub.add_parser("click")
-    p_click.add_argument("--target", required=True)
+    p_click.add_argument("--target", default=None)
     p_click.add_argument("--button", default="left")
     p_click.add_argument("--count", type=int, default=1)
     p_click.add_argument("--window", type=int, default=None)
-    p_click.add_argument("--hold-ms", type=int, default=0, help="长按毫秒")
+    p_click.add_argument("--hold-ms", type=int, default=None,
+                         help="长按毫秒（不填=单击；长按语义由 hold-ms 给值触发，默认值见 executor.DEFAULT_HOLD_MS）")
     p_click.add_argument("--dry", action="store_true", help="只定位不点击")
+    p_click.add_argument("--x", type=float, default=None,
+                         help="屏幕逻辑点坐标（与 --y 同用，配 --shot 换算）：跳过定位，直接点")
+    p_click.add_argument("--y", type=float, default=None)
+    p_click.add_argument("--shot", default=None,
+                         help="--x/--y 取自这张截图时给图片绝对路径，自动换算物理像素→逻辑点")
     p_type = sub.add_parser("type")
     p_type.add_argument("--text", required=True)
     p_type.add_argument("--target", default=None)
     p_type.add_argument("--window", type=int, default=None)
     p_key = sub.add_parser("key")
     p_key.add_argument("--key", required=True)
+    p_mdown = sub.add_parser("mouse-down", aliases=["mouse_down", "mdown"],
+                            help="按下鼠标不抬（拖拽/长按第一步；不给坐标=在光标当前位置按下）")
+    p_mdown.add_argument("--button", default="left")
+    p_mdown.add_argument("--x", type=float, default=None)
+    p_mdown.add_argument("--y", type=float, default=None)
+    p_mdown.add_argument("--shot", default=None)
+    p_mup = sub.add_parser("mouse-up", aliases=["mouse_up", "mup"],
+                          help="抬起鼠标（拖拽/长按收尾；不给坐标=在光标当前位置抬起）")
+    p_mup.add_argument("--button", default="left")
+    p_mup.add_argument("--x", type=float, default=None)
+    p_mup.add_argument("--y", type=float, default=None)
+    p_mup.add_argument("--shot", default=None)
     p_drag = sub.add_parser("drag")
-    p_drag.add_argument("--source", required=True)
-    p_drag.add_argument("--destination", required=True)
+    p_drag.add_argument("--source", default=None)
+    p_drag.add_argument("--destination", default=None)
+    p_drag.add_argument("--src-x", type=float, default=None)
+    p_drag.add_argument("--src-y", type=float, default=None)
+    p_drag.add_argument("--dst-x", type=float, default=None)
+    p_drag.add_argument("--dst-y", type=float, default=None)
+    p_drag.add_argument("--shot", default=None)
     p_drag.add_argument("--window", type=int, default=None)
     p_drag.add_argument("--source-window", type=int, default=None)
     p_drag.add_argument("--destination-window", type=int, default=None)
@@ -103,7 +212,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--window", type=int, required=True)
     p_axt = sub.add_parser("ax-tree", aliases=["ax_tree"])
     p_axt.add_argument("--window", type=int, required=True)
-    p_axt.add_argument("--depth", type=int, default=4)
+    p_axt.add_argument("--depth", type=int, default=32)   # 12-28: 4→14→32；ZCode/ChatGPT 实测深到 31 层，靠节点/字数预算截断，不再用深度硬砍
+    p_axt.add_argument("--path", default=None, help="从这一支开始展开（逐层下钻，如 0.0.3.2）")
+    p_axt.add_argument("--full", action="store_true", help="全量树（默认骨架：折叠空壳+文本截 240 字）")
+    p_axt.add_argument("--text", action="store_true", help="紧凑文本渲染：一行一节点 role \"text\" @path（给人/AI 读，比 JSON 小 3 倍）")
+    p_axt.add_argument("--grep", default=None, help="只留名字/角色命中该词的节点 + 它的祖先链（定点找东西，省上下文）")
+    p_axt.add_argument("--max-lines", type=int, default=45, help="文本渲染行数封顶（默认 45）")
     p_axc = sub.add_parser("ax-click", aliases=["ax_click"])
     p_axc.add_argument("--target", required=True)
     p_axc.add_argument("--window", type=int, required=True)
@@ -307,6 +421,16 @@ def _dispatch(args) -> int:
         print(json.dumps(loc, ensure_ascii=False, default=str))
         return 0
     if args.cmd == "click":
+        if args.x is not None and args.y is not None:
+            out = ctl.click_point(args.x, args.y, button=args.button,
+                                  click_count=args.count,
+                                  hold_ms=args.hold_ms or 0,
+                                  shot=args.shot,
+                                  window_id=args.window)
+            if out.get("ok") and out.get("image_path"):
+                _reflow_frame(out, source="cli:desktopctl:click")
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
         if args.dry:
             loc = ctl._locate_fresh(args.target, window_id=args.window)
             print(json.dumps(loc, ensure_ascii=False, default=str))
@@ -327,9 +451,20 @@ def _dispatch(args) -> int:
     if args.cmd == "key":
         print(json.dumps(ctl.press_key({"key": args.key}), ensure_ascii=False))
         return 0
+    if args.cmd in ("mouse-down", "mouse_down", "mdown"):
+        print(json.dumps(ctl.mouse_down(args.x, args.y, button=args.button,
+                                        shot=args.shot), ensure_ascii=False))
+        return 0
+    if args.cmd in ("mouse-up", "mouse_up", "mup"):
+        print(json.dumps(ctl.mouse_up(args.x, args.y, button=args.button,
+                                      shot=args.shot), ensure_ascii=False))
+        return 0
     if args.cmd == "drag":
         print(json.dumps(ctl.drag({"source": args.source,
                                    "destination": args.destination,
+                                   "src_x": args.src_x, "src_y": args.src_y,
+                                   "dst_x": args.dst_x, "dst_y": args.dst_y,
+                                   "shot": args.shot,
                                    "window_id": args.window,
                                    "source_window": args.source_window,
                                    "destination_window": args.destination_window}),
@@ -350,8 +485,13 @@ def _dispatch(args) -> int:
         print(json.dumps(ctl.activate_window({"window_id": args.window}), ensure_ascii=False))
         return 0
     if args.cmd == "ax-tree":
-        print(json.dumps(ctl.ax_tree({"window_id": args.window, "depth": args.depth}),
-                         ensure_ascii=False, default=str))
+        res = ctl.ax_tree({"window_id": args.window, "depth": args.depth,
+                           "path": args.path, "full": args.full})
+        if getattr(args, "text", False):
+            print(_ax_text(res, max_lines=int(getattr(args, "max_lines", 45) or 45),
+                           grep=getattr(args, "grep", None)))
+        else:
+            print(json.dumps(res, ensure_ascii=False, default=str))
         return 0
     if args.cmd == "ax-click":
         print(json.dumps(ctl.ax_click({"target": args.target, "window_id": args.window,
