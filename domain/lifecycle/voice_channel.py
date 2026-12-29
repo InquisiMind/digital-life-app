@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import uuid as _uuid
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from domain.messages import (
@@ -34,6 +35,74 @@ if TYPE_CHECKING:
     from infrastructure.perception.voice_lane import Lane
 
 logger = logging.getLogger(__name__)
+
+# 话轮相邻注的时间窗（秒）：间隔超过它视为新话轮，不注（不制造伪关联）。
+# 120s 与事件防抖合并窗同量级——窗内两句才谈得上「接着说」。
+_TURN_ADJACENCY_WINDOW_S = 120
+
+
+def _utterance_adjacency_note(instance_id: str, chat: str, speaker_label: str,
+                              sender_name: str = "") -> str:
+    """上一条同通道入站语音的事实性相邻注（只报事实，不判语义）。
+
+    用户思考停顿被投递闸切成两句（0.8s 人停 + 0.5s 字停，2026-12-26 定）时，
+    后半句以独立事件到达，与前半句之间没有任何关联字段——模型此前只能靠
+    流水相邻性猜续接。这里给事件 notes 带一句账本事实：上一条语音多久前
+    投出、说话人是谁（换了人如实标注）、其间我回了几条。续接/修订的判定
+    留给模型读上下文完成，不新增 LLM 调用。通道里还没有入站语音（首次
+    开口）或间隔超窗 → 空串不注。"""
+    who = (speaker_label or sender_name or "").strip()
+    try:
+        from domain.lifecycle.clock import LOCAL, now_dt
+        from domain.messages import read_channel_history
+        from infrastructure.config import (
+            reset_current_instance_id,
+            set_current_instance_id,
+        )
+
+        token = set_current_instance_id(instance_id)
+        try:
+            rows = read_channel_history(conversation_id=chat, limit=10)
+        finally:
+            reset_current_instance_id(token)
+    except Exception:
+        logger.debug("utterance adjacency read failed", exc_info=True)
+        return ""
+    if not rows:
+        return ""
+    rows.reverse()  # 时间正序
+    prev_in = None
+    outs_between = 0
+    for r in rows:
+        if (r.get("direction") or "") == "in":
+            prev_in = r
+            outs_between = 0
+        elif prev_in is not None:
+            outs_between += 1
+    if prev_in is None:
+        return ""
+    try:
+        prev_dt = datetime.fromisoformat(prev_in.get("created_at") or "")
+        if prev_dt.tzinfo is None:
+            # 账本 ts 存 naive 本地时间（messages.db 实测「YYYY-MM-DD HH:MM:SS」），
+            # now_dt() 是 aware——不补 tz 就相减是 TypeError，且会被上面的兜底
+            # 吞成「永远不注」。按账本口径补本地时区。
+            prev_dt = prev_dt.replace(tzinfo=LOCAL)
+        gap = (now_dt() - prev_dt).total_seconds()
+    except Exception:
+        return ""
+    if gap < 0 or gap > _TURN_ADJACENCY_WINDOW_S:
+        return ""
+    prev_speaker = (prev_in.get("sender_name") or "").strip() or "未知"
+    if outs_between:
+        reply_fact = f"其间我已回复 {outs_between} 条"
+    else:
+        reply_fact = "其间我未回复"
+    if prev_speaker == who:
+        return (f"话轮相邻：上一条语音（{prev_speaker}）{int(gap)} 秒前投出，"
+                f"{reply_fact}。")
+    return (f"话轮相邻：上一条语音（{prev_speaker}，非{who or '未知'}）"
+            f"{int(gap)} 秒前投出，{reply_fact}。")
 
 
 def _inbound_chat(channel_id: str, sender_id: str) -> str:
@@ -267,6 +336,11 @@ def submit_voice_channel_message(
     text_out = ((text + "\n") if (text and _hint) else text) + _hint
     # 落账与事件 payload 用同一个通道（算法在 _inbound_chat，只算一次）
     chat = _inbound_chat(channel_id, sender_id)
+    # 话轮相邻注必须在落账前算：落账后「上一条入站语音」就是当前这句自己，
+    # 会读出 0 秒假相邻（2026-12-28 自查；测试桩挡不住——record 被打桩时账本
+    # 不增长，真机路径才会露馅）。
+    _adj = _utterance_adjacency_note(instance_id, chat, speaker_label,
+                                     sender_name)
     row_id, inserted = record_voice_inbound(
         instance_id=instance_id, text=text_out, channel_id=chat,
         speaker_label=speaker_label,
@@ -336,6 +410,12 @@ def submit_voice_channel_message(
                 }
                 if extra_payload:
                     voice_extra.update(extra_payload)
+                # 话轮相邻事实注（落账前已算，见上方注释）：与调用方自带 notes
+                # 合并，不覆盖其键（web_voice 的模式文案/打断三件套在 notes 里）。
+                if _adj:
+                    _notes = dict((extra_payload or {}).get("notes") or {})
+                    _notes["turn_adjacency"] = _adj
+                    voice_extra["notes"] = _notes
                 event_id = emit_segment_to_instance(
                     instance_id, text, "", None, extra_payload=voice_extra,
                     lane=lane,
