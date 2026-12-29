@@ -1690,9 +1690,20 @@ class AIAgent:
                         self._notify_voice_thinking_delta(tr)
                     if tx:
                         content_parts.append(tx)
+                    # [观测] 三类首增量（文本/推理），缺失不记 0 —— turn_metrics
+                    _tmf = getattr(self, "_tm_first", None)
+                    if _tmf is not None:
+                        if tr and "reasoning" not in _tmf:
+                            _tmf["reasoning"] = time.monotonic()
+                        if tx and "text" not in _tmf:
+                            _tmf["text"] = time.monotonic()
                 elif et == "reasoning_delta":
                     reasoning_parts.append(ev["text"])
                     self._notify_voice_thinking_delta(ev["text"])
+                    # [观测] 推理类首增量
+                    _tmf = getattr(self, "_tm_first", None)
+                    if _tmf is not None and ev["text"] and "reasoning" not in _tmf:
+                        _tmf["reasoning"] = time.monotonic()
                 elif et == "tool_delta":
                     idx = int(ev.get("index") or 0)
                     slot = tool_slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
@@ -1704,6 +1715,10 @@ class AIAgent:
                     if frag:
                         slot["arguments"] += frag
                         self._maybe_voice_early_speak(idx, slot["name"], frag)
+                    # [观测] 工具调用类首增量
+                    _tmf = getattr(self, "_tm_first", None)
+                    if _tmf is not None and (ev.get("name") or frag) and "tool" not in _tmf:
+                        _tmf["tool"] = time.monotonic()
                 elif et == "usage":
                     if isinstance(ev.get("usage"), dict) and ev["usage"]:
                         usage = ev["usage"]
@@ -2264,6 +2279,13 @@ class AIAgent:
         # 热连接被对端收走（零字节断线）的当场重发只用一次：见 llm_transport 规矩 3。
         stale_resent = False
         _call_start = _time.time()
+        # [观测] turn_metrics 暂存（infrastructure/ai/turn_metrics.py 消费，
+        # _record_token_usage 落账）：本轮调用起点 / 首增量桶 / 重试计数。
+        # 只写旁路属性，不改任何行为；写失败由 emit 侧静默兜底。
+        self._tm_t0 = _time.monotonic()
+        self._tm_first = {}
+        self._tm_retry_429 = 0
+        self._tm_retry_net = 0
         # 生成中标记：LLM 调用起止跨进程可见（status.py 据此区分"长生成"与"真卡住"）。
         # 只写 start_ts、无需清理——start 晚于最后 turn 即在生成，早于即已完成。
         try:
@@ -2418,6 +2440,7 @@ class AIAgent:
                         pass
                     if retry_429_attempts < MAX_429_RETRIES:
                         retry_429_attempts += 1
+                        self._tm_retry_429 = getattr(self, "_tm_retry_429", 0) + 1  # [观测]
                         # 优先尊重 Retry-After 头（秒）。GLM 实际不一定带，给默认值兜底。
                         delay = 5 * (2 ** (retry_429_attempts - 1))  # 5 / 10 / 20
                         ra = e.response.headers.get("Retry-After") or e.response.headers.get("retry-after")
@@ -2489,6 +2512,7 @@ class AIAgent:
                     continue
                 last_error = e
                 net_attempts += 1
+                self._tm_retry_net = getattr(self, "_tm_retry_net", 0) + 1  # [观测]
                 if net_attempts < MAX_NET_RETRIES:
                     delay = 10 * (2 ** (net_attempts - 1))  # 10 / 20 / 40
                     # Wall-clock 兜底,同 429 分支语义。
@@ -2564,6 +2588,14 @@ class AIAgent:
         usage = raw_response.get("usage") or {}
         if not isinstance(usage, dict):
             return
+        # [观测] 单次请求观测流水（append-only JSONL，口径见 turn_metrics.py
+        # 模块头）。旁路账本：任何异常静默吞掉，不影响主流程；也覆盖
+        # usage 为空（voice_cut 等截断响应）的调用——token 字段记 null。
+        try:
+            from infrastructure.ai.turn_metrics import emit_turn_metrics
+            emit_turn_metrics(self, raw_response)
+        except Exception:
+            pass
         try:
             in_t = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
             out_t = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
@@ -4481,6 +4513,7 @@ class AIAgent:
         if any(str(s.get("kind")) == "perception_signal" for s in _delivered):
             self._first_call_depth_pending = "standard"  # 2026-12-27 zhp 关 quick 档
             logger.info("voice pickup arms standard depth for next call")
+            self._tm_voice_wake = getattr(self, "wake_id", None)  # [观测] voice 首轮标记
         # 与 _inject_signalled_events 一致：登记 viewed，避免回复被关卡二拦一轮
         for ev in summaries:
             if ev in failed_delivery:
