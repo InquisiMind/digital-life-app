@@ -4456,13 +4456,26 @@ function pillSay(){/* 投递后胶囊文字淡出（句子已进对话流） */
 }
 /* 收音明细（已录未上屏：待注入+静默累计统一时间序列表，不分类——zhp：
    对用户视角是一回事；顶部徽标标注当前模式） */
-let recState={pending:"",silent:false,silent_n:0,silent_texts:[]};
+let recState={pending:"",silent:false,silent_n:0,silent_texts:[],hold:""};
+/* 投递闸暂扣原因 → 大白话（只翻译已知的几档，其余原文照上——事实不加工） */
+function holdText(h){
+  const s=String(h||"");if(!s)return"";
+  if(s.includes("短句留队"))return"这句太短，还在等后文";
+  if(s.includes("等定稿"))return"你停顿了，在等转写定稿确认";
+  if(s.includes("等证据"))return"还在说或停顿太短，没到成句标准";
+  if(s.includes("停顿未满足"))return"等停顿确认";
+  if(s.includes("队列空"))return"";
+  return s;
+}
 function renderRecDetail(){
   const el=$("recDetail");if(!el||el.hidden)return;
   const rows=[];
   const pendRows=String(recState.pending||"").split(/[。？！!?；;\n]+/).map(s=>s.trim()).filter(Boolean);
   if(recState.silent)rows.push(`<div class="rdbadge sil">聆听记录中 · 出口=唤醒词/到期</div>`);
-  else if(pendRows.length||recState.pending)rows.push(`<div class="rdbadge">收音中 · 成句后进对话框</div>`);
+  else if(pendRows.length||recState.pending){
+    const ht=holdText(recState.hold);
+    rows.push(`<div class="rdbadge">收音中 · 成句后进对话框${ht?` · 暂不投递：${esc(ht)}`:""}</div>`);
+  }
   if(pendRows.length)rows.push(`<div class="rdhead">待注入（${pendRows.length} 句）</div>`);
   for(const s of pendRows)rows.push(`<div class="rdrow"><span class="rdt">[现在]</span>${esc(s)}</div>`);
   if(recState.silent&&recState.silent_n)rows.push(`<div class="rdhead">已收集（${recState.silent_n} 句）</div>`);
@@ -5021,8 +5034,8 @@ switch(m.type){
     pillSay();
     tlLiveInputDone(body);
     _restSeen=false;break;}
-  case "draft_state":{   // 收音明细数据（已录未上屏：待注入+静默累计统一时间线）
-    recState={pending:m.pending||"",silent:!!m.silent,silent_n:m.silent_n||0,silent_texts:m.silent_texts||[]};
+  case "draft_state":{   // 收音明细数据（已录未上屏：待注入+静默累计统一时间线；hold=投递闸暂扣原因）
+    recState={pending:m.pending||"",silent:!!m.silent,silent_n:m.silent_n||0,silent_texts:m.silent_texts||[],hold:m.hold||""};
     renderRecDetail();setSilentUI(!!m.silent,m.silent_keywords,m.persist);break;}
   case "silent_enter":{   // 进入闲置档（人选/模型选/对话闲置自动回档/聆听自动降档）：只更新状态，不进对话流（zhp：小字多余）
     setSilentUI(true,m.keywords,!!m.persist);

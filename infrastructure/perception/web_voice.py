@@ -5775,13 +5775,30 @@ class WebVoiceSession:
         页面 draft 暂存架数据源：pending=已成句未注入文本（_buf 消费锁之后
         的待出队部分）、silent_n=静默期已收集条数——「未注入」与「静默累计」
         分开呈现，不再让"我说了它怎么没反应"成为黑盒。
+
+        hold（2026-12-28）：队列有待注入内容且投递闸判不投时，带上闸的
+        原文原因（短句留队/等定稿/等证据…）——「我说了半句没下文」从黑盒
+        变成一句事实。decide() 是纯谓词可安全预演，preview=True 不落判定
+        日志（取证只归正式调用）。不显示「已听懂」——闸没放行就没有听懂。
         """
         try:
             pending = self._buf.pending_preview().strip()
+            hold = ""
+            if pending:
+                try:
+                    from infrastructure.perception.voice.gates import deliver \
+                        as _deliver_gate
+                    _ok, _reason = _deliver_gate.decide(self, force=False,
+                                                        preview=True)
+                    if not _ok:
+                        hold = _reason
+                except Exception:
+                    logger.debug("draft hold preview failed", exc_info=True)
             in_silent = self._in_silent()
             self._push({
                 "type": "draft_state",
                 "pending": pending[:300],
+                "hold": hold,
                 "silent": in_silent,
                 "silent_n": len(self._silent_buf) if in_silent else 0,
                 # 唤醒词随行（zhp 2026-11-05：页面三态展示"说「xx」可叫醒"需要它）
@@ -6171,6 +6188,9 @@ class WebVoiceSession:
         self._settle_ledger()
         if self._turn_timing is not None and "flush" in self._turn_timing:
             self._turn_timing["event"] = time.time()
+        # 投出后收音明细即刷新（2026-12-28）：待注入面板随消费清空、hold 随之
+        # 消失——「说完了怎么还挂着」不再靠下一次喂字才修正。
+        self._push_draft_state()
 
     def _log_stuck_if_any(self) -> None:
         """滞留取证（2026-11-01 zhp"说完了还挂灰字，偶发"）：队列有内容但

@@ -94,8 +94,13 @@ def person_quiet(session: WebVoiceSession, seconds: float) -> bool:
     return all(d is not None and d >= seconds for d in quiet)
 
 
-def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
+def decide(session: WebVoiceSession, *, force: bool,
+           preview: bool = False) -> tuple[bool, str]:
     """投递判定的唯一决策点（2026-12-01 zhp「判断逻辑收口，不要分开写」）。
+
+    preview=True：收音明细的暂扣原因预演（draft_state 的 hold 字段）——
+    本函数是纯谓词可安全重入，但预演不落判定日志（那两行日志是投递取证，
+    预演重写只会一鱼两吃污染取证）。
 
     投不投、哪条触发，全在这一个函数里；_flush_pending 只消费结论。
     判据一览（按短路顺序）：
@@ -184,13 +189,14 @@ def decide(session: WebVoiceSession, *, force: bool) -> tuple[bool, str]:
     # 14:05 :56/:58 两次兜底把坏半句+修正半句各交一遍实锤；窗口过仍可兜底。
     if _stall_hit and _in_window:
         if session._ledger_mode() == "enforce":
-            logger.info(
-                "ledger retranscribe-window: 云字停兜底禁手 (余%.1fs tail=%r)",
-                session._retranscribe_until - time.time(),
-                buf.pending_preview()[-24:],
-            )
+            if not preview:
+                logger.info(
+                    "ledger retranscribe-window: 云字停兜底禁手 (余%.1fs tail=%r)",
+                    session._retranscribe_until - time.time(),
+                    buf.pending_preview()[-24:],
+                )
             _stall_hit = False
-        else:
+        elif not preview:
             logger.info(
                 "ledger shadow: would 禁手 云字停兜底 (恢复窗内 tail=%r)",
                 buf.pending_preview()[-24:],
