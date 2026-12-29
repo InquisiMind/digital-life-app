@@ -58,6 +58,14 @@ _RECALL_COOLDOWN_MSGS = 2         # 距上次注入至少间隔的消息条数(�
 # 累计，长文守卫封的是「剩余尾巴」，两层各守一段，规则不搬家。
 _EARLY_SPEAK_CHAR_CAP = 800
 
+# 工作类工具（voice_cut 裸退判定用）：动过其中之一说明本唤醒在干活而非
+# 纯对话，被连续语音打断收尾时值得留有界续跑（_schedule_interrupted_resume）。
+# send_message/entity_recall/skill_view 等对话与检索动作不算。
+_TASK_WORK_TOOLS = frozenset({
+    "terminal", "execute_code", "write_file", "process",
+    "todo", "todo_note", "todo_plan", "task_note",
+})
+
 
 def _refiner_enabled() -> bool:
     """后台联想小进程开关（DL_RECALL_REFINER=1）；默认关=零行为。"""
@@ -975,6 +983,15 @@ class AIAgent:
                     continue
                 # 连续被掐超限（人一直在说）：这一轮让出，别和人的话抢跑道。
                 # 事件该消费的已消费、该注入的已在注入路径上，下一轮唤醒自然接上。
+                # 但「下一轮」只在还有事件时存在——用户说完就停，就再无事件。
+                # 干过活的唤醒若就此裸退，进行中的任务被静默搁置（真机 wake#6054
+                # 实案：107 次工具调用后被连续掐，session 终止无人再唤醒）。与
+                # _force_wrap_up（同为非自愿 blocked 收尾，带 30 分钟续跑闹钟）
+                # 对齐：动过工作类工具就留一个有界续跑；纯对话被掐是合法让话，
+                # 不设，不造噪音闹钟。final 口径不变，不往人嘴里塞话。
+                if self._wake_did_task_work(tool_calls_seen):
+                    self._schedule_interrupted_resume(
+                        session_id, cut_streak=self._voice_cut_streak)
                 self._close_follow_prefetch()
                 return {"final_response": content or "（被打断）",
                         "tool_calls": tool_calls_seen, "status": "blocked"}
@@ -1460,6 +1477,37 @@ class AIAgent:
             logger.debug("force wrap-up affair update failed", exc_info=True)
         self._close_follow_prefetch()   # 收工：还在飞的那一枪结果没人要了
         return {"final_response": final, "tool_calls": tool_calls_seen, "status": "blocked"}
+
+    def _wake_did_task_work(self, tool_calls_seen: list) -> bool:
+        """本唤醒动过工作类工具吗（voice_cut 裸退是否值得留续跑）。
+
+        只认「产出/执行类」动作；send_message/entity_recall 等对话与检索动作
+        不算——纯对话被掐让出跑道是合法让话，不该造续跑闹钟。"""
+        return any(t.get("name") in _TASK_WORK_TOOLS for t in tool_calls_seen)
+
+    def _schedule_interrupted_resume(self, session_id: str, *, cut_streak: int) -> None:
+        """被连续语音打断且干过活 → 30 分钟后自动回来核对续做。
+
+        与 _force_wrap_up 同一载体（timer 闹钟 + mental_context + 附件快照）：
+        到点 emit timer 事件唤醒；若那时人还在说、唤醒在跑，事件走中途注入，
+        模型读到「刚才被打断」的事实自行决定续做还是按需休息——一次闹钟，
+        无自动循环，不与 _force_wrap_up 争路（那条路径走自己的出口）。"""
+        try:
+            from datetime import timedelta
+            from domain.lifecycle.alarms import set_alarm
+            from domain.lifecycle import clock as _clock
+
+            wake_dt = _clock.beijing_now_dt() + timedelta(minutes=30)
+            snapshot = self._progress_snapshot(session_id)
+            set_alarm("timer", _clock.to_storage_iso(wake_dt), payload={
+                "reason": "被语音打断自动续跑",
+                "mental_context": f"刚才的执行被连续 {cut_streak} 次语音插话打断，"
+                                  "收尾时未续跑。任务未完成的话，醒来先对照待办面板"
+                                  "与上次中断处续做"
+                                  + (f"。{snapshot}" if snapshot else ""),
+            })
+        except Exception:
+            logger.debug("interrupted resume alarm setup failed", exc_info=True)
 
     def _strip_old_reasoning(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """摘掉超出 max_rounds 的旧 assistant 消息的 reasoning_content。

@@ -2542,6 +2542,10 @@ def _handle_rest(args: Dict[str, Any], **kwargs) -> str:
             "set_alarm": False,
             "reused_alarm_id": reuse_id,
             "fire_at": target_fire_at,
+            # 契约键：revoke_rest 靠 affair_id 把 BLOCKED 回滚成 RUNNING。
+            # 此前缺这把钥匙，复用闹钟路径的 rest 被撤销时 affair 停在
+            # BLOCKED（与路径 B 返回体对齐——那里的 affair_id 是撤销依赖契约）。
+            "affair_id": aid,
             "existing_reason": existing_payload.get("reason", ""),
             "mental_context": effective_mental,
             "message": f"复用 timer 闹钟 #{reuse_id}（{target_fire_at}），已结束 session",

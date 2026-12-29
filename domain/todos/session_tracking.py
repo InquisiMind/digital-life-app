@@ -97,14 +97,30 @@ def on_session_end(session_id: str, digest: str) -> None:
 
     作用：todo_sessions 表记录每次 session 跑了哪个 todo + digest 摘要。
     被完成门禁（completion_ready）和 momentum 检测（已停用）依赖。
+
+    绑定范围限本实例（2026-12-28 真机数据实锤）：global_todos.db 全实例
+    共享，此前取「全局最新 in_progress」没有 assignee 过滤——小满的 routine
+    session 被绑到小力的 14faa4fd，只因绑定那一刻它是全局最新的
+    in_progress。口径：assignee 是我，或 origin 是我（我创建派给他人的
+    监管账仍可绑）。
     """
+    try:
+        from infrastructure.config import get_app_instance_id
+        iid = get_app_instance_id() or ""
+    except Exception:
+        iid = ""
     db = get_db()
     try:
-        # 取当前 in_progress 最新 todo 关联到本次 session
-        row = db.execute(
-            "SELECT id FROM todos WHERE status='in_progress' ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        task_id = row["id"] if row else None
+        # 取当前实例的 in_progress 最新 todo 关联到本次 session
+        task_id = None
+        if iid:
+            row = db.execute(
+                "SELECT id FROM todos WHERE status='in_progress' "
+                "AND (assignee_instance=? OR origin_instance=?) "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (iid, iid),
+            ).fetchone()
+            task_id = row["id"] if row else None
 
         if not task_id:
             return

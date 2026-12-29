@@ -415,3 +415,24 @@ def test_rest_real_sleep_results_carry_no_card(rest_env, monkeypatch):
     assert data.get(_BLOCK_SENTINEL) is True
     assert data.get("reused_alarm_id") == 171
     assert "pre_rest_card" not in data
+
+
+def test_reuse_rest_result_carries_affair_id(rest_env, monkeypatch):
+    """复用闹钟路径的返回体必须带 affair_id（revoke_rest 依赖契约）。
+
+    2026-12-28 诊断实锤：reuse 路径此前缺这把钥匙，rest 被撤销时
+    revoke_rest 的 BLOCKED→RUNNING 回滚被跳过（agent._revoke_rest_and_resume
+    靠 data.get("affair_id") 找事务；路径 B 的返回体一直带着它）。"""
+    from interfaces.tools.action_tools import _BLOCK_SENTINEL, _handle_rest
+
+    monkeypatch.setattr(
+        "domain.lifecycle.alarms.list_pending_alarms",
+        lambda *a, **k: [{"id": 171, "fire_at": "2099-01-01T09:00:00+08:00", "payload_json": "{}"}],
+    )
+    monkeypatch.setattr(
+        "domain.lifecycle.runtime_context.get_current_affair", lambda: "affair-x")
+    raw = _handle_rest({"reuse": 171, "confirm": True}, session_id="s1")
+    data = json.loads(raw)
+    assert data.get(_BLOCK_SENTINEL) is True
+    assert data.get("reused_alarm_id") == 171
+    assert data.get("affair_id") == "affair-x"

@@ -35,6 +35,7 @@ def _setup_task_db(tmp_path):
             id TEXT PRIMARY KEY, title TEXT, description TEXT,
             status TEXT DEFAULT 'idea', priority INTEGER DEFAULT 3,
             deadline TEXT, tags TEXT, source TEXT,
+            assignee_instance TEXT DEFAULT '', origin_instance TEXT DEFAULT '',
             linked_deliverable_id TEXT, type TEXT,
             created_at TEXT, updated_at TEXT,
             notes TEXT
@@ -66,8 +67,8 @@ def _setup_task_db(tmp_path):
     now_iso = datetime.now(timezone.utc).isoformat()
     old_iso = (datetime.now(timezone.utc) - timedelta(days=21)).isoformat()
     conn.execute(
-        "INSERT INTO todos (id, title, status, created_at, updated_at) "
-        "VALUES ('test_stale', 'Stale Task', 'in_progress', ?, ?)",
+        "INSERT INTO todos (id, title, status, assignee_instance, created_at, updated_at) "
+        "VALUES ('test_stale', 'Stale Task', 'in_progress', 'inst-test', ?, ?)",
         (old_iso, old_iso),
     )
     # 插入大量 session（模拟 921 个，超过 _max_total_sessions=8）
@@ -106,6 +107,9 @@ def test_session_end_does_not_rearm_after_deprecation(tmp_path, monkeypatch):
 
     monkeypatch.setattr(infra, "get_db", fake_get_db)
     monkeypatch.setattr(st, "get_db", fake_get_db)
+    # 绑定现在按实例过滤（assignee/origin=me）：钉住夹具里的实例上下文。
+    monkeypatch.setattr("infrastructure.config.get_app_instance_id",
+                        lambda instance_id=None: "inst-test")
 
     with patch("domain.todos.scheduler.schedule_task_wakeup") as mock_sched:
         mock_sched.return_value = None
@@ -183,6 +187,9 @@ def test_on_session_end_upserts_same_session(tmp_path, monkeypatch):
 
     monkeypatch.setattr(infra, "get_db", fake_get_db)
     monkeypatch.setattr(st, "get_db", fake_get_db)
+    # 绑定按实例过滤：钉住夹具实例上下文（种子 todo 的 assignee=inst-test）。
+    monkeypatch.setattr("infrastructure.config.get_app_instance_id",
+                        lambda instance_id=None: "inst-test")
 
     st.on_session_end("tx_voice_a", "digest v1（100s 快照）")
     st.on_session_end("tx_voice_a", "digest v2（151s 快照，更长）")
