@@ -193,15 +193,16 @@ class _FakeBus:
         return list(self._due)
 
 
-def test_voice_pickup_arms_standard_depth(monkeypatch):
-    """2026-12-27 zhp「把 quick 模式关掉，没思考回的话全是垃圾」：拾取武装
-    改成 standard——不再自动降档速答，与后续调用同用人的基本档。"""
+def test_voice_pickup_arms_quick_depth(monkeypatch):
+    """2026-12-29 zhp「思考模式调整为首轮快思考」：拾取武装回 quick——
+    首轮速答先应声，后续调用回到人的基本档（2026-12-27 曾改 standard，
+    12-29 撤回）。"""
     ag = _bare_agent()
     monkeypatch.setattr(
         ev_mod, "_event_bus",
         _FakeBus([{"event_id": 7, "kind": "perception_signal", "payload": {}}]))
     assert ag._inject_due_db_events([]) is True
-    assert ag._first_call_depth_pending == "standard"
+    assert ag._first_call_depth_pending == "quick"
 
 
 def test_message_pickup_keeps_depth(monkeypatch):

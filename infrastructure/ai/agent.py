@@ -4511,8 +4511,9 @@ class AIAgent:
         # 11-29「事件首轮不思考」同一意图：人叫的答复就是新一轮的第一轮。
         _delivered = [s for s in summaries if s not in failed_delivery]
         if any(str(s.get("kind")) == "perception_signal" for s in _delivered):
-            self._first_call_depth_pending = "standard"  # 2026-12-27 zhp 关 quick 档
-            logger.info("voice pickup arms standard depth for next call")
+            self._first_call_depth_pending = "quick"  # 2026-12-29 zhp 改回首轮快思考
+            logger.info("voice pickup arms %s depth for next call",
+                        self._first_call_depth_pending)
             self._tm_voice_wake = getattr(self, "wake_id", None)  # [观测] voice 首轮标记
         # 与 _inject_signalled_events 一致：登记 viewed，避免回复被关卡二拦一轮
         for ev in summaries:

@@ -2,8 +2,8 @@
 
 机制本体（2026-11-29 定）：scheduler 传 first_call_depth=FIRST_CALL_DEPTH，
 本 wake 第一次 LLM 调用按它降档，之后的调用回到人的基本档。
-2026-12-27 zhp「把 quick 模式关掉，没思考回的话全是垃圾」：FIRST_CALL_DEPTH
-改回 "standard"——首轮不再降档速答；机制保留（配置仍可显式给 quick）。
+2026-12-27 zhp 撤回改 "standard"；2026-12-29 09:59 zhp「思考模式调整为首轮
+快思考」又改回 "quick"——首轮速答（先应声），后续调用照常用人的基本档思考。
 """
 from __future__ import annotations
 
@@ -53,9 +53,9 @@ def test_override_keeps_depth_map():
     assert out == {"depth": "quick", "depth_map": {"deep": "max"}}
 
 
-def test_scheduler_first_call_depth_is_standard_for_every_wake():
-    """2026-12-27 zhp 关 quick 档：首轮对所有事件用标准档，不再降档速答。"""
-    assert scheduler.FIRST_CALL_DEPTH == "standard"
+def test_scheduler_first_call_depth_is_quick_for_every_wake():
+    """2026-12-29 zhp「首轮快思考」：首轮速答（先应声），后续回到基本档。"""
+    assert scheduler.FIRST_CALL_DEPTH == "quick"
 
 
 def _loop_agent(tmp_path, monkeypatch, *, first_call_depth: str) -> tuple[AIAgent, list[str]]:
